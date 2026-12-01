@@ -5,11 +5,25 @@ export interface BilingualTranslatorOptions {
   translateBatch: (texts: string[], pageTitle: string, signal: AbortSignal) => Promise<string[]>;
   style: BilingualStyle;
   batchSize?: number;
+  maxConcurrent?: number;
 }
 
 const CANDIDATE_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, dd';
 const EXCLUDED_ANCESTORS =
-  'nav, header, footer, aside, pre, code, script, style, noscript, svg, button, form, #luminaread-root, .lr-bilingual-block';
+  'nav, header, footer, aside, pre, code, script, style, noscript, svg, button, form, input, textarea, select, [contenteditable]:not([contenteditable="false"]), #luminaread-root, .lr-bilingual-block';
+const NEST_INSIDE_TAGS = new Set(['LI', 'TD', 'TH', 'DD']);
+
+function extractSourceText(el: HTMLElement): string {
+  // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD
+  let text = '';
+  for (const node of Array.from(el.childNodes)) {
+    if (node instanceof HTMLElement && node.classList.contains('lr-bilingual-block')) {
+      continue;
+    }
+    text += node.textContent ?? '';
+  }
+  return text.replace(/\s+/g, ' ').trim();
+}
 
 function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
   if (!root) return [];
@@ -20,7 +34,7 @@ function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] 
     if (el.closest(EXCLUDED_ANCESTORS)) continue;
     // Skip container elements that wrap other block paragraphs to avoid duplicate translations
     if (el.querySelector('p, blockquote, h1, h2, h3, h4')) continue;
-    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const text = extractSourceText(el);
     if (text.length < 15) continue;
     if (!isEnglishText(text)) continue;
     accepted.push(el);
@@ -33,11 +47,13 @@ export class BilingualTranslator {
   private enabled = false;
   private style: BilingualStyle;
   private readonly batchSize: number;
+  private readonly maxConcurrent: number;
   private readonly translateBatch: BilingualTranslatorOptions['translateBatch'];
   private readonly cache = new Map<string, string>();
   private readonly injectedBySource = new Map<HTMLElement, HTMLElement>();
   private readonly pendingSet = new Set<HTMLElement>();
   private readonly inFlightSet = new Set<HTMLElement>();
+  private activeBatches = 0;
   private observer: IntersectionObserver | null = null;
   private controller: AbortController | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -46,6 +62,7 @@ export class BilingualTranslator {
     this.translateBatch = options.translateBatch;
     this.style = options.style;
     this.batchSize = options.batchSize ?? 4;
+    this.maxConcurrent = options.maxConcurrent ?? 2;
   }
 
   isEnabled(): boolean {
@@ -104,6 +121,7 @@ export class BilingualTranslator {
     }
     this.pendingSet.clear();
     this.inFlightSet.clear();
+    this.activeBatches = 0;
 
     for (const block of this.injectedBySource.values()) {
       block.remove();
@@ -118,7 +136,7 @@ export class BilingualTranslator {
 
   private handleVisibleBlock(el: HTMLElement): void {
     if (this.injectedBySource.has(el) || this.inFlightSet.has(el)) return;
-    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const text = extractSourceText(el);
     const cached = this.cache.get(text);
     if (cached) {
       this.renderTranslation(el, cached, false);
@@ -129,29 +147,30 @@ export class BilingualTranslator {
   }
 
   private scheduleFlush(): void {
-    if (this.flushTimer) return;
+    if (this.flushTimer || this.activeBatches >= this.maxConcurrent) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      void this.flushQueue();
+      this.drainQueue();
     }, 30);
   }
 
-  private async flushQueue(): Promise<void> {
-    if (!this.enabled || !this.controller || this.pendingSet.size === 0) return;
-
-    const batch = Array.from(this.pendingSet).slice(0, this.batchSize);
-    for (const el of batch) {
-      this.pendingSet.delete(el);
-      this.inFlightSet.add(el);
-      this.renderTranslation(el, '翻译中…', true);
+  private drainQueue(): void {
+    while (this.enabled && this.activeBatches < this.maxConcurrent && this.pendingSet.size > 0) {
+      const batch = Array.from(this.pendingSet).slice(0, this.batchSize);
+      for (const el of batch) {
+        this.pendingSet.delete(el);
+        this.inFlightSet.add(el);
+        this.renderTranslation(el, '翻译中…', true);
+      }
+      void this.runBatch(batch);
     }
+  }
 
-    if (this.pendingSet.size > 0) {
-      this.scheduleFlush();
-    }
-
-    const texts = batch.map((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim());
+  private async runBatch(batch: HTMLElement[]): Promise<void> {
+    if (!this.enabled || !this.controller) return;
     const signal = this.controller.signal;
+    const texts = batch.map((el) => extractSourceText(el));
+    this.activeBatches += 1;
 
     try {
       const translations = await this.translateBatch(texts, document.title || '', signal);
@@ -174,6 +193,11 @@ export class BilingualTranslator {
         this.inFlightSet.delete(el);
         this.renderTranslation(el, `翻译暂不可用：${msg}`, false, true);
       });
+    } finally {
+      this.activeBatches = Math.max(0, this.activeBatches - 1);
+      if (this.enabled && !signal.aborted && this.pendingSet.size > 0) {
+        this.drainQueue();
+      }
     }
   }
 
@@ -189,7 +213,11 @@ export class BilingualTranslator {
       block.className = 'lr-bilingual-block';
       block.dataset.lrStyle = this.style;
       block.setAttribute('lang', 'zh-CN');
-      sourceEl.insertAdjacentElement('afterend', block);
+      if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
+        sourceEl.appendChild(block);
+      } else {
+        sourceEl.insertAdjacentElement('afterend', block);
+      }
       this.injectedBySource.set(sourceEl, block);
     }
     block.dataset.lrLoading = loading ? 'true' : 'false';

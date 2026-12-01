@@ -73,6 +73,10 @@ describe('word-repo (multi-sense IndexedDB)', () => {
 
     const stored = await getWordByLemma('address');
     expect(stored?.senses).toHaveLength(2);
+    // Looking up an inflected surface form must resolve the parent lemma record
+    const byInflection = await getWordByLemma('addressed');
+    expect(byInflection?.lemma).toBe('address');
+    expect(byInflection?.senses).toHaveLength(2);
     expect(await listWords()).toHaveLength(1);
   });
 

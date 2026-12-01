@@ -87,11 +87,33 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
     );
   });
 
-  it('respects calm per-page mark density cap', () => {
-    const words = Array.from({ length: 25 }, (_, i) => makeWord(`word${i}`));
-    document.body.innerHTML = `<p>${words.map((w) => w.lemma).join(' and ')}.</p>`;
+  it('respects calm per-page mark density cap and skips nav, hidden, aria-hidden, and bare contenteditable nodes', () => {
+    document.body.innerHTML = `
+      <nav>word0 inside navigation should not consume the first occurrence</nav>
+      <div hidden>word1 inside hidden drawer should be ignored</div>
+      <div aria-hidden="true">word2 inside aria-hidden modal should be ignored</div>
+      <div contenteditable>word3 inside bare contenteditable editor should be ignored</div>
+      <article>
+        <p>word0 and word1 and word2 and word3 in visible article.</p>
+      </article>
+    `;
     const scanner = new WordScanner();
-    const count = scanner.scan(words);
-    expect(count).toBeLessThanOrEqual(15);
+    const count = scanner.scan([
+      makeWord('word0'),
+      makeWord('word1'),
+      makeWord('word2'),
+      makeWord('word3'),
+    ]);
+    expect(count).toBe(4);
+    expect(document.querySelector('nav .lr-encounter-mark')).toBeNull();
+    expect(document.querySelector('[hidden] .lr-encounter-mark')).toBeNull();
+    expect(document.querySelector('[aria-hidden="true"] .lr-encounter-mark')).toBeNull();
+    expect(document.querySelector('[contenteditable] .lr-encounter-mark')).toBeNull();
+    expect(document.querySelectorAll('article .lr-encounter-mark')).toHaveLength(4);
+
+    // Density cap check
+    const words = Array.from({ length: 25 }, (_, i) => makeWord(`capword${i}`));
+    document.body.innerHTML = `<p>${words.map((w) => w.lemma).join(' and ')}.</p>`;
+    expect(scanner.scan(words)).toBeLessThanOrEqual(15);
   });
 });

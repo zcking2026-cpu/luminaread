@@ -30,8 +30,18 @@ export interface BgStreamHandlers {
 export type OpenStreamFn = (req: StreamRequest, handlers: BgStreamHandlers) => { abort: () => void };
 
 export const openBgStream: OpenStreamFn = (req, handlers) => {
-  const port = chrome.runtime.connect({ name: STREAM_PORT_NAME });
+  let port: chrome.runtime.Port;
   let closed = false;
+
+  try {
+    port = chrome.runtime.connect({ name: STREAM_PORT_NAME });
+  } catch (err) {
+    closed = true;
+    const message =
+      err instanceof Error ? err.message : '无法连接插件后台，请刷新当前页面后重试。';
+    handlers.onError({ message, code: 'NETWORK_ERROR' });
+    return { abort() {} };
+  }
 
   port.onMessage.addListener((raw: unknown) => {
     if (closed) return;
@@ -58,12 +68,25 @@ export const openBgStream: OpenStreamFn = (req, handlers) => {
   });
 
   port.onDisconnect.addListener(() => {
-    if (!closed) {
-      closed = true;
-    }
+    if (closed) return;
+    closed = true;
+    const runtimeErr =
+      typeof chrome !== 'undefined' ? chrome.runtime?.lastError?.message : undefined;
+    handlers.onError({
+      message: runtimeErr || '后台连接意外断开，请点击重试。',
+      code: 'NETWORK_ERROR',
+    });
   });
 
-  port.postMessage(req);
+  try {
+    port.postMessage(req);
+  } catch (err) {
+    if (!closed) {
+      closed = true;
+      const message = err instanceof Error ? err.message : '发送请求失败，请刷新页面后重试。';
+      handlers.onError({ message, code: 'NETWORK_ERROR' });
+    }
+  }
 
   return {
     abort() {

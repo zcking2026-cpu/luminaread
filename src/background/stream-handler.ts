@@ -1,5 +1,6 @@
 import { createLlmClient } from '../llm/client';
 import {
+  buildBilingualBatchMessages,
   buildFollowUpMessages,
   buildImitationFeedbackMessages,
   buildSentenceDissectionMessages,
@@ -9,6 +10,7 @@ import {
 import { LlmError } from '../llm/types';
 import type { StreamEvent, StreamRequest } from '../shared/types/messages';
 import {
+  parseBatchTranslations,
   parseSentenceAnalysis,
   parseSentencePuzzle,
   parseWordAnalysis,
@@ -225,6 +227,22 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             },
           });
           safePost({ type: 'DONE', payload: { fullProse: full } });
+          return;
+        }
+
+        if (req.kind === 'TRANSLATE_BATCH') {
+          const translationProvider =
+            settings.fastTranslationProvider ?? settings.primaryProvider;
+          const translationClient = createLlmClient(translationProvider);
+          const raw = await translationClient.chat(
+            buildBilingualBatchMessages(req.texts, req.pageTitle),
+            { signal, temperature: 0.2 },
+          );
+          const translations = parseBatchTranslations(raw, req.texts.length);
+          safePost({
+            type: 'DONE',
+            payload: { fullProse: raw, translations },
+          });
         }
       } catch (err) {
         if (disconnected || (err instanceof LlmError && err.code === 'ABORTED')) {

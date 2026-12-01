@@ -38,7 +38,9 @@ const BLOCK_TAGS = new Set([
 function isExcludedElement(el: Element | null): boolean {
   if (!el) return false;
   if (el.closest('#luminaread-root')) return true;
-  if (el.closest('input, textarea, select, [contenteditable="true"]')) return true;
+  if (el.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
+    return true;
+  }
   return false;
 }
 

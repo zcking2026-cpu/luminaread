@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { sendBgMessage } from '../shared/messaging';
+import { openBgStream, sendBgMessage } from '../shared/messaging';
 import { DEFAULT_SETTINGS, type Settings } from '../shared/types/settings';
 import { BilingualTranslator } from './bilingual-translator';
 import { ContentApp } from './components/ContentApp';
@@ -33,11 +33,31 @@ async function bootstrap(): Promise<void> {
 
   const translator = new BilingualTranslator({
     style: initialSettings.bilingualStyle,
-    translateBatch: async (texts, pageTitle) =>
-      sendBgMessage<string[]>({
-        type: 'TRANSLATE_BATCH',
-        texts,
-        pageTitle,
+    translateBatch: (texts, pageTitle, signal) =>
+      new Promise<string[]>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          return;
+        }
+        const handle = openBgStream(
+          { kind: 'TRANSLATE_BATCH', texts, pageTitle },
+          {
+            onDelta() {},
+            onDone(payload) {
+              signal.removeEventListener('abort', onAbort);
+              resolve(payload.translations ?? []);
+            },
+            onError(err) {
+              signal.removeEventListener('abort', onAbort);
+              reject(new Error(err.message));
+            },
+          },
+        );
+        const onAbort = () => {
+          handle.abort();
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
       }),
   });
 

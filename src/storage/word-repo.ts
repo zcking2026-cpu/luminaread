@@ -29,7 +29,11 @@ export async function getWordByLemma(rawLemma: string): Promise<WordEntry | unde
   const lemma = normalizeLemma(rawLemma);
   if (!lemma) return undefined;
   const db = await getDb();
-  return db.getFromIndex('words', 'by-lemma', lemma);
+  const direct = await db.getFromIndex('words', 'by-lemma', lemma);
+  if (direct) return direct;
+
+  const all = await db.getAll('words');
+  return all.find((w) => w.inflections.some((f) => normalizeLemma(f) === lemma));
 }
 
 export async function listWords(): Promise<WordEntry[]> {

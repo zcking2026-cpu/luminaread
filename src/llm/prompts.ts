@@ -103,23 +103,35 @@ export function buildFollowUpMessages(params: {
   history: FollowUpMessage[];
   question: string;
 }): LlmMessage[] {
-  const messages: LlmMessage[] = [
-    {
-      role: 'system',
-      content: `你是英语精读对话助手，语气沉静清晰、直接切中要点。请始终结合用户当前阅读的文章语境与选中文本回答追问，不废话、不使用营销腔。`,
-    },
-    {
-      role: 'user',
-      content: `当前网页：${params.sourceTitle || '未知网页'}
-当前焦点（${params.mode === 'word' ? '生词' : params.mode === 'sentence' ? '长难句' : '自由阅读'}）：${params.targetText || '（未选定特定文本）'}
-上下文：${params.paragraph || '（无额外段落）'}`,
-    },
+  const modeLabel =
+    params.mode === 'word' ? '生词' : params.mode === 'sentence' ? '长难句' : '自由阅读';
+
+  const systemContent = `你是英语精读对话助手，语气沉静清晰、直接切中要点。请始终结合用户当前阅读的文章语境与选中文本回答追问，不废话、不使用营销腔。
+
+当前阅读上下文：
+- 网页标题：${params.sourceTitle || '未知网页'}
+- 当前焦点（${modeLabel}）：${params.targetText || '（未选定特定文本）'}
+- 上下文段落：${params.paragraph || '（无额外段落）'}`;
+
+  const messages: LlmMessage[] = [{ role: 'system', content: systemContent }];
+
+  const rawTurns: Array<{ role: 'user' | 'assistant'; content: string }> = [
+    ...params.history.slice(-8).map((h) => ({ role: h.role, content: h.content })),
+    { role: 'user', content: params.question },
   ];
 
-  for (const h of params.history.slice(-8)) {
-    messages.push({ role: h.role, content: h.content });
+  // Enforce strict user/assistant alternation (required by strict Jinja templates & Anthropic/Gemini)
+  for (const turn of rawTurns) {
+    const prev = messages[messages.length - 1];
+    if (prev && prev.role === turn.role) {
+      prev.content = `${prev.content}\n\n${turn.content}`;
+    } else if (messages.length === 1 && turn.role === 'assistant') {
+      continue;
+    } else {
+      messages.push({ role: turn.role, content: turn.content });
+    }
   }
-  messages.push({ role: 'user', content: params.question });
+
   return messages;
 }
 

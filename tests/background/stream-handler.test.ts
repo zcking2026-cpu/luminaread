@@ -117,4 +117,34 @@ describe('background stream-handler', () => {
     mock.emitDisconnect();
     expect(capturedSignal?.aborted).toBe(true);
   });
+
+  it('supports abortable TRANSLATE_BATCH over stream port', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        });
+      }),
+    );
+
+    const mock = createMockPort();
+    attachStreamPort(mock.port);
+
+    mock.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Hello world'],
+      pageTitle: 'Page',
+    });
+
+    await vi.waitFor(() => {
+      expect(capturedSignal).toBeDefined();
+    });
+    mock.emitDisconnect();
+    expect(capturedSignal?.aborted).toBe(true);
+  });
 });

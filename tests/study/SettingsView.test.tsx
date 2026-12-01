@@ -81,4 +81,22 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     fireEvent.click(screen.getByRole('button', { name: /在浏览器中修改快捷键/ }));
     expect(tabsCreateMock).toHaveBeenCalledWith({ url: 'chrome://extensions/shortcuts' });
   });
+
+  it('clears previous apiKey when switching provider presets so credentials never leak across endpoints', async () => {
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('sol6.2')).toBeInTheDocument();
+    });
+
+    const presetSelect = screen.getByLabelText(/模型服务预设/);
+    fireEvent.change(presetSelect, { target: { value: 'openai' } });
+    const apiKeyInput = screen.getByLabelText(/API Key/);
+    fireEvent.change(apiKeyInput, { target: { value: 'sk-secret-openai-key' } });
+    expect(apiKeyInput).toHaveValue('sk-secret-openai-key');
+
+    // Switch back to local Magpie -> old OpenAI key must be cleared!
+    fireEvent.change(presetSelect, { target: { value: 'local-magpie' } });
+    expect(apiKeyInput).toHaveValue('');
+  });
 });

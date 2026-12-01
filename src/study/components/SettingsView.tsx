@@ -74,6 +74,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         name: preset.label,
         type: preset.type,
         baseUrl: preset.defaultBaseUrl,
+        apiKey: preset.id !== prev.primaryProvider.id ? '' : prev.primaryProvider.apiKey,
         model: preset.defaultModel,
         stripOriginHeader: preset.defaultStripOriginHeader,
       },

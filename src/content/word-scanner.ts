@@ -12,7 +12,7 @@ export interface WordMarkClickPayload {
 
 const MAX_MARKS_PER_PAGE = 15;
 const SKIP_ANCESTOR_SELECTOR =
-  'script, style, noscript, code, pre, textarea, input, select, button, svg, [contenteditable="true"], #luminaread-root, .lr-bilingual-block, .lr-encounter-mark';
+  'script, style, noscript, nav, header, footer, code, pre, textarea, input, select, button, svg, [hidden], [aria-hidden="true"], [contenteditable]:not([contenteditable="false"]), #luminaread-root, .lr-bilingual-block, .lr-encounter-mark';
 
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

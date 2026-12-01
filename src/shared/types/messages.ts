@@ -136,6 +136,11 @@ export type StreamRequest =
       kind: 'IMITATION_FEEDBACK';
       sentence: SentenceEntry;
       userImitation: string;
+    }
+  | {
+      kind: 'TRANSLATE_BATCH';
+      texts: string[];
+      pageTitle: string;
     };
 
 export interface StreamDonePayload {
@@ -143,6 +148,7 @@ export interface StreamDonePayload {
   structuredWord?: ParsedWordPayload | null;
   structuredSentence?: ParsedSentencePayload | null;
   puzzle?: SentencePuzzle | null;
+  translations?: string[];
   savedWord?: WordEntry;
   savedSense?: WordSense;
   savedSentence?: SentenceEntry;
