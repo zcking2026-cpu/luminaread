@@ -4,6 +4,8 @@ import type { PuzzleOption, PuzzleType, SentencePuzzle } from '../types/puzzle';
 import { normalizeLemma } from './text';
 
 export const META_DELIMITER = '<<<LUMINAREAD_JSON>>>';
+export const SECTION_MARKER_PREFIX = '<<<P';
+export const SECTION_MARKER_REGEX = /<<<P(\d+)>>>/g;
 
 export function splitStreamOutput(raw: string): { prose: string; jsonText: string | null } {
   const exactIdx = raw.indexOf(META_DELIMITER);
@@ -230,6 +232,92 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
     return numbered.slice(0, expectedCount);
   }
   return numbered;
+}
+
+function stripOuterCodeFences(raw: string): string {
+  const trimmedStart = raw.trimStart();
+  if (!trimmedStart.startsWith('```')) return raw;
+  return trimmedStart
+    .replace(/^```[a-zA-Z0-9_-]*\s*(?:\r?\n|$)/i, '')
+    .replace(/\s*```\s*$/i, '');
+}
+
+export function parseSectionedTranslationStream(
+  raw: string,
+  expectedCount: number,
+): { completed: Record<number, string>; partial?: { index: number; text: string } } {
+  if (expectedCount <= 0) return { completed: {} };
+
+  const cleaned = stripOuterCodeFences(raw);
+  const matches = Array.from(cleaned.matchAll(new RegExp(SECTION_MARKER_REGEX.source, 'g')));
+  if (matches.length === 0) {
+    return { completed: {} };
+  }
+
+  const completed: Record<number, string> = {};
+
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    const idx = Number(match[1]) - 1;
+    const start = (match.index ?? 0) + match[0].length;
+
+    if (i < matches.length - 1) {
+      const nextIndex = matches[i + 1].index ?? cleaned.length;
+      if (idx >= 0 && idx < expectedCount) {
+        const body = cleaned.slice(start, nextIndex).trim();
+        if (body) {
+          completed[idx] = body;
+        }
+      }
+    } else if (idx >= 0 && idx < expectedCount) {
+      let tail = cleaned.slice(start).trimStart();
+      tail = tail.replace(/<{1,3}(?:P\d*>*)?$/, '').trimEnd();
+      if (tail) {
+        return { completed, partial: { index: idx, text: tail } };
+      }
+    }
+  }
+
+  return { completed };
+}
+
+export function finalizeSectionedTranslationStream(
+  raw: string,
+  expectedCount: number,
+): Record<number, string> {
+  if (expectedCount <= 0) return {};
+
+  const cleaned = stripOuterCodeFences(raw).trim();
+  const matches = Array.from(cleaned.matchAll(new RegExp(SECTION_MARKER_REGEX.source, 'g')));
+  const result: Record<number, string> = {};
+  let foundValidMarker = false;
+
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    const idx = Number(match[1]) - 1;
+    if (idx < 0 || idx >= expectedCount) continue;
+    foundValidMarker = true;
+    const start = (match.index ?? 0) + match[0].length;
+    const end =
+      i + 1 < matches.length ? (matches[i + 1].index ?? cleaned.length) : cleaned.length;
+    const body = cleaned.slice(start, end).trim();
+    if (body) {
+      result[idx] = body;
+    }
+  }
+
+  if (foundValidMarker) {
+    return result;
+  }
+
+  const fallback = parseBatchTranslations(raw, expectedCount);
+  for (let i = 0; i < fallback.length && i < expectedCount; i++) {
+    const text = fallback[i]?.trim();
+    if (text) {
+      result[i] = text;
+    }
+  }
+  return result;
 }
 
 export function parseSentencePuzzle(raw: string, sentenceId: string): SentencePuzzle | null {

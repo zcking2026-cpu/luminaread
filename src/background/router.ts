@@ -1,8 +1,8 @@
 import { createLlmClient } from '../llm/client';
-import { buildBilingualBatchMessages } from '../llm/prompts';
+import { buildSectionedBatchMessages } from '../llm/prompts';
 import { LlmError } from '../llm/types';
 import type { RuntimeRequest, RuntimeResponse } from '../shared/types/messages';
-import { parseBatchTranslations } from '../shared/utils/stream-parser';
+import { finalizeSectionedTranslationStream } from '../shared/utils/stream-parser';
 import { addReviewLog } from '../storage/review-log-repo';
 import {
   appendSentenceFollowUp,
@@ -13,6 +13,10 @@ import {
   upsertSentence,
 } from '../storage/sentence-repo';
 import { loadSettings, saveSettings } from '../storage/settings-store';
+import {
+  getCachedTranslations,
+  putCachedTranslations,
+} from '../storage/translation-cache-repo';
 import {
   appendWordFollowUp,
   getDueWords,
@@ -169,15 +173,49 @@ export async function handleRuntimeMessage(
       }
 
       case 'TRANSLATE_BATCH': {
+        if (message.texts.length === 0) {
+          return { ok: true, data: [] };
+        }
         const settings = await loadSettings();
         const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
+        const cachedMap = await getCachedTranslations(provider.model, message.texts).catch(
+          () => ({} as Record<number, string>),
+        );
+
+        const finalTranslations: string[] = new Array(message.texts.length).fill('');
+        const missingIndices: number[] = [];
+        const missingTexts: string[] = [];
+
+        for (let i = 0; i < message.texts.length; i++) {
+          if (cachedMap[i]) {
+            finalTranslations[i] = cachedMap[i];
+          } else {
+            missingIndices.push(i);
+            missingTexts.push(message.texts[i]);
+          }
+        }
+
+        if (missingTexts.length === 0) {
+          return { ok: true, data: finalTranslations };
+        }
+
         const client = createLlmClient(provider);
         const raw = await client.chat(
-          buildBilingualBatchMessages(message.texts, message.pageTitle),
+          buildSectionedBatchMessages(missingTexts, message.pageTitle),
           { temperature: 0.2 },
         );
-        const translations = parseBatchTranslations(raw, message.texts.length);
-        return { ok: true, data: translations };
+        const finalMap = finalizeSectionedTranslationStream(raw, missingTexts.length);
+        const newlyTranslated: Array<{ sourceText: string; translation: string }> = [];
+
+        for (let localIdx = 0; localIdx < missingTexts.length; localIdx++) {
+          const text = finalMap[localIdx];
+          if (!text) continue;
+          finalTranslations[missingIndices[localIdx]] = text;
+          newlyTranslated.push({ sourceText: missingTexts[localIdx], translation: text });
+        }
+
+        await putCachedTranslations(provider.model, newlyTranslated).catch(() => {});
+        return { ok: true, data: finalTranslations };
       }
 
       case 'OPEN_STUDY_TAB': {

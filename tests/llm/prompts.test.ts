@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { buildFollowUpMessages, buildQuickTranslateMessages } from '../../src/llm/prompts';
+import {
+  buildFollowUpMessages,
+  buildQuickTranslateMessages,
+  buildSectionedBatchMessages,
+} from '../../src/llm/prompts';
 import { META_DELIMITER } from '../../src/shared/utils/stream-parser';
 
 describe('LLM prompts role alternation', () => {
@@ -54,5 +58,21 @@ describe('LLM prompts role alternation', () => {
     expect(usr).toContain('ephemeral restraint');
     expect(usr).toContain('Its strength lies in its ephemeral restraint.');
     expect(usr).toContain('Essay on Craft');
+  });
+
+  it('buildSectionedBatchMessages formats <<<P1>>>..<<<Pn>>> sections with compact instructions', () => {
+    const messages = buildSectionedBatchMessages(
+      ['First **important** API note.', 'Second MITRE ATT&CK paragraph.'],
+      'Security Brief',
+    );
+    expect(messages).toHaveLength(2);
+    expect(messages[0].role).toBe('system');
+    expect(messages[0].content).toContain('<<<P1>>>');
+    expect(messages[0].content).toContain('<<<Pk>>>');
+    expect(messages[0].content).toContain('**bold**');
+    expect(messages[1].role).toBe('user');
+    expect(messages[1].content).toContain('Security Brief');
+    expect(messages[1].content).toContain('<<<P1>>>\nFirst **important** API note.');
+    expect(messages[1].content).toContain('<<<P2>>>\nSecond MITRE ATT&CK paragraph.');
   });
 });

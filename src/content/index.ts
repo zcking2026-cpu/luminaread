@@ -33,31 +33,43 @@ async function bootstrap(): Promise<void> {
 
   const translator = new BilingualTranslator({
     style: initialSettings.bilingualStyle,
-    translateBatch: (texts, pageTitle, signal) =>
+    translateBatchStream: (texts, pageTitle, signal, onProgress) =>
       new Promise<string[]>((resolve, reject) => {
         if (signal.aborted) {
           reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
           return;
         }
-        const handle = openBgStream(
+        let settled = false;
+        let handle: { abort: () => void } | null = null;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          handle?.abort();
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        handle = openBgStream(
           { kind: 'TRANSLATE_BATCH', texts, pageTitle },
           {
             onDelta() {},
+            onBatchProgress(ev) {
+              if (settled || signal.aborted) return;
+              onProgress(ev.index, ev.text, ev.done);
+            },
             onDone(payload) {
+              if (settled) return;
+              settled = true;
               signal.removeEventListener('abort', onAbort);
               resolve(payload.translations ?? []);
             },
             onError(err) {
+              if (settled) return;
+              settled = true;
               signal.removeEventListener('abort', onAbort);
               reject(new Error(err.message));
             },
           },
         );
-        const onAbort = () => {
-          handle.abort();
-          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
       }),
   });
 
