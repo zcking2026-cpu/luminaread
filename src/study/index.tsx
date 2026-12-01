@@ -1,2 +1,8 @@
-// Entry stub (implemented in Task 10)
-export {};
+import { createRoot } from 'react-dom/client';
+import { StudyApp } from './components/StudyApp';
+import './styles/study.css';
+
+const root = document.getElementById('root');
+if (root) {
+  createRoot(root).render(<StudyApp />);
+}
