@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "LuminaRead — 英语精读与译学助手",
+  "version": "0.1.0",
+  "description": "按需双语对照翻译、快捷键对话气泡（划词语境指导与长难句拆解拓展）与冷静解谜式英语复习，支持本地及云端 AI 大模型。",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "storage",
+    "activeTab",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "LuminaRead — 英语译学助手",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "open-dialog-bubble": {
+      "suggested_key": {
+        "default": "Alt+Q",
+        "mac": "Alt+Q"
+      },
+      "description": "在当前网页唤出 AI 学习对话气泡（划词讲解 / 长难句拆解）"
+    },
+    "toggle-bilingual": {
+      "suggested_key": {
+        "default": "Alt+T",
+        "mac": "Alt+T"
+      },
+      "description": "开启或关闭当前页面的双语对照翻译"
+    }
+  }
+}

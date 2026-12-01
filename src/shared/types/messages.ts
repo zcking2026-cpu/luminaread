@@ -1,0 +1,162 @@
+import type {
+  FollowUpMessage,
+  ReviewLog,
+  SentenceDissection,
+  SentenceEntry,
+  SentenceExtensions,
+  WordEntry,
+  WordSense,
+  Distractor,
+} from './models';
+import type { ProviderConfig, Settings } from './settings';
+import type { PuzzleType, SentencePuzzle } from './puzzle';
+
+export interface ParsedWordPayload {
+  lemma: string;
+  displayWord: string;
+  inflections: string[];
+  phonetic?: string;
+  partOfSpeech?: string;
+  contextMeaning: string;
+  nuanceNote: string;
+  otherSenses: string[];
+  distractors: Distractor[];
+}
+
+export interface ParsedSentencePayload {
+  translation: string;
+  dissection: SentenceDissection;
+  extensions: SentenceExtensions;
+}
+
+export interface UpsertWordSenseInput {
+  lemma: string;
+  displayWord: string;
+  wordForm: string;
+  inflections: string[];
+  phonetic?: string;
+  partOfSpeech?: string;
+  contextMeaning: string;
+  nuanceNote: string;
+  otherSenses: string[];
+  distractors: Distractor[];
+  originalSentence: string;
+  surroundingParagraph: string;
+  sourceUrl: string;
+  sourceTitle: string;
+  followUpHistory?: FollowUpMessage[];
+}
+
+export interface UpsertSentenceInput {
+  sentence: string;
+  translation: string;
+  surroundingParagraph: string;
+  sourceUrl: string;
+  sourceTitle: string;
+  dissection: SentenceDissection;
+  extensions: SentenceExtensions;
+  followUpHistory?: FollowUpMessage[];
+}
+
+export type RuntimeRequest =
+  | { type: 'GET_SETTINGS' }
+  | { type: 'SAVE_SETTINGS'; patch: Partial<Settings> }
+  | { type: 'GET_DUE_WORDS' }
+  | { type: 'GET_WORD_BY_LEMMA'; lemma: string }
+  | { type: 'LIST_WORDS' }
+  | { type: 'LIST_SENTENCES' }
+  | { type: 'GET_DUE_SENTENCES' }
+  | { type: 'GET_STATS' }
+  | { type: 'UPSERT_WORD_SENSE'; input: UpsertWordSenseInput }
+  | { type: 'REMOVE_WORD_SENSE'; wordId: string; senseId: string }
+  | { type: 'UPSERT_SENTENCE'; input: UpsertSentenceInput }
+  | { type: 'DELETE_SENTENCE'; id: string }
+  | { type: 'RECORD_WORD_ENCOUNTER'; wordId: string; senseId: string; solved: boolean; puzzleType?: string }
+  | { type: 'APPEND_WORD_FOLLOWUP'; wordId: string; senseId: string; messages: FollowUpMessage[] }
+  | { type: 'APPEND_SENTENCE_FOLLOWUP'; sentenceId: string; messages: FollowUpMessage[] }
+  | { type: 'RECORD_SENTENCE_REVIEW'; sentenceId: string; solved: boolean; puzzleType: string; hintsUsed: number; reflection?: string }
+  | { type: 'TEST_CONNECTION'; provider: ProviderConfig }
+  | { type: 'LIST_MODELS'; provider: ProviderConfig }
+  | { type: 'TRANSLATE_BATCH'; texts: string[]; pageTitle: string }
+  | { type: 'OPEN_STUDY_TAB'; hash?: 'puzzle' | 'notebook' | 'settings' };
+
+export type RuntimeResponse<T = unknown> =
+  | { ok: true; data: T }
+  | { ok: false; error: string; code?: string };
+
+export type ContentCommand =
+  | { type: 'OPEN_DIALOG_BUBBLE' }
+  | { type: 'TOGGLE_BILINGUAL' }
+  | { type: 'GET_PAGE_STATE' }
+  | { type: 'REFRESH_WORD_SCAN' }
+  | { type: 'SET_BILINGUAL_STYLE'; style: Settings['bilingualStyle'] };
+
+export interface PageStateResponse {
+  bilingualEnabled: boolean;
+  scannedCount: number;
+  domain: string;
+}
+
+export type StreamRequest =
+  | {
+      kind: 'WORD_LOOKUP';
+      word: string;
+      sentence: string;
+      paragraph: string;
+      sourceUrl: string;
+      sourceTitle: string;
+      autoSave?: boolean;
+    }
+  | {
+      kind: 'SENTENCE_DISSECT';
+      sentence: string;
+      paragraph: string;
+      sourceUrl: string;
+      sourceTitle: string;
+      autoSave?: boolean;
+    }
+  | {
+      kind: 'FOLLOW_UP';
+      mode: 'word' | 'sentence' | 'free';
+      targetText: string;
+      paragraph: string;
+      sourceTitle: string;
+      history: FollowUpMessage[];
+      question: string;
+      savedWordId?: string;
+      savedSenseId?: string;
+      savedSentenceId?: string;
+    }
+  | {
+      kind: 'GENERATE_PUZZLE';
+      sentence: SentenceEntry;
+      puzzleType: PuzzleType;
+    }
+  | {
+      kind: 'IMITATION_FEEDBACK';
+      sentence: SentenceEntry;
+      userImitation: string;
+    }
+  | {
+      kind: 'TRANSLATE_BATCH';
+      texts: string[];
+      pageTitle: string;
+    };
+
+export interface StreamDonePayload {
+  fullProse: string;
+  structuredWord?: ParsedWordPayload | null;
+  structuredSentence?: ParsedSentencePayload | null;
+  puzzle?: SentencePuzzle | null;
+  translations?: string[];
+  savedWord?: WordEntry;
+  savedSense?: WordSense;
+  savedSentence?: SentenceEntry;
+  deduplicated?: boolean;
+  reviewLog?: ReviewLog;
+}
+
+export type StreamEvent =
+  | { type: 'DELTA'; prose: string }
+  | { type: 'DONE'; payload: StreamDonePayload }
+  | { type: 'ERROR'; error: string; code: string };

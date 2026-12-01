@@ -1,0 +1,684 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
+import {
+  exportToJson,
+  exportToMarkdown,
+  importBundle,
+  parseImportJson,
+} from '../../shared/utils/export';
+import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
+import {
+  deleteSentence,
+  listSentences,
+  setSentenceState,
+} from '../../storage/sentence-repo';
+import {
+  deleteWord,
+  listWords,
+  removeWordSense,
+  setSenseState,
+  setWordMuted,
+} from '../../storage/word-repo';
+
+export interface NotebookViewProps {
+  onPracticeSentence: (sentenceId: string) => void;
+  onDataChanged?: () => void;
+}
+
+type SubView = 'words' | 'sentences' | 'articles';
+
+function triggerDownload(content: string, filename: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function MasteryDots({ level }: { level: number }) {
+  return (
+    <span className="study-dots" title={`掌握度：${MASTERY_LABELS[level] ?? '初遇'}`}>
+      {Array.from({ length: MASTERY_MAX }, (_, idx) => (
+        <span key={idx} className={`study-dot ${idx < level ? 'study-dot--filled' : ''}`} />
+      ))}
+      <span className="study-muted" style={{ marginLeft: 4 }}>
+        {MASTERY_LABELS[level] ?? '初遇'}
+      </span>
+    </span>
+  );
+}
+
+export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookViewProps) {
+  const [subView, setSubView] = useState<SubView>('words');
+  const [words, setWords] = useState<WordEntry[]>([]);
+  const [sentences, setSentences] = useState<SentenceEntry[]>([]);
+  const [query, setQuery] = useState('');
+  const [masteryFilter, setMasteryFilter] = useState<'all' | 'learning' | 'mastered'>('all');
+  const [statusMsg, setStatusMsg] = useState<{ kind: 'calm' | 'warn'; text: string } | null>(null);
+  const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
+
+  const reload = useCallback(async () => {
+    const [w, s] = await Promise.all([listWords(), listSentences()]);
+    setWords(w);
+    setSentences(s);
+    onDataChanged?.();
+  }, [onDataChanged]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const lowerQ = query.trim().toLowerCase();
+
+  const filteredWords = useMemo(() => {
+    return words.filter((w) => {
+      const matchesMastery =
+        masteryFilter === 'all' ||
+        (masteryFilter === 'mastered'
+          ? w.senses.every((s) => s.masteryLevel >= MASTERY_MAX || s.muted)
+          : w.senses.some((s) => s.masteryLevel < MASTERY_MAX && !s.muted));
+      if (!matchesMastery) return false;
+      if (!lowerQ) return true;
+      return (
+        w.displayWord.toLowerCase().includes(lowerQ) ||
+        w.lemma.toLowerCase().includes(lowerQ) ||
+        w.senses.some(
+          (s) =>
+            s.contextMeaning.toLowerCase().includes(lowerQ) ||
+            s.originalSentence.toLowerCase().includes(lowerQ) ||
+            s.sourceTitle.toLowerCase().includes(lowerQ),
+        )
+      );
+    });
+  }, [words, lowerQ, masteryFilter]);
+
+  const filteredSentences = useMemo(() => {
+    return sentences.filter((s) => {
+      const matchesMastery =
+        masteryFilter === 'all' ||
+        (masteryFilter === 'mastered'
+          ? s.masteryLevel >= MASTERY_MAX || s.muted
+          : s.masteryLevel < MASTERY_MAX && !s.muted);
+      if (!matchesMastery) return false;
+      if (!lowerQ) return true;
+      return (
+        s.sentence.toLowerCase().includes(lowerQ) ||
+        s.translation.toLowerCase().includes(lowerQ) ||
+        s.sourceTitle.toLowerCase().includes(lowerQ) ||
+        s.dissection.coreTrunk.toLowerCase().includes(lowerQ)
+      );
+    });
+  }, [sentences, lowerQ, masteryFilter]);
+
+  const articleGroups = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        sourceUrl: string;
+        sourceTitle: string;
+        wordSenses: Array<{ word: WordEntry; sense: WordSense }>;
+        sentences: SentenceEntry[];
+      }
+    >();
+
+    for (const w of words) {
+      for (const s of w.senses) {
+        const key = s.sourceUrl || s.sourceTitle || '未记录来源';
+        const group = map.get(key) ?? {
+          sourceUrl: s.sourceUrl,
+          sourceTitle: s.sourceTitle || s.sourceUrl || '未命名网页',
+          wordSenses: [],
+          sentences: [],
+        };
+        group.wordSenses.push({ word: w, sense: s });
+        map.set(key, group);
+      }
+    }
+
+    for (const s of sentences) {
+      const key = s.sourceUrl || s.sourceTitle || '未记录来源';
+      const group = map.get(key) ?? {
+        sourceUrl: s.sourceUrl,
+        sourceTitle: s.sourceTitle || s.sourceUrl || '未命名网页',
+        wordSenses: [],
+        sentences: [],
+      };
+      group.sentences.push(s);
+      map.set(key, group);
+    }
+
+    const groups = Array.from(map.values());
+    if (!lowerQ) return groups;
+    return groups.filter(
+      (g) =>
+        g.sourceTitle.toLowerCase().includes(lowerQ) ||
+        g.sourceUrl.toLowerCase().includes(lowerQ) ||
+        g.wordSenses.some(
+          ({ word, sense }) =>
+            word.displayWord.toLowerCase().includes(lowerQ) ||
+            sense.contextMeaning.toLowerCase().includes(lowerQ),
+        ) ||
+        g.sentences.some((s) => s.sentence.toLowerCase().includes(lowerQ)),
+    );
+  }, [words, sentences, lowerQ]);
+
+function readFileAsText(file: File): Promise<string> {
+  if (typeof file.text === 'function') {
+    return file.text();
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('文件读取失败'));
+    reader.readAsText(file);
+  });
+}
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await readFileAsText(file);
+      const bundle = parseImportJson(text);
+      const res = await importBundle(bundle);
+      await reload();
+      setStatusMsg({
+        kind: 'calm',
+        text: `恢复成功：导入 ${res.wordsImported} 个生词、${res.sentencesImported} 条长难句。`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '导入失败，请检查文件格式。',
+      });
+    }
+  };
+
+  const handleExportMd = () => {
+    const md = exportToMarkdown(words, sentences);
+    triggerDownload(md, `luminaread-notes-${new Date().toISOString().slice(0, 10)}.md`, 'text/markdown;charset=utf-8');
+    setStatusMsg({ kind: 'calm', text: '已导出 Markdown 学习笔记。' });
+  };
+
+  const handleExportJson = () => {
+    const json = exportToJson({ version: 1, exportedAt: Date.now(), words, sentences });
+    triggerDownload(
+      json,
+      `luminaread-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      'application/json;charset=utf-8',
+    );
+    setStatusMsg({ kind: 'calm', text: '已导出完整 JSON 备份。' });
+  };
+
+  const saveNote = async (target: { kind: 'sense'; wordId: string; senseId: string } | { kind: 'sentence'; id: string }) => {
+    if (target.kind === 'sense') {
+      await setSenseState(target.wordId, target.senseId, { userNote: noteDraft.trim() });
+    } else {
+      await setSentenceState(target.id, { userNote: noteDraft.trim() });
+    }
+    setEditingNoteKey(null);
+    await reload();
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      <section className="study-card">
+        <div className="study-row study-row--between">
+          <div className="study-tabs">
+            <button
+              type="button"
+              className={`study-tab ${subView === 'words' ? 'study-tab--active' : ''}`}
+              onClick={() => setSubView('words')}
+            >
+              生词本 ({words.length})
+            </button>
+            <button
+              type="button"
+              className={`study-tab ${subView === 'sentences' ? 'study-tab--active' : ''}`}
+              onClick={() => setSubView('sentences')}
+            >
+              长难句本 ({sentences.length})
+            </button>
+            <button
+              type="button"
+              className={`study-tab ${subView === 'articles' ? 'study-tab--active' : ''}`}
+              onClick={() => setSubView('articles')}
+            >
+              按文章浏览 ({articleGroups.length})
+            </button>
+          </div>
+
+          <div className="study-row">
+            <button type="button" className="study-btn" onClick={handleExportMd}>
+              导出 Markdown
+            </button>
+            <button type="button" className="study-btn" onClick={handleExportJson}>
+              导出 JSON 备份
+            </button>
+            <label className="study-btn" style={{ cursor: 'pointer' }}>
+              导入 JSON 备份
+              <input
+                type="file"
+                accept="application/json,.json"
+                aria-label="导入 JSON 备份"
+                style={{ display: 'none' }}
+                onChange={(e) => void handleImportFile(e)}
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="study-row">
+          <input
+            type="search"
+            className="study-input"
+            style={{ flex: 1, minWidth: 220 }}
+            placeholder="搜索单词、释义、长难句或来源文章…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {subView !== 'articles' && (
+            <select
+              className="study-select"
+              style={{ width: 160 }}
+              value={masteryFilter}
+              onChange={(e) =>
+                setMasteryFilter(e.target.value as 'all' | 'learning' | 'mastered')
+              }
+            >
+              <option value="all">全部掌握度</option>
+              <option value="learning">仍在巩固</option>
+              <option value="mastered">已掌握 / 已静音</option>
+            </select>
+          )}
+        </div>
+
+        {statusMsg && (
+          <div className={`study-notice ${statusMsg.kind === 'warn' ? 'study-notice--warn' : ''}`}>
+            {statusMsg.text}
+          </div>
+        )}
+      </section>
+
+      {subView === 'words' &&
+        (filteredWords.length === 0 ? (
+          <div className="study-card study-muted">
+            暂无匹配的生词记录。在英文网页划词后按快捷键（默认 Alt+Q）即可结合文章上下文学习并自动收录。
+          </div>
+        ) : (
+          filteredWords.map((word) => (
+            <article key={word.id} className="study-card">
+              <div className="study-row study-row--between">
+                <div className="study-row">
+                  <strong style={{ fontSize: 19, fontFamily: 'Georgia, serif' }}>
+                    {word.displayWord}
+                  </strong>
+                  <span className="study-pill study-pill--accent">
+                    {word.senses.length} 个语境义项
+                  </span>
+                  {word.muted && <span className="study-pill">整词已静音</span>}
+                </div>
+                <div className="study-row">
+                  <button
+                    type="button"
+                    className="study-btn"
+                    onClick={async () => {
+                      await setWordMuted(word.id, !word.muted);
+                      await reload();
+                    }}
+                  >
+                    {word.muted ? '恢复网页重遇' : '整词静音'}
+                  </button>
+                  <button
+                    type="button"
+                    className="study-btn study-btn--danger"
+                    onClick={async () => {
+                      await deleteWord(word.id);
+                      await reload();
+                    }}
+                  >
+                    删除整词
+                  </button>
+                </div>
+              </div>
+
+              {word.senses.map((sense, idx) => {
+                const noteKey = `sense:${word.id}:${sense.senseId}`;
+                const isMastered = sense.masteryLevel >= MASTERY_MAX;
+                return (
+                  <div
+                    key={sense.senseId}
+                    style={{
+                      padding: 14,
+                      borderRadius: 12,
+                      background: 'var(--surface-soft)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div className="study-row study-row--between">
+                      <div className="study-row">
+                        <strong>
+                          义项 {idx + 1}：{sense.contextMeaning}
+                        </strong>
+                        {sense.partOfSpeech && <span className="study-pill">{sense.partOfSpeech}</span>}
+                        {sense.phonetic && <span className="study-muted">{sense.phonetic}</span>}
+                      </div>
+                      <MasteryDots level={sense.masteryLevel} />
+                    </div>
+
+                    {sense.nuanceNote && <div className="study-muted">{sense.nuanceNote}</div>}
+
+                    <div style={{ fontFamily: 'Georgia, serif', fontSize: 14.5 }}>
+                      “{sense.originalSentence}”
+                    </div>
+
+                    <div className="study-row study-row--between">
+                      <a
+                        href={sense.sourceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ color: 'var(--accent-ink)', fontSize: 12.5 }}
+                      >
+                        {sense.sourceTitle || sense.sourceUrl}
+                      </a>
+                      <div className="study-row">
+                        <button
+                          type="button"
+                          className="study-btn"
+                          onClick={async () => {
+                            await setSenseState(word.id, sense.senseId, {
+                              masteryLevel: isMastered ? 1 : MASTERY_MAX,
+                            });
+                            await reload();
+                          }}
+                        >
+                          {isMastered ? '放回复习' : '标为已掌握'}
+                        </button>
+                        <button
+                          type="button"
+                          className="study-btn"
+                          onClick={() => {
+                            setEditingNoteKey(noteKey);
+                            setNoteDraft(sense.userNote ?? '');
+                          }}
+                        >
+                          备注
+                        </button>
+                        <button
+                          type="button"
+                          className="study-btn study-btn--danger"
+                          onClick={async () => {
+                            await removeWordSense(word.id, sense.senseId);
+                            await reload();
+                          }}
+                        >
+                          移除义项
+                        </button>
+                      </div>
+                    </div>
+
+                    {sense.userNote && editingNoteKey !== noteKey && (
+                      <div className="study-notice">个人备注：{sense.userNote}</div>
+                    )}
+
+                    {editingNoteKey === noteKey && (
+                      <div className="study-row">
+                        <input
+                          type="text"
+                          className="study-input"
+                          style={{ flex: 1 }}
+                          value={noteDraft}
+                          onChange={(e) => setNoteDraft(e.target.value)}
+                          placeholder="写一句帮助自己记住的联想或备注…"
+                        />
+                        <button
+                          type="button"
+                          className="study-btn study-btn--primary"
+                          onClick={() =>
+                            void saveNote({ kind: 'sense', wordId: word.id, senseId: sense.senseId })
+                          }
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          className="study-btn"
+                          onClick={() => setEditingNoteKey(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    )}
+
+                    {sense.followUpHistory.length > 0 && (
+                      <details>
+                        <summary className="study-muted" style={{ cursor: 'pointer' }}>
+                          查看气泡追问记录（{sense.followUpHistory.length} 条）
+                        </summary>
+                        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {sense.followUpHistory.map((m, i) => (
+                            <div key={i} className="study-muted">
+                              <strong>{m.role === 'user' ? '问：' : '答：'}</strong>
+                              {m.content}
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                );
+              })}
+            </article>
+          ))
+        ))}
+
+      {subView === 'sentences' &&
+        (filteredSentences.length === 0 ? (
+          <div className="study-card study-muted">
+            暂无匹配的长难句记录。在英文网页选中长难句后按快捷键（默认 Alt+Q）即可拆解并自动收录。
+          </div>
+        ) : (
+          filteredSentences.map((s) => {
+            const noteKey = `sent:${s.id}`;
+            const isMastered = s.masteryLevel >= MASTERY_MAX;
+            return (
+              <article key={s.id} className="study-card">
+                <div className="study-row study-row--between">
+                  <MasteryDots level={s.masteryLevel} />
+                  <div className="study-row">
+                    <button
+                      type="button"
+                      className="study-btn study-btn--soft"
+                      onClick={() => onPracticeSentence(s.id)}
+                    >
+                      针对此句出题复习
+                    </button>
+                    <button
+                      type="button"
+                      className="study-btn"
+                      onClick={async () => {
+                        await setSentenceState(s.id, {
+                          masteryLevel: isMastered ? 1 : MASTERY_MAX,
+                        });
+                        await reload();
+                      }}
+                    >
+                      {isMastered ? '放回复习' : '标为已掌握'}
+                    </button>
+                    <button
+                      type="button"
+                      className="study-btn"
+                      onClick={() => {
+                        setEditingNoteKey(noteKey);
+                        setNoteDraft(s.userNote ?? '');
+                      }}
+                    >
+                      备注
+                    </button>
+                    <button
+                      type="button"
+                      className="study-btn study-btn--danger"
+                      onClick={async () => {
+                        await deleteSentence(s.id);
+                        await reload();
+                      }}
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+
+                <div className="study-quote">{s.sentence}</div>
+                <div>{s.translation}</div>
+
+                {s.dissection.coreTrunk && (
+                  <div className="study-hint-box">
+                    <strong>核心主干：</strong>
+                    {s.dissection.coreTrunk}
+                  </div>
+                )}
+
+                {s.dissection.clauses.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {s.dissection.clauses.map((c, idx) => (
+                      <div key={idx} className="study-muted">
+                        <strong>{c.role}</strong>（{c.text}）：{c.explanation}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {s.extensions.patterns.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div className="study-label" style={{ fontSize: 12.5 }}>
+                      可迁移句型与拓展
+                    </div>
+                    {s.extensions.patterns.map((p, idx) => (
+                      <div key={idx} className="study-muted">
+                        <code>{p.template}</code> — {p.explanation}
+                      </div>
+                    ))}
+                    {s.extensions.examples.map((ex, idx) => (
+                      <div key={idx} className="study-muted">
+                        {ex.en}（{ex.zh}）
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {s.userNote && editingNoteKey !== noteKey && (
+                  <div className="study-notice">个人备注：{s.userNote}</div>
+                )}
+
+                {editingNoteKey === noteKey && (
+                  <div className="study-row">
+                    <input
+                      type="text"
+                      className="study-input"
+                      style={{ flex: 1 }}
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                      placeholder="记录自己对这句的理解心得…"
+                    />
+                    <button
+                      type="button"
+                      className="study-btn study-btn--primary"
+                      onClick={() => void saveNote({ kind: 'sentence', id: s.id })}
+                    >
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      className="study-btn"
+                      onClick={() => setEditingNoteKey(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+
+                <a
+                  href={s.sourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: 'var(--accent-ink)', fontSize: 12.5 }}
+                >
+                  来源：{s.sourceTitle || s.sourceUrl}
+                </a>
+              </article>
+            );
+          })
+        ))}
+
+      {subView === 'articles' &&
+        (articleGroups.length === 0 ? (
+          <div className="study-card study-muted">暂无按文章归档的学习记录。</div>
+        ) : (
+          articleGroups.map((group) => (
+            <article key={group.sourceUrl || group.sourceTitle} className="study-card">
+              <div className="study-row study-row--between">
+                <div>
+                  <h3 className="study-card-title">{group.sourceTitle}</h3>
+                  {group.sourceUrl && (
+                    <a
+                      href={group.sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ color: 'var(--accent-ink)', fontSize: 12.5 }}
+                    >
+                      {group.sourceUrl}
+                    </a>
+                  )}
+                </div>
+                <span className="study-pill study-pill--accent">
+                  {group.wordSenses.length} 个生词义项 · {group.sentences.length} 条长难句
+                </span>
+              </div>
+
+              {group.wordSenses.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="study-label" style={{ fontSize: 12.5 }}>
+                    本篇生词
+                  </div>
+                  {group.wordSenses.map(({ word, sense }) => (
+                    <div key={sense.senseId} className="study-muted">
+                      <strong style={{ color: 'var(--ink)' }}>{word.displayWord}</strong>：
+                      {sense.contextMeaning} — “{sense.originalSentence}”
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {group.sentences.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="study-label" style={{ fontSize: 12.5 }}>
+                    本篇长难句
+                  </div>
+                  {group.sentences.map((s) => (
+                    <div key={s.id} className="study-row study-row--between">
+                      <span style={{ fontFamily: 'Georgia, serif', fontSize: 14, flex: 1 }}>
+                        {s.sentence}
+                      </span>
+                      <button
+                        type="button"
+                        className="study-btn study-btn--soft"
+                        onClick={() => onPracticeSentence(s.id)}
+                      >
+                        出题复习
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </article>
+          ))
+        ))}
+    </div>
+  );
+}

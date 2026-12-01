@@ -1,0 +1,134 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { resetDbForTest } from '../../src/storage/db';
+import { upsertSentence } from '../../src/storage/sentence-repo';
+import { PuzzleStudio } from '../../src/study/components/PuzzleStudio';
+import type { StreamDonePayload, StreamRequest } from '../../src/shared/types/messages';
+import type { SentencePuzzle } from '../../src/shared/types/puzzle';
+
+const samplePuzzle: SentencePuzzle = {
+  puzzleId: 'puz_1',
+  sentenceId: 'sent_1',
+  type: 'structure',
+  prompt: '这句话真正的主语核心是什么？',
+  displaySentence: 'What makes the argument compelling is not its novelty, but its restraint.',
+  options: [
+    { id: 'a', label: 'What makes the argument compelling（整个主语从句）', explanation: '正确，is 是全句主系动词。' },
+    { id: 'b', label: 'the argument', explanation: '它只是主语从句内部的宾语。' },
+    { id: 'c', label: 'its novelty', explanation: '这是表语中被否定的部分。' },
+  ],
+  correctOptionId: 'a',
+  hints: [
+    '先在句中找唯一不受从句约束的主谓/主系动词。',
+    '主系动词 is 之前的整段由 what 引导，整体充当主语。',
+    '核心主干为：[What makes the argument compelling] is not X, but Y。',
+  ],
+  walkthrough: '定位全句主系动词 is 后，前后主表结构立刻清晰。',
+};
+
+describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
+  beforeEach(async () => {
+    await resetDbForTest();
+  });
+
+  it('shows calm empty state when no complex sentences are saved yet', async () => {
+    render(<PuzzleStudio openStream={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/还没有收藏长难句/)).toBeInTheDocument();
+      expect(screen.getByText(/Alt\+Q/)).toBeInTheDocument();
+    });
+  });
+
+  it('supports 3-level progressive hints, calm solving without timers, and optional imitation sandbox', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: {
+        coreTrunk: '[What makes...] is not X, but Y',
+        clauses: [{ text: 'What makes the argument compelling', role: '主语从句', explanation: '主语' }],
+        grammarPoints: ['not A, but B'],
+      },
+      extensions: {
+        patterns: [{ template: 'What makes X compelling is not A, but B.', explanation: '对比强调' }],
+        examples: [],
+      },
+    });
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+
+    const onRecordReview = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <PuzzleStudio
+        openStream={openStream}
+        onOpenSettings={vi.fn()}
+        onRecordReview={onRecordReview}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(openStream).toHaveBeenCalledTimes(1);
+    });
+    expect(openStream.mock.calls[0][0].kind).toBe('GENERATE_PUZZLE');
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '',
+        puzzle: { ...samplePuzzle, sentenceId: entry.id },
+      });
+    });
+
+    expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    expect(screen.queryByText(/倒计时|Combo|扣分/)).not.toBeInTheDocument();
+
+    // Progressive 3-level hints
+    const hintBtn = screen.getByRole('button', { name: /给一点线索/ });
+    fireEvent.click(hintBtn);
+    expect(screen.getByText(/先在句中找唯一不受从句约束/)).toBeInTheDocument();
+
+    fireEvent.click(hintBtn);
+    expect(screen.getByText(/主系动词 is 之前的整段/)).toBeInTheDocument();
+
+    fireEvent.click(hintBtn);
+    expect(screen.getByText(/核心主干为/)).toBeInTheDocument();
+
+    // Solve calmly
+    fireEvent.click(
+      screen.getByRole('button', { name: /What makes the argument compelling/ }),
+    );
+    await waitFor(() => {
+      expect(onRecordReview).toHaveBeenCalledWith(entry.id, true, 'structure', 3);
+    });
+    expect(screen.getByText(/定位全句主系动词 is 后/)).toBeInTheDocument();
+
+    // Optional imitation sandbox (collapsed by default, expandable)
+    const imitationSummary = screen.getByText(/顺手试写一句（可选）/);
+    fireEvent.click(imitationSummary);
+
+    const textarea = screen.getByPlaceholderText(/试着用相似的句式/);
+    fireEvent.change(textarea, {
+      target: { value: 'What makes a walk refreshing is not its distance, but its quiet.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+
+    expect(openStream).toHaveBeenCalledTimes(2);
+    expect(openStream.mock.calls[1][0].kind).toBe('IMITATION_FEEDBACK');
+
+    act(() => {
+      activeHandlers!.onDone({ fullProse: '结构运用非常自然，quiet 作名词也很地道。' });
+    });
+    expect(screen.getByText(/结构运用非常自然/)).toBeInTheDocument();
+  });
+});
