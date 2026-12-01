@@ -2,7 +2,7 @@ import { getDb } from './db';
 
 export const MAX_CACHE_ENTRIES = 2000;
 
-function normalizeSourceText(text: string): string {
+export function normalizeSourceText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 

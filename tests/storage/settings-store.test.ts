@@ -1,8 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
-import { loadSettings } from '../../src/storage/settings-store';
+import {
+  loadSettings,
+  saveSettings,
+  setDockDomainHidden,
+  setFloatingDockTopRatio,
+  setShowFloatingDock,
+} from '../../src/storage/settings-store';
 
-describe('settings-store defaults and Magpie migration', () => {
-  it('defaults to local Magpie gateway at http://127.0.0.1:3425/v1 with codex/gpt-6.2-sol', async () => {
+describe('settings-store defaults, Magpie migration, sanitization, and serialized saves', () => {
+  it('defaults to local Magpie gateway at http://127.0.0.1:3425/v1 with codex/gpt-6.2-sol and dock/pricing defaults', async () => {
     vi.stubGlobal('chrome', {
       storage: {
         local: {
@@ -21,6 +27,11 @@ describe('settings-store defaults and Magpie migration', () => {
       model: 'codex/gpt-6.2-sol',
       stripOriginHeader: true,
     });
+    expect(settings.showFloatingDock).toBe(true);
+    expect(settings.hiddenDockDomains).toEqual([]);
+    expect(settings.floatingDockTopRatio).toBe(0.72);
+    expect(settings.autoRestorePageTranslation).toBe(true);
+    expect(settings.customModelPricing).toEqual({});
   });
 
   it('migrates old placeholder local-magpie (8000 / sol6.2) to actual local Magpie (3425 / codex/gpt-6.2-sol)', async () => {
@@ -48,5 +59,85 @@ describe('settings-store defaults and Magpie migration', () => {
     const settings = await loadSettings();
     expect(settings.primaryProvider.baseUrl).toBe('http://127.0.0.1:3425/v1');
     expect(settings.primaryProvider.model).toBe('codex/gpt-6.2-sol');
+  });
+
+  it('serializes concurrent saves without race clobbering, clamps top ratio [0.08, 0.9], and strips invalid custom prices', async () => {
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => {
+            await new Promise((r) => setTimeout(r, 5));
+            return { [key]: store[key] };
+          }),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            await new Promise((r) => setTimeout(r, 5));
+            Object.assign(store, obj);
+          }),
+        },
+      },
+    });
+
+    const [s1, s2, s3, s4] = await Promise.all([
+      setDockDomainHidden('Docs.Example.com', true),
+      setFloatingDockTopRatio(0.01), // should clamp to 0.08
+      setShowFloatingDock(false),
+      saveSettings({
+        autoRestorePageTranslation: false,
+        customModelPricing: {
+          'openai-compatible|https://api.openai.com/v1|gpt-4o-mini': {
+            inputPerMillionUsd: 0.15,
+            outputPerMillionUsd: 0.6,
+          },
+          badNeg: {
+            inputPerMillionUsd: -0.5,
+            outputPerMillionUsd: 1,
+          },
+          badNan: {
+            inputPerMillionUsd: Number.NaN,
+            outputPerMillionUsd: 1,
+          },
+        },
+      }),
+    ]);
+
+    expect(s1.hiddenDockDomains).toEqual(['docs.example.com']);
+    expect(s2.floatingDockTopRatio).toBe(0.08);
+    expect(s3.showFloatingDock).toBe(false);
+
+    const finalSettings = await loadSettings();
+    expect(s4).toEqual(finalSettings);
+    expect(finalSettings.hiddenDockDomains).toEqual(['docs.example.com']);
+    expect(finalSettings.floatingDockTopRatio).toBe(0.08);
+    expect(finalSettings.showFloatingDock).toBe(false);
+    expect(finalSettings.autoRestorePageTranslation).toBe(false);
+    expect(finalSettings.customModelPricing).toEqual({
+      'openai-compatible|https://api.openai.com/v1|gpt-4o-mini': {
+        inputPerMillionUsd: 0.15,
+        outputPerMillionUsd: 0.6,
+      },
+    });
+
+    // Upper bound clamp and unhide domain
+    const clampedHigh = await setFloatingDockTopRatio(0.99);
+    expect(clampedHigh.floatingDockTopRatio).toBe(0.9);
+    const unhidden = await setDockDomainHidden('docs.example.com', false);
+    expect(unhidden.hiddenDockDomains).toEqual([]);
+
+    // Sanitizes corrupted stored values on loadSettings()
+    store['luminaread_settings_v1'] = {
+      floatingDockTopRatio: Number.NaN,
+      hiddenDockDomains: [' Example.com ', 'example.com', 123],
+      customModelPricing: {
+        valid: { inputPerMillionUsd: 0, outputPerMillionUsd: 0.5 },
+        invalidNeg: { inputPerMillionUsd: -1, outputPerMillionUsd: 0.5 },
+      },
+    };
+    const sanitizedLoad = await loadSettings();
+    expect(sanitizedLoad.floatingDockTopRatio).toBe(0.72);
+    expect(sanitizedLoad.hiddenDockDomains).toEqual(['example.com']);
+    expect(sanitizedLoad.customModelPricing).toEqual({
+      valid: { inputPerMillionUsd: 0, outputPerMillionUsd: 0.5 },
+    });
   });
 });

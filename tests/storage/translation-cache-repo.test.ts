@@ -8,12 +8,12 @@ import {
   putCachedTranslations,
 } from '../../src/storage/translation-cache-repo';
 
-describe('translation-cache-repo (IndexedDB v2 LRU cache)', () => {
+describe('translation-cache-repo (IndexedDB LRU cache)', () => {
   beforeEach(async () => {
     await resetDbForTest();
   });
 
-  it('upgrades DB from v1 to v2 preserving existing stores and adding translationCache', async () => {
+  it('upgrades DB from v1 to v3 preserving existing stores and adding translationCache', async () => {
     // Seed a v1 database first
     await deleteDB(DB_NAME);
     const v1 = await openDB(DB_NAME, 1, {
@@ -39,9 +39,9 @@ describe('translation-cache-repo (IndexedDB v2 LRU cache)', () => {
     });
     v1.close();
 
-    expect(DB_VERSION).toBe(2);
+    expect(DB_VERSION).toBe(3);
     const db = await getDb();
-    expect(db.version).toBe(2);
+    expect(db.version).toBe(3);
     expect(db.objectStoreNames.contains('words')).toBe(true);
     expect(db.objectStoreNames.contains('sentences')).toBe(true);
     expect(db.objectStoreNames.contains('reviewLogs')).toBe(true);

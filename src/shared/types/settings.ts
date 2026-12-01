@@ -1,3 +1,5 @@
+import type { ModelPrice } from '../utils/pricing';
+
 export type ProviderType = 'openai-compatible' | 'gemini' | 'anthropic';
 
 export interface ProviderConfig {
@@ -23,6 +25,11 @@ export interface Settings {
   theme: ThemePreference;
   bilingualStyle: BilingualStyle;
   preferredTranslationMode: 'bilingual' | 'chinese';
+  showFloatingDock: boolean;
+  hiddenDockDomains: string[];
+  floatingDockTopRatio: number;
+  autoRestorePageTranslation: boolean;
+  customModelPricing: Record<string, ModelPrice>;
 }
 
 export interface ProviderPreset {
@@ -157,4 +164,9 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
   bilingualStyle: 'subtle',
   preferredTranslationMode: 'bilingual',
+  showFloatingDock: true,
+  hiddenDockDomains: [],
+  floatingDockTopRatio: 0.72,
+  autoRestorePageTranslation: true,
+  customModelPricing: {},
 };
