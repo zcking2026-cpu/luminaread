@@ -3,6 +3,7 @@ import type { OpenStreamFn } from '../../shared/messaging';
 import type {
   ParsedSentencePayload,
   ParsedWordPayload,
+  StreamRequest,
   UpsertSentenceInput,
   UpsertWordSenseInput,
 } from '../../shared/types/messages';
@@ -11,7 +12,7 @@ import type { SelectionSnapshot } from '../selection';
 import { SentenceCard } from './SentenceCard';
 import { WordCard } from './WordCard';
 
-export type BubbleMode = 'word' | 'sentence' | 'free';
+export type BubbleMode = 'word' | 'sentence' | 'translate' | 'free';
 
 export interface DialogBubbleProps {
   snapshot: SelectionSnapshot;
@@ -74,6 +75,7 @@ export function DialogBubble({
   const [savedWordRef, setSavedWordRef] = useState<{ wordId: string; senseId: string } | null>(null);
   const [savedSentenceId, setSavedSentenceId] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const [followUps, setFollowUps] = useState<FollowUpMessage[]>([]);
   const [followUpDraft, setFollowUpDraft] = useState('');
@@ -81,11 +83,22 @@ export function DialogBubble({
   const [followUpLive, setFollowUpLive] = useState('');
 
   const activeStreamRef = useRef<{ abort: () => void } | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{ startX: number; startY: number; origLeft: number; origTop: number } | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
   const runAnalysis = (targetMode: BubbleMode) => {
     activeStreamRef.current?.abort();
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     setError(null);
     setProse('');
     setStructuredWord(null);
@@ -94,6 +107,7 @@ export function DialogBubble({
     setSavedWordRef(null);
     setSavedSentenceId(null);
     setSaveFeedback(null);
+    setCopied(false);
 
     if (targetMode === 'free' || !snapshot.text.trim()) {
       setStreaming(false);
@@ -101,9 +115,9 @@ export function DialogBubble({
     }
 
     setStreaming(true);
-    const req =
+    const req: StreamRequest =
       targetMode === 'word'
-        ? ({
+        ? {
             kind: 'WORD_LOOKUP',
             word: snapshot.text,
             sentence: snapshot.sentence,
@@ -111,15 +125,22 @@ export function DialogBubble({
             sourceUrl: snapshot.sourceUrl,
             sourceTitle: snapshot.sourceTitle,
             autoSave,
-          } as const)
-        : ({
-            kind: 'SENTENCE_DISSECT',
-            sentence: snapshot.text,
-            paragraph: snapshot.paragraph,
-            sourceUrl: snapshot.sourceUrl,
-            sourceTitle: snapshot.sourceTitle,
-            autoSave,
-          } as const);
+          }
+        : targetMode === 'sentence'
+          ? {
+              kind: 'SENTENCE_DISSECT',
+              sentence: snapshot.text,
+              paragraph: snapshot.paragraph,
+              sourceUrl: snapshot.sourceUrl,
+              sourceTitle: snapshot.sourceTitle,
+              autoSave,
+            }
+          : {
+              kind: 'QUICK_TRANSLATE',
+              text: snapshot.text,
+              paragraph: snapshot.paragraph,
+              sourceTitle: snapshot.sourceTitle,
+            };
 
     activeStreamRef.current = openStream(req, {
       onDelta(nextProse) {
@@ -137,7 +158,7 @@ export function DialogBubble({
               senseId: payload.savedSense.senseId,
             });
           }
-        } else {
+        } else if (targetMode === 'sentence') {
           setStructuredSentence(payload.structuredSentence ?? null);
           setParseFallback(!payload.structuredSentence);
           if (payload.savedSentence) {
@@ -218,6 +239,7 @@ export function DialogBubble({
   };
 
   const handleToggleSave = async () => {
+    if (mode !== 'word' && mode !== 'sentence') return;
     if (mode === 'word') {
       if (savedWordRef) {
         await onRemoveWordSense(savedWordRef.wordId, savedWordRef.senseId);
@@ -266,6 +288,21 @@ export function DialogBubble({
     }
   };
 
+  const handleCopyTranslation = async () => {
+    if (!prose || !navigator.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(prose);
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1800);
+    } catch {
+      // Ignore clipboard write errors in restricted frames
+    }
+  };
+
   const handleFollowUpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const question = followUpDraft.trim();
@@ -283,7 +320,7 @@ export function DialogBubble({
     activeStreamRef.current = openStream(
       {
         kind: 'FOLLOW_UP',
-        mode,
+        mode: mode === 'translate' ? 'free' : mode,
         targetText: snapshot.text,
         paragraph: snapshot.paragraph,
         sourceTitle: snapshot.sourceTitle,
@@ -315,7 +352,7 @@ export function DialogBubble({
   };
 
   const isSaved = Boolean(savedWordRef || savedSentenceId);
-  const canSave = Boolean(structuredWord || structuredSentence);
+  const canSave = mode !== 'translate' && Boolean(structuredWord || structuredSentence);
 
   return (
     <div
@@ -348,6 +385,13 @@ export function DialogBubble({
                 onClick={() => setMode('sentence')}
               >
                 按长难句拆解
+              </button>
+              <button
+                type="button"
+                className={`lr-chip-btn ${mode === 'translate' ? 'lr-chip-btn--active' : ''}`}
+                onClick={() => setMode('translate')}
+              >
+                快速翻译
               </button>
             </>
           )}
@@ -429,20 +473,40 @@ export function DialogBubble({
           </div>
         )}
 
-        {streaming && !prose && <div className="lr-muted">正在结合上下文思考…</div>}
+        {streaming && !prose && (
+          <div className="lr-muted">
+            {mode === 'translate' ? '正在快速翻译…' : '正在结合上下文思考…'}
+          </div>
+        )}
 
         {structuredWord && mode === 'word' && <WordCard structured={structuredWord} />}
         {structuredSentence && mode === 'sentence' && (
           <SentenceCard structured={structuredSentence} />
         )}
 
-        {prose && (!structuredWord && !structuredSentence) && (
+        {mode === 'translate' && prose && (
+          <div className="lr-card-section lr-translate-card">
+            <div className="lr-card-head">
+              <span className="lr-section-title">译文</span>
+              <button
+                type="button"
+                className={`lr-chip-btn ${copied ? 'lr-chip-btn--active' : ''}`}
+                onClick={() => void handleCopyTranslation()}
+              >
+                {copied ? '已复制' : '复制译文'}
+              </button>
+            </div>
+            <div className="lr-prose">{prose}</div>
+          </div>
+        )}
+
+        {prose && mode !== 'translate' && !structuredWord && !structuredSentence && (
           <div className="lr-card-section">
             <div className="lr-prose">{prose}</div>
           </div>
         )}
 
-        {parseFallback && !streaming && !error && (
+        {parseFallback && mode !== 'translate' && !streaming && !error && (
           <div className="lr-notice lr-notice--calm">
             <div>已为你保留模型讲解正文（结构化卡片字段未能完整解析）。</div>
             <div>

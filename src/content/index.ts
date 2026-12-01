@@ -78,8 +78,10 @@ async function bootstrap(): Promise<void> {
   createRoot(mountEl).render(
     createElement(ContentApp, {
       initialSettings,
-      onToggleBilingual: () => translator.toggle(),
+      onToggleBilingual: (preferred) => translator.toggle(preferred) !== 'off',
       isBilingualEnabled: () => translator.isEnabled(),
+      onSetTranslationMode: (mode) => translator.setMode(mode),
+      getTranslationMode: () => translator.getMode(),
       onSetBilingualStyle: (style) => translator.setStyle(style),
       onRunWordScan: (dueWords) => scanner.scan(dueWords, document.body),
       onClearWordScan: () => scanner.clear(),

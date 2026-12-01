@@ -84,15 +84,19 @@ export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }
   | { ok: false; error: string; code?: string };
 
+export type PageTranslationMode = 'off' | 'bilingual' | 'chinese';
+
 export type ContentCommand =
   | { type: 'OPEN_DIALOG_BUBBLE' }
   | { type: 'TOGGLE_BILINGUAL' }
+  | { type: 'SET_TRANSLATION_MODE'; mode: PageTranslationMode }
   | { type: 'GET_PAGE_STATE' }
   | { type: 'REFRESH_WORD_SCAN' }
   | { type: 'SET_BILINGUAL_STYLE'; style: Settings['bilingualStyle'] };
 
 export interface PageStateResponse {
   bilingualEnabled: boolean;
+  translationMode: PageTranslationMode;
   scannedCount: number;
   domain: string;
 }
@@ -141,6 +145,12 @@ export type StreamRequest =
       kind: 'TRANSLATE_BATCH';
       texts: string[];
       pageTitle: string;
+    }
+  | {
+      kind: 'QUICK_TRANSLATE';
+      text: string;
+      paragraph: string;
+      sourceTitle: string;
     };
 
 export interface StreamDonePayload {

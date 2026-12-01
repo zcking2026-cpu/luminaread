@@ -226,3 +226,26 @@ export function buildImitationFeedbackMessages(
     },
   ];
 }
+
+export function buildQuickTranslateMessages(params: {
+  text: string;
+  paragraph: string;
+  sourceTitle: string;
+}): LlmMessage[] {
+  return [
+    {
+      role: 'system',
+      content: `你是精准、克制的英汉互译助手。请自动判断用户输入文本的语言方向：
+- 若原文为英文（或以英文为主），译为流畅、准确的简体中文；
+- 若原文为中文（或以中文为主），译为自然、地道的英文（English）。
+
+严格只输出干净的译文结果本身：不要输出任何解释、开场白、Markdown 标题、引号包裹或 JSON 分隔符。`,
+    },
+    {
+      role: 'user',
+      content: `文章标题：${params.sourceTitle || '未知网页'}
+所在上下文段落：${params.paragraph || '（无）'}
+待翻译文本：${params.text}`,
+    },
+  ];
+}

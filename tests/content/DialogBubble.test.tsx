@@ -184,4 +184,102 @@ describe('DialogBubble', () => {
     fireEvent.click(screen.getByRole('button', { name: /前往模型设置/ }));
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });
+
+  it('supports quick-translate mode: sends QUICK_TRANSLATE, renders translation with copy button, hides save button, and shows no parseFallback notice', async () => {
+    const abortFn = vi.fn();
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: abortFn };
+    });
+    const onSaveWordSense = vi.fn();
+    const onSaveSentence = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      const longParagraph = 'We will inspect how packet inspection works across modern switches.';
+      render(
+        <DialogBubble
+          snapshot={{
+            ...sampleSnapshot,
+            text: longParagraph,
+            sentence: longParagraph,
+          }}
+          initialMode="translate"
+          autoSave={true}
+          existingWord={existingWord}
+          onClose={vi.fn()}
+          onOpenSettings={vi.fn()}
+          openStream={openStream}
+          onRemoveWordSense={vi.fn()}
+          onSaveWordSense={onSaveWordSense}
+          onSaveSentence={onSaveSentence}
+          onDeleteSentence={vi.fn()}
+        />,
+      );
+
+      expect(openStream).toHaveBeenCalledTimes(1);
+      expect(openStream.mock.calls[0][0]).toEqual({
+        kind: 'QUICK_TRANSLATE',
+        text: longParagraph,
+        paragraph: sampleSnapshot.paragraph,
+        sourceTitle: sampleSnapshot.sourceTitle,
+      });
+      expect(screen.getByRole('button', { name: '快速翻译' })).toHaveClass('lr-chip-btn--active');
+
+      act(() => {
+        activeHandlers!.onDelta('我们将探讨现代交换机中');
+      });
+      expect(screen.getByText('译文')).toBeInTheDocument();
+      expect(screen.getByText('我们将探讨现代交换机中')).toBeInTheDocument();
+
+      act(() => {
+        activeHandlers!.onDone({
+          fullProse: '我们将探讨现代交换机中的数据包检测是如何工作的。',
+        });
+      });
+
+      expect(
+        screen.getByText('我们将探讨现代交换机中的数据包检测是如何工作的。'),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /收录/ })).not.toBeInTheDocument();
+      expect(onSaveWordSense).not.toHaveBeenCalled();
+      expect(onSaveSentence).not.toHaveBeenCalled();
+      expect(screen.queryByText(/结构化卡片字段未能完整解析/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /重新生成/ })).not.toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '复制译文' }));
+      });
+      expect(writeText).toHaveBeenCalledWith(
+        '我们将探讨现代交换机中的数据包检测是如何工作的。',
+      );
+      expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+
+      const input = screen.getByPlaceholderText(/继续追问/);
+      fireEvent.change(input, { target: { value: '这里的 switches 翻成交换机准确吗？' } });
+      fireEvent.submit(input.closest('form')!);
+      expect(openStream).toHaveBeenCalledTimes(2);
+      expect(openStream.mock.calls[1][0]).toMatchObject({
+        kind: 'FOLLOW_UP',
+        mode: 'free',
+        question: '这里的 switches 翻成交换机准确吗？',
+      });
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
 });

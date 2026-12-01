@@ -3,6 +3,7 @@ import {
   buildBilingualBatchMessages,
   buildFollowUpMessages,
   buildImitationFeedbackMessages,
+  buildQuickTranslateMessages,
   buildSentenceDissectionMessages,
   buildSentencePuzzleMessages,
   buildWordContextMessages,
@@ -243,6 +244,28 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             type: 'DONE',
             payload: { fullProse: raw, translations },
           });
+          return;
+        }
+
+        if (req.kind === 'QUICK_TRANSLATE') {
+          const translationProvider =
+            settings.fastTranslationProvider ?? settings.primaryProvider;
+          const translationClient = createLlmClient(translationProvider);
+          const messages = buildQuickTranslateMessages({
+            text: req.text,
+            paragraph: req.paragraph,
+            sourceTitle: req.sourceTitle,
+          });
+          let full = '';
+          await translationClient.streamChat(messages, {
+            signal,
+            temperature: 0.2,
+            onDelta: (delta) => {
+              full += delta;
+              safePost({ type: 'DELTA', prose: full });
+            },
+          });
+          safePost({ type: 'DONE', payload: { fullProse: full } });
         }
       } catch (err) {
         if (disconnected || (err instanceof LlmError && err.code === 'ABORTED')) {
