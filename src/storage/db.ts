@@ -22,6 +22,8 @@ export interface CacheMetaRecord {
   id: string;
   nextEpoch: number;
   globalClearVersion: number;
+  clearedEpochsByUrl?: Record<string, number>;
+  evictedClearedEpochWatermark?: number;
 }
 
 export interface PageTranslationState {
@@ -31,6 +33,7 @@ export interface PageTranslationState {
   providerFingerprint: string;
   model: string;
   cacheEpoch: number;
+  migratedFromEpoch?: number;
   cachedKeys: string[];
   pageOverrides: Record<string, string>;
   updatedAt: number;

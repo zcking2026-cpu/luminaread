@@ -10,6 +10,7 @@ import type {
 } from './models';
 import type { ProviderConfig, Settings } from './settings';
 import type { PuzzleType, SentencePuzzle } from './puzzle';
+import type { UsageLogEntry } from '../../storage/db';
 
 export interface ParsedWordPayload {
   lemma: string;
@@ -77,8 +78,30 @@ export type RuntimeRequest =
   | { type: 'RECORD_SENTENCE_REVIEW'; sentenceId: string; solved: boolean; puzzleType: string; hintsUsed: number; reflection?: string }
   | { type: 'TEST_CONNECTION'; provider: ProviderConfig }
   | { type: 'LIST_MODELS'; provider: ProviderConfig }
-  | { type: 'TRANSLATE_BATCH'; texts: string[]; pageTitle: string }
-  | { type: 'OPEN_STUDY_TAB'; hash?: 'puzzle' | 'notebook' | 'settings' };
+  | {
+      type: 'TRANSLATE_BATCH';
+      texts: string[];
+      pageTitle: string;
+      pageUrl?: string;
+      bypassCache?: boolean;
+    }
+  | { type: 'OPEN_STUDY_TAB'; hash?: 'puzzle' | 'notebook' | 'settings' }
+  | { type: 'GET_PAGE_TRANSLATION_STATE'; pageUrl: string }
+  | {
+      type: 'SAVE_PAGE_TRANSLATION_STATE';
+      pageUrl: string;
+      pageTitle: string;
+      mode: PageTranslationMode;
+    }
+  | { type: 'CLEAR_PAGE_TRANSLATION_CACHE'; pageUrl: string }
+  | { type: 'CLEAR_ALL_TRANSLATION_CACHE' }
+  | { type: 'GET_TRANSLATION_CACHE_STATS' }
+  | { type: 'GET_PAGE_USAGE'; pageUrl: string }
+  | { type: 'GET_USAGE_SUMMARY'; limit?: number }
+  | { type: 'CLEAR_USAGE_LOGS' }
+  | { type: 'SET_DOCK_DOMAIN_HIDDEN'; domain: string; hidden: boolean }
+  | { type: 'SET_FLOATING_DOCK_TOP_RATIO'; ratio: number }
+  | { type: 'SET_SHOW_FLOATING_DOCK'; show: boolean };
 
 export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }
@@ -92,13 +115,17 @@ export type ContentCommand =
   | { type: 'SET_TRANSLATION_MODE'; mode: PageTranslationMode }
   | { type: 'GET_PAGE_STATE' }
   | { type: 'REFRESH_WORD_SCAN' }
-  | { type: 'SET_BILINGUAL_STYLE'; style: Settings['bilingualStyle'] };
+  | { type: 'SET_BILINGUAL_STYLE'; style: Settings['bilingualStyle'] }
+  | { type: 'CONTINUE_LIVE_TRANSLATION'; expectedPageUrl: string };
 
 export interface PageStateResponse {
   bilingualEnabled: boolean;
   translationMode: PageTranslationMode;
   scannedCount: number;
   domain: string;
+  pageUrl: string;
+  isCacheOnlyRestored: boolean;
+  uncachedRestoredCount: number;
 }
 
 export type StreamRequest =
@@ -125,6 +152,7 @@ export type StreamRequest =
       targetText: string;
       paragraph: string;
       sourceTitle: string;
+      sourceUrl?: string;
       history: FollowUpMessage[];
       question: string;
       savedWordId?: string;
@@ -145,12 +173,16 @@ export type StreamRequest =
       kind: 'TRANSLATE_BATCH';
       texts: string[];
       pageTitle: string;
+      pageUrl?: string;
+      cacheOnly?: boolean;
+      bypassCache?: boolean;
     }
   | {
       kind: 'QUICK_TRANSLATE';
       text: string;
       paragraph: string;
       sourceTitle: string;
+      sourceUrl?: string;
     };
 
 export interface StreamDonePayload {
@@ -164,10 +196,18 @@ export interface StreamDonePayload {
   savedSentence?: SentenceEntry;
   deduplicated?: boolean;
   reviewLog?: ReviewLog;
+  usage?: UsageLogEntry;
+  usagePersisted?: boolean;
 }
 
 export type StreamEvent =
   | { type: 'DELTA'; prose: string }
   | { type: 'BATCH_PROGRESS'; index: number; text: string; done: boolean }
   | { type: 'DONE'; payload: StreamDonePayload }
-  | { type: 'ERROR'; error: string; code: string };
+  | {
+      type: 'ERROR';
+      error: string;
+      code: string;
+      usage?: UsageLogEntry;
+      usagePersisted?: boolean;
+    };

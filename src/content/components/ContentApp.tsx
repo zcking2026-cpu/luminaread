@@ -5,9 +5,14 @@ import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/mod
 import type { Settings } from '../../shared/types/settings';
 import { selectDueSense } from '../../shared/utils/mastery';
 import { classifySelection, normalizeLemma } from '../../shared/utils/text';
+import { makeProviderFingerprint, normalizePageUrl } from '../../shared/utils/url';
+import type { PageTranslationStateSnapshot } from '../../storage/page-state-repo';
+import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../storage/usage-repo';
+import type { BatchUsageCallbackPayload } from '../bilingual-translator';
 import { captureSelectionSnapshot, type SelectionSnapshot } from '../selection';
 import type { WordMarkClickPayload } from '../word-scanner';
 import { DialogBubble, type BubbleMode } from './DialogBubble';
+import { FloatingDock } from './FloatingDock';
 import { SelectionTrigger } from './SelectionTrigger';
 import { WordEncounterBubble } from './WordEncounterBubble';
 
@@ -20,6 +25,17 @@ export interface ContentAppProps {
   onSetTranslationMode?: (mode: PageTranslationMode) => void;
   getTranslationMode?: () => PageTranslationMode;
   onSetBilingualStyle?: (style: Settings['bilingualStyle']) => void;
+  onRestoreCachedMode?: (mode: 'bilingual' | 'chinese') => void;
+  onContinueLiveTranslation?: () => void;
+  onRetranslatePage?: (mode: 'bilingual' | 'chinese') => void;
+  onClearMemoryCache?: () => void;
+  onResetForNavigation?: () => void;
+  getRestoreState?: () => { isCacheOnlyRestored: boolean; uncachedCount: number };
+  registerTranslatorCallbacks?: (cbs: {
+    onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
+    onBatchSettled: (info: BatchUsageCallbackPayload) => void;
+  }) => () => void;
+  requireTrustedDockEvents?: boolean;
   onRunWordScan: (dueWords: WordEntry[]) => number;
   onClearWordScan: () => void;
   onWordSolvedOnPage: (lemma: string) => void;
@@ -34,6 +50,25 @@ interface ActiveEncounter {
   rect: DOMRect;
 }
 
+function isValidPageUsageSummary(val: unknown): val is PageUsageSummary {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    typeof (val as PageUsageSummary).totalTokens === 'number' &&
+    typeof (val as PageUsageSummary).pricingStatus === 'string'
+  );
+}
+
+function isValidPageStateSnapshot(val: unknown): val is PageTranslationStateSnapshot {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    'mode' in val &&
+    'hasLiveCache' in val &&
+    'matchesActiveProvider' in val
+  );
+}
+
 export function ContentApp({
   initialSettings,
   onToggleBilingual,
@@ -41,6 +76,14 @@ export function ContentApp({
   onSetTranslationMode,
   getTranslationMode,
   onSetBilingualStyle,
+  onRestoreCachedMode,
+  onContinueLiveTranslation,
+  onRetranslatePage,
+  onClearMemoryCache,
+  onResetForNavigation,
+  getRestoreState,
+  registerTranslatorCallbacks,
+  requireTrustedDockEvents = true,
   onRunWordScan,
   onClearWordScan,
   onWordSolvedOnPage,
@@ -50,9 +93,45 @@ export function ContentApp({
   const [translationMode, setTranslationMode] = useState<PageTranslationMode>(
     () => getTranslationMode?.() ?? (isBilingualEnabled?.() ? 'bilingual' : 'off'),
   );
+  const activePageUrlRef = useRef<string>(normalizePageUrl(window.location.href));
+  const pageGenerationRef = useRef<number>(0);
+  const intentSeqRef = useRef<number>(0);
   const settingsRef = useRef<Settings>(settings);
   const translationModeRef = useRef<PageTranslationMode>(translationMode);
+  const offRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [scannedCount, setScannedCount] = useState(0);
+  const [isCacheOnlyRestored, setIsCacheOnlyRestored] = useState(
+    () => getRestoreState?.().isCacheOnlyRestored ?? false,
+  );
+  const [uncachedRestoredCount, setUncachedRestoredCount] = useState(
+    () => getRestoreState?.().uncachedCount ?? 0,
+  );
+  const isCacheOnlyRestoredRef = useRef<boolean>(isCacheOnlyRestored);
+  const uncachedRestoredCountRef = useRef<number>(uncachedRestoredCount);
+  const [hasCachedTranslations, setHasCachedTranslations] = useState(false);
+
+  const commitRestoreCounts = useCallback((cacheOnly: boolean, uncachedCount: number) => {
+    isCacheOnlyRestoredRef.current = cacheOnly;
+    uncachedRestoredCountRef.current = uncachedCount;
+    setIsCacheOnlyRestored(cacheOnly);
+    setUncachedRestoredCount(uncachedCount);
+  }, []);
+  const [pageUsage, setPageUsage] = useState<PageUsageSummary>(() =>
+    createEmptyPageUsageSummary(activePageUrlRef.current),
+  );
+  const [usagePersistWarning, setUsagePersistWarning] = useState(false);
+
+  const [selectionTrigger, setSelectionTrigger] = useState<SelectionSnapshot | null>(null);
+  const [dialogState, setDialogState] = useState<{
+    snapshot: SelectionSnapshot;
+    mode: BubbleMode;
+    existingWord: WordEntry | null;
+  } | null>(null);
+  const [encounter, setEncounter] = useState<ActiveEncounter | null>(null);
+
+  const currentDomain = window.location.hostname;
+  const normalizedDomain = currentDomain.trim().toLowerCase();
 
   const commitSettings = useCallback((next: Settings) => {
     settingsRef.current = next;
@@ -63,15 +142,123 @@ export function ContentApp({
     translationModeRef.current = nextMode;
     setTranslationMode(nextMode);
   }, []);
-  const [selectionTrigger, setSelectionTrigger] = useState<SelectionSnapshot | null>(null);
-  const [dialogState, setDialogState] = useState<{
-    snapshot: SelectionSnapshot;
-    mode: BubbleMode;
-    existingWord: WordEntry | null;
-  } | null>(null);
-  const [encounter, setEncounter] = useState<ActiveEncounter | null>(null);
 
-  const currentDomain = window.location.hostname;
+  const refreshPageUsage = useCallback(
+    async (
+      targetUrl: string = activePageUrlRef.current,
+      expectedGen: number = pageGenerationRef.current,
+    ) => {
+      if (!targetUrl) return;
+      try {
+        const summary = await sendBgMessage<PageUsageSummary>({
+          type: 'GET_PAGE_USAGE',
+          pageUrl: targetUrl,
+        });
+        if (
+          pageGenerationRef.current === expectedGen &&
+          normalizePageUrl(window.location.href) === targetUrl &&
+          isValidPageUsageSummary(summary)
+        ) {
+          setPageUsage(summary);
+        }
+      } catch {
+        // Ignore transient background errors
+      }
+    },
+    [],
+  );
+
+  const loadPageStateAndUsage = useCallback(async (targetUrl: string) => {
+    const startGen = pageGenerationRef.current;
+    const startIntent = intentSeqRef.current;
+    if (!targetUrl) return;
+
+    void sendBgMessage<PageUsageSummary>({
+      type: 'GET_PAGE_USAGE',
+      pageUrl: targetUrl,
+    })
+      .then((summary) => {
+        if (
+          pageGenerationRef.current === startGen &&
+          normalizePageUrl(window.location.href) === targetUrl &&
+          isValidPageUsageSummary(summary)
+        ) {
+          setPageUsage(summary);
+        }
+      })
+      .catch(() => {});
+
+    void sendBgMessage<PageTranslationStateSnapshot | null>({
+      type: 'GET_PAGE_TRANSLATION_STATE',
+      pageUrl: targetUrl,
+    })
+      .then((state) => {
+        if (
+          pageGenerationRef.current !== startGen ||
+          normalizePageUrl(window.location.href) !== targetUrl
+        ) {
+          return;
+        }
+        const validState = isValidPageStateSnapshot(state) ? state : null;
+        setHasCachedTranslations(Boolean(validState?.hasLiveCache));
+
+        if (
+          intentSeqRef.current === startIntent &&
+          settingsRef.current.autoRestorePageTranslation &&
+          validState &&
+          validState.mode !== 'off' &&
+          validState.matchesActiveProvider &&
+          validState.hasLiveCache
+        ) {
+          onRestoreCachedMode?.(validState.mode);
+          commitTranslationMode(validState.mode);
+          commitRestoreCounts(true, 0);
+        }
+      })
+      .catch(() => {});
+  }, [commitRestoreCounts, commitTranslationMode, onRestoreCachedMode]);
+
+  const syncPageUrlIfChanged = useCallback((): boolean => {
+    const nextUrl = normalizePageUrl(window.location.href);
+    if (nextUrl === activePageUrlRef.current) return false;
+
+    if (offRefreshTimerRef.current) {
+      clearTimeout(offRefreshTimerRef.current);
+      offRefreshTimerRef.current = null;
+    }
+
+    activePageUrlRef.current = nextUrl;
+    pageGenerationRef.current += 1;
+    intentSeqRef.current += 1;
+
+    onResetForNavigation?.();
+    commitTranslationMode('off');
+    setDialogState(null);
+    setSelectionTrigger(null);
+    setEncounter(null);
+    commitRestoreCounts(false, 0);
+    setHasCachedTranslations(false);
+    setUsagePersistWarning(false);
+    setPageUsage(createEmptyPageUsageSummary(nextUrl));
+
+    void loadPageStateAndUsage(nextUrl);
+    return true;
+  }, [commitRestoreCounts, commitTranslationMode, loadPageStateAndUsage, onResetForNavigation]);
+
+  const handleUsageUpdated = useCallback(
+    (info?: { usagePersisted?: boolean; hadError?: boolean; fromPageTranslation?: boolean }) => {
+      if (info?.usagePersisted === false) {
+        setUsagePersistWarning(true);
+      } else if (info?.usagePersisted === true) {
+        setUsagePersistWarning(false);
+      }
+      if (info?.fromPageTranslation && !info?.hadError && translationModeRef.current !== 'off') {
+        setHasCachedTranslations(true);
+      }
+      void refreshPageUsage(activePageUrlRef.current, pageGenerationRef.current);
+    },
+    [refreshPageUsage],
+  );
 
   const refreshWordScan = useCallback(
     async (activeSettings: Settings) => {
@@ -94,11 +281,75 @@ export function ContentApp({
     [currentDomain, onClearWordScan, onRunWordScan],
   );
 
-  // Initial scan on mount
+  // Initial scan, page state auto-restore, and usage load on mount
   useEffect(() => {
     void refreshWordScan(settingsRef.current);
+    void loadPageStateAndUsage(activePageUrlRef.current);
+    return () => {
+      if (offRefreshTimerRef.current) {
+        clearTimeout(offRefreshTimerRef.current);
+        offRefreshTimerRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Register translator restore/usage callbacks when wired from content entrypoint
+  useEffect(() => {
+    if (!registerTranslatorCallbacks) return;
+    return registerTranslatorCallbacks({
+      onRestoreStateChange: (s) => {
+        commitRestoreCounts(s.isCacheOnlyRestored, s.uncachedCount);
+      },
+      onBatchSettled: (info) => {
+        handleUsageUpdated({ ...info, fromPageTranslation: true });
+      },
+    });
+  }, [commitRestoreCounts, handleUsageUpdated, registerTranslatorCallbacks]);
+
+  // SPA navigation detection: popstate, hashchange, throttled MutationObserver, and visible 500ms URL poll
+  useEffect(() => {
+    const onNav = () => {
+      syncPageUrlIfChanged();
+    };
+
+    window.addEventListener('popstate', onNav);
+    window.addEventListener('hashchange', onNav);
+
+    let moTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastCheckAt = 0;
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      observer = new MutationObserver(() => {
+        const now = Date.now();
+        if (now - lastCheckAt >= 150) {
+          lastCheckAt = now;
+          syncPageUrlIfChanged();
+        } else if (!moTimer) {
+          moTimer = setTimeout(() => {
+            moTimer = null;
+            lastCheckAt = Date.now();
+            syncPageUrlIfChanged();
+          }, 150);
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    }
+
+    const pollTimer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncPageUrlIfChanged();
+      }
+    }, 500);
+
+    return () => {
+      window.removeEventListener('popstate', onNav);
+      window.removeEventListener('hashchange', onNav);
+      observer?.disconnect();
+      if (moTimer) clearTimeout(moTimer);
+      clearInterval(pollTimer);
+    };
+  }, [syncPageUrlIfChanged]);
 
   // Keep settings live-synced across open tabs via chrome.storage.onChanged
   useEffect(() => {
@@ -126,9 +377,18 @@ export function ContentApp({
         mutedDomains: Array.isArray(rawNew.mutedDomains)
           ? rawNew.mutedDomains
           : prev.mutedDomains,
+        hiddenDockDomains: Array.isArray(rawNew.hiddenDockDomains)
+          ? rawNew.hiddenDockDomains
+          : prev.hiddenDockDomains,
       };
 
       commitSettings(next);
+
+      const prevProvider = prev.fastTranslationProvider ?? prev.primaryProvider;
+      const nextProvider = next.fastTranslationProvider ?? next.primaryProvider;
+      if (makeProviderFingerprint(prevProvider) !== makeProviderFingerprint(nextProvider)) {
+        onClearMemoryCache?.();
+      }
 
       if (next.bilingualStyle !== prev.bilingualStyle) {
         onSetBilingualStyle?.(next.bilingualStyle);
@@ -149,17 +409,27 @@ export function ContentApp({
 
     chrome.storage.onChanged.addListener(onStorageChange);
     return () => chrome.storage.onChanged.removeListener(onStorageChange);
-  }, [commitSettings, onSetBilingualStyle, refreshWordScan]);
+  }, [commitSettings, onClearMemoryCache, onSetBilingualStyle, refreshWordScan]);
 
   // Register click handler for subtle word encounter underlines
   useEffect(() => {
     registerMarkClickHandler((payload) => {
       void (async () => {
+        syncPageUrlIfChanged();
+        const startGen = pageGenerationRef.current;
+        const startUrl = activePageUrlRef.current;
         try {
           const word = await sendBgMessage<WordEntry | null>({
             type: 'GET_WORD_BY_LEMMA',
             lemma: payload.lemma,
           });
+          if (
+            syncPageUrlIfChanged() ||
+            pageGenerationRef.current !== startGen ||
+            activePageUrlRef.current !== startUrl
+          ) {
+            return;
+          }
           if (!word || word.senses.length === 0) return;
           const dueSense = selectDueSense(word) ?? word.senses[0];
           setSelectionTrigger(null);
@@ -176,10 +446,13 @@ export function ContentApp({
         }
       })();
     });
-  }, [registerMarkClickHandler]);
+  }, [registerMarkClickHandler, syncPageUrlIfChanged]);
 
   const openDialogFromSnapshot = useCallback(
     async (snap: SelectionSnapshot | null, forcedMode?: BubbleMode) => {
+      syncPageUrlIfChanged();
+      const startGen = pageGenerationRef.current;
+      const startUrl = activePageUrlRef.current;
       setSelectionTrigger(null);
       setEncounter(null);
 
@@ -214,9 +487,16 @@ export function ContentApp({
         }
       }
 
+      if (
+        syncPageUrlIfChanged() ||
+        pageGenerationRef.current !== startGen ||
+        activePageUrlRef.current !== startUrl
+      ) {
+        return;
+      }
       setDialogState({ snapshot: effectiveSnap, mode, existingWord });
     },
-    [],
+    [syncPageUrlIfChanged],
   );
 
   // Listen to mouseup for optional unobtrusive selection trigger
@@ -242,17 +522,39 @@ export function ContentApp({
 
   const applyTranslationMode = useCallback(
     (nextMode: PageTranslationMode) => {
+      syncPageUrlIfChanged();
+      intentSeqRef.current += 1;
+
       if (onSetTranslationMode) {
         onSetTranslationMode(nextMode);
-      } else if (onToggleBilingual && isBilingualEnabled) {
-        const currentlyEnabled = isBilingualEnabled();
-        if ((nextMode !== 'off') !== currentlyEnabled) {
+      } else if (onToggleBilingual) {
+        if (isBilingualEnabled) {
+          const currentlyEnabled = isBilingualEnabled();
+          if ((nextMode !== 'off') !== currentlyEnabled) {
+            onToggleBilingual(nextMode === 'off' ? undefined : nextMode);
+          }
+        } else {
           onToggleBilingual(nextMode === 'off' ? undefined : nextMode);
         }
       }
       commitTranslationMode(nextMode);
+      commitRestoreCounts(false, 0);
 
-      if (nextMode === 'bilingual' || nextMode === 'chinese') {
+      if (nextMode === 'off') {
+        if (offRefreshTimerRef.current) {
+          clearTimeout(offRefreshTimerRef.current);
+        }
+        const capturedUrl = activePageUrlRef.current;
+        const capturedGen = pageGenerationRef.current;
+        offRefreshTimerRef.current = setTimeout(() => {
+          offRefreshTimerRef.current = null;
+          void refreshPageUsage(capturedUrl, capturedGen);
+        }, 220);
+      } else {
+        if (offRefreshTimerRef.current) {
+          clearTimeout(offRefreshTimerRef.current);
+          offRefreshTimerRef.current = null;
+        }
         commitSettings({
           ...settingsRef.current,
           preferredTranslationMode: nextMode,
@@ -262,17 +564,158 @@ export function ContentApp({
           patch: { preferredTranslationMode: nextMode },
         }).catch(() => {});
       }
+
+      if (activePageUrlRef.current) {
+        void sendBgMessage({
+          type: 'SAVE_PAGE_TRANSLATION_STATE',
+          pageUrl: activePageUrlRef.current,
+          pageTitle: document.title || '',
+          mode: nextMode,
+        }).catch(() => {});
+      }
     },
     [
+      commitRestoreCounts,
       commitSettings,
       commitTranslationMode,
       isBilingualEnabled,
       onSetTranslationMode,
       onToggleBilingual,
+      refreshPageUsage,
+      syncPageUrlIfChanged,
     ],
   );
 
-  // Listen for background commands (Alt+Q, Alt+T, Popup toggles)
+  const handleQuickToggle = useCallback(() => {
+    const preferred = settingsRef.current.preferredTranslationMode ?? 'bilingual';
+    const nextMode: PageTranslationMode =
+      translationModeRef.current === 'off' ? preferred : 'off';
+    applyTranslationMode(nextMode);
+  }, [applyTranslationMode]);
+
+  const handleContinueLive = useCallback(() => {
+    syncPageUrlIfChanged();
+    if (translationModeRef.current === 'off') return;
+    intentSeqRef.current += 1;
+    onContinueLiveTranslation?.();
+    commitRestoreCounts(false, 0);
+  }, [commitRestoreCounts, onContinueLiveTranslation, syncPageUrlIfChanged]);
+
+  const handleRetranslate = useCallback(async () => {
+    syncPageUrlIfChanged();
+    intentSeqRef.current += 1;
+    const startGen = pageGenerationRef.current;
+    const startIntent = intentSeqRef.current;
+    const targetUrl = activePageUrlRef.current;
+
+    if (targetUrl) {
+      try {
+        await sendBgMessage({
+          type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+          pageUrl: targetUrl,
+        });
+      } catch {
+        // Do not start paid retranslation when durable cache clear failed
+        if (
+          !syncPageUrlIfChanged() &&
+          pageGenerationRef.current === startGen &&
+          activePageUrlRef.current === targetUrl
+        ) {
+          setUsagePersistWarning(true);
+        }
+        return;
+      }
+    }
+
+    if (
+      syncPageUrlIfChanged() ||
+      pageGenerationRef.current !== startGen ||
+      intentSeqRef.current !== startIntent ||
+      activePageUrlRef.current !== targetUrl
+    ) {
+      return;
+    }
+
+    const targetMode: 'bilingual' | 'chinese' =
+      translationModeRef.current === 'off'
+        ? settingsRef.current.preferredTranslationMode
+        : translationModeRef.current;
+
+    onRetranslatePage?.(targetMode);
+    commitTranslationMode(targetMode);
+    commitRestoreCounts(false, 0);
+    setHasCachedTranslations(false);
+
+    if (targetUrl) {
+      void sendBgMessage({
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        pageUrl: targetUrl,
+        pageTitle: document.title || '',
+        mode: targetMode,
+      }).catch(() => {});
+      void refreshPageUsage(targetUrl, startGen);
+    }
+  }, [commitRestoreCounts, commitTranslationMode, onRetranslatePage, refreshPageUsage, syncPageUrlIfChanged]);
+
+  const handleHideDockOnSite = useCallback(() => {
+    if (!normalizedDomain) return;
+    const nextHidden = settingsRef.current.hiddenDockDomains.includes(normalizedDomain)
+      ? settingsRef.current.hiddenDockDomains
+      : [...settingsRef.current.hiddenDockDomains, normalizedDomain];
+    commitSettings({ ...settingsRef.current, hiddenDockDomains: nextHidden });
+
+    void sendBgMessage<Settings>({
+      type: 'SET_DOCK_DOMAIN_HIDDEN',
+      domain: normalizedDomain,
+      hidden: true,
+    })
+      .then((updated) => {
+        if (updated && typeof updated === 'object' && Array.isArray(updated.hiddenDockDomains)) {
+          commitSettings({
+            ...settingsRef.current,
+            hiddenDockDomains: updated.hiddenDockDomains,
+          });
+        }
+      })
+      .catch(() => {});
+  }, [commitSettings, normalizedDomain]);
+
+  const handleDockDragCommit = useCallback(
+    (ratio: number) => {
+      const clamped = Math.min(0.9, Math.max(0.08, ratio));
+      commitSettings({ ...settingsRef.current, floatingDockTopRatio: clamped });
+      void sendBgMessage<Settings>({
+        type: 'SET_FLOATING_DOCK_TOP_RATIO',
+        ratio: clamped,
+      })
+        .then((updated) => {
+          if (
+            updated &&
+            typeof updated === 'object' &&
+            typeof updated.floatingDockTopRatio === 'number'
+          ) {
+            commitSettings({
+              ...settingsRef.current,
+              floatingDockTopRatio: updated.floatingDockTopRatio,
+            });
+          }
+        })
+        .catch(() => {});
+    },
+    [commitSettings],
+  );
+
+  const handleDockExpandChange = useCallback(
+    (expanded: boolean) => {
+      if (expanded) {
+        syncPageUrlIfChanged();
+        void refreshPageUsage(activePageUrlRef.current, pageGenerationRef.current);
+      }
+    },
+    [refreshPageUsage, syncPageUrlIfChanged],
+  );
+
+  // Listen for background commands (Alt+Q, Alt+T, Popup toggles, continuation)
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
 
@@ -295,16 +738,25 @@ export function ContentApp({
       }
 
       if (msg.type === 'TOGGLE_BILINGUAL') {
+        syncPageUrlIfChanged();
         const preferred = settingsRef.current.preferredTranslationMode ?? 'bilingual';
         const nextMode: PageTranslationMode =
           translationModeRef.current === 'off' ? preferred : 'off';
-        if (onSetTranslationMode) {
-          onSetTranslationMode(nextMode);
-        } else {
-          onToggleBilingual?.(preferred);
-        }
-        commitTranslationMode(nextMode);
+        applyTranslationMode(nextMode);
         sendResponse({ ok: true, enabled: nextMode !== 'off', mode: nextMode });
+        return false;
+      }
+
+      if (msg.type === 'CONTINUE_LIVE_TRANSLATION') {
+        syncPageUrlIfChanged();
+        if (normalizePageUrl(msg.expectedPageUrl) !== activePageUrlRef.current) {
+          sendResponse({ ok: false, error: 'PAGE_CHANGED' });
+          return false;
+        }
+        intentSeqRef.current += 1;
+        onContinueLiveTranslation?.();
+        commitRestoreCounts(false, 0);
+        sendResponse({ ok: true });
         return false;
       }
 
@@ -315,12 +767,20 @@ export function ContentApp({
       }
 
       if (msg.type === 'GET_PAGE_STATE') {
+        syncPageUrlIfChanged();
         const mode = translationModeRef.current;
+        const restore = getRestoreState?.() ?? {
+          isCacheOnlyRestored: isCacheOnlyRestoredRef.current,
+          uncachedCount: uncachedRestoredCountRef.current,
+        };
         const state: PageStateResponse = {
           bilingualEnabled: mode !== 'off',
           translationMode: mode,
           scannedCount,
           domain: currentDomain,
+          pageUrl: activePageUrlRef.current,
+          isCacheOnlyRestored: restore.isCacheOnlyRestored,
+          uncachedRestoredCount: restore.uncachedCount,
         };
         sendResponse(state);
         return false;
@@ -343,48 +803,47 @@ export function ContentApp({
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, [
     applyTranslationMode,
+    commitRestoreCounts,
     commitSettings,
-    commitTranslationMode,
     currentDomain,
+    getRestoreState,
+    onContinueLiveTranslation,
     onSetBilingualStyle,
-    onSetTranslationMode,
-    onToggleBilingual,
     openDialogFromSnapshot,
     refreshWordScan,
     scannedCount,
+    syncPageUrlIfChanged,
   ]);
+
+  const showDock =
+    settings.showFloatingDock &&
+    !settings.hiddenDockDomains.some((d) => d.trim().toLowerCase() === normalizedDomain);
+  const activeTranslationProvider = settings.fastTranslationProvider ?? settings.primaryProvider;
+  const activeModelLabel =
+    activeTranslationProvider.model.trim() || activeTranslationProvider.name || '未配置模型';
 
   return (
     <div className="lr-root" data-theme={settings.theme}>
-      {translationMode !== 'off' && (
-        <div
-          className="lr-mode-pill"
-          role="group"
-          aria-label="页面翻译模式切换"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          {(
-            [
-              { mode: 'chinese', label: '纯中文' },
-              { mode: 'bilingual', label: '双语' },
-              { mode: 'off', label: '原文' },
-            ] as const
-          ).map((item) => {
-            const active = translationMode === item.mode;
-            return (
-              <button
-                key={item.mode}
-                type="button"
-                className={`lr-mode-pill-btn ${active ? 'lr-mode-pill-btn--active' : ''}`}
-                aria-pressed={active}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => applyTranslationMode(item.mode)}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
+      {showDock && (
+        <FloatingDock
+          mode={translationMode}
+          preferredMode={settings.preferredTranslationMode}
+          topRatio={settings.floatingDockTopRatio}
+          hasCachedTranslations={hasCachedTranslations}
+          isCacheOnlyRestored={isCacheOnlyRestored}
+          uncachedRestoredCount={uncachedRestoredCount}
+          pageUsage={pageUsage}
+          usagePersistWarning={usagePersistWarning}
+          activeModelLabel={activeModelLabel}
+          requireTrustedEvents={requireTrustedDockEvents}
+          onQuickToggle={handleQuickToggle}
+          onSelectMode={applyTranslationMode}
+          onContinueLive={handleContinueLive}
+          onRetranslate={() => void handleRetranslate()}
+          onHideOnSite={handleHideDockOnSite}
+          onDragCommit={handleDockDragCommit}
+          onExpandChange={handleDockExpandChange}
+        />
       )}
 
       {selectionTrigger && !dialogState && !encounter && (
@@ -408,7 +867,14 @@ export function ContentApp({
           onOpenSettings={() => {
             void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash: 'settings' });
           }}
-          openStream={openBgStream}
+          isPageStillCurrent={() => !syncPageUrlIfChanged()}
+          openStream={(req, callbacks) => {
+            if (syncPageUrlIfChanged()) {
+              return { abort() {} };
+            }
+            return openBgStream(req, callbacks);
+          }}
+          onUsageUpdated={handleUsageUpdated}
           onSaveWordSense={(input) =>
             sendBgMessage<{ word: WordEntry; sense: WordSense; deduplicated: boolean }>({
               type: 'UPSERT_WORD_SENSE',

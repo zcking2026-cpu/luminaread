@@ -74,7 +74,9 @@ export function normalizeUsage(
   }
 
   const promptTokens = hasPrompt ? rawPrompt : estPrompt;
-  const completionTokens = hasCompletion ? rawCompletion : estCompletion;
+  const completionTokens = hasCompletion
+    ? rawCompletion
+    : (text.length > 0 ? estCompletion : 0) + thinking;
   return {
     promptTokens,
     completionTokens,

@@ -1,3 +1,4 @@
+import type { UsageLogEntry } from '../storage/db';
 import type {
   RuntimeRequest,
   RuntimeResponse,
@@ -25,7 +26,12 @@ export interface BgStreamHandlers {
   onDelta: (prose: string) => void;
   onBatchProgress?: (ev: { index: number; text: string; done: boolean }) => void;
   onDone: (payload: StreamDonePayload) => void;
-  onError: (err: { message: string; code: string }) => void;
+  onError: (err: {
+    message: string;
+    code: string;
+    usage?: UsageLogEntry;
+    usagePersisted?: boolean;
+  }) => void;
 }
 
 export type OpenStreamFn = (req: StreamRequest, handlers: BgStreamHandlers) => { abort: () => void };
@@ -61,7 +67,22 @@ export const openBgStream: OpenStreamFn = (req, handlers) => {
       }
     } else if (ev.type === 'ERROR') {
       closed = true;
-      handlers.onError({ message: ev.error, code: ev.code });
+      const errPayload: {
+        message: string;
+        code: string;
+        usage?: UsageLogEntry;
+        usagePersisted?: boolean;
+      } = {
+        message: ev.error,
+        code: ev.code,
+      };
+      if (ev.usage !== undefined) {
+        errPayload.usage = ev.usage;
+      }
+      if (ev.usagePersisted !== undefined) {
+        errPayload.usagePersisted = ev.usagePersisted;
+      }
+      handlers.onError(errPayload);
       try {
         port.disconnect();
       } catch {

@@ -93,37 +93,49 @@ export const anthropicAdapter: LlmAdapter = {
     const decoder = new TextDecoder();
     let buffer = '';
     const runningUsage: RawUsage = {};
+    let streamError: Error | null = null;
 
     const handleLine = (line: string) => {
       const trimmed = line.trim();
       if (!trimmed.startsWith('data:')) return;
       const payload = trimmed.slice(5).trim();
       if (!payload) return;
+      let parsed: {
+        type?: string;
+        delta?: { type?: string; text?: string };
+        message?: { usage?: AnthropicUsagePayload | null };
+        usage?: AnthropicUsagePayload | null;
+        error?: { type?: string; message?: string };
+      };
       try {
-        const parsed = JSON.parse(payload) as {
-          type?: string;
-          delta?: { type?: string; text?: string };
-          message?: { usage?: AnthropicUsagePayload | null };
-          usage?: AnthropicUsagePayload | null;
-        };
-        if (parsed.type === 'message_start') {
-          if (mergeAnthropicUsage(runningUsage, parsed.message?.usage)) {
-            options.onUsage?.({ ...runningUsage });
-          }
-          return;
-        }
-        if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
-          full += parsed.delta.text;
-          options.onDelta?.(parsed.delta.text);
-          return;
-        }
-        if (parsed.type === 'message_delta') {
-          if (mergeAnthropicUsage(runningUsage, parsed.usage)) {
-            options.onUsage?.({ ...runningUsage });
-          }
-        }
+        parsed = JSON.parse(payload);
       } catch {
         // Ignore keepalive frames
+        return;
+      }
+      if (parsed.type === 'error') {
+        const msg =
+          parsed.error?.message ||
+          parsed.error?.type ||
+          'Anthropic stream error';
+        streamError = new Error(msg);
+        return;
+      }
+      if (parsed.type === 'message_start') {
+        if (mergeAnthropicUsage(runningUsage, parsed.message?.usage)) {
+          options.onUsage?.({ ...runningUsage });
+        }
+        return;
+      }
+      if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
+        full += parsed.delta.text;
+        options.onDelta?.(parsed.delta.text);
+        return;
+      }
+      if (parsed.type === 'message_delta') {
+        if (mergeAnthropicUsage(runningUsage, parsed.usage)) {
+          options.onUsage?.({ ...runningUsage });
+        }
       }
     };
 
@@ -133,10 +145,23 @@ export const anthropicAdapter: LlmAdapter = {
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
-      lines.forEach(handleLine);
+      for (const line of lines) {
+        handleLine(line);
+        if (streamError) {
+          await reader.cancel().catch(() => {});
+          throw streamError;
+        }
+      }
     }
     buffer += decoder.decode();
-    if (buffer) buffer.split(/\r?\n/).forEach(handleLine);
+    if (buffer) {
+      for (const line of buffer.split(/\r?\n/)) {
+        handleLine(line);
+        if (streamError) {
+          throw streamError;
+        }
+      }
+    }
 
     return full;
   },

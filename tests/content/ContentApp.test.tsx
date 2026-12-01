@@ -1,8 +1,12 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { ContentApp } from '../../src/content/components/ContentApp';
 import { DEFAULT_SETTINGS, type Settings } from '../../src/shared/types/settings';
 import type { ContentCommand, PageTranslationMode } from '../../src/shared/types/messages';
+import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../src/storage/usage-repo';
+import { normalizePageUrl } from '../../src/shared/utils/url';
 
 describe('ContentApp controller', () => {
   let commandListener:
@@ -20,15 +24,44 @@ describe('ContentApp controller', () => {
   beforeEach(() => {
     commandListener = null;
     storageChangeListener = null;
+    window.history.replaceState(null, '', '/article');
     document.body.innerHTML = '<p>A calm paragraph for testing commands.</p>';
     postMessageMock = vi.fn();
-    sendMessageMock = vi.fn(async (req: { type: string }) => {
-      if (req.type === 'GET_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
-      if (req.type === 'GET_DUE_WORDS') return { ok: true, data: [] };
-      if (req.type === 'GET_WORD_BY_LEMMA') return { ok: true, data: null };
-      if (req.type === 'SAVE_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
-      return { ok: true, data: true };
-    });
+    sendMessageMock = vi.fn(
+      async (req: { type: string; pageUrl?: string; domain?: string; hidden?: boolean; ratio?: number }) => {
+        if (req.type === 'GET_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+        if (req.type === 'GET_DUE_WORDS') return { ok: true, data: [] };
+        if (req.type === 'GET_WORD_BY_LEMMA') return { ok: true, data: null };
+        if (req.type === 'SAVE_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+        if (req.type === 'GET_PAGE_USAGE') {
+          return { ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') };
+        }
+        if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+        if (req.type === 'SAVE_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+        if (req.type === 'CLEAR_PAGE_TRANSLATION_CACHE') {
+          return { ok: true, data: { clearedCount: 0, newEpoch: 1 } };
+        }
+        if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
+          return {
+            ok: true,
+            data: {
+              ...DEFAULT_SETTINGS,
+              hiddenDockDomains: req.hidden && req.domain ? [req.domain] : [],
+            },
+          };
+        }
+        if (req.type === 'SET_FLOATING_DOCK_TOP_RATIO') {
+          return {
+            ok: true,
+            data: {
+              ...DEFAULT_SETTINGS,
+              floatingDockTopRatio: req.ratio ?? DEFAULT_SETTINGS.floatingDockTopRatio,
+            },
+          };
+        }
+        return { ok: true, data: true };
+      },
+    );
 
     vi.stubGlobal('chrome', {
       runtime: {
@@ -57,21 +90,27 @@ describe('ContentApp controller', () => {
     });
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('opens free-ask DialogBubble when OPEN_DIALOG_BUBBLE command arrives with no text selected', async () => {
     const scanFn = vi.fn().mockReturnValue(0);
     const toggleBilingual = vi.fn().mockReturnValue(true);
 
-    render(
-      <ContentApp
-        initialSettings={DEFAULT_SETTINGS}
-        onToggleBilingual={toggleBilingual}
-        isBilingualEnabled={() => false}
-        onRunWordScan={scanFn}
-        onClearWordScan={vi.fn()}
-        onWordSolvedOnPage={vi.fn()}
-        registerMarkClickHandler={vi.fn()}
-      />,
-    );
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          onToggleBilingual={toggleBilingual}
+          isBilingualEnabled={() => false}
+          onRunWordScan={scanFn}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
 
     await act(async () => {
       commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
@@ -86,45 +125,52 @@ describe('ContentApp controller', () => {
     const clearFn = vi.fn();
     const dndSettings: Settings = { ...DEFAULT_SETTINGS, globalDoNotDisturb: true };
 
-    render(
-      <ContentApp
-        initialSettings={dndSettings}
-        onToggleBilingual={vi.fn().mockReturnValue(false)}
-        isBilingualEnabled={() => false}
-        onRunWordScan={scanFn}
-        onClearWordScan={clearFn}
-        onWordSolvedOnPage={vi.fn()}
-        registerMarkClickHandler={vi.fn()}
-      />,
-    );
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={dndSettings}
+          onToggleBilingual={vi.fn().mockReturnValue(false)}
+          isBilingualEnabled={() => false}
+          onRunWordScan={scanFn}
+          onClearWordScan={clearFn}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
 
     expect(scanFn).not.toHaveBeenCalled();
     expect(clearFn).toHaveBeenCalled();
   });
 
-  it('shows bottom-right floating mode pill on SET_TRANSLATION_MODE and switches between modes and off', async () => {
+  it('renders persistent FloatingDock and switches between modes and off on SET_TRANSLATION_MODE and panel clicks', async () => {
     let currentMode: PageTranslationMode = 'off';
     const onSetTranslationMode = vi.fn((mode: PageTranslationMode) => {
       currentMode = mode;
     });
 
-    render(
-      <ContentApp
-        initialSettings={DEFAULT_SETTINGS}
-        onToggleBilingual={vi.fn(() => {
-          currentMode = currentMode === 'off' ? 'bilingual' : 'off';
-          return currentMode !== 'off';
-        })}
-        isBilingualEnabled={() => currentMode !== 'off'}
-        onSetTranslationMode={onSetTranslationMode}
-        getTranslationMode={() => currentMode}
-        onRunWordScan={vi.fn().mockReturnValue(0)}
-        onClearWordScan={vi.fn()}
-        onWordSolvedOnPage={vi.fn()}
-        registerMarkClickHandler={vi.fn()}
-      />,
-    );
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onToggleBilingual={vi.fn(() => {
+            currentMode = currentMode === 'off' ? 'bilingual' : 'off';
+            return currentMode !== 'off';
+          })}
+          isBilingualEnabled={() => currentMode !== 'off'}
+          onSetTranslationMode={onSetTranslationMode}
+          getTranslationMode={() => currentMode}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
 
+    // Collapsed dock renders immediately in 'off' state with '译' badge; popover closed
+    expect(screen.getByText('译')).toBeInTheDocument();
     expect(screen.queryByRole('group', { name: '页面翻译模式切换' })).not.toBeInTheDocument();
 
     const setRes = vi.fn();
@@ -138,9 +184,19 @@ describe('ContentApp controller', () => {
       type: 'SAVE_SETTINGS',
       patch: { preferredTranslationMode: 'chinese' },
     });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        mode: 'chinese',
+      }),
+    );
+    expect(screen.getByText('中')).toBeInTheDocument();
 
-    const pill = screen.getByRole('group', { name: '页面翻译模式切换' });
-    expect(pill).toBeInTheDocument();
+    // Expand FloatingDock popover to access 3-state mode switcher
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    expect(screen.getByRole('group', { name: '页面翻译模式切换' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '纯中文' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: '双语' })).toHaveAttribute('aria-pressed', 'false');
 
@@ -153,6 +209,7 @@ describe('ContentApp controller', () => {
       patch: { preferredTranslationMode: 'bilingual' },
     });
     expect(screen.getByRole('button', { name: '双语' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('双')).toBeInTheDocument();
 
     const stateRes = vi.fn();
     await act(async () => {
@@ -162,6 +219,7 @@ describe('ContentApp controller', () => {
       expect.objectContaining({
         bilingualEnabled: true,
         translationMode: 'bilingual',
+        pageUrl: normalizePageUrl(window.location.href),
       }),
     );
 
@@ -169,7 +227,8 @@ describe('ContentApp controller', () => {
       fireEvent.click(screen.getByRole('button', { name: '原文' }));
     });
     expect(onSetTranslationMode).toHaveBeenCalledWith('off');
-    expect(screen.queryByRole('group', { name: '页面翻译模式切换' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '原文' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('译')).toBeInTheDocument();
 
     const offStateRes = vi.fn();
     await act(async () => {
@@ -183,7 +242,7 @@ describe('ContentApp controller', () => {
     );
   });
 
-  it('toggles between off and preferredTranslationMode on TOGGLE_BILINGUAL command', async () => {
+  it('toggles between off and preferredTranslationMode on TOGGLE_BILINGUAL command and persists mode off', async () => {
     let currentMode: PageTranslationMode = 'off';
     const onSetTranslationMode = vi.fn((mode: PageTranslationMode) => {
       currentMode = mode;
@@ -193,34 +252,48 @@ describe('ContentApp controller', () => {
       return currentMode !== 'off';
     });
 
-    render(
-      <ContentApp
-        initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'chinese' }}
-        onToggleBilingual={onToggleBilingual}
-        isBilingualEnabled={() => currentMode !== 'off'}
-        onSetTranslationMode={onSetTranslationMode}
-        getTranslationMode={() => currentMode}
-        onRunWordScan={vi.fn().mockReturnValue(0)}
-        onClearWordScan={vi.fn()}
-        onWordSolvedOnPage={vi.fn()}
-        registerMarkClickHandler={vi.fn()}
-      />,
-    );
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'chinese' }}
+          requireTrustedDockEvents={false}
+          onToggleBilingual={onToggleBilingual}
+          isBilingualEnabled={() => currentMode !== 'off'}
+          onSetTranslationMode={onSetTranslationMode}
+          getTranslationMode={() => currentMode}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
 
     const onRes = vi.fn();
     await act(async () => {
       commandListener?.({ type: 'TOGGLE_BILINGUAL' }, {}, onRes);
     });
     expect(onRes).toHaveBeenCalledWith({ ok: true, enabled: true, mode: 'chinese' });
-    expect(screen.getByRole('group', { name: '页面翻译模式切换' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '纯中文' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('中')).toBeInTheDocument();
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        mode: 'chinese',
+      }),
+    );
 
     const offRes = vi.fn();
     await act(async () => {
       commandListener?.({ type: 'TOGGLE_BILINGUAL' }, {}, offRes);
     });
     expect(offRes).toHaveBeenCalledWith({ ok: true, enabled: false, mode: 'off' });
-    expect(screen.queryByRole('group', { name: '页面翻译模式切换' })).not.toBeInTheDocument();
+    expect(screen.getByText('译')).toBeInTheDocument();
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        mode: 'off',
+      }),
+    );
   });
 
   it('renders SelectionTrigger with 精读 and 翻译 and opens quick-translate bubble when 翻译 is clicked', async () => {
@@ -245,17 +318,19 @@ describe('ContentApp controller', () => {
     } as unknown as Selection);
 
     try {
-      render(
-        <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
-          onToggleBilingual={vi.fn().mockReturnValue(false)}
-          isBilingualEnabled={() => false}
-          onRunWordScan={vi.fn().mockReturnValue(0)}
-          onClearWordScan={vi.fn()}
-          onWordSolvedOnPage={vi.fn()}
-          registerMarkClickHandler={vi.fn()}
-        />,
-      );
+      await act(async () => {
+        render(
+          <ContentApp
+            initialSettings={DEFAULT_SETTINGS}
+            onToggleBilingual={vi.fn().mockReturnValue(false)}
+            isBilingualEnabled={() => false}
+            onRunWordScan={vi.fn().mockReturnValue(0)}
+            onClearWordScan={vi.fn()}
+            onWordSolvedOnPage={vi.fn()}
+            registerMarkClickHandler={vi.fn()}
+          />,
+        );
+      });
 
       await act(async () => {
         fireEvent.mouseUp(p);
@@ -274,6 +349,7 @@ describe('ContentApp controller', () => {
         expect.objectContaining({
           kind: 'QUICK_TRANSLATE',
           text: 'A calm paragraph for testing commands.',
+          sourceUrl: window.location.href,
         }),
       );
     } finally {
@@ -293,24 +369,26 @@ describe('ContentApp controller', () => {
     const onClearWordScan = vi.fn();
     const onSetBilingualStyle = vi.fn();
 
-    render(
-      <ContentApp
-        initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'bilingual' }}
-        onToggleBilingual={onToggleBilingual}
-        isBilingualEnabled={() => currentMode !== 'off'}
-        onSetTranslationMode={onSetTranslationMode}
-        getTranslationMode={() => currentMode}
-        onSetBilingualStyle={onSetBilingualStyle}
-        onRunWordScan={vi.fn().mockReturnValue(0)}
-        onClearWordScan={onClearWordScan}
-        onWordSolvedOnPage={vi.fn()}
-        registerMarkClickHandler={vi.fn()}
-      />,
-    );
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'bilingual' }}
+          requireTrustedDockEvents={false}
+          onToggleBilingual={onToggleBilingual}
+          isBilingualEnabled={() => currentMode !== 'off'}
+          onSetTranslationMode={onSetTranslationMode}
+          getTranslationMode={() => currentMode}
+          onSetBilingualStyle={onSetBilingualStyle}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={onClearWordScan}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
 
     expect(storageChangeListener).not.toBeNull();
 
-    // Simulate another tab updating preferredTranslationMode to 'chinese', bilingualStyle to 'bordered', and globalDoNotDisturb to true
     await act(async () => {
       storageChangeListener?.(
         {
@@ -340,6 +418,691 @@ describe('ContentApp controller', () => {
     expect(onSetTranslationMode).toHaveBeenCalledWith('chinese');
     expect(onToggleBilingual).not.toHaveBeenCalled();
     expect(onRes).toHaveBeenCalledWith({ ok: true, enabled: true, mode: 'chinese' });
-    expect(screen.getByRole('button', { name: '纯中文' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('中')).toBeInTheDocument();
+  });
+
+  it('rejects untrusted (isTrusted: false) FloatingDock events by default when requireTrustedDockEvents is true', async () => {
+    const onSetTranslationMode = vi.fn();
+
+    let unmount!: () => void;
+    await act(async () => {
+      const rendered = render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          onSetTranslationMode={onSetTranslationMode}
+          getTranslationMode={() => 'off'}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+      unmount = rendered.unmount;
+    });
+
+    const toggleBtn = document.querySelector('.lr-dock-toggle') as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+    });
+    expect(onSetTranslationMode).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '纯中文' }));
+    });
+    expect(onSetTranslationMode).not.toHaveBeenCalled();
+    expect(sendMessageMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'SAVE_PAGE_TRANSLATION_STATE' }),
+    );
+    unmount();
+
+    // Verify with requireTrustedDockEvents={false} the same click path activates mode
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onSetTranslationMode={onSetTranslationMode}
+          getTranslationMode={() => 'off'}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '纯中文' }));
+    });
+    expect(onSetTranslationMode).toHaveBeenCalledWith('chinese');
+  });
+
+  it('auto-restores on mount when provider and live cache match, and skips stale auto-restore if user manually changed mode first', async () => {
+    sendMessageMock.mockImplementation(async (req: { type: string; pageUrl?: string }) => {
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+        return {
+          ok: true,
+          data: {
+            pageUrl: normalizePageUrl(window.location.href),
+            pageTitle: 'Article',
+            mode: 'chinese',
+            providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+            model: 'codex/gpt-6.2-sol',
+            cacheEpoch: 1,
+            cachedKeys: ['k1'],
+            pageOverrides: {},
+            updatedAt: 1000,
+            hasLiveCache: true,
+            liveCacheCount: 1,
+            matchesActiveProvider: true,
+          },
+        };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return { ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') };
+      }
+      if (req.type === 'GET_DUE_WORDS') return { ok: true, data: [] };
+      return { ok: true, data: DEFAULT_SETTINGS };
+    });
+
+    const onRestoreCachedMode = vi.fn();
+    let unmountFirst!: () => void;
+    await act(async () => {
+      const res = render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          onRestoreCachedMode={onRestoreCachedMode}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+      unmountFirst = res.unmount;
+    });
+
+    expect(onRestoreCachedMode).toHaveBeenCalledWith('chinese');
+    expect(screen.getByText('中')).toBeInTheDocument();
+    unmountFirst();
+
+    let resolveState!: (val: unknown) => void;
+    sendMessageMock.mockImplementation((req: { type: string; pageUrl?: string }) => {
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+        return new Promise((resolve) => {
+          resolveState = resolve;
+        });
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
+      }
+      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+    });
+
+    const onRestoreSkipped = vi.fn();
+    const onSetMode = vi.fn();
+    render(
+      <ContentApp
+        initialSettings={DEFAULT_SETTINGS}
+        onSetTranslationMode={onSetMode}
+        onRestoreCachedMode={onRestoreSkipped}
+        onRunWordScan={vi.fn().mockReturnValue(0)}
+        onClearWordScan={vi.fn()}
+        onWordSolvedOnPage={vi.fn()}
+        registerMarkClickHandler={vi.fn()}
+      />,
+    );
+
+    await act(async () => {
+      commandListener?.({ type: 'SET_TRANSLATION_MODE', mode: 'bilingual' }, {}, vi.fn());
+    });
+    expect(onSetMode).toHaveBeenCalledWith('bilingual');
+
+    await act(async () => {
+      resolveState({
+        ok: true,
+        data: {
+          pageUrl: normalizePageUrl(window.location.href),
+          pageTitle: 'Article',
+          mode: 'chinese',
+          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          model: 'codex/gpt-6.2-sol',
+          cacheEpoch: 1,
+          cachedKeys: ['k1'],
+          pageOverrides: {},
+          updatedAt: 1000,
+          hasLiveCache: true,
+          liveCacheCount: 1,
+          matchesActiveProvider: true,
+        },
+      });
+    });
+
+    expect(onRestoreSkipped).not.toHaveBeenCalled();
+    expect(screen.getByText('双')).toBeInTheDocument();
+  });
+
+  it('validates expectedPageUrl on CONTINUE_LIVE_TRANSLATION and clears memory cache on provider change', async () => {
+    const onContinueLiveTranslation = vi.fn();
+    const onClearMemoryCache = vi.fn();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          onContinueLiveTranslation={onContinueLiveTranslation}
+          onClearMemoryCache={onClearMemoryCache}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    const mismatchRes = vi.fn();
+    await act(async () => {
+      commandListener?.(
+        {
+          type: 'CONTINUE_LIVE_TRANSLATION',
+          expectedPageUrl: 'https://example.com/other-page',
+        },
+        {},
+        mismatchRes,
+      );
+    });
+    expect(mismatchRes).toHaveBeenCalledWith({ ok: false, error: 'PAGE_CHANGED' });
+    expect(onContinueLiveTranslation).not.toHaveBeenCalled();
+
+    const matchRes = vi.fn();
+    await act(async () => {
+      commandListener?.(
+        {
+          type: 'CONTINUE_LIVE_TRANSLATION',
+          expectedPageUrl: `${window.location.origin}/article?utm_source=ignore#section-2`,
+        },
+        {},
+        matchRes,
+      );
+    });
+    expect(matchRes).toHaveBeenCalledWith({ ok: true });
+    expect(onContinueLiveTranslation).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      storageChangeListener?.(
+        {
+          luminaread_settings_v1: {
+            oldValue: DEFAULT_SETTINGS,
+            newValue: {
+              ...DEFAULT_SETTINGS,
+              primaryProvider: {
+                ...DEFAULT_SETTINGS.primaryProvider,
+                baseUrl: 'https://api.openai.com/v1',
+              },
+            },
+          },
+        },
+        'local',
+      );
+    });
+    expect(onClearMemoryCache).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports FloatingDock retranslate and hide-on-site actions and refreshes usage on expand', async () => {
+    const onRetranslatePage = vi.fn();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'chinese' }}
+          requireTrustedDockEvents={false}
+          onRetranslatePage={onRetranslatePage}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'GET_PAGE_USAGE',
+      pageUrl: normalizePageUrl(window.location.href),
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '清本页缓存并重译' }));
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+      pageUrl: normalizePageUrl(window.location.href),
+    });
+    expect(onRetranslatePage).toHaveBeenCalledWith('chinese');
+    expect(screen.getByText('中')).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '本站隐藏' }));
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'SET_DOCK_DOMAIN_HIDDEN',
+      domain: window.location.hostname,
+      hidden: true,
+    });
+    expect(document.querySelector('.lr-dock')).toBeNull();
+  });
+
+  it('resets translator, closes open DialogBubble, and discards stale old-page usage responses on SPA navigation (pushState and hashchange)', async () => {
+    vi.useFakeTimers();
+
+    let resolveOldUsage!: (val: unknown) => void;
+    let usageCallCount = 0;
+    sendMessageMock.mockImplementation((req: { type: string; pageUrl?: string }) => {
+      if (req.type === 'GET_PAGE_USAGE') {
+        usageCallCount += 1;
+        if (usageCallCount === 1) {
+          return new Promise((resolve) => {
+            resolveOldUsage = resolve;
+          });
+        }
+        const newSummary: PageUsageSummary = {
+          ...createEmptyPageUsageSummary(req.pageUrl ?? ''),
+          totalTokens: 42,
+          promptTokens: 30,
+          completionTokens: 12,
+          pricingStatus: 'local-free',
+          usageSource: 'api',
+        };
+        return Promise.resolve({ ok: true, data: newSummary });
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return Promise.resolve({ ok: true, data: null });
+      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+    });
+
+    const onResetForNavigation = vi.fn();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onResetForNavigation={onResetForNavigation}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    await act(async () => {
+      commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
+    });
+    expect(screen.getByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).toBeInTheDocument();
+
+    window.history.pushState(null, '', '/next-article');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(550);
+    });
+
+    expect(onResetForNavigation).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveOldUsage({
+        ok: true,
+        data: {
+          ...createEmptyPageUsageSummary('http://localhost/article'),
+          totalTokens: 9999,
+          promptTokens: 5000,
+          completionTokens: 4999,
+          pricingStatus: 'priced',
+          estimatedCostUsd: 1.5,
+          usageSource: 'api',
+        },
+      });
+    });
+
+    expect(screen.queryByText('10k')).not.toBeInTheDocument();
+    expect(screen.getByText('42')).toBeInTheDocument();
+
+    window.location.hash = '#/b';
+    await act(async () => {
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    expect(onResetForNavigation).toHaveBeenCalledTimes(2);
+  });
+
+  it('surfaces usagePersisted=false warning from translator callbacks, clears on usagePersisted=true, and refreshes usage when switching off', async () => {
+    vi.useFakeTimers();
+
+    let registeredCbs: {
+      onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
+      onBatchSettled: (info: { usagePersisted?: boolean; hadError?: boolean }) => void;
+    } | null = null;
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          registerTranslatorCallbacks={(cbs) => {
+            registeredCbs = cbs;
+            return () => {
+              registeredCbs = null;
+            };
+          }}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+
+    await act(async () => {
+      registeredCbs?.onBatchSettled({ usagePersisted: false, hadError: true });
+    });
+    expect(screen.getByText(/用量写入失败，当前统计可能滞后/)).toBeInTheDocument();
+
+    await act(async () => {
+      registeredCbs?.onBatchSettled({ usagePersisted: true, hadError: false });
+    });
+    expect(screen.queryByText(/用量写入失败，当前统计可能滞后/)).not.toBeInTheDocument();
+
+    const usageCallsBeforeOff = sendMessageMock.mock.calls.filter(
+      ([req]) => req.type === 'GET_PAGE_USAGE',
+    ).length;
+
+    await act(async () => {
+      commandListener?.({ type: 'SET_TRANSLATION_MODE', mode: 'off' }, {}, vi.fn());
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    const usageCallsAfterOff = sendMessageMock.mock.calls.filter(
+      ([req]) => req.type === 'GET_PAGE_USAGE',
+    ).length;
+    expect(usageCallsAfterOff).toBe(usageCallsBeforeOff + 1);
+  });
+
+  it('uses closed Shadow DOM in src/content/index.ts', () => {
+    const indexPath = resolve(__dirname, '../../src/content/index.ts');
+    const source = readFileSync(indexPath, 'utf8');
+    expect(source).toContain("attachShadow({ mode: 'closed' })");
+    expect(source).not.toContain("attachShadow({ mode: 'open' })");
+  });
+
+  it('drops pending GET_WORD_BY_LEMMA overlay opens after SPA navigation (F-003) and aborts retranslate if clear fails (F-009)', async () => {
+    let resolveWordLookup!: (res: unknown) => void;
+    let markClickCb: ((payload: { lemma: string; wordForm: string; sentence: string; rect: DOMRect; el: HTMLElement }) => void) | null = null;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_WORD_BY_LEMMA') {
+        return new Promise((resolve) => {
+          resolveWordLookup = resolve;
+        });
+      }
+      if (req.type === 'CLEAR_PAGE_TRANSLATION_CACHE') {
+        return Promise.resolve({ ok: false, error: 'IDB write failed' });
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(window.location.href) });
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return Promise.resolve({ ok: true, data: null });
+      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+    });
+
+    const onRetranslatePage = vi.fn();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onRetranslatePage={onRetranslatePage}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={(cb) => {
+            markClickCb = cb;
+          }}
+        />,
+      );
+    });
+
+    // F-009: Failed CLEAR_PAGE_TRANSLATION_CACHE must NOT invoke onRetranslatePage
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '清本页缓存并重译' }));
+    });
+    expect(onRetranslatePage).not.toHaveBeenCalled();
+
+    // F-003: Start word encounter lookup on old route, navigate via hashchange, then resolve lookup -> must NOT open encounter bubble
+    (markClickCb as ((payload: { lemma: string; wordForm: string; sentence: string; rect: DOMRect; el: HTMLElement }) => void) | null)?.({
+      lemma: 'resilient',
+      wordForm: 'resilient',
+      sentence: 'A resilient system.',
+      rect: { top: 10, left: 10, bottom: 20, right: 50, width: 40, height: 10 } as DOMRect,
+      el: document.createElement('span'),
+    });
+    await vi.waitFor(() => {
+      expect(typeof resolveWordLookup).toBe('function');
+    });
+
+    window.location.hash = '#/after-nav';
+    await act(async () => {
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+
+    await act(async () => {
+      resolveWordLookup({
+        ok: true,
+        data: {
+          id: 'w1',
+          lemma: 'resilient',
+          displayWord: 'resilient',
+          inflections: [],
+          senses: [
+            {
+              id: 's1',
+              contextMeaning: '有韧性的',
+              nuanceNote: '',
+              otherSenses: [],
+              distractors: [],
+              originalSentence: 'A resilient system.',
+              surroundingParagraph: '',
+              sourceUrl: 'http://localhost/',
+              sourceTitle: '',
+              mastery: { encounters: 1, solvedCount: 0, streak: 0, nextDueAt: 0 },
+              followUpHistory: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      });
+    });
+
+    expect(screen.queryByText('有韧性的')).not.toBeInTheDocument();
+  });
+
+  it('drops stale async opens, retranslate, and mount auto-restore after silent history.pushState before 500ms poll (F-003, F-013)', async () => {
+    vi.useFakeTimers();
+
+    let resolveMountState!: (res: unknown) => void;
+    let resolveWordLookup!: (res: unknown) => void;
+    let resolveClearCache!: (res: unknown) => void;
+    sendMessageMock.mockImplementation((req: { type: string; pageUrl?: string }) => {
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+        return new Promise((resolve) => {
+          resolveMountState = resolve;
+        });
+      }
+      if (req.type === 'GET_WORD_BY_LEMMA') {
+        return new Promise((resolve) => {
+          resolveWordLookup = resolve;
+        });
+      }
+      if (req.type === 'CLEAR_PAGE_TRANSLATION_CACHE') {
+        return new Promise((resolve) => {
+          resolveClearCache = resolve;
+        });
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
+      }
+      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+    });
+
+    const onRestoreCachedMode = vi.fn();
+    const onRetranslatePage = vi.fn();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onRestoreCachedMode={onRestoreCachedMode}
+          onRetranslatePage={onRetranslatePage}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    // 1. Silent pushState BEFORE mount GET_PAGE_TRANSLATION_STATE resolves (no timer advance, no popstate/hashchange)
+    window.history.pushState(null, '', '/silent-route-1');
+    await act(async () => {
+      resolveMountState({
+        ok: true,
+        data: {
+          pageUrl: 'http://localhost/article',
+          pageTitle: 'Old Article',
+          mode: 'chinese',
+          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          model: 'codex/gpt-6.2-sol',
+          cacheEpoch: 1,
+          cachedKeys: ['k1'],
+          pageOverrides: {},
+          updatedAt: 1000,
+          hasLiveCache: true,
+          liveCacheCount: 1,
+          matchesActiveProvider: true,
+        },
+      });
+    });
+    expect(onRestoreCachedMode).not.toHaveBeenCalled();
+
+    // Sync via timer to /silent-route-1, then test openDialogFromSnapshot with silent pushState mid-GET_WORD_BY_LEMMA
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(550);
+    });
+    const p = document.querySelector('p')!;
+    const textNode = p.firstChild!;
+    const getSelectionSpy = vi.spyOn(document, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => 'resilient',
+      getRangeAt: () =>
+        ({
+          commonAncestorContainer: textNode,
+          getBoundingClientRect: () => ({
+            top: 40,
+            left: 50,
+            bottom: 60,
+            right: 120,
+            width: 70,
+            height: 20,
+          }),
+        }) as unknown as Range,
+    } as unknown as Selection);
+
+    try {
+      await act(async () => {
+        commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
+        await Promise.resolve();
+      });
+
+      // Silent pushState WITHOUT advancing timer or dispatching events
+      window.history.pushState(null, '', '/silent-route-2');
+      await act(async () => {
+        resolveWordLookup({ ok: true, data: null });
+      });
+      expect(screen.queryByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).not.toBeInTheDocument();
+    } finally {
+      getSelectionSpy.mockRestore();
+    }
+
+    // 3. Test handleRetranslate with silent pushState mid-CLEAR_PAGE_TRANSLATION_CACHE (no timer advance!)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '清本页缓存并重译' }));
+      await Promise.resolve();
+    });
+
+    window.history.pushState(null, '', '/silent-route-3');
+    await act(async () => {
+      resolveClearCache({ ok: true, data: { clearedCount: 1, newEpoch: 2 } });
+    });
+    expect(onRetranslatePage).not.toHaveBeenCalled();
+  });
+
+  it('closes an already-open DialogBubble and blocks follow-up dispatch after silent history.pushState before 500ms poll (F-015)', async () => {
+    vi.useFakeTimers();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    await act(async () => {
+      commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
+    });
+    expect(screen.getByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).toBeInTheDocument();
+
+    const input = screen.getByPlaceholderText(/直接向 AI 提问|继续追问/);
+    fireEvent.change(input, { target: { value: '旧页面追问' } });
+    postMessageMock.mockClear();
+
+    // Silent SPA navigation WITHOUT advancing the 500ms poll timer
+    window.history.pushState(null, '', '/silent-followup-target');
+
+    await act(async () => {
+      fireEvent.submit(input.closest('form')!);
+    });
+
+    expect(postMessageMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).not.toBeInTheDocument();
   });
 });

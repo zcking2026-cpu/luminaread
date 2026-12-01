@@ -19,6 +19,33 @@ describe('PopupApp', () => {
         };
       }
       if (req.type === 'SAVE_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+      if (req.type === 'GET_PAGE_USAGE') {
+        return {
+          ok: true,
+          data: {
+            pageUrl: 'https://example.com/article',
+            pageTitle: 'Example Article',
+            promptTokens: 800,
+            completionTokens: 400,
+            totalTokens: 1200,
+            estimatedCostUsd: 0.0024,
+            pricingStatus: 'priced',
+            requestCount: 1,
+            cacheHitCount: 5,
+            savedEstimatedTokens: 320,
+            usageSource: 'api',
+            unknownOutcomeCount: 0,
+            lastModel: 'gpt-4o-mini',
+            lastUpdatedAt: 1700000000000,
+          },
+        };
+      }
+      if (req.type === 'SET_SHOW_FLOATING_DOCK') {
+        return { ok: true, data: { ...DEFAULT_SETTINGS, showFloatingDock: true } };
+      }
+      if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
+        return { ok: true, data: { ...DEFAULT_SETTINGS, hiddenDockDomains: [] } };
+      }
       return { ok: true, data: true };
     });
     tabsQueryMock = vi.fn().mockResolvedValue([{ id: 10, url: 'https://example.com/article' }]);
@@ -27,6 +54,9 @@ describe('PopupApp', () => {
       translationMode: 'off',
       scannedCount: 3,
       domain: 'example.com',
+      pageUrl: 'https://example.com/article',
+      isCacheOnlyRestored: false,
+      uncachedRestoredCount: 0,
     });
     tabsCreateMock = vi.fn().mockResolvedValue({});
 
@@ -115,6 +145,9 @@ describe('PopupApp', () => {
       bilingualEnabled: true,
       scannedCount: 2,
       domain: 'example.com',
+      pageUrl: 'https://example.com/article',
+      isCacheOnlyRestored: false,
+      uncachedRestoredCount: 0,
     });
 
     render(<PopupApp />);
@@ -137,5 +170,126 @@ describe('PopupApp', () => {
     expect(studyBtn).toBeEnabled();
     fireEvent.click(studyBtn);
     expect(sendMessageMock).toHaveBeenCalledWith({ type: 'OPEN_STUDY_TAB', hash: 'puzzle' });
+  });
+
+  it('renders compact page usage summary (tokens, cost label, persistent cache hits)', async () => {
+    render(<PopupApp />);
+
+    await waitFor(() => {
+      expect(screen.getByText('1.2k tok')).toBeInTheDocument();
+      expect(screen.getByText('$0.0024')).toBeInTheDocument();
+      expect(screen.getByText('缓存命中 5 段')).toBeInTheDocument();
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'GET_PAGE_USAGE',
+      pageUrl: 'https://example.com/article',
+    });
+  });
+
+  it('shows continue live translation button for cache-only restored pages and sends CONTINUE_LIVE_TRANSLATION', async () => {
+    tabsSendMessageMock.mockImplementation(async (_tabId: number, cmd: { type: string }) => {
+      if (cmd.type === 'GET_PAGE_STATE') {
+        return {
+          bilingualEnabled: true,
+          translationMode: 'bilingual',
+          scannedCount: 3,
+          domain: 'example.com',
+          pageUrl: 'https://example.com/a',
+          isCacheOnlyRestored: true,
+          uncachedRestoredCount: 3,
+        };
+      }
+      if (cmd.type === 'CONTINUE_LIVE_TRANSLATION') {
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+
+    render(<PopupApp />);
+
+    const continueBtn = await screen.findByRole('button', { name: '继续翻译剩余 3 段' });
+    fireEvent.click(continueBtn);
+
+    await waitFor(() => {
+      expect(tabsSendMessageMock).toHaveBeenCalledWith(10, {
+        type: 'CONTINUE_LIVE_TRANSLATION',
+        expectedPageUrl: 'https://example.com/a',
+      });
+      expect(screen.queryByRole('button', { name: /继续翻译剩余/ })).not.toBeInTheDocument();
+    });
+  });
+
+  it('recovers globally disabled showFloatingDock and per-domain hidden dock', async () => {
+    let currentSettings = {
+      ...DEFAULT_SETTINGS,
+      showFloatingDock: false,
+      hiddenDockDomains: ['example.com'],
+    };
+    sendMessageMock.mockImplementation(async (req: { type: string; show?: boolean; domain?: string; hidden?: boolean }) => {
+      if (req.type === 'GET_SETTINGS') return { ok: true, data: currentSettings };
+      if (req.type === 'GET_STATS') {
+        return {
+          ok: true,
+          data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 },
+        };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return {
+          ok: true,
+          data: {
+            pageUrl: 'https://example.com/article',
+            pageTitle: '',
+            promptTokens: 0,
+            completionTokens: 0,
+            totalTokens: 0,
+            estimatedCostUsd: 0,
+            pricingStatus: 'none',
+            requestCount: 0,
+            cacheHitCount: 0,
+            savedEstimatedTokens: 0,
+            usageSource: 'none',
+            unknownOutcomeCount: 0,
+            lastModel: '',
+            lastUpdatedAt: 0,
+          },
+        };
+      }
+      if (req.type === 'SET_SHOW_FLOATING_DOCK') {
+        currentSettings = { ...currentSettings, showFloatingDock: Boolean(req.show) };
+        return { ok: true, data: currentSettings };
+      }
+      if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
+        const nextHidden = req.hidden
+          ? [...currentSettings.hiddenDockDomains, req.domain!]
+          : currentSettings.hiddenDockDomains.filter((d) => d !== req.domain);
+        currentSettings = { ...currentSettings, hiddenDockDomains: nextHidden };
+        return { ok: true, data: currentSettings };
+      }
+      return { ok: true, data: true };
+    });
+
+    render(<PopupApp />);
+
+    const dockBtn = await screen.findByRole('button', { name: /页面悬浮按钮/ });
+    expect(dockBtn).toHaveTextContent('全局已关闭 · 点此开启');
+
+    fireEvent.click(dockBtn);
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_SHOW_FLOATING_DOCK',
+        show: true,
+      });
+      expect(dockBtn).toHaveTextContent('本站已隐藏 · 点此恢复');
+    });
+
+    fireEvent.click(dockBtn);
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_DOCK_DOMAIN_HIDDEN',
+        domain: 'example.com',
+        hidden: false,
+      });
+      expect(dockBtn).toHaveTextContent('显示中');
+    });
   });
 });

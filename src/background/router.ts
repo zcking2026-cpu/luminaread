@@ -1,8 +1,15 @@
 import { createLlmClient } from '../llm/client';
 import { buildSectionedBatchMessages } from '../llm/prompts';
-import { LlmError } from '../llm/types';
+import { LlmError, type TokenUsage } from '../llm/types';
 import type { RuntimeRequest, RuntimeResponse } from '../shared/types/messages';
 import { finalizeSectionedTranslationStream } from '../shared/utils/stream-parser';
+import {
+  clearAllTranslationCache,
+  clearPageTranslationCache,
+  getPageTranslationState,
+  getTranslationCacheCount,
+  savePageTranslationState,
+} from '../storage/page-state-repo';
 import { addReviewLog } from '../storage/review-log-repo';
 import {
   appendSentenceFollowUp,
@@ -12,11 +19,18 @@ import {
   recordSentenceReview,
   upsertSentence,
 } from '../storage/sentence-repo';
-import { loadSettings, saveSettings } from '../storage/settings-store';
 import {
-  getCachedTranslations,
-  putCachedTranslations,
-} from '../storage/translation-cache-repo';
+  loadSettings,
+  saveSettings,
+  setDockDomainHidden,
+  setFloatingDockTopRatio,
+  setShowFloatingDock,
+} from '../storage/settings-store';
+import {
+  clearUsageLogs,
+  getGlobalUsageSummary,
+  getPageUsageSummary,
+} from '../storage/usage-repo';
 import {
   appendWordFollowUp,
   getDueWords,
@@ -26,7 +40,21 @@ import {
   removeWordSense,
   upsertWordSense,
 } from '../storage/word-repo';
+import { commitBatchCache, prepareBatchTranslation } from './batch-cache';
 import { syncOriginStripRules } from './dnr';
+import {
+  isTrustedExtensionSurface,
+  resolveAuthoritativePageUrl,
+} from './trust';
+import { persistUsage, ZERO_API_USAGE } from './usage-accounting';
+
+export { isTrustedExtensionSurface, resolveAuthoritativePageUrl };
+
+const FORBIDDEN_GLOBAL_RESPONSE: RuntimeResponse = {
+  ok: false,
+  error: '无权从网页上下文访问全局统计或全局缓存操作。',
+  code: 'FORBIDDEN',
+};
 
 async function openOrFocusStudyTab(hash?: 'puzzle' | 'notebook' | 'settings'): Promise<void> {
   const baseUrl = chrome.runtime.getURL('study.html');
@@ -44,6 +72,7 @@ async function openOrFocusStudyTab(hash?: 'puzzle' | 'notebook' | 'settings'): P
 
 export async function handleRuntimeMessage(
   message: RuntimeRequest,
+  sender?: chrome.runtime.MessageSender,
 ): Promise<RuntimeResponse> {
   try {
     switch (message.type) {
@@ -160,8 +189,34 @@ export async function handleRuntimeMessage(
         const settings = await loadSettings();
         await syncOriginStripRules({ ...settings, primaryProvider: message.provider });
         const client = createLlmClient(message.provider);
-        const res = await client.testConnection();
-        return { ok: true, data: res };
+        try {
+          const res = await client.testConnection();
+          await persistUsage({
+            pageUrl: '',
+            pageTitle: '连接测试',
+            provider: message.provider,
+            customPricing: settings.customModelPricing,
+            kind: 'TEST_CONNECTION',
+            usage: res.usage,
+          });
+          return {
+            ok: true,
+            data: { ok: true, latencyMs: res.latencyMs, usage: res.usage },
+          };
+        } catch (err) {
+          if (err instanceof LlmError && err.partialUsage) {
+            await persistUsage({
+              pageUrl: '',
+              pageTitle: '连接测试',
+              provider: message.provider,
+              customPricing: settings.customModelPricing,
+              kind: 'TEST_CONNECTION',
+              usage: err.partialUsage,
+              partialOrFailed: true,
+            });
+          }
+          throw err;
+        }
       }
 
       case 'LIST_MODELS': {
@@ -178,49 +233,202 @@ export async function handleRuntimeMessage(
         }
         const settings = await loadSettings();
         const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
-        const cachedMap = await getCachedTranslations(provider.model, message.texts).catch(
-          () => ({} as Record<number, string>),
-        );
+        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
+        const bypassCache = Boolean(message.bypassCache);
+        const prepared = (await prepareBatchTranslation({
+          texts: message.texts,
+          pageUrl,
+          provider,
+          bypassCache,
+        }))!;
 
-        const finalTranslations: string[] = new Array(message.texts.length).fill('');
-        const missingIndices: number[] = [];
-        const missingTexts: string[] = [];
-
-        for (let i = 0; i < message.texts.length; i++) {
-          if (cachedMap[i]) {
-            finalTranslations[i] = cachedMap[i];
-          } else {
-            missingIndices.push(i);
-            missingTexts.push(message.texts[i]);
+        if (prepared.missingTexts.length === 0) {
+          if (prepared.hitCount > 0) {
+            await commitBatchCache({
+              pageUrl,
+              pageTitle: message.pageTitle,
+              provider,
+              hitKeys: prepared.hitKeys,
+              newEntries: [],
+              bypassCache: false,
+              epochSnap: prepared.epochSnap,
+            });
+            await persistUsage({
+              pageUrl,
+              pageTitle: message.pageTitle,
+              provider,
+              customPricing: settings.customModelPricing,
+              kind: 'TRANSLATE_BATCH',
+              usage: ZERO_API_USAGE,
+              cacheHitCount: prepared.hitCount,
+              savedEstimatedTokens: prepared.savedEstimatedTokens,
+            });
           }
-        }
-
-        if (missingTexts.length === 0) {
-          return { ok: true, data: finalTranslations };
+          return { ok: true, data: prepared.finalTranslations };
         }
 
         const client = createLlmClient(provider);
-        const raw = await client.chat(
-          buildSectionedBatchMessages(missingTexts, message.pageTitle),
-          { temperature: 0.2 },
-        );
-        const finalMap = finalizeSectionedTranslationStream(raw, missingTexts.length);
-        const newlyTranslated: Array<{ sourceText: string; translation: string }> = [];
-
-        for (let localIdx = 0; localIdx < missingTexts.length; localIdx++) {
-          const text = finalMap[localIdx];
-          if (!text) continue;
-          finalTranslations[missingIndices[localIdx]] = text;
-          newlyTranslated.push({ sourceText: missingTexts[localIdx], translation: text });
+        let raw: string;
+        let usage: TokenUsage;
+        try {
+          const res = await client.chatWithUsage(
+            buildSectionedBatchMessages(prepared.missingTexts, message.pageTitle),
+            { temperature: 0.2 },
+          );
+          raw = res.text;
+          usage = res.usage;
+        } catch (err) {
+          if (err instanceof LlmError && err.partialUsage) {
+            await persistUsage({
+              pageUrl,
+              pageTitle: message.pageTitle,
+              provider,
+              customPricing: settings.customModelPricing,
+              kind: 'TRANSLATE_BATCH',
+              usage: err.partialUsage,
+              cacheHitCount: prepared.hitCount,
+              savedEstimatedTokens: prepared.savedEstimatedTokens,
+              partialOrFailed: true,
+            });
+          } else if (prepared.hitCount > 0) {
+            await persistUsage({
+              pageUrl,
+              pageTitle: message.pageTitle,
+              provider,
+              customPricing: settings.customModelPricing,
+              kind: 'TRANSLATE_BATCH',
+              usage: ZERO_API_USAGE,
+              cacheHitCount: prepared.hitCount,
+              savedEstimatedTokens: prepared.savedEstimatedTokens,
+              partialOrFailed: true,
+            });
+          }
+          throw err;
         }
 
-        await putCachedTranslations(provider.model, newlyTranslated).catch(() => {});
-        return { ok: true, data: finalTranslations };
+        const finalMap = finalizeSectionedTranslationStream(raw, prepared.missingTexts.length);
+        const newlyTranslated: Array<{ sourceText: string; translation: string }> = [];
+
+        for (let localIdx = 0; localIdx < prepared.missingTexts.length; localIdx++) {
+          const text = finalMap[localIdx];
+          if (!text) continue;
+          prepared.finalTranslations[prepared.missingIndices[localIdx]] = text;
+          newlyTranslated.push({ sourceText: prepared.missingTexts[localIdx], translation: text });
+        }
+
+        await persistUsage({
+          pageUrl,
+          pageTitle: message.pageTitle,
+          provider,
+          customPricing: settings.customModelPricing,
+          kind: 'TRANSLATE_BATCH',
+          usage,
+          cacheHitCount: prepared.hitCount,
+          savedEstimatedTokens: prepared.savedEstimatedTokens,
+        });
+
+        await commitBatchCache({
+          pageUrl,
+          pageTitle: message.pageTitle,
+          provider,
+          hitKeys: prepared.hitKeys,
+          newEntries: newlyTranslated,
+          bypassCache,
+          epochSnap: prepared.epochSnap,
+        });
+
+        return { ok: true, data: prepared.finalTranslations };
       }
 
       case 'OPEN_STUDY_TAB': {
         await openOrFocusStudyTab(message.hash);
         return { ok: true, data: true };
+      }
+
+      case 'GET_PAGE_TRANSLATION_STATE': {
+        const settings = await loadSettings();
+        const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
+        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
+        const state = pageUrl ? await getPageTranslationState(pageUrl, provider) : null;
+        return { ok: true, data: state };
+      }
+
+      case 'SAVE_PAGE_TRANSLATION_STATE': {
+        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, true);
+        if (!pageUrl) {
+          return { ok: false, error: '无效的页面地址。', code: 'INVALID_PAGE_URL' };
+        }
+        const settings = await loadSettings();
+        const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
+        const saved = await savePageTranslationState({
+          pageUrl,
+          pageTitle: message.pageTitle,
+          mode: message.mode,
+          provider,
+        });
+        return { ok: true, data: saved };
+      }
+
+      case 'CLEAR_PAGE_TRANSLATION_CACHE': {
+        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, true);
+        if (!pageUrl) {
+          return { ok: false, error: '无效的页面地址。', code: 'INVALID_PAGE_URL' };
+        }
+        const cleared = await clearPageTranslationCache(pageUrl);
+        return { ok: true, data: cleared };
+      }
+
+      case 'CLEAR_ALL_TRANSLATION_CACHE': {
+        if (!isTrustedExtensionSurface(sender)) {
+          return FORBIDDEN_GLOBAL_RESPONSE;
+        }
+        const clearedCount = await clearAllTranslationCache();
+        return { ok: true, data: { clearedCount } };
+      }
+
+      case 'GET_TRANSLATION_CACHE_STATS': {
+        if (!isTrustedExtensionSurface(sender)) {
+          return FORBIDDEN_GLOBAL_RESPONSE;
+        }
+        const count = await getTranslationCacheCount();
+        return { ok: true, data: { count } };
+      }
+
+      case 'GET_PAGE_USAGE': {
+        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
+        const summary = await getPageUsageSummary(pageUrl);
+        return { ok: true, data: summary };
+      }
+
+      case 'GET_USAGE_SUMMARY': {
+        if (!isTrustedExtensionSurface(sender)) {
+          return FORBIDDEN_GLOBAL_RESPONSE;
+        }
+        const summary = await getGlobalUsageSummary(message.limit);
+        return { ok: true, data: summary };
+      }
+
+      case 'CLEAR_USAGE_LOGS': {
+        if (!isTrustedExtensionSurface(sender)) {
+          return FORBIDDEN_GLOBAL_RESPONSE;
+        }
+        await clearUsageLogs();
+        return { ok: true, data: true };
+      }
+
+      case 'SET_DOCK_DOMAIN_HIDDEN': {
+        const updated = await setDockDomainHidden(message.domain, message.hidden);
+        return { ok: true, data: updated };
+      }
+
+      case 'SET_FLOATING_DOCK_TOP_RATIO': {
+        const updated = await setFloatingDockTopRatio(message.ratio);
+        return { ok: true, data: updated };
+      }
+
+      case 'SET_SHOW_FLOATING_DOCK': {
+        const updated = await setShowFloatingDock(message.show);
+        return { ok: true, data: updated };
       }
 
       default:

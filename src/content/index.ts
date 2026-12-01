@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { openBgStream, sendBgMessage } from '../shared/messaging';
 import { DEFAULT_SETTINGS, type Settings } from '../shared/types/settings';
-import { BilingualTranslator } from './bilingual-translator';
+import { BilingualTranslator, type BatchUsageCallbackPayload } from './bilingual-translator';
 import { ContentApp } from './components/ContentApp';
 import pageMarkersCss from './styles/page-markers.css?inline';
 import shadowCss from './styles/shadow.css?inline';
@@ -31,9 +31,18 @@ async function bootstrap(): Promise<void> {
     // Keep defaults if background is still waking
   }
 
+  let translatorCallbacks: {
+    onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
+    onBatchSettled: (info: BatchUsageCallbackPayload) => void;
+  } | null = null;
+
   const translator = new BilingualTranslator({
     style: initialSettings.bilingualStyle,
-    translateBatchStream: (texts, pageTitle, signal, onProgress) =>
+    getPageUrl: () => window.location.href,
+    onRestoreStateChange: (state) => {
+      translatorCallbacks?.onRestoreStateChange(state);
+    },
+    translateBatchStream: (texts, pageTitle, signal, onProgress, options) =>
       new Promise<string[]>((resolve, reject) => {
         if (signal.aborted) {
           reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
@@ -49,7 +58,14 @@ async function bootstrap(): Promise<void> {
         };
         signal.addEventListener('abort', onAbort, { once: true });
         handle = openBgStream(
-          { kind: 'TRANSLATE_BATCH', texts, pageTitle },
+          {
+            kind: 'TRANSLATE_BATCH',
+            texts,
+            pageTitle,
+            pageUrl: options?.pageUrl ?? window.location.href,
+            ...(options?.cacheOnly ? { cacheOnly: true } : {}),
+            ...(options?.bypassCache ? { bypassCache: true } : {}),
+          },
           {
             onDelta() {},
             onBatchProgress(ev) {
@@ -60,12 +76,20 @@ async function bootstrap(): Promise<void> {
               if (settled) return;
               settled = true;
               signal.removeEventListener('abort', onAbort);
+              translatorCallbacks?.onBatchSettled({
+                usagePersisted: payload.usagePersisted,
+                hadError: false,
+              });
               resolve(payload.translations ?? []);
             },
             onError(err) {
               if (settled) return;
               settled = true;
               signal.removeEventListener('abort', onAbort);
+              translatorCallbacks?.onBatchSettled({
+                usagePersisted: err.usagePersisted,
+                hadError: true,
+              });
               reject(new Error(err.message));
             },
           },
@@ -79,7 +103,7 @@ async function bootstrap(): Promise<void> {
   host.id = ROOT_ID;
   document.documentElement.appendChild(host);
 
-  const shadowRoot = host.attachShadow({ mode: 'open' });
+  const shadowRoot = host.attachShadow({ mode: 'closed' });
   const styleEl = document.createElement('style');
   styleEl.textContent = shadowCss;
   shadowRoot.appendChild(styleEl);
@@ -95,6 +119,20 @@ async function bootstrap(): Promise<void> {
       onSetTranslationMode: (mode) => translator.setMode(mode),
       getTranslationMode: () => translator.getMode(),
       onSetBilingualStyle: (style) => translator.setStyle(style),
+      onRestoreCachedMode: (mode) => translator.restoreCachedMode(mode),
+      onContinueLiveTranslation: () => translator.continueLiveTranslation(),
+      onRetranslatePage: (mode) => translator.retranslateCurrentPage(mode),
+      onClearMemoryCache: () => translator.clearMemoryCache(),
+      onResetForNavigation: () => translator.resetForNavigation(),
+      getRestoreState: () => translator.getRestoreState(),
+      registerTranslatorCallbacks: (cbs) => {
+        translatorCallbacks = cbs;
+        return () => {
+          if (translatorCallbacks === cbs) {
+            translatorCallbacks = null;
+          }
+        };
+      },
       onRunWordScan: (dueWords) => scanner.scan(dueWords, document.body),
       onClearWordScan: () => scanner.clear(),
       onWordSolvedOnPage: (lemma) => scanner.markSolved(lemma),

@@ -213,6 +213,30 @@ describe('LLM client usage normalization and partialUsage', () => {
     });
   });
 
+  it('preserves reported Gemini thoughtsTokenCount when candidatesTokenCount is absent (F-008)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        makeSseResponse([
+          'data: {"usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":30}}\n\n',
+        ]),
+      ),
+    );
+
+    const res = await createLlmClient(geminiConfig).streamChatWithUsage([
+      { role: 'user', content: 'Think quietly' },
+    ]);
+    expect(res).toEqual({
+      text: '',
+      usage: {
+        promptTokens: 100,
+        completionTokens: 30,
+        totalTokens: 130,
+        source: 'estimated',
+      },
+    });
+  });
+
   it('includes Anthropic cache_creation and cache_read input tokens in promptTokens with source: api', async () => {
     vi.stubGlobal(
       'fetch',

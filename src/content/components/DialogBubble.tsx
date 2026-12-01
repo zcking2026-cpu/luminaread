@@ -9,6 +9,7 @@ import type {
 } from '../../shared/types/messages';
 import type { FollowUpMessage, SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
 import type { SelectionSnapshot } from '../selection';
+import { normalizePageUrl } from '../../shared/utils/url';
 import { SentenceCard } from './SentenceCard';
 import { WordCard } from './WordCard';
 
@@ -22,6 +23,8 @@ export interface DialogBubbleProps {
   onClose: () => void;
   onOpenSettings: () => void;
   openStream: OpenStreamFn;
+  isPageStillCurrent?: () => boolean;
+  onUsageUpdated?: (info: { usagePersisted?: boolean }) => void;
   onSaveWordSense: (
     input: UpsertWordSenseInput,
   ) => Promise<{ word: WordEntry; sense: WordSense; deduplicated: boolean }>;
@@ -56,6 +59,8 @@ export function DialogBubble({
   onClose,
   onOpenSettings,
   openStream,
+  isPageStillCurrent,
+  onUsageUpdated,
   onSaveWordSense,
   onRemoveWordSense,
   onSaveSentence,
@@ -85,7 +90,22 @@ export function DialogBubble({
   const activeStreamRef = useRef<{ abort: () => void } | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
+  const mountedPageUrlRef = useRef(normalizePageUrl(window.location.href));
   const dragStateRef = useRef<{ startX: number; startY: number; origLeft: number; origTop: number } | null>(null);
+
+  const ensurePageStillCurrent = (): boolean => {
+    if (isPageStillCurrent && !isPageStillCurrent()) {
+      activeStreamRef.current?.abort();
+      onClose();
+      return false;
+    }
+    if (normalizePageUrl(window.location.href) !== mountedPageUrlRef.current) {
+      activeStreamRef.current?.abort();
+      onClose();
+      return false;
+    }
+    return true;
+  };
 
   useEffect(() => {
     return () => {
@@ -94,6 +114,7 @@ export function DialogBubble({
   }, []);
 
   const runAnalysis = (targetMode: BubbleMode) => {
+    if (!ensurePageStillCurrent()) return;
     activeStreamRef.current?.abort();
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current);
@@ -140,6 +161,7 @@ export function DialogBubble({
               text: snapshot.text,
               paragraph: snapshot.paragraph,
               sourceTitle: snapshot.sourceTitle,
+              sourceUrl: snapshot.sourceUrl,
             };
 
     activeStreamRef.current = openStream(req, {
@@ -165,10 +187,12 @@ export function DialogBubble({
             setSavedSentenceId(payload.savedSentence.id);
           }
         }
+        onUsageUpdated?.({ usagePersisted: payload.usagePersisted });
       },
       onError(err) {
         setStreaming(false);
         setError(err);
+        onUsageUpdated?.({ usagePersisted: err.usagePersisted });
       },
     });
   };
@@ -193,19 +217,41 @@ export function DialogBubble({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  // Outside click closes unpinned bubble
+  // Outside click closes unpinned bubble (works across Closed Shadow DOM)
   useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
+    const rootNode = bubbleRef.current?.getRootNode();
+    const shadowHost =
+      typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot ? rootNode.host : null;
+
+    const handleOutside = (e: MouseEvent, isRootListener: boolean) => {
       if (pinned) return;
       const path = e.composedPath ? e.composedPath() : [];
-      if (bubbleRef.current && (path.includes(bubbleRef.current) || bubbleRef.current.contains(e.target as Node))) {
+      if (!isRootListener && shadowHost && (e.target === shadowHost || path.includes(shadowHost))) {
+        return;
+      }
+      if (
+        bubbleRef.current &&
+        (path.includes(bubbleRef.current) || bubbleRef.current.contains(e.target as Node))
+      ) {
         return;
       }
       activeStreamRef.current?.abort();
       onClose();
     };
-    document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+
+    const onDocumentMouseDown = (e: MouseEvent) => handleOutside(e, false);
+    const onRootMouseDown = (e: Event) => handleOutside(e as MouseEvent, true);
+
+    document.addEventListener('mousedown', onDocumentMouseDown);
+    if (shadowHost && rootNode) {
+      rootNode.addEventListener('mousedown', onRootMouseDown);
+    }
+    return () => {
+      document.removeEventListener('mousedown', onDocumentMouseDown);
+      if (shadowHost && rootNode) {
+        rootNode.removeEventListener('mousedown', onRootMouseDown);
+      }
+    };
   }, [pinned, onClose]);
 
   const handleHeaderMouseDown = (e: React.MouseEvent) => {
@@ -305,6 +351,7 @@ export function DialogBubble({
 
   const handleFollowUpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ensurePageStillCurrent()) return;
     const question = followUpDraft.trim();
     if (!question || followUpStreaming) return;
 
@@ -324,6 +371,7 @@ export function DialogBubble({
         targetText: snapshot.text,
         paragraph: snapshot.paragraph,
         sourceTitle: snapshot.sourceTitle,
+        sourceUrl: snapshot.sourceUrl,
         history: followUps,
         question,
         savedWordId: savedWordRef?.wordId,
@@ -341,11 +389,13 @@ export function DialogBubble({
             ...prev,
             { role: 'assistant', content: payload.fullProse, createdAt: Date.now() },
           ]);
+          onUsageUpdated?.({ usagePersisted: payload.usagePersisted });
         },
         onError(err) {
           setFollowUpStreaming(false);
           setFollowUpLive('');
           setError(err);
+          onUsageUpdated?.({ usagePersisted: err.usagePersisted });
         },
       },
     );

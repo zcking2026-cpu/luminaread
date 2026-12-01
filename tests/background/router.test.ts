@@ -1,6 +1,39 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
 import { handleRuntimeMessage } from '../../src/background/router';
+import {
+  commitBatchTranslationsAtomic,
+  getCacheEpochSnapshot,
+  getPageTranslationState,
+  getTranslationCacheCount,
+  savePageTranslationState,
+} from '../../src/storage/page-state-repo';
+import {
+  getGlobalUsageSummary,
+  getPageUsageSummary,
+  recordUsageEvent,
+} from '../../src/storage/usage-repo';
+import { DEFAULT_SETTINGS, type Settings } from '../../src/shared/types/settings';
+import { makeProviderFingerprint } from '../../src/shared/utils/url';
+import { makeCacheKey } from '../../src/storage/translation-cache-repo';
+
+function makeTab(url: string, id = 1): chrome.tabs.Tab {
+  return {
+    id,
+    index: 0,
+    pinned: false,
+    highlighted: true,
+    windowId: 1,
+    active: true,
+    incognito: false,
+    selected: true,
+    discarded: false,
+    autoDiscardable: true,
+    frozen: false,
+    groupId: -1,
+    url,
+  };
+}
 
 describe('background router RPC', () => {
   const storageMap: Record<string, unknown> = {};
@@ -8,6 +41,7 @@ describe('background router RPC', () => {
   let tabsQuery: ReturnType<typeof vi.fn>;
   let tabsCreate: ReturnType<typeof vi.fn>;
   let tabsUpdate: ReturnType<typeof vi.fn>;
+  let tabsReload: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     await resetDbForTest();
@@ -17,6 +51,7 @@ describe('background router RPC', () => {
     tabsQuery = vi.fn().mockResolvedValue([]);
     tabsCreate = vi.fn().mockResolvedValue({ id: 99 });
     tabsUpdate = vi.fn().mockResolvedValue({});
+    tabsReload = vi.fn().mockResolvedValue(undefined);
 
     vi.stubGlobal('chrome', {
       storage: {
@@ -35,12 +70,14 @@ describe('background router RPC', () => {
         ResourceType: { XMLHTTPREQUEST: 'xmlhttprequest', OTHER: 'other' },
       },
       runtime: {
+        id: 'test-id',
         getURL: (p: string) => `chrome-extension://test-id/${p}`,
       },
       tabs: {
         query: tabsQuery,
         create: tabsCreate,
         update: tabsUpdate,
+        reload: tabsReload,
       },
     });
   });
@@ -152,5 +189,650 @@ describe('background router RPC', () => {
     if (resCached.ok) {
       expect(resCached.data).toEqual(['你好世界']);
     }
+  });
+
+  it('allows study.html (with sender.tab) and popup.html (without sender.tab) on global usage and cache routes', async () => {
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const snap = await getCacheEpochSnapshot('https://example.com/a');
+    await commitBatchTranslationsAtomic({
+      pageUrl: 'https://example.com/a',
+      pageTitle: 'Page A',
+      provider,
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Hello', translation: '你好' }],
+      bypassCache: false,
+      startGlobalClearVersion: snap.startGlobalClearVersion,
+      startNextEpoch: snap.startNextEpoch,
+      startPageEpoch: snap.startPageEpoch,
+    });
+    await recordUsageEvent({
+      pageUrl: 'https://example.com/a',
+      pageTitle: 'Page A',
+      model: provider.model,
+      kind: 'TRANSLATE_BATCH',
+      promptTokens: 10,
+      completionTokens: 20,
+      totalTokens: 30,
+      usageSource: 'api',
+      estimatedCostUsd: 0,
+      pricingStatus: 'local-free',
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+    });
+
+    const studySender: chrome.runtime.MessageSender = {
+      id: 'test-id',
+      url: 'chrome-extension://test-id/study.html#settings',
+      tab: makeTab('chrome-extension://test-id/study.html#settings', 12),
+    };
+    const popupSender: chrome.runtime.MessageSender = {
+      id: 'test-id',
+      url: 'chrome-extension://test-id/popup.html',
+    };
+
+    const seedStateAndUsage = async () => {
+      const s = await getCacheEpochSnapshot('https://example.com/a');
+      await commitBatchTranslationsAtomic({
+        pageUrl: 'https://example.com/a',
+        pageTitle: 'Page A',
+        provider,
+        hitKeys: [],
+        newEntries: [{ sourceText: 'Hello', translation: '你好' }],
+        bypassCache: false,
+        startGlobalClearVersion: s.startGlobalClearVersion,
+        startNextEpoch: s.startNextEpoch,
+        startPageEpoch: s.startPageEpoch,
+      });
+      await recordUsageEvent({
+        pageUrl: 'https://example.com/a',
+        pageTitle: 'Page A',
+        model: provider.model,
+        kind: 'TRANSLATE_BATCH',
+        promptTokens: 10,
+        completionTokens: 20,
+        totalTokens: 30,
+        usageSource: 'api',
+        estimatedCostUsd: 0,
+        pricingStatus: 'local-free',
+        cacheHitCount: 0,
+        savedEstimatedTokens: 0,
+      });
+    };
+
+    for (const trustedSender of [studySender, popupSender]) {
+      const summaryRes = await handleRuntimeMessage(
+        { type: 'GET_USAGE_SUMMARY', limit: 10 },
+        trustedSender,
+      );
+      expect(summaryRes.ok).toBe(true);
+      if (summaryRes.ok) {
+        expect((summaryRes.data as { totals: { totalTokens: number } }).totals.totalTokens).toBe(30);
+      }
+
+      const statsRes = await handleRuntimeMessage(
+        { type: 'GET_TRANSLATION_CACHE_STATS' },
+        trustedSender,
+      );
+      expect(statsRes.ok).toBe(true);
+      if (statsRes.ok) {
+        expect(statsRes.data).toEqual({ count: 1 });
+      }
+
+      const clearCacheRes = await handleRuntimeMessage(
+        { type: 'CLEAR_ALL_TRANSLATION_CACHE' },
+        trustedSender,
+      );
+      expect(clearCacheRes.ok).toBe(true);
+      expect(await getTranslationCacheCount()).toBe(0);
+
+      const clearUsageRes = await handleRuntimeMessage({ type: 'CLEAR_USAGE_LOGS' }, trustedSender);
+      expect(clearUsageRes.ok).toBe(true);
+      expect((await getGlobalUsageSummary(10)).totals.totalTokens).toBe(0);
+
+      await seedStateAndUsage();
+    }
+  });
+
+  it('rejects host content scripts with FORBIDDEN on all global routes without mutating data', async () => {
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const snap = await getCacheEpochSnapshot('https://tryhackme.com/room/1');
+    await commitBatchTranslationsAtomic({
+      pageUrl: 'https://tryhackme.com/room/1',
+      pageTitle: 'Room 1',
+      provider,
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Keep me', translation: '保留我' }],
+      bypassCache: false,
+      startGlobalClearVersion: snap.startGlobalClearVersion,
+      startNextEpoch: snap.startNextEpoch,
+      startPageEpoch: snap.startPageEpoch,
+    });
+    await recordUsageEvent({
+      pageUrl: 'https://tryhackme.com/room/1',
+      pageTitle: 'Room 1',
+      model: provider.model,
+      kind: 'WORD_LOOKUP',
+      promptTokens: 12,
+      completionTokens: 8,
+      totalTokens: 20,
+      usageSource: 'api',
+      estimatedCostUsd: 0,
+      pricingStatus: 'local-free',
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+    });
+
+    const contentSender: chrome.runtime.MessageSender = {
+      id: 'test-id',
+      url: 'https://tryhackme.com/room/1',
+      tab: makeTab('https://tryhackme.com/room/1', 5),
+    };
+
+    for (const req of [
+      { type: 'GET_USAGE_SUMMARY' as const },
+      { type: 'CLEAR_USAGE_LOGS' as const },
+      { type: 'CLEAR_ALL_TRANSLATION_CACHE' as const },
+      { type: 'GET_TRANSLATION_CACHE_STATS' as const },
+    ]) {
+      const res = await handleRuntimeMessage(req, contentSender);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe('FORBIDDEN');
+      }
+    }
+
+    expect(await getTranslationCacheCount()).toBe(1);
+    expect((await getGlobalUsageSummary(10)).totals.totalTokens).toBe(20);
+  });
+
+  it('binds SAVE_PAGE_TRANSLATION_STATE and CLEAR_PAGE_TRANSLATION_CACHE strictly to sender.tab.url', async () => {
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const fp = makeProviderFingerprint(provider);
+    const room1 = 'https://tryhackme.com/room/1';
+    const room2 = 'https://tryhackme.com/room/2';
+
+    await savePageTranslationState({
+      pageUrl: room1,
+      pageTitle: 'Room 1',
+      mode: 'bilingual',
+      provider,
+    });
+    const snap1 = await getCacheEpochSnapshot(room1);
+    await commitBatchTranslationsAtomic({
+      pageUrl: room1,
+      pageTitle: 'Room 1',
+      provider,
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Room1 text', translation: '房间1' }],
+      bypassCache: false,
+      startGlobalClearVersion: snap1.startGlobalClearVersion,
+      startNextEpoch: snap1.startNextEpoch,
+      startPageEpoch: snap1.startPageEpoch,
+    });
+
+    await savePageTranslationState({
+      pageUrl: room2,
+      pageTitle: 'Room 2',
+      mode: 'bilingual',
+      provider,
+    });
+    const snap2 = await getCacheEpochSnapshot(room2);
+    await commitBatchTranslationsAtomic({
+      pageUrl: room2,
+      pageTitle: 'Room 2',
+      provider,
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Room2 text', translation: '房间2' }],
+      bypassCache: false,
+      startGlobalClearVersion: snap2.startGlobalClearVersion,
+      startNextEpoch: snap2.startNextEpoch,
+      startPageEpoch: snap2.startPageEpoch,
+    });
+
+    const contentSender: chrome.runtime.MessageSender = {
+      id: 'test-id',
+      url: room1,
+      tab: makeTab(room1, 5),
+    };
+
+    // Attempt spoofed same-origin write to room2 from tab at room1
+    const saveRes = await handleRuntimeMessage(
+      {
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        pageUrl: room2,
+        pageTitle: 'Spoofed Room 2',
+        mode: 'chinese',
+      },
+      contentSender,
+    );
+    expect(saveRes.ok).toBe(true);
+    expect((await getPageTranslationState(room1, provider))?.mode).toBe('chinese');
+    expect((await getPageTranslationState(room2, provider))?.mode).toBe('bilingual');
+
+    // Attempt spoofed same-origin clear of room2 from tab at room1
+    const clearRes = await handleRuntimeMessage(
+      {
+        type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+        pageUrl: room2,
+      },
+      contentSender,
+    );
+    expect(clearRes.ok).toBe(true);
+    expect((await getPageTranslationState(room1, provider))?.cachedKeys).toEqual([]);
+    const state2 = await getPageTranslationState(room2, provider);
+    expect(state2?.cachedKeys).toContain(makeCacheKey(fp, 'Room2 text'));
+    expect(state2?.hasLiveCache).toBe(true);
+
+    // Same-origin read is allowed, cross-origin spoof falls back to sender.tab.url
+    const readSameOrigin = await handleRuntimeMessage(
+      { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: room2 },
+      contentSender,
+    );
+    expect(readSameOrigin.ok).toBe(true);
+    if (readSameOrigin.ok) {
+      expect((readSameOrigin.data as { pageUrl: string } | null)?.pageUrl).toBe(room2);
+    }
+
+    const readCrossOrigin = await handleRuntimeMessage(
+      { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: 'https://evil.example/other' },
+      contentSender,
+    );
+    expect(readCrossOrigin.ok).toBe(true);
+    if (readCrossOrigin.ok) {
+      expect((readCrossOrigin.data as { pageUrl: string } | null)?.pageUrl).toBe(room1);
+    }
+
+    // blob: URL carrying matching web origin must NOT bypass origin check
+    const readBlobSpoof = await handleRuntimeMessage(
+      {
+        type: 'GET_PAGE_TRANSLATION_STATE',
+        pageUrl: 'blob:https://tryhackme.com/https://evil.example/room/2',
+      },
+      contentSender,
+    );
+    expect(readBlobSpoof.ok).toBe(true);
+    if (readBlobSpoof.ok) {
+      expect((readBlobSpoof.data as { pageUrl: string } | null)?.pageUrl).toBe(room1);
+    }
+  });
+
+  it('records usage on TEST_CONNECTION and atomically updates page cache + usage on router TRANSLATE_BATCH', async () => {
+    const encoder = new TextEncoder();
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const userPrompt: string = body.messages?.[body.messages.length - 1]?.content ?? '';
+      if (userPrompt === 'Reply with OK.') {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'OK' } }],
+            usage: { prompt_tokens: 9, completion_tokens: 1, total_tokens: 10 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [{ delta: { content: '<<<P1>>>\n新译文1' } }],
+              })}\n\n`,
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [],
+                usage: { prompt_tokens: 45, completion_tokens: 15, total_tokens: 60 },
+              })}\n\n`,
+            ),
+          );
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      expect(url).toContain('/chat/completions');
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const testRes = await handleRuntimeMessage({
+      type: 'TEST_CONNECTION',
+      provider: DEFAULT_SETTINGS.primaryProvider,
+    });
+    expect(testRes.ok).toBe(true);
+    if (testRes.ok) {
+      expect(testRes.data).toMatchObject({
+        ok: true,
+        usage: { promptTokens: 9, completionTokens: 1, totalTokens: 10, source: 'api' },
+      });
+    }
+
+    const rawUrl = 'https://docs.example.com/guide?utm_source=abc#section';
+    const batchRes = await handleRuntimeMessage({
+      type: 'TRANSLATE_BATCH',
+      texts: ['Guide paragraph'],
+      pageTitle: 'Guide',
+      pageUrl: rawUrl,
+    });
+    expect(batchRes.ok).toBe(true);
+    if (batchRes.ok) {
+      expect(batchRes.data).toEqual(['新译文1']);
+    }
+
+    const pageState = await getPageTranslationState(
+      'https://docs.example.com/guide',
+      DEFAULT_SETTINGS.primaryProvider,
+    );
+    expect(pageState?.hasLiveCache).toBe(true);
+    expect(pageState?.liveCacheCount).toBe(1);
+
+    const pageUsage = await getPageUsageSummary('https://docs.example.com/guide');
+    expect(pageUsage.totalTokens).toBe(60);
+    expect(pageUsage.requestCount).toBe(1);
+
+    const globalSummary = await getGlobalUsageSummary(10);
+    expect(globalSummary.totals.totalTokens).toBe(70);
+    expect(globalSummary.totals.requestCount).toBe(2);
+
+    // bypassCache forces LLM refetch instead of reusing cached entry
+    fetchMock.mockClear();
+    const bypassRes = await handleRuntimeMessage({
+      type: 'TRANSLATE_BATCH',
+      texts: ['Guide paragraph'],
+      pageTitle: 'Guide',
+      pageUrl: rawUrl,
+      bypassCache: true,
+    });
+    expect(bypassRes.ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates dock preferences via SET_DOCK_DOMAIN_HIDDEN, SET_FLOATING_DOCK_TOP_RATIO, and SET_SHOW_FLOATING_DOCK', async () => {
+    const r1 = await handleRuntimeMessage({
+      type: 'SET_DOCK_DOMAIN_HIDDEN',
+      domain: 'Example.COM',
+      hidden: true,
+    });
+    expect(r1.ok).toBe(true);
+    if (r1.ok) {
+      expect((r1.data as Settings).hiddenDockDomains).toEqual(['example.com']);
+    }
+
+    const r2 = await handleRuntimeMessage({
+      type: 'SET_FLOATING_DOCK_TOP_RATIO',
+      ratio: 0.45,
+    });
+    expect(r2.ok).toBe(true);
+    if (r2.ok) {
+      expect((r2.data as Settings).floatingDockTopRatio).toBe(0.45);
+    }
+
+    const r3 = await handleRuntimeMessage({
+      type: 'SET_SHOW_FLOATING_DOCK',
+      show: false,
+    });
+    expect(r3.ok).toBe(true);
+    if (r3.ok) {
+      expect((r3.data as Settings).showFloatingDock).toBe(false);
+    }
+  });
+
+  it('background entrypoint forwards sender to handleRuntimeMessage and reloads open study.html tabs on update', async () => {
+    vi.resetModules();
+    const onInstalledListeners: Array<(details: { reason: string }) => void> = [];
+    const onMessageListeners: Array<
+      (
+        msg: unknown,
+        sender: chrome.runtime.MessageSender,
+        sendResponse: (res: unknown) => void,
+      ) => boolean
+    > = [];
+    tabsQuery.mockResolvedValue([
+      makeTab('chrome-extension://test-id/study.html#settings', 21),
+      makeTab('chrome-extension://test-id/study.html#puzzle', 22),
+    ]);
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: storageMap[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageMap, obj);
+          }),
+        },
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn().mockResolvedValue([]),
+        updateDynamicRules,
+        RuleActionType: { MODIFY_HEADERS: 'modifyHeaders' },
+        HeaderOperation: { REMOVE: 'remove' },
+        ResourceType: { XMLHTTPREQUEST: 'xmlhttprequest', OTHER: 'other' },
+      },
+      runtime: {
+        id: 'test-id',
+        getURL: (p: string) => `chrome-extension://test-id/${p}`,
+        onInstalled: {
+          addListener: (fn: (details: { reason: string }) => void) =>
+            onInstalledListeners.push(fn),
+        },
+        onStartup: { addListener: vi.fn() },
+        onMessage: {
+          addListener: (
+            fn: (
+              msg: unknown,
+              sender: chrome.runtime.MessageSender,
+              sendResponse: (res: unknown) => void,
+            ) => boolean,
+          ) => onMessageListeners.push(fn),
+        },
+        onConnect: { addListener: vi.fn() },
+      },
+      tabs: {
+        query: tabsQuery,
+        create: tabsCreate,
+        update: tabsUpdate,
+        reload: tabsReload,
+      },
+      commands: {
+        onCommand: { addListener: vi.fn() },
+      },
+    });
+
+    await import('../../src/background/index');
+
+    expect(onInstalledListeners).toHaveLength(1);
+    onInstalledListeners[0]({ reason: 'update' });
+
+    await vi.waitFor(() => {
+      expect(tabsQuery).toHaveBeenCalledWith({
+        url: 'chrome-extension://test-id/study.html*',
+      });
+      expect(tabsReload).toHaveBeenCalledWith(21);
+      expect(tabsReload).toHaveBeenCalledWith(22);
+    });
+
+    const response = await new Promise<unknown>((resolve) => {
+      onMessageListeners[0](
+        { type: 'GET_USAGE_SUMMARY' },
+        {
+          id: 'test-id',
+          url: 'https://tryhackme.com/room/1',
+          tab: makeTab('https://tryhackme.com/room/1', 5),
+        },
+        resolve,
+      );
+    });
+    expect(response).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+  });
+
+  it('rejects unattributed TRANSLATE_BATCH cache write if clearAllTranslationCache ran mid-flight (F-005)', async () => {
+    let resolveFetch!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      ),
+    );
+
+    const batchPromise = handleRuntimeMessage({
+      type: 'TRANSLATE_BATCH',
+      texts: ['Unattributed paragraph before clearAll'],
+      pageTitle: 'No URL',
+    });
+
+    await vi.waitFor(() => {
+      expect(typeof resolveFetch).toBe('function');
+    });
+
+    await handleRuntimeMessage({ type: 'CLEAR_ALL_TRANSLATION_CACHE' });
+
+    resolveFetch(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '<<<P1>>>\n清空前旧译文' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const res = await batchPromise;
+    expect(res.ok).toBe(true);
+    expect(await getTranslationCacheCount()).toBe(0);
+  });
+
+  it('prevents a stale pre-switch provider-A TRANSLATE_BATCH from migrating a page row back after settings switched to provider B (F-012)', async () => {
+    const pageUrl = 'https://docs.example.com/switch-race';
+    const providerA = DEFAULT_SETTINGS.primaryProvider;
+    const providerB = {
+      ...DEFAULT_SETTINGS.primaryProvider,
+      id: 'provider-b',
+      name: 'Provider B',
+      baseUrl: 'http://127.0.0.1:4567/v1',
+      model: 'model-b',
+    };
+
+    // Start on Provider A with an existing page row on A
+    await savePageTranslationState({
+      pageUrl,
+      pageTitle: 'Switch Race',
+      mode: 'bilingual',
+      provider: providerA,
+      now: 100,
+    });
+
+    let resolveFetchA!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes('127.0.0.1:3425')) {
+          return new Promise<Response>((resolve) => {
+            resolveFetchA = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: '<<<P1>>>\nB译文' } }],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }),
+    );
+
+    // Pre-switch request A starts before provider switch
+    const batchAPromise = handleRuntimeMessage({
+      type: 'TRANSLATE_BATCH',
+      texts: ['Old A paragraph'],
+      pageTitle: 'Switch Race',
+      pageUrl,
+    });
+
+    await vi.waitFor(() => {
+      expect(typeof resolveFetchA).toBe('function');
+    });
+
+    // User switches settings to Provider B and translates under B (migrating page row to B)
+    await handleRuntimeMessage({
+      type: 'SAVE_SETTINGS',
+      patch: { primaryProvider: providerB },
+    });
+    const batchBRes = await handleRuntimeMessage({
+      type: 'TRANSLATE_BATCH',
+      texts: ['Fresh B paragraph'],
+      pageTitle: 'Switch Race',
+      pageUrl,
+    });
+    expect(batchBRes.ok).toBe(true);
+
+    // Now the stale Provider A fetch finally resolves -> must NOT migrate page row back to A or pollute cache
+    resolveFetchA(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '<<<P1>>>\n陈旧A译文' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const batchARes = await batchAPromise;
+    expect(batchARes.ok).toBe(true);
+
+    const finalStateB = await getPageTranslationState(pageUrl, providerB);
+    expect(finalStateB?.matchesActiveProvider).toBe(true);
+    expect(finalStateB?.providerFingerprint).toBe(makeProviderFingerprint(providerB));
+    expect(finalStateB?.liveCacheCount).toBe(1);
+    expect(await getTranslationCacheCount()).toBe(1);
+  });
+
+  it('fails closed in commitBatchCache when loadSettings throws before commit (F-012)', async () => {
+    const { commitBatchCache } = await import('../../src/background/batch-cache');
+    const pageUrl = 'https://docs.example.com/fail-closed';
+    const providerA = DEFAULT_SETTINGS.primaryProvider;
+    const providerB = {
+      ...DEFAULT_SETTINGS.primaryProvider,
+      id: 'provider-b',
+      name: 'Provider B',
+      baseUrl: 'http://127.0.0.1:4567/v1',
+      model: 'model-b',
+    };
+
+    await savePageTranslationState({
+      pageUrl,
+      pageTitle: 'Fail Closed',
+      mode: 'bilingual',
+      provider: providerB,
+      now: 100,
+    });
+    const snap = await getCacheEpochSnapshot(pageUrl);
+
+    // Simulate storage read error during provider verification
+    (chrome.storage.local.get as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('storage unavailable'),
+    );
+
+    await commitBatchCache({
+      pageUrl,
+      pageTitle: 'Fail Closed',
+      provider: providerA,
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Should not migrate', translation: '不应回迁' }],
+      bypassCache: false,
+      epochSnap: snap,
+    });
+
+    const state = await getPageTranslationState(pageUrl, providerB);
+    expect(state?.matchesActiveProvider).toBe(true);
+    expect(state?.providerFingerprint).toBe(makeProviderFingerprint(providerB));
+    expect(await getTranslationCacheCount()).toBe(0);
   });
 });

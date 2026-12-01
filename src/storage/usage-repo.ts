@@ -260,23 +260,29 @@ export async function recordUsageEvent(
   }
 
   // Enforce cap ONLY on pure 0-token, 0-spend cache-only page rollups; never evict __global__ or paid/inferred pages
-  const cacheOnlyKeys: string[] = [];
-  let rollupCursor = await rollupStore.index('by-lastUpdatedAt').openCursor();
-  while (rollupCursor) {
-    const rec = rollupCursor.value;
-    if (
-      rec.scope === 'page' &&
-      rec.totalTokens === 0 &&
-      rec.estimatedCostUsd === 0 &&
-      rec.requestCount === 0
-    ) {
-      cacheOnlyKeys.push(rec.key);
+  if (
+    !hasModelInference &&
+    entry.pageUrl !== '' &&
+    (await rollupStore.count()) > maxCacheOnlyPages + 1
+  ) {
+    const cacheOnlyKeys: string[] = [];
+    let rollupCursor = await rollupStore.index('by-lastUpdatedAt').openCursor();
+    while (rollupCursor) {
+      const rec = rollupCursor.value;
+      if (
+        rec.scope === 'page' &&
+        rec.totalTokens === 0 &&
+        rec.estimatedCostUsd === 0 &&
+        rec.requestCount === 0
+      ) {
+        cacheOnlyKeys.push(rec.key);
+      }
+      rollupCursor = await rollupCursor.continue();
     }
-    rollupCursor = await rollupCursor.continue();
-  }
-  const excessCacheOnly = cacheOnlyKeys.length - maxCacheOnlyPages;
-  for (let i = 0; i < excessCacheOnly; i++) {
-    await rollupStore.delete(cacheOnlyKeys[i]);
+    const excessCacheOnly = cacheOnlyKeys.length - maxCacheOnlyPages;
+    for (let i = 0; i < excessCacheOnly; i++) {
+      await rollupStore.delete(cacheOnlyKeys[i]);
+    }
   }
 
   await tx.done;

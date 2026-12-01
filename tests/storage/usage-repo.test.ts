@@ -177,4 +177,63 @@ describe('usage-repo durable rollups and bounded logs', () => {
     expect(afterClear.totals.pricingStatus).toBe('none');
     expect(afterClear.pages).toEqual([]);
   });
+
+  it('retains paid page and global spend under default production caps (>2,000 logs and >2,000 cache-only pages via sustained recordUsageEvent)', async () => {
+    const paidUrl = 'https://paid.example.com/production-cap';
+    await recordUsageEvent({
+      pageUrl: paidUrl,
+      pageTitle: 'Production Paid Page',
+      model: 'gpt-4o',
+      kind: 'TRANSLATE_BATCH',
+      promptTokens: 20000,
+      completionTokens: 7000,
+      totalTokens: 27000,
+      usageSource: 'api',
+      estimatedCostUsd: 0.12,
+      pricingStatus: 'priced',
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+      createdAt: 1,
+    });
+
+    // Sustained real recordUsageEvent ingestion across 2,005 distinct cache-only pages using default production caps (2,000)
+    for (let i = 1; i <= 2005; i++) {
+      await recordUsageEvent({
+        pageUrl: `https://cache.example.com/prod-${i}`,
+        pageTitle: `Prod ${i}`,
+        model: 'codex/gpt-6.2-sol',
+        kind: 'TRANSLATE_BATCH',
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        usageSource: 'api',
+        estimatedCostUsd: 0,
+        pricingStatus: 'local-free',
+        cacheHitCount: 1,
+        savedEstimatedTokens: 20,
+        createdAt: 100 + i,
+      });
+    }
+
+    const db = await getDb();
+    expect(await db.count('usageLogs')).toBe(MAX_USAGE_LOG_ENTRIES);
+    const paidSummary = await getPageUsageSummary(paidUrl);
+    expect(paidSummary.estimatedCostUsd).toBeCloseTo(0.12, 8);
+    expect(paidSummary.totalTokens).toBe(27000);
+    expect(paidSummary.requestCount).toBe(1);
+
+    const globalSummary = await getGlobalUsageSummary(5);
+    expect(globalSummary.totals.estimatedCostUsd).toBeCloseTo(0.12, 8);
+    expect(globalSummary.totals.totalTokens).toBe(27000);
+    expect(globalSummary.totals.requestCount).toBe(1);
+    expect(globalSummary.totals.cacheHitCount).toBe(2005);
+    expect(globalSummary.totals.savedEstimatedTokens).toBe(40100);
+
+    const allRollups = await db.getAll('usageRollups');
+    const cacheOnlyPages = allRollups.filter(
+      (r) => r.scope === 'page' && r.totalTokens === 0 && r.estimatedCostUsd === 0 && r.requestCount === 0,
+    );
+    expect(cacheOnlyPages).toHaveLength(MAX_CACHE_ONLY_PAGE_ROLLUPS);
+    expect(allRollups.some((r) => r.pageUrl === paidUrl)).toBe(true);
+  }, 30000);
 });

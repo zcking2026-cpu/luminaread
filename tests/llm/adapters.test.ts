@@ -428,4 +428,40 @@ describe('LLM adapters', () => {
       completionTokens: 18,
     });
   });
+
+  it('Anthropic adapter rejects on in-stream type=error SSE event inside HTTP 200 while preserving eager message_start usage (F-016)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      makeSseResponse([
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":80,"output_tokens":1}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Partial"}}\n\n',
+        'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onUsage = vi.fn();
+    const onAccepted = vi.fn();
+
+    await expect(
+      anthropicAdapter.streamChat(
+        {
+          id: 'anthropic',
+          name: 'Claude',
+          type: 'anthropic',
+          baseUrl: 'https://api.anthropic.com/v1',
+          apiKey: 'sk-ant',
+          model: 'claude-3-5-sonnet-latest',
+          stripOriginHeader: false,
+        },
+        [{ role: 'user', content: 'Translate' }],
+        { onResponseAccepted: onAccepted, onUsage },
+      ),
+    ).rejects.toThrow('Overloaded');
+
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+    expect(onUsage).toHaveBeenCalledWith({
+      promptTokens: 80,
+      completionTokens: 1,
+    });
+  });
 });

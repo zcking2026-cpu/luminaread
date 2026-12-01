@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { sendBgMessage } from '../shared/messaging';
 import type { PageStateResponse, PageTranslationMode } from '../shared/types/messages';
 import { DEFAULT_SETTINGS, type Settings } from '../shared/types/settings';
+import { formatPricingCostLabel, formatTokenCount } from '../shared/utils/pricing';
+import { createEmptyPageUsageSummary, type PageUsageSummary } from '../storage/usage-repo';
 
 interface Stats {
   wordCount: number;
@@ -34,6 +36,10 @@ export function PopupApp() {
   const [restricted, setRestricted] = useState(false);
   const [translationMode, setTranslationMode] = useState<PageTranslationMode>('off');
   const [domain, setDomain] = useState('');
+  const [pageUrl, setPageUrl] = useState('');
+  const [isCacheOnlyRestored, setIsCacheOnlyRestored] = useState(false);
+  const [uncachedRestoredCount, setUncachedRestoredCount] = useState(0);
+  const [pageUsage, setPageUsage] = useState<PageUsageSummary>(() => createEmptyPageUsageSummary());
   const [shortcuts, setShortcuts] = useState<Array<{ name: string; shortcut: string }>>([]);
 
   useEffect(() => {
@@ -72,10 +78,12 @@ export function PopupApp() {
           setActiveTabId(tab.id);
           try {
             const urlObj = new URL(tab.url!);
-            setDomain(urlObj.hostname);
+            setDomain(urlObj.hostname.toLowerCase());
           } catch {
             // ignore
           }
+
+          let resolvedPageUrl = tab.url ?? '';
           try {
             const state = (await chrome.tabs.sendMessage(tab.id, {
               type: 'GET_PAGE_STATE',
@@ -84,10 +92,30 @@ export function PopupApp() {
               setTranslationMode(
                 state.translationMode ?? (state.bilingualEnabled ? 'bilingual' : 'off'),
               );
-              if (state.domain) setDomain(state.domain);
+              if (state.domain) setDomain(state.domain.toLowerCase());
+              if (state.pageUrl) resolvedPageUrl = state.pageUrl;
+              setPageUrl(resolvedPageUrl);
+              setIsCacheOnlyRestored(Boolean(state.isCacheOnlyRestored));
+              setUncachedRestoredCount(
+                typeof state.uncachedRestoredCount === 'number' ? state.uncachedRestoredCount : 0,
+              );
             }
           } catch {
             setRestricted(true);
+            return;
+          }
+
+          if (resolvedPageUrl) {
+            setPageUrl(resolvedPageUrl);
+            try {
+              const usage = await sendBgMessage<PageUsageSummary>({
+                type: 'GET_PAGE_USAGE',
+                pageUrl: resolvedPageUrl,
+              });
+              setPageUsage(usage ?? createEmptyPageUsageSummary(resolvedPageUrl));
+            } catch {
+              setPageUsage(createEmptyPageUsageSummary(resolvedPageUrl));
+            }
           }
         } catch {
           setRestricted(true);
@@ -97,6 +125,7 @@ export function PopupApp() {
   }, []);
 
   const isDomainMuted = domain ? settings.mutedDomains.includes(domain) : false;
+  const isDockDomainHidden = domain ? settings.hiddenDockDomains.includes(domain) : false;
 
   const handleSelectTranslationMode = async (mode: PageTranslationMode) => {
     if (!activeTabId || restricted) return;
@@ -106,6 +135,8 @@ export function PopupApp() {
         mode,
       })) as { ok?: boolean; mode?: PageTranslationMode } | undefined;
       setTranslationMode(res?.mode ?? mode);
+      setIsCacheOnlyRestored(false);
+      setUncachedRestoredCount(0);
     } catch {
       setRestricted(true);
       return;
@@ -121,6 +152,44 @@ export function PopupApp() {
       } catch {
         // Ignore transient background wake errors
       }
+    }
+  };
+
+  const handleContinueLiveTranslation = async () => {
+    if (!activeTabId || restricted || !pageUrl) return;
+    try {
+      const res = (await chrome.tabs.sendMessage(activeTabId, {
+        type: 'CONTINUE_LIVE_TRANSLATION',
+        expectedPageUrl: pageUrl,
+      })) as { ok?: boolean } | undefined;
+      if (res?.ok) {
+        setIsCacheOnlyRestored(false);
+        setUncachedRestoredCount(0);
+      }
+    } catch {
+      // Ignore transient tab messaging errors
+    }
+  };
+
+  const handleToggleFloatingDock = async () => {
+    try {
+      if (!settings.showFloatingDock) {
+        const next = await sendBgMessage<Settings>({
+          type: 'SET_SHOW_FLOATING_DOCK',
+          show: true,
+        });
+        setSettings(next);
+        return;
+      }
+      if (!domain) return;
+      const next = await sendBgMessage<Settings>({
+        type: 'SET_DOCK_DOMAIN_HIDDEN',
+        domain,
+        hidden: !isDockDomainHidden,
+      });
+      setSettings(next);
+    } catch {
+      // Ignore transient background wake errors
     }
   };
 
@@ -201,6 +270,48 @@ export function PopupApp() {
               })}
             </div>
           </div>
+
+          {isCacheOnlyRestored && uncachedRestoredCount > 0 && (
+            <button
+              type="button"
+              className="popup-continue-btn"
+              onClick={() => void handleContinueLiveTranslation()}
+            >
+              继续翻译剩余 {uncachedRestoredCount} 段
+            </button>
+          )}
+
+          <div className="popup-usage-card" aria-label="本页用量">
+            <div className="popup-usage-head">
+              <span>本页用量</span>
+              <span className="popup-usage-cost">
+                {formatPricingCostLabel(pageUsage.estimatedCostUsd, pageUsage.pricingStatus)}
+              </span>
+            </div>
+            <div className="popup-usage-metrics">
+              <span>{formatTokenCount(pageUsage.totalTokens)} tok</span>
+              <span>缓存命中 {pageUsage.cacheHitCount} 段</span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className={`popup-toggle ${
+              !settings.showFloatingDock || isDockDomainHidden
+                ? 'popup-toggle--warn'
+                : 'popup-toggle--on'
+            }`}
+            onClick={() => void handleToggleFloatingDock()}
+          >
+            <span>页面悬浮按钮</span>
+            <span className="popup-toggle-meta">
+              {!settings.showFloatingDock
+                ? '全局已关闭 · 点此开启'
+                : isDockDomainHidden
+                  ? '本站已隐藏 · 点此恢复'
+                  : '显示中'}
+            </span>
+          </button>
 
           <button
             type="button"

@@ -1,0 +1,113 @@
+import type { TokenUsage } from '../llm/types';
+import type { ProviderConfig, Settings } from '../shared/types/settings';
+import {
+  calculateUsageCostUsd,
+  estimateSavedParagraphTokens,
+  resolveModelPrice,
+} from '../shared/utils/pricing';
+import { normalizePageUrl } from '../shared/utils/url';
+import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
+import { recordUsageEvent } from '../storage/usage-repo';
+
+export const ZERO_API_USAGE: TokenUsage = {
+  promptTokens: 0,
+  completionTokens: 0,
+  totalTokens: 0,
+  source: 'api',
+};
+
+function makeFallbackEntryId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `usage_${crypto.randomUUID()}`;
+  }
+  return `usage_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isTestEnvironment(): boolean {
+  return (
+    process.env.NODE_ENV === 'test' ||
+    (typeof process !== 'undefined' && Boolean(process.env?.VITEST))
+  );
+}
+
+/**
+ * Estimates total tokens saved by persistent IndexedDB cache hits in a batch.
+ */
+export function computeSavedEstimatedTokens(
+  texts: string[],
+  cachedMap: Record<number, string>,
+): number {
+  let saved = 0;
+  for (let i = 0; i < texts.length; i++) {
+    const translated = cachedMap[i];
+    if (translated) {
+      saved += estimateSavedParagraphTokens(texts[i] ?? '', translated);
+    }
+  }
+  return saved;
+}
+
+/**
+ * Resolves model pricing, builds a UsageLogEntry, and awaits durable IndexedDB persistence.
+ * Never throws: returns `{ entry, persisted: false }` on storage failure.
+ */
+export async function persistUsage(params: {
+  pageUrl: string;
+  pageTitle: string;
+  provider: ProviderConfig;
+  customPricing: Settings['customModelPricing'];
+  kind: UsageRequestKind;
+  usage: TokenUsage;
+  cacheHitCount?: number;
+  savedEstimatedTokens?: number;
+  partialOrFailed?: boolean;
+}): Promise<{ entry: UsageLogEntry; persisted: boolean }> {
+  const price = resolveModelPrice(params.provider, params.customPricing);
+  const promptTokens = Number.isFinite(params.usage.promptTokens)
+    ? Math.max(0, params.usage.promptTokens)
+    : 0;
+  const completionTokens = Number.isFinite(params.usage.completionTokens)
+    ? Math.max(0, params.usage.completionTokens)
+    : 0;
+  const totalTokens = Number.isFinite(params.usage.totalTokens)
+    ? Math.max(0, params.usage.totalTokens)
+    : promptTokens + completionTokens;
+  const estimatedCostUsd = calculateUsageCostUsd(
+    promptTokens,
+    completionTokens,
+    price,
+  );
+
+  const builtEntry: UsageLogEntry = {
+    id: makeFallbackEntryId(),
+    pageUrl: params.pageUrl ? normalizePageUrl(params.pageUrl) : '',
+    pageTitle: params.pageTitle ?? '',
+    model: params.provider.model.trim(),
+    kind: params.kind,
+    promptTokens,
+    completionTokens,
+    totalTokens,
+    usageSource: params.usage.source,
+    estimatedCostUsd,
+    pricingStatus: price.pricingStatus,
+    cacheHitCount: Number.isFinite(params.cacheHitCount)
+      ? Math.max(0, params.cacheHitCount ?? 0)
+      : 0,
+    savedEstimatedTokens: Number.isFinite(params.savedEstimatedTokens)
+      ? Math.max(0, params.savedEstimatedTokens ?? 0)
+      : 0,
+    ...(params.partialOrFailed ? { partialOrFailed: true } : {}),
+    ...(params.usage.unknownOutcome ? { unknownOutcome: true } : {}),
+    createdAt: Date.now(),
+  };
+
+  try {
+    const saved = await recordUsageEvent(builtEntry);
+    return { entry: saved, persisted: true };
+  } catch (err) {
+    if (!isTestEnvironment()) {
+      console.warn('[LuminaRead] Failed to persist usage event:', err);
+    }
+    return { entry: builtEntry, persisted: false };
+  }
+}

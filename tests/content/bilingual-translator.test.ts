@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { BilingualTranslator } from '../../src/content/bilingual-translator';
+import { BilingualTranslator, type BatchTranslateOptions } from '../../src/content/bilingual-translator';
 
 describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
   let observers: Array<{ callback: IntersectionObserverCallback; elements: Element[] }> = [];
@@ -1000,6 +1000,470 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     const observedIds = observers[0].elements.map((el) => el.id);
     expect(observedIds).toEqual(['m1', 'm2', 'm3']);
     expect(observedIds).not.toContain('promo');
+
+    translator.destroy();
+  });
+
+  it('restoreCachedMode passes cacheOnly: true, renders hits cleanly without 翻译中… placeholders, leaves misses untouched, and reports uncachedCount', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p1">First cached English paragraph ready for zero-token restore.</p>
+        <p id="p2">Second uncached English paragraph that must remain untouched.</p>
+        <p id="p3">Third cached English paragraph also restored cleanly.</p>
+      </article>
+    `;
+
+    const seenOptions: Array<BatchTranslateOptions | undefined> = [];
+    let capturedProgress!: (index: number, text: string, done: boolean) => void;
+    let resolveStream!: (translations: string[]) => void;
+    const translateBatchStream = vi.fn(
+      (
+        _texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (index: number, text: string, done: boolean) => void,
+        options?: BatchTranslateOptions,
+      ) => {
+        seenOptions.push(options);
+        capturedProgress = onProgress;
+        return new Promise<string[]>((resolve) => {
+          resolveStream = resolve;
+        });
+      },
+    );
+
+    const onRestoreStateChange = vi.fn();
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      onRestoreStateChange,
+      getPageUrl: () => 'https://example.com/cached-doc',
+    });
+
+    translator.restoreCachedMode('chinese');
+    expect(translator.getRestoreState()).toEqual({ isCacheOnlyRestored: true, uncachedCount: 0 });
+    expect(onRestoreStateChange).toHaveBeenCalledWith({ isCacheOnlyRestored: true, uncachedCount: 0 });
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(translateBatchStream).toHaveBeenCalledTimes(1);
+    });
+
+    // Zero loading placeholders ('翻译中…') created while cacheOnly batch is in flight
+    expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+    expect(document.body.textContent).not.toContain('翻译中…');
+    expect(seenOptions[0]).toMatchObject({
+      cacheOnly: true,
+      pageUrl: 'https://example.com/cached-doc',
+    });
+
+    // Cache hits arrive via progress; miss remains empty in final translations
+    capturedProgress(0, '第一段缓存中文', true);
+    capturedProgress(2, '第三段缓存中文', true);
+    resolveStream(['第一段缓存中文', '', '第三段缓存中文']);
+
+    await vi.waitFor(() => {
+      expect(translator.getRestoreState()).toEqual({ isCacheOnlyRestored: true, uncachedCount: 1 });
+    });
+
+    const p1 = document.getElementById('p1')!;
+    const p2 = document.getElementById('p2')!;
+    const p3 = document.getElementById('p3')!;
+
+    expect(p1.dataset.lrHiddenSource).toBe('true');
+    expect(p1.nextElementSibling?.textContent).toBe('第一段缓存中文');
+    expect(p3.dataset.lrHiddenSource).toBe('true');
+    expect(p3.nextElementSibling?.textContent).toBe('第三段缓存中文');
+
+    // Uncached miss p2 stays visible English with NO error block
+    expect(p2.dataset.lrHiddenSource).toBeUndefined();
+    expect(p2.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(false);
+    expect(document.querySelectorAll('.lr-bilingual-block[data-lr-error="true"]')).toHaveLength(0);
+
+    translator.destroy();
+  });
+
+  it('continueLiveTranslation aborts 2 concurrent in-flight cacheOnly batches, resets activeBatches, preserves rendered hits, and live-translates all remaining blocks', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p1">First paragraph cached and already rendered before continuation.</p>
+        <p id="p2">Second paragraph in first cacheOnly batch that had no cache hit.</p>
+        <p id="p3">Third paragraph inside second concurrent cacheOnly batch still in flight.</p>
+        <p id="p4">Fourth paragraph inside second concurrent cacheOnly batch still in flight.</p>
+      </article>
+    `;
+
+    interface PendingCall {
+      texts: string[];
+      signal: AbortSignal;
+      onProgress: (index: number, text: string, done: boolean) => void;
+      options?: { cacheOnly?: boolean; bypassCache?: boolean; pageUrl?: string };
+      resolve: (v: string[]) => void;
+    }
+    const calls: PendingCall[] = [];
+    const translateBatchStream = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        signal: AbortSignal,
+        onProgress: (index: number, text: string, done: boolean) => void,
+        options?: { cacheOnly?: boolean; bypassCache?: boolean; pageUrl?: string },
+      ) =>
+        new Promise<string[]>((resolve) => {
+          calls.push({ texts, signal, onProgress, options, resolve });
+        }),
+    );
+
+    const onRestoreStateChange = vi.fn();
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      batchSize: 2,
+      maxConcurrent: 2,
+      onRestoreStateChange,
+    });
+
+    translator.restoreCachedMode('chinese');
+
+    const initialObs = observers[observers.length - 1];
+    initialObs.callback(
+      initialObs.elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    // Wait for BOTH concurrent cacheOnly batches to start
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(2);
+    });
+    expect(calls[0].options?.cacheOnly).toBe(true);
+    expect(calls[1].options?.cacheOnly).toBe(true);
+
+    // Only p1 renders from batch 1; batch 2 has NOT settled yet
+    calls[0].onProgress(0, '第一段已缓存译文', true);
+    expect(document.getElementById('p1')?.nextElementSibling?.textContent).toBe('第一段已缓存译文');
+
+    // Trigger continuation while BOTH cacheOnly batches are still in flight
+    translator.continueLiveTranslation();
+    expect(calls[0].signal.aborted).toBe(true);
+    expect(calls[1].signal.aborted).toBe(true);
+    expect(translator.getRestoreState()).toEqual({ isCacheOnlyRestored: false, uncachedCount: 0 });
+
+    // Even if stale cacheOnly promises resolve late, they must be ignored cleanly
+    calls[0].resolve(['第一段已缓存译文', '陈旧错位译文']);
+    calls[1].resolve(['陈旧第二批1', '陈旧第二批2']);
+
+    // Already rendered p1 stays untouched; remaining 3 blocks (p2, p3, p4) are observed for live translation
+    const liveObs = observers[observers.length - 1];
+    expect(liveObs.elements.map((e) => e.id)).toEqual(['p2', 'p3', 'p4']);
+
+    liveObs.callback(
+      liveObs.elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    // activeBatches was reset to 0 so up to 2 new live batches launch immediately!
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(4);
+    });
+    expect(calls[2].options?.cacheOnly).toBeUndefined();
+    expect(calls[3].options?.cacheOnly).toBeUndefined();
+    expect(calls[2].texts).toHaveLength(2);
+    expect(calls[3].texts).toHaveLength(1);
+
+    calls[2].resolve(['第二段实时译文', '第三段实时译文']);
+    calls[3].resolve(['第四段实时译文']);
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-loading="false"]')).toHaveLength(4);
+    });
+    expect(document.getElementById('p1')?.nextElementSibling?.textContent).toBe('第一段已缓存译文');
+    expect(document.getElementById('p2')?.nextElementSibling?.textContent).toBe('第二段实时译文');
+    expect(document.getElementById('p3')?.nextElementSibling?.textContent).toBe('第三段实时译文');
+    expect(document.getElementById('p4')?.nextElementSibling?.textContent).toBe('第四段实时译文');
+
+    translator.destroy();
+  });
+
+  it('retranslateCurrentPage passes bypassCache: true across every batch and clearMemoryCache forces refetch', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="r1">Retranslate paragraph one with enough English prose to translate.</p>
+        <p id="r2">Retranslate paragraph two with enough English prose to translate.</p>
+        <p id="r3">Retranslate paragraph three with enough English prose to translate.</p>
+        <p id="r4">Retranslate paragraph four with enough English prose to translate.</p>
+      </article>
+    `;
+
+    const seenOptions: Array<{ bypassCache?: boolean; cacheOnly?: boolean; pageUrl?: string } | undefined> = [];
+    let callCounter = 0;
+    const translateBatchStream = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        _onProgress: (index: number, text: string, done: boolean) => void,
+        options?: { bypassCache?: boolean; cacheOnly?: boolean; pageUrl?: string },
+      ) => {
+        callCounter += 1;
+        seenOptions.push(options);
+        return Promise.resolve(texts.map((_, idx) => `第${callCounter}轮译文-${idx}`));
+      },
+    );
+
+    const onBatchSettled = vi.fn();
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      batchSize: 2,
+      maxConcurrent: 2,
+      onBatchSettled,
+      getPageUrl: () => 'https://example.com/retranslate',
+    });
+
+    translator.enable();
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-loading="false"]')).toHaveLength(4);
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
+    expect(onBatchSettled).toHaveBeenCalledTimes(2);
+    expect(seenOptions[0]?.bypassCache).toBeUndefined();
+    expect(seenOptions[1]?.bypassCache).toBeUndefined();
+
+    // Toggling off and back on hits in-memory cache without LLM calls
+    translator.setMode('off');
+    translator.setMode('bilingual');
+    observers[observers.length - 1].callback(
+      observers[observers.length - 1].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-loading="false"]')).toHaveLength(4);
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
+
+    // clearMemoryCache forces refetch on next toggle
+    translator.clearMemoryCache();
+    translator.setMode('off');
+    translator.setMode('bilingual');
+    observers[observers.length - 1].callback(
+      observers[observers.length - 1].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(translateBatchStream).toHaveBeenCalledTimes(4);
+    });
+
+    // retranslateCurrentPage passes bypassCache: true across ALL batches
+    translator.retranslateCurrentPage('bilingual');
+    observers[observers.length - 1].callback(
+      observers[observers.length - 1].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(translateBatchStream).toHaveBeenCalledTimes(6);
+    });
+    expect(seenOptions[4]).toMatchObject({
+      bypassCache: true,
+      pageUrl: 'https://example.com/retranslate',
+    });
+    expect(seenOptions[5]).toMatchObject({
+      bypassCache: true,
+      pageUrl: 'https://example.com/retranslate',
+    });
+
+    // resetForNavigation clears memory cache, removes blocks, and resets restore state
+    translator.resetForNavigation();
+    expect(translator.getMode()).toBe('off');
+    expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+    expect(translator.getRestoreState()).toEqual({ isCacheOnlyRestored: false, uncachedCount: 0 });
+
+    translator.destroy();
+  });
+
+  it('calling setMode while in cacheOnly mode exits cacheOnly cleanly and translates remaining blocks', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="s1">Cached first paragraph in restore mode before manual mode selection.</p>
+        <p id="s2">Uncached second paragraph that should live-translate when user selects chinese again.</p>
+      </article>
+    `;
+
+    const seenOptions: Array<{ cacheOnly?: boolean } | undefined> = [];
+    const translateBatchStream = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        _onProgress: (index: number, text: string, done: boolean) => void,
+        options?: { cacheOnly?: boolean },
+      ) => {
+        seenOptions.push(options);
+        if (options?.cacheOnly) {
+          return Promise.resolve(['第一段缓存', '']);
+        }
+        return Promise.resolve(texts.map(() => '第二段实时'));
+      },
+    );
+
+    const translator = new BilingualTranslator({ translateBatchStream, style: 'subtle' });
+    translator.restoreCachedMode('chinese');
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(translator.getRestoreState()).toEqual({ isCacheOnlyRestored: true, uncachedCount: 1 });
+    });
+
+    // Clicking the active mode ('chinese') explicitly exits cacheOnly and triggers live translation for s2
+    translator.setMode('chinese');
+    expect(translator.getRestoreState()).toEqual({ isCacheOnlyRestored: false, uncachedCount: 0 });
+
+    observers[observers.length - 1].callback(
+      observers[observers.length - 1].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-mode="chinese"]')).toHaveLength(2);
+    });
+    expect(seenOptions).toHaveLength(2);
+    expect(seenOptions[0]?.cacheOnly).toBe(true);
+    expect(seenOptions[1]?.cacheOnly).toBeUndefined();
+
+    translator.destroy();
+  });
+
+  it('prevents delayed provider-A batch from refilling memory cache after clearMemoryCache() (F-001)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="m1">First paragraph that starts under provider A before switching to provider B.</p>
+      </article>
+    `;
+
+    let resolveFirst!: (val: string[]) => void;
+    let callCount = 0;
+    const translateBatchStream = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (index: number, text: string, done: boolean) => void,
+      ) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<string[]>((resolve) => {
+            resolveFirst = (vals) => {
+              onProgress(0, vals[0], true);
+              resolve(vals);
+            };
+          });
+        }
+        onProgress(0, 'B模型全新译文', true);
+        return Promise.resolve(texts.map(() => 'B模型全新译文'));
+      },
+    );
+
+    const translator = new BilingualTranslator({ translateBatchStream, style: 'subtle' });
+    translator.setMode('bilingual');
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(callCount).toBe(1);
+    });
+
+    // Provider switch clears memory cache while batch 1 is still in flight
+    translator.clearMemoryCache();
+    // Delayed provider A response completes AFTER clearMemoryCache()
+    resolveFirst(['A模型陈旧译文']);
+
+    await vi.waitFor(() => {
+      expect(document.getElementById('m1')?.nextElementSibling?.textContent).toBe('A模型陈旧译文');
+    });
+
+    // Toggling off and back on must NOT serve A's stale translation from memory cache
+    translator.setMode('off');
+    translator.setMode('bilingual');
+    observers[observers.length - 1].callback(
+      observers[observers.length - 1].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(callCount).toBe(2);
+    });
+    expect(document.getElementById('m1')?.nextElementSibling?.textContent).toBe('B模型全新译文');
+
+    translator.destroy();
+  });
+
+  it('aborts queued flush without sending old-page text under a new SPA URL (F-002)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="nav1">Old route English paragraph queued before silent pushState navigation.</p>
+      </article>
+    `;
+
+    let currentUrl = 'https://spa.example.com/route-a';
+    const translateBatchStream = vi.fn(async (texts: string[]) => texts.map(() => '译文'));
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => currentUrl,
+    });
+
+    translator.setMode('bilingual');
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    // Silent pushState changes URL before the 60ms flush debounce fires
+    currentUrl = 'https://spa.example.com/route-b';
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(translateBatchStream).not.toHaveBeenCalled();
+    expect(translator.getMode()).toBe('off');
 
     translator.destroy();
   });

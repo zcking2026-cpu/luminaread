@@ -233,6 +233,7 @@ describe('DialogBubble', () => {
         text: longParagraph,
         paragraph: sampleSnapshot.paragraph,
         sourceTitle: sampleSnapshot.sourceTitle,
+        sourceUrl: sampleSnapshot.sourceUrl,
       });
       expect(screen.getByRole('button', { name: '快速翻译' })).toHaveClass('lr-chip-btn--active');
 
@@ -272,6 +273,7 @@ describe('DialogBubble', () => {
       expect(openStream.mock.calls[1][0]).toMatchObject({
         kind: 'FOLLOW_UP',
         mode: 'free',
+        sourceUrl: sampleSnapshot.sourceUrl,
         question: '这里的 switches 翻成交换机准确吗？',
       });
     } finally {
@@ -281,5 +283,53 @@ describe('DialogBubble', () => {
         delete (navigator as { clipboard?: unknown }).clipboard;
       }
     }
+  });
+
+  it('invokes onUsageUpdated on stream onDone and onError across analysis and follow-up calls', async () => {
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string; usagePersisted?: boolean }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onUsageUpdated = vi.fn();
+
+    render(
+      <DialogBubble
+        snapshot={sampleSnapshot}
+        initialMode="translate"
+        autoSave={false}
+        existingWord={null}
+        onClose={vi.fn()}
+        onOpenSettings={vi.fn()}
+        openStream={openStream}
+        onUsageUpdated={onUsageUpdated}
+        onRemoveWordSense={vi.fn()}
+        onSaveWordSense={vi.fn()}
+        onSaveSentence={vi.fn()}
+        onDeleteSentence={vi.fn()}
+      />,
+    );
+
+    act(() => {
+      activeHandlers!.onDone({ fullProse: '译文', usagePersisted: true });
+    });
+    expect(onUsageUpdated).toHaveBeenCalledWith({ usagePersisted: true });
+
+    const input = screen.getByPlaceholderText(/继续追问/);
+    fireEvent.change(input, { target: { value: '为什么这么翻译？' } });
+    fireEvent.submit(input.closest('form')!);
+
+    act(() => {
+      activeHandlers!.onError({
+        message: '连接断开',
+        code: 'NETWORK_ERROR',
+        usagePersisted: false,
+      });
+    });
+    expect(onUsageUpdated).toHaveBeenCalledWith({ usagePersisted: false });
   });
 });

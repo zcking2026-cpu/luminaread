@@ -151,4 +151,68 @@ describe('openBgStream resilience', () => {
     expect(onError).not.toHaveBeenCalled();
     expect(onDelta).not.toHaveBeenCalled();
   });
+
+  it('forwards optional usage and usagePersisted on ERROR events to onError', () => {
+    const port = stubChromeStreamPort();
+    const onError = vi.fn();
+
+    openBgStream(
+      {
+        kind: 'GENERATE_PUZZLE',
+        sentence: {
+          id: 's1',
+          sentence: 'Clarity matters.',
+          translation: '清晰很重要。',
+          surroundingParagraph: 'Clarity matters.',
+          sourceUrl: 'https://example.com',
+          sourceTitle: 'Example',
+          dissection: { coreTrunk: 'Clarity matters.', clauses: [], grammarPoints: [] },
+          extensions: { patterns: [], examples: [] },
+          followUpHistory: [],
+          masteryLevel: 0,
+          reviewCount: 0,
+          muted: false,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        puzzleType: 'structure',
+      },
+      { onDelta: vi.fn(), onDone: vi.fn(), onError },
+    );
+
+    const sampleUsage = {
+      id: 'usage_1',
+      pageUrl: '',
+      pageTitle: '安静书房',
+      model: 'codex/gpt-6.2-sol',
+      kind: 'GENERATE_PUZZLE' as const,
+      promptTokens: 32,
+      completionTokens: 18,
+      totalTokens: 50,
+      usageSource: 'api' as const,
+      estimatedCostUsd: 0,
+      pricingStatus: 'local-free' as const,
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+      partialOrFailed: true,
+      createdAt: 1000,
+    };
+
+    port.emitMessage({
+      type: 'ERROR',
+      error: 'Parse failed',
+      code: 'PARSE_ERROR',
+      usage: sampleUsage,
+      usagePersisted: false,
+    });
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith({
+      message: 'Parse failed',
+      code: 'PARSE_ERROR',
+      usage: sampleUsage,
+      usagePersisted: false,
+    });
+    expect(port.disconnectMock).toHaveBeenCalledTimes(1);
+  });
 });

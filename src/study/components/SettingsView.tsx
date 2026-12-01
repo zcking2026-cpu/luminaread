@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ModelInfo } from '../../llm/types';
 import { sendBgMessage } from '../../shared/messaging';
 import {
@@ -7,29 +7,190 @@ import {
   type ProviderConfig,
   type Settings,
 } from '../../shared/types/settings';
+import {
+  formatPricingCostLabel,
+  formatTokenCount,
+  resolveModelPrice,
+  type ModelPrice,
+} from '../../shared/utils/pricing';
+import { makeProviderFingerprint } from '../../shared/utils/url';
+import {
+  createEmptyPageUsageSummary,
+  type GlobalUsageSummary,
+} from '../../storage/usage-repo';
 
 export interface SettingsViewProps {
   onSettingsChanged?: (settings: Settings) => void;
 }
 
+interface PriceDraft {
+  input: string;
+  output: string;
+}
+
+const SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
+
+const DEFAULT_FAST_DRAFT: ProviderConfig = {
+  ...DEFAULT_SETTINGS.primaryProvider,
+  id: 'fast-model',
+  name: '整页翻译快模型',
+};
+
+function buildPriceDraft(
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
+  customPricing: Record<string, ModelPrice>,
+): PriceDraft {
+  const fp = makeProviderFingerprint(provider);
+  const override = customPricing[fp];
+  if (override) {
+    return {
+      input: String(override.inputPerMillionUsd),
+      output: String(override.outputPerMillionUsd),
+    };
+  }
+  return { input: '', output: '' };
+}
+
+function parsePriceDraft(
+  draft: PriceDraft,
+  label: string,
+): { ok: true; price: ModelPrice | null } | { ok: false; error: string } {
+  const inRaw = draft.input.trim();
+  const outRaw = draft.output.trim();
+  if (!inRaw && !outRaw) {
+    return { ok: true, price: null };
+  }
+  if (!inRaw || !outRaw) {
+    return {
+      ok: false,
+      error: `${label}：请同时填写输入与输出单价，或同时留空以恢复默认单价。`,
+    };
+  }
+  const inNum = Number(inRaw);
+  const outNum = Number(outRaw);
+  if (!Number.isFinite(inNum) || inNum < 0 || !Number.isFinite(outNum) || outNum < 0) {
+    return {
+      ok: false,
+      error: `${label}：单价必须为非负有效数字（USD / 1M tok）。`,
+    };
+  }
+  return {
+    ok: true,
+    price: { inputPerMillionUsd: inNum, outputPerMillionUsd: outNum },
+  };
+}
+
+interface ProviderPricingEditorProps {
+  title: string;
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>;
+  customPricing: Record<string, ModelPrice>;
+  draft: PriceDraft;
+  onChange: (next: PriceDraft) => void;
+}
+
+function ProviderPricingEditor({
+  title,
+  provider,
+  customPricing,
+  draft,
+  onChange,
+}: ProviderPricingEditorProps) {
+  const baseline = resolveModelPrice(provider);
+  const resolved = resolveModelPrice(provider, customPricing);
+
+  const inputPlaceholder =
+    baseline.pricingStatus === 'unpriced'
+      ? '未预设，留空不计费'
+      : `默认 ${baseline.inputPerMillionUsd}`;
+  const outputPlaceholder =
+    baseline.pricingStatus === 'unpriced'
+      ? '未预设，留空不计费'
+      : `默认 ${baseline.outputPerMillionUsd}`;
+
+  let resolvedHint: string;
+  if (resolved.pricingStatus === 'local-free') {
+    resolvedHint = '当前计费：本地免费（默认 $0 / 1M tok，留空即可）';
+  } else if (resolved.pricingStatus === 'priced') {
+    resolvedHint = `当前计费：输入 $${resolved.inputPerMillionUsd} / 输出 $${resolved.outputPerMillionUsd}（USD / 1M tok）`;
+  } else {
+    resolvedHint = '当前计费：未配置内置单价（统计将标记为「未配置单价」）';
+  }
+
+  return (
+    <div className="study-pricing-box">
+      <div className="study-row study-row--between">
+        <span className="study-label">{title}</span>
+        <span className="study-muted">{resolvedHint}</span>
+      </div>
+      <div className="study-grid">
+        <label className="study-field">
+          <span className="study-label">输入单价 (USD / 1M tok)</span>
+          <input
+            type="text"
+            inputMode="decimal"
+            className="study-input"
+            value={draft.input}
+            placeholder={inputPlaceholder}
+            onChange={(e) => onChange({ ...draft, input: e.target.value })}
+          />
+        </label>
+        <label className="study-field">
+          <span className="study-label">输出单价 (USD / 1M tok)</span>
+          <input
+            type="text"
+            inputMode="decimal"
+            className="study-input"
+            value={draft.output}
+            placeholder={outputPlaceholder}
+            onChange={(e) => onChange({ ...draft, output: e.target.value })}
+          />
+        </label>
+      </div>
+    </div>
+  );
+}
+
 export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [enableFastModel, setEnableFastModel] = useState(false);
-  const [fastDraft, setFastDraft] = useState<ProviderConfig>({
-    ...DEFAULT_SETTINGS.primaryProvider,
-    id: 'fast-model',
-    name: '整页翻译快模型',
-  });
+  const [fastDraft, setFastDraft] = useState<ProviderConfig>(DEFAULT_FAST_DRAFT);
+  const [primaryPriceDraft, setPrimaryPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
+  const [fastPriceDraft, setFastPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [testing, setTesting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ kind: 'calm' | 'warn'; text: string } | null>(
     null,
   );
+  const [cacheCount, setCacheCount] = useState(0);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheNotice, setCacheNotice] = useState<{ kind: 'calm' | 'warn'; text: string } | null>(
+    null,
+  );
+  const [usageSummary, setUsageSummary] = useState<GlobalUsageSummary>(() => ({
+    totals: createEmptyPageUsageSummary(''),
+    pages: [],
+  }));
+  const [clearingUsage, setClearingUsage] = useState(false);
+  const [usageNotice, setUsageNotice] = useState<{ kind: 'calm' | 'warn'; text: string } | null>(
+    null,
+  );
   const [commands, setCommands] = useState<Array<{ name: string; shortcut: string; description: string }>>(
     [],
   );
   const [newDomain, setNewDomain] = useState('');
+  const showFloatingDockDirtyRef = useRef(false);
+
+  const primaryFp = makeProviderFingerprint(settings.primaryProvider);
+  const fastFp = makeProviderFingerprint(fastDraft);
+
+  useEffect(() => {
+    setPrimaryPriceDraft(buildPriceDraft(settings.primaryProvider, settings.customModelPricing));
+  }, [primaryFp, settings.customModelPricing]);
+
+  useEffect(() => {
+    setFastPriceDraft(buildPriceDraft(fastDraft, settings.customModelPricing));
+  }, [fastFp, settings.customModelPricing]);
 
   useEffect(() => {
     void (async () => {
@@ -42,6 +203,21 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         }
       } catch {
         // Keep defaults
+      }
+
+      try {
+        const [summary, cacheStats] = await Promise.all([
+          sendBgMessage<GlobalUsageSummary>({ type: 'GET_USAGE_SUMMARY', limit: 10 }),
+          sendBgMessage<{ count: number }>({ type: 'GET_TRANSLATION_CACHE_STATS' }),
+        ]);
+        if (summary) {
+          setUsageSummary(summary);
+        }
+        if (typeof cacheStats?.count === 'number') {
+          setCacheCount(cacheStats.count);
+        }
+      } catch {
+        // Gracefully keep empty summary / 0 cache count
       }
 
       if (typeof chrome !== 'undefined' && chrome.commands?.getAll) {
@@ -61,6 +237,51 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         }
       }
     })();
+  }, []);
+
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged?.addListener) return;
+
+    const handleStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'local') return;
+      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
+      if (!rawNew || typeof rawNew !== 'object') return;
+
+      const rawOld = changes[SETTINGS_STORAGE_KEY]?.oldValue as Partial<Settings> | undefined;
+      const showFloatingDockExternallyChanged =
+        typeof rawNew.showFloatingDock === 'boolean' &&
+        (rawOld === undefined || rawNew.showFloatingDock !== rawOld.showFloatingDock);
+
+      if (showFloatingDockExternallyChanged) {
+        showFloatingDockDirtyRef.current = false;
+      }
+      setSettings((prev) => ({
+        ...prev,
+        hiddenDockDomains: Array.isArray(rawNew.hiddenDockDomains)
+          ? rawNew.hiddenDockDomains
+          : prev.hiddenDockDomains,
+        showFloatingDock: showFloatingDockExternallyChanged
+          ? (rawNew.showFloatingDock as boolean)
+          : prev.showFloatingDock,
+        floatingDockTopRatio:
+          typeof rawNew.floatingDockTopRatio === 'number'
+            ? rawNew.floatingDockTopRatio
+            : prev.floatingDockTopRatio,
+        preferredTranslationMode:
+          rawNew.preferredTranslationMode === 'bilingual' ||
+          rawNew.preferredTranslationMode === 'chinese'
+            ? rawNew.preferredTranslationMode
+            : prev.preferredTranslationMode,
+      }));
+    };
+
+    chrome.storage.onChanged.addListener(handleStorageChange);
+    return () => {
+      chrome.storage.onChanged.removeListener(handleStorageChange);
+    };
   }, []);
 
   const applyPreset = (presetId: string) => {
@@ -138,14 +359,56 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
 
   const handleSave = async () => {
     setStatusMessage(null);
+
+    const parsedPrimary = parsePriceDraft(primaryPriceDraft, '主模型自定义单价');
+    if (!parsedPrimary.ok) {
+      setStatusMessage({ kind: 'warn', text: parsedPrimary.error });
+      return;
+    }
+
+    const nextCustomModelPricing: Record<string, ModelPrice> = {
+      ...settings.customModelPricing,
+    };
+    if (parsedPrimary.price) {
+      nextCustomModelPricing[primaryFp] = parsedPrimary.price;
+    } else {
+      delete nextCustomModelPricing[primaryFp];
+    }
+
+    if (enableFastModel && fastFp !== primaryFp) {
+      const parsedFast = parsePriceDraft(fastPriceDraft, '快模型自定义单价');
+      if (!parsedFast.ok) {
+        setStatusMessage({ kind: 'warn', text: parsedFast.error });
+        return;
+      }
+      if (parsedFast.price) {
+        nextCustomModelPricing[fastFp] = parsedFast.price;
+      } else {
+        delete nextCustomModelPricing[fastFp];
+      }
+    }
+
     try {
+      const patch: Partial<Settings> = {
+        primaryProvider: settings.primaryProvider,
+        fastTranslationProvider: enableFastModel ? fastDraft : null,
+        autoSaveLookups: settings.autoSaveLookups,
+        showSelectionTrigger: settings.showSelectionTrigger,
+        globalDoNotDisturb: settings.globalDoNotDisturb,
+        mutedDomains: settings.mutedDomains,
+        theme: settings.theme,
+        bilingualStyle: settings.bilingualStyle,
+        autoRestorePageTranslation: settings.autoRestorePageTranslation,
+        customModelPricing: nextCustomModelPricing,
+      };
+      if (showFloatingDockDirtyRef.current) {
+        patch.showFloatingDock = settings.showFloatingDock;
+      }
       const saved = await sendBgMessage<Settings>({
         type: 'SAVE_SETTINGS',
-        patch: {
-          ...settings,
-          fastTranslationProvider: enableFastModel ? fastDraft : null,
-        },
+        patch,
       });
+      showFloatingDockDirtyRef.current = false;
       setSettings(saved);
       onSettingsChanged?.(saved);
       setStatusMessage({ kind: 'calm', text: '配置已保存并同步到本地请求规则。' });
@@ -154,6 +417,57 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         kind: 'warn',
         text: err instanceof Error ? err.message : '保存失败',
       });
+    }
+  };
+
+  const handleClearCache = async () => {
+    setCacheNotice(null);
+    setClearingCache(true);
+    try {
+      const res = await sendBgMessage<{ clearedCount: number }>({
+        type: 'CLEAR_ALL_TRANSLATION_CACHE',
+      });
+      let nextCount = 0;
+      try {
+        const stats = await sendBgMessage<{ count: number }>({
+          type: 'GET_TRANSLATION_CACHE_STATS',
+        });
+        nextCount = stats?.count ?? 0;
+      } catch {
+        nextCount = 0;
+      }
+      setCacheCount(nextCount);
+      setCacheNotice({
+        kind: 'calm',
+        text: `已清空全部持久化译文缓存（共清理 ${res?.clearedCount ?? 0} 条）。`,
+      });
+    } catch (err) {
+      setCacheNotice({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '清空译文缓存失败',
+      });
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleClearUsageLogs = async () => {
+    setUsageNotice(null);
+    setClearingUsage(true);
+    try {
+      await sendBgMessage({ type: 'CLEAR_USAGE_LOGS' });
+      setUsageSummary({
+        totals: createEmptyPageUsageSummary(''),
+        pages: [],
+      });
+      setUsageNotice({ kind: 'calm', text: '已清空 Token 与费用统计记录。' });
+    } catch (err) {
+      setUsageNotice({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '清空统计记录失败',
+      });
+    } finally {
+      setClearingUsage(false);
     }
   };
 
@@ -169,6 +483,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   };
 
   const selectedPreset = PROVIDER_PRESETS.find((p) => p.id === settings.primaryProvider.id);
+  const { totals, pages } = usageSummary;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -258,6 +573,14 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           <span>自动剥离 Origin 请求头（直连本地 Magpie / Ollama 避免 403 拦截）</span>
         </label>
 
+        <ProviderPricingEditor
+          title="主模型自定义单价（按接口与模型指纹独立保存，留空恢复默认）"
+          provider={settings.primaryProvider}
+          customPricing={settings.customModelPricing}
+          draft={primaryPriceDraft}
+          onChange={setPrimaryPriceDraft}
+        />
+
         {models.length > 0 && (
           <div className="study-row">
             <span className="study-muted">已拉取模型（点击选用）：</span>
@@ -316,35 +639,45 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         </label>
 
         {enableFastModel && (
-          <div className="study-grid">
-            <label className="study-field">
-              <span className="study-label">翻译接口地址</span>
-              <input
-                type="text"
-                className="study-input"
-                value={fastDraft.baseUrl}
-                onChange={(e) => setFastDraft((p) => ({ ...p, baseUrl: e.target.value }))}
-              />
-            </label>
-            <label className="study-field">
-              <span className="study-label">翻译模型名称</span>
-              <input
-                type="text"
-                className="study-input"
-                value={fastDraft.model}
-                onChange={(e) => setFastDraft((p) => ({ ...p, model: e.target.value }))}
-              />
-            </label>
-            <label className="study-field">
-              <span className="study-label">API Key（可选）</span>
-              <input
-                type="password"
-                className="study-input"
-                value={fastDraft.apiKey}
-                onChange={(e) => setFastDraft((p) => ({ ...p, apiKey: e.target.value }))}
-              />
-            </label>
-          </div>
+          <>
+            <div className="study-grid">
+              <label className="study-field">
+                <span className="study-label">翻译接口地址</span>
+                <input
+                  type="text"
+                  className="study-input"
+                  value={fastDraft.baseUrl}
+                  onChange={(e) => setFastDraft((p) => ({ ...p, baseUrl: e.target.value }))}
+                />
+              </label>
+              <label className="study-field">
+                <span className="study-label">翻译模型名称</span>
+                <input
+                  type="text"
+                  className="study-input"
+                  value={fastDraft.model}
+                  onChange={(e) => setFastDraft((p) => ({ ...p, model: e.target.value }))}
+                />
+              </label>
+              <label className="study-field">
+                <span className="study-label">API Key（可选）</span>
+                <input
+                  type="password"
+                  className="study-input"
+                  value={fastDraft.apiKey}
+                  onChange={(e) => setFastDraft((p) => ({ ...p, apiKey: e.target.value }))}
+                />
+              </label>
+            </div>
+
+            <ProviderPricingEditor
+              title="快模型自定义单价（与主模型按指纹隔离，互不干扰）"
+              provider={fastDraft}
+              customPricing={settings.customModelPricing}
+              draft={fastPriceDraft}
+              onChange={setFastPriceDraft}
+            />
+          </>
         )}
       </section>
 
@@ -489,6 +822,185 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
             保存全部设置
           </button>
         </div>
+      </section>
+
+      <section className="study-card">
+        <h2 className="study-card-title">常驻悬浮按钮与页面缓存</h2>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={settings.showFloatingDock}
+            onChange={(e) => {
+              showFloatingDockDirtyRef.current = true;
+              setSettings((p) => ({ ...p, showFloatingDock: e.target.checked }));
+            }}
+          />
+          <span>显示页面右侧常驻翻译悬浮按钮</span>
+        </label>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={settings.autoRestorePageTranslation}
+            onChange={(e) =>
+              setSettings((p) => ({ ...p, autoRestorePageTranslation: e.target.checked }))
+            }
+          />
+          <span>重开或刷新已翻译页面时，自动用本地缓存 0-token 恢复上次模式</span>
+        </label>
+
+        <div className="study-field">
+          <span className="study-label">已隐藏悬浮按钮的网站</span>
+          {settings.hiddenDockDomains.length > 0 ? (
+            <div className="study-row">
+              {settings.hiddenDockDomains.map((d) => (
+                <span key={d} className="study-pill">
+                  {d}
+                  <button
+                    type="button"
+                    className="study-pill-remove"
+                    onClick={() => {
+                      setSettings((p) => ({
+                        ...p,
+                        hiddenDockDomains: p.hiddenDockDomains.filter((item) => item !== d),
+                      }));
+                      void sendBgMessage<Settings>({
+                        type: 'SET_DOCK_DOMAIN_HIDDEN',
+                        domain: d,
+                        hidden: false,
+                      })
+                        .then((updated) => {
+                          if (updated && Array.isArray(updated.hiddenDockDomains)) {
+                            setSettings((p) => ({
+                              ...p,
+                              hiddenDockDomains: updated.hiddenDockDomains,
+                            }));
+                          }
+                        })
+                        .catch(() => {});
+                    }}
+                    aria-label={`恢复悬浮按钮 ${d}`}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span className="study-muted">暂无已隐藏悬浮按钮的网站。</span>
+          )}
+        </div>
+
+        <div className="study-divider" />
+
+        <div className="study-row study-row--between">
+          <span className="study-muted">当前持久化译文缓存：{cacheCount} 条</span>
+          <div className="study-row">
+            <button type="button" className="study-btn study-btn--primary" onClick={() => void handleSave()}>
+              保存设置
+            </button>
+            <button
+              type="button"
+              className="study-btn study-btn--danger"
+              disabled={clearingCache}
+              onClick={() => void handleClearCache()}
+            >
+              {clearingCache ? '清空中…' : '清空全部译文缓存'}
+            </button>
+          </div>
+        </div>
+
+        {cacheNotice && (
+          <div className={`study-notice ${cacheNotice.kind === 'warn' ? 'study-notice--warn' : ''}`}>
+            {cacheNotice.text}
+          </div>
+        )}
+      </section>
+
+      <section className="study-card">
+        <div className="study-row study-row--between">
+          <div>
+            <h2 className="study-card-title">Token 与费用统计</h2>
+            <p className="study-muted" style={{ margin: '4px 0 0' }}>
+              费用按当前各接口与模型配置的单价做参考估算，缓存命中段数不消耗模型 Token。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="study-btn study-btn--danger"
+            disabled={clearingUsage}
+            onClick={() => void handleClearUsageLogs()}
+          >
+            {clearingUsage ? '清空中…' : '清空统计记录'}
+          </button>
+        </div>
+
+        <div className="study-stat-grid">
+          <div className="study-stat-tile">
+            <span className="study-stat-label">总 Token（输入 / 输出）</span>
+            <strong className="study-stat-value">{formatTokenCount(totals.totalTokens)} tok</strong>
+            <span className="study-muted">
+              输入 {formatTokenCount(totals.promptTokens)} / 输出{' '}
+              {formatTokenCount(totals.completionTokens)}
+            </span>
+          </div>
+
+          <div className="study-stat-tile">
+            <span className="study-stat-label">累计估算费用</span>
+            <strong className="study-stat-value">
+              {formatPricingCostLabel(totals.estimatedCostUsd, totals.pricingStatus)}
+            </strong>
+            <span className="study-muted">参考估算</span>
+          </div>
+
+          <div className="study-stat-tile">
+            <span className="study-stat-label">持久化缓存命中</span>
+            <strong className="study-stat-value">{totals.cacheHitCount} 段</strong>
+            <span className="study-muted">
+              节省约 {formatTokenCount(totals.savedEstimatedTokens)} tok
+            </span>
+          </div>
+        </div>
+
+        {pages.length === 0 ? (
+          <div className="study-muted">
+            暂无页面 Token 与费用记录，开启整页翻译或划词查询后将自动统计。
+          </div>
+        ) : (
+          <div className="study-table-wrap">
+            <table className="study-table">
+              <thead>
+                <tr>
+                  <th>页面</th>
+                  <th>最近模型</th>
+                  <th>总 Token</th>
+                  <th>参考费用</th>
+                  <th>缓存命中</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pages.map((p) => (
+                  <tr key={p.pageUrl}>
+                    <td className="study-table-page" title={p.pageUrl}>
+                      {p.pageTitle || p.pageUrl}
+                    </td>
+                    <td>{p.lastModel || '—'}</td>
+                    <td>{formatTokenCount(p.totalTokens)} tok</td>
+                    <td>{formatPricingCostLabel(p.estimatedCostUsd, p.pricingStatus)}</td>
+                    <td>{p.cacheHitCount} 段</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {usageNotice && (
+          <div className={`study-notice ${usageNotice.kind === 'warn' ? 'study-notice--warn' : ''}`}>
+            {usageNotice.text}
+          </div>
+        )}
       </section>
     </div>
   );

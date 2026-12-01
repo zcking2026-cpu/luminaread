@@ -1,21 +1,42 @@
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { BilingualStyle } from '../shared/types/settings';
 import { isEnglishText } from '../shared/utils/text';
+import { normalizePageUrl } from '../shared/utils/url';
 
 export type BatchProgressCallback = (index: number, text: string, done: boolean) => void;
 
+export interface BatchTranslateOptions {
+  cacheOnly?: boolean;
+  bypassCache?: boolean;
+  pageUrl?: string;
+}
+
+export interface BatchUsageCallbackPayload {
+  usagePersisted?: boolean;
+  hadError?: boolean;
+}
+
 export interface BilingualTranslatorOptions {
-  translateBatch?: (texts: string[], pageTitle: string, signal: AbortSignal) => Promise<string[]>;
+  translateBatch?: (
+    texts: string[],
+    pageTitle: string,
+    signal: AbortSignal,
+    options?: BatchTranslateOptions,
+  ) => Promise<string[]>;
   translateBatchStream?: (
     texts: string[],
     pageTitle: string,
     signal: AbortSignal,
     onProgress: BatchProgressCallback,
+    options?: BatchTranslateOptions,
   ) => Promise<string[]>;
   style: BilingualStyle;
   batchSize?: number;
   maxBatchChars?: number;
   maxConcurrent?: number;
+  onRestoreStateChange?: (state: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
+  onBatchSettled?: (info: BatchUsageCallbackPayload) => void;
+  getPageUrl?: () => string;
 }
 
 interface RenderTranslationState {
@@ -267,11 +288,20 @@ export class BilingualTranslator {
   private readonly maxConcurrent: number;
   private readonly translateBatch?: BilingualTranslatorOptions['translateBatch'];
   private readonly translateBatchStream?: BilingualTranslatorOptions['translateBatchStream'];
+  private readonly onRestoreStateChangeCallback?: BilingualTranslatorOptions['onRestoreStateChange'];
+  private readonly onBatchSettledCallback?: BilingualTranslatorOptions['onBatchSettled'];
+  private readonly getPageUrl: () => string;
   private readonly cache = new Map<string, string>();
   private readonly injectedBySource = new Map<HTMLElement, HTMLElement>();
   private readonly observedSet = new Set<HTMLElement>();
   private readonly pendingSet = new Set<HTMLElement>();
   private readonly inFlightSet = new Set<HTMLElement>();
+  private readonly uncachedRestoredSet = new Set<HTMLElement>();
+  private bypassElements = new WeakSet<HTMLElement>();
+  private sessionGeneration = 0;
+  private cacheGeneration = 0;
+  private sessionPageUrl = '';
+  private restoreCacheOnly = false;
   private activeBatches = 0;
   private observer: IntersectionObserver | null = null;
   private mutationObserver: MutationObserver | null = null;
@@ -285,6 +315,11 @@ export class BilingualTranslator {
     }
     this.translateBatch = options.translateBatch;
     this.translateBatchStream = options.translateBatchStream;
+    this.onRestoreStateChangeCallback = options.onRestoreStateChange;
+    this.onBatchSettledCallback = options.onBatchSettled;
+    this.getPageUrl =
+      options.getPageUrl ??
+      (() => (typeof window !== 'undefined' ? window.location.href : ''));
     this.style = options.style;
     this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
     this.maxBatchChars = options.maxBatchChars ?? DEFAULT_MAX_BATCH_CHARS;
@@ -299,6 +334,17 @@ export class BilingualTranslator {
     return this.mode !== 'off';
   }
 
+  getRestoreState(): { isCacheOnlyRestored: boolean; uncachedCount: number } {
+    return {
+      isCacheOnlyRestored: this.restoreCacheOnly,
+      uncachedCount: this.uncachedRestoredSet.size,
+    };
+  }
+
+  private emitRestoreState(): void {
+    this.onRestoreStateChangeCallback?.(this.getRestoreState());
+  }
+
   setStyle(style: BilingualStyle): void {
     this.style = style;
     for (const block of this.injectedBySource.values()) {
@@ -307,10 +353,24 @@ export class BilingualTranslator {
   }
 
   setMode(mode: PageTranslationMode): void {
-    if (mode === this.mode) return;
+    if (mode === this.mode && !(this.restoreCacheOnly && mode !== 'off')) {
+      return;
+    }
 
     if (mode === 'off') {
       this.cleanupActiveTranslation();
+      this.restoreCacheOnly = false;
+      this.uncachedRestoredSet.clear();
+      this.emitRestoreState();
+      return;
+    }
+
+    if (this.restoreCacheOnly) {
+      this.mode = mode;
+      for (const [sourceEl, block] of this.injectedBySource.entries()) {
+        this.applyModeToBlock(sourceEl, block);
+      }
+      this.continueLiveTranslation();
       return;
     }
 
@@ -318,6 +378,7 @@ export class BilingualTranslator {
     this.mode = mode;
 
     if (wasOff) {
+      this.sessionGeneration += 1;
       this.startObservers();
       return;
     }
@@ -326,6 +387,95 @@ export class BilingualTranslator {
     for (const [sourceEl, block] of this.injectedBySource.entries()) {
       this.applyModeToBlock(sourceEl, block);
     }
+  }
+
+  restoreCachedMode(mode: 'bilingual' | 'chinese'): void {
+    this.cleanupActiveTranslation();
+    this.sessionGeneration += 1;
+    this.mode = mode;
+    this.restoreCacheOnly = true;
+    this.uncachedRestoredSet.clear();
+    this.emitRestoreState();
+    this.startObservers();
+  }
+
+  continueLiveTranslation(): void {
+    if (this.mode === 'off' || !this.restoreCacheOnly) return;
+
+    this.sessionGeneration += 1;
+    this.controller?.abort();
+    this.controller = new AbortController();
+    this.activeBatches = 0;
+
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+
+    this.restoreCacheOnly = false;
+
+    for (const [sourceEl, block] of Array.from(this.injectedBySource.entries())) {
+      const isFinalized =
+        block.dataset.lrLoading === 'false' &&
+        block.dataset.lrStreaming === 'false' &&
+        block.dataset.lrError === 'false';
+      if (!isFinalized) {
+        block.remove();
+        delete sourceEl.dataset.lrHiddenSource;
+        clearHiddenNested(sourceEl);
+        this.injectedBySource.delete(sourceEl);
+      }
+    }
+
+    for (const el of this.observedSet) {
+      this.observer?.unobserve(el);
+    }
+    this.observedSet.clear();
+    this.pendingSet.clear();
+    this.inFlightSet.clear();
+    this.uncachedRestoredSet.clear();
+    this.emitRestoreState();
+
+    if (!this.observer) {
+      this.observer = this.createIntersectionObserver();
+    }
+    if (!this.mutationObserver && typeof MutationObserver !== 'undefined' && document.body) {
+      this.mutationObserver = this.createMutationObserver();
+    }
+    this.observeReadableBlocks();
+  }
+
+  retranslateCurrentPage(targetMode: 'bilingual' | 'chinese'): void {
+    this.cache.clear();
+    this.restoreCacheOnly = false;
+    this.uncachedRestoredSet.clear();
+    this.cleanupActiveTranslation();
+
+    if (document.body) {
+      for (const el of collectReadableBlocks(document.body)) {
+        this.bypassElements.add(el);
+      }
+    }
+
+    this.sessionGeneration += 1;
+    this.mode = targetMode;
+    this.emitRestoreState();
+    this.startObservers();
+  }
+
+  clearMemoryCache(): void {
+    this.cacheGeneration += 1;
+    this.cache.clear();
+  }
+
+  resetForNavigation(): void {
+    this.cacheGeneration += 1;
+    this.cache.clear();
+    this.sessionPageUrl = '';
+    this.cleanupActiveTranslation();
+    this.restoreCacheOnly = false;
+    this.uncachedRestoredSet.clear();
+    this.emitRestoreState();
   }
 
   toggle(preferred: 'bilingual' | 'chinese' = 'bilingual'): PageTranslationMode {
@@ -346,13 +496,11 @@ export class BilingualTranslator {
   }
 
   destroy(): void {
-    this.setMode('off');
-    this.cache.clear();
+    this.resetForNavigation();
   }
 
-  private startObservers(): void {
-    this.controller = new AbortController();
-    this.observer = new IntersectionObserver(
+  private createIntersectionObserver(): IntersectionObserver {
+    return new IntersectionObserver(
       (entries) => {
         if (this.mode === 'off') return;
         for (const entry of entries) {
@@ -364,21 +512,35 @@ export class BilingualTranslator {
       },
       { rootMargin: '240px 0px' },
     );
+  }
 
-    this.observeReadableBlocks();
-
-    if (typeof MutationObserver !== 'undefined' && document.body) {
-      this.mutationObserver = new MutationObserver((mutations) => {
-        this.handleMutations(mutations);
-      });
-      this.mutationObserver.observe(document.body, {
+  private createMutationObserver(): MutationObserver {
+    const mo = new MutationObserver((mutations) => {
+      this.handleMutations(mutations);
+    });
+    if (document.body) {
+      mo.observe(document.body, {
         childList: true,
         subtree: true,
       });
     }
+    return mo;
+  }
+
+  private startObservers(): void {
+    this.sessionPageUrl = normalizePageUrl(this.getPageUrl());
+    this.controller = new AbortController();
+    this.observer = this.createIntersectionObserver();
+
+    this.observeReadableBlocks();
+
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      this.mutationObserver = this.createMutationObserver();
+    }
   }
 
   private cleanupActiveTranslation(): void {
+    this.sessionGeneration += 1;
     this.mode = 'off';
     this.controller?.abort();
     this.controller = null;
@@ -397,6 +559,7 @@ export class BilingualTranslator {
     this.pendingSet.clear();
     this.inFlightSet.clear();
     this.observedSet.clear();
+    this.bypassElements = new WeakSet<HTMLElement>();
     this.activeBatches = 0;
 
     for (const [sourceEl, block] of this.injectedBySource.entries()) {
@@ -415,6 +578,7 @@ export class BilingualTranslator {
   }
 
   private pruneDisconnectedBlocks(): void {
+    let restoreStateChanged = false;
     for (const [sourceEl, block] of Array.from(this.injectedBySource.entries())) {
       if (sourceEl.isConnected) continue;
       block.remove();
@@ -422,6 +586,9 @@ export class BilingualTranslator {
       this.observedSet.delete(sourceEl);
       this.pendingSet.delete(sourceEl);
       this.inFlightSet.delete(sourceEl);
+      if (this.uncachedRestoredSet.delete(sourceEl)) {
+        restoreStateChanged = true;
+      }
       this.observer?.unobserve(sourceEl);
     }
 
@@ -430,7 +597,20 @@ export class BilingualTranslator {
       this.observedSet.delete(sourceEl);
       this.pendingSet.delete(sourceEl);
       this.inFlightSet.delete(sourceEl);
+      if (this.uncachedRestoredSet.delete(sourceEl)) {
+        restoreStateChanged = true;
+      }
       this.observer?.unobserve(sourceEl);
+    }
+
+    for (const sourceEl of Array.from(this.uncachedRestoredSet)) {
+      if (sourceEl.isConnected) continue;
+      this.uncachedRestoredSet.delete(sourceEl);
+      restoreStateChanged = true;
+    }
+
+    if (restoreStateChanged && this.restoreCacheOnly) {
+      this.emitRestoreState();
     }
   }
 
@@ -531,10 +711,47 @@ export class BilingualTranslator {
 
   private drainQueue(): void {
     while (this.mode !== 'off' && this.activeBatches < this.maxConcurrent && this.pendingSet.size > 0) {
+      const liveUrl = normalizePageUrl(this.getPageUrl());
+      if (this.sessionPageUrl && liveUrl && liveUrl !== this.sessionPageUrl) {
+        this.resetForNavigation();
+        return;
+      }
+
       const batch: HTMLElement[] = [];
       let batchChars = 0;
 
+      if (this.restoreCacheOnly) {
+        for (const el of this.pendingSet) {
+          const textLen = extractFormattedSourceText(el).length;
+          if (
+            batch.length > 0 &&
+            (batch.length >= this.batchSize || batchChars + textLen > this.maxBatchChars)
+          ) {
+            break;
+          }
+          batch.push(el);
+          batchChars += textLen;
+        }
+        if (batch.length === 0) break;
+
+        for (const el of batch) {
+          this.pendingSet.delete(el);
+          this.inFlightSet.add(el);
+        }
+        void this.runBatch(batch, { cacheOnly: true });
+        continue;
+      }
+
+      let hasBypassCandidate = false;
       for (const el of this.pendingSet) {
+        if (this.bypassElements.has(el)) {
+          hasBypassCandidate = true;
+          break;
+        }
+      }
+
+      for (const el of this.pendingSet) {
+        if (hasBypassCandidate && !this.bypassElements.has(el)) continue;
         const textLen = extractFormattedSourceText(el).length;
         if (
           batch.length > 0 &&
@@ -550,74 +767,121 @@ export class BilingualTranslator {
 
       for (const el of batch) {
         this.pendingSet.delete(el);
+        this.bypassElements.delete(el);
         this.inFlightSet.add(el);
         this.renderTranslation(el, '翻译中…', { loading: true, streaming: false, isError: false });
       }
-      void this.runBatch(batch);
+      void this.runBatch(batch, hasBypassCandidate ? { bypassCache: true } : {});
     }
   }
 
-  private async runBatch(batch: HTMLElement[]): Promise<void> {
+  private async runBatch(
+    batch: HTMLElement[],
+    batchOpts: { cacheOnly?: boolean; bypassCache?: boolean },
+  ): Promise<void> {
     if (this.mode === 'off' || !this.controller) return;
+    const liveUrl = normalizePageUrl(this.getPageUrl());
+    if (this.sessionPageUrl && liveUrl && liveUrl !== this.sessionPageUrl) {
+      this.resetForNavigation();
+      return;
+    }
+    const gen = this.sessionGeneration;
+    const batchCacheGen = this.cacheGeneration;
     const signal = this.controller.signal;
+    const capturedPageUrl = this.sessionPageUrl || liveUrl;
+    const capturedTitle = document.title || '';
     const texts = batch.map((el) => extractFormattedSourceText(el));
     const completedIndices = new Set<number>();
+    const isCacheOnly = Boolean(batchOpts.cacheOnly);
+    const requestOptions: BatchTranslateOptions = {
+      ...(isCacheOnly ? { cacheOnly: true } : {}),
+      ...(batchOpts.bypassCache ? { bypassCache: true } : {}),
+      pageUrl: capturedPageUrl,
+    };
     this.activeBatches += 1;
+    let hadError = false;
 
     try {
       const translations = this.translateBatchStream
-        ? await this.translateBatchStream(texts, document.title || '', signal, (idx, text, done) => {
-            if (signal.aborted || !this.isEnabled()) return;
-            const el = batch[idx];
-            if (!el) return;
+        ? await this.translateBatchStream(
+            texts,
+            capturedTitle,
+            signal,
+            (idx, text, done) => {
+              if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+              const el = batch[idx];
+              if (!el) return;
 
-            if (done) {
-              completedIndices.add(idx);
-              this.inFlightSet.delete(el);
-              if (!el.isConnected) return;
-              const trimmed = text.trim();
-              if (trimmed) {
-                this.cache.set(texts[idx], trimmed);
-                this.renderTranslation(el, trimmed, {
+              if (done) {
+                completedIndices.add(idx);
+                this.inFlightSet.delete(el);
+                if (!el.isConnected) return;
+                const trimmed = text.trim();
+                if (trimmed) {
+                  if (batchCacheGen === this.cacheGeneration) {
+                    this.cache.set(texts[idx], trimmed);
+                  }
+                  if (this.uncachedRestoredSet.delete(el)) {
+                    this.emitRestoreState();
+                  }
+                  this.renderTranslation(el, trimmed, {
+                    loading: false,
+                    streaming: false,
+                    isError: false,
+                  });
+                } else if (isCacheOnly) {
+                  if (!this.uncachedRestoredSet.has(el)) {
+                    this.uncachedRestoredSet.add(el);
+                    this.emitRestoreState();
+                  }
+                } else {
+                  this.renderTranslation(el, '（该段译文暂缺，可重试）', {
+                    loading: false,
+                    streaming: false,
+                    isError: true,
+                  });
+                }
+                return;
+              }
+
+              if (!el.isConnected || isCacheOnly) return;
+              if (!completedIndices.has(idx) && text.trim().length > 0) {
+                this.renderTranslation(el, text, {
                   loading: false,
-                  streaming: false,
+                  streaming: true,
                   isError: false,
                 });
-              } else {
-                this.renderTranslation(el, '（该段译文暂缺，可重试）', {
-                  loading: false,
-                  streaming: false,
-                  isError: true,
-                });
               }
-              return;
-            }
+            },
+            requestOptions,
+          )
+        : await this.translateBatch!(texts, capturedTitle, signal, requestOptions);
 
-            if (!el.isConnected) return;
-            if (!completedIndices.has(idx) && text.trim().length > 0) {
-              this.renderTranslation(el, text, {
-                loading: false,
-                streaming: true,
-                isError: false,
-              });
-            }
-          })
-        : await this.translateBatch!(texts, document.title || '', signal);
+      if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
 
-      if (signal.aborted || !this.isEnabled()) return;
-
+      let restoreStateChanged = false;
       batch.forEach((el, idx) => {
         if (completedIndices.has(idx)) return;
         this.inFlightSet.delete(el);
         const translated = translations[idx]?.trim();
         if (translated) {
-          this.cache.set(texts[idx], translated);
+          if (batchCacheGen === this.cacheGeneration) {
+            this.cache.set(texts[idx], translated);
+          }
+          if (this.uncachedRestoredSet.delete(el)) {
+            restoreStateChanged = true;
+          }
           if (el.isConnected) {
             this.renderTranslation(el, translated, {
               loading: false,
               streaming: false,
               isError: false,
             });
+          }
+        } else if (isCacheOnly) {
+          if (el.isConnected && !this.uncachedRestoredSet.has(el)) {
+            this.uncachedRestoredSet.add(el);
+            restoreStateChanged = true;
           }
         } else if (el.isConnected) {
           this.renderTranslation(el, '（该段译文暂缺，可重试）', {
@@ -627,13 +891,23 @@ export class BilingualTranslator {
           });
         }
       });
+      if (restoreStateChanged) {
+        this.emitRestoreState();
+      }
     } catch (err) {
-      if (signal.aborted || !this.isEnabled()) return;
+      if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+      hadError = true;
       const msg = err instanceof Error ? err.message : '翻译请求失败';
+      let restoreStateChanged = false;
       batch.forEach((el, idx) => {
         if (completedIndices.has(idx) || !this.inFlightSet.has(el)) return;
         this.inFlightSet.delete(el);
-        if (el.isConnected) {
+        if (isCacheOnly) {
+          if (el.isConnected && !this.uncachedRestoredSet.has(el)) {
+            this.uncachedRestoredSet.add(el);
+            restoreStateChanged = true;
+          }
+        } else if (el.isConnected) {
           this.renderTranslation(el, `翻译暂不可用：${msg}`, {
             loading: false,
             streaming: false,
@@ -641,10 +915,16 @@ export class BilingualTranslator {
           });
         }
       });
+      if (restoreStateChanged) {
+        this.emitRestoreState();
+      }
     } finally {
-      this.activeBatches = Math.max(0, this.activeBatches - 1);
-      if (!signal.aborted && this.isEnabled() && this.pendingSet.size > 0) {
-        this.drainQueue();
+      if (gen === this.sessionGeneration && !signal.aborted) {
+        this.activeBatches = Math.max(0, this.activeBatches - 1);
+        this.onBatchSettledCallback?.({ hadError });
+        if (this.isEnabled() && this.pendingSet.size > 0) {
+          this.drainQueue();
+        }
       }
     }
   }

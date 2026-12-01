@@ -10,6 +10,7 @@ import {
 } from '../llm/prompts';
 import { LlmError } from '../llm/types';
 import type { StreamEvent, StreamRequest } from '../shared/types/messages';
+import type { ProviderConfig, Settings } from '../shared/types/settings';
 import {
   finalizeSectionedTranslationStream,
   parseSectionedTranslationStream,
@@ -18,19 +19,31 @@ import {
   parseWordAnalysis,
   splitStreamOutput,
 } from '../shared/utils/stream-parser';
+import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
+import { getPageScopedCachedTranslations } from '../storage/page-state-repo';
 import { appendSentenceFollowUp, upsertSentence } from '../storage/sentence-repo';
 import { loadSettings } from '../storage/settings-store';
-import {
-  getCachedTranslations,
-  putCachedTranslations,
-} from '../storage/translation-cache-repo';
 import { appendWordFollowUp, upsertWordSense } from '../storage/word-repo';
+import { commitBatchCache, prepareBatchTranslation } from './batch-cache';
+import {
+  resolveAuthoritativePageUrl,
+  resolveNotebookSourceUrl,
+} from './trust';
+import {
+  computeSavedEstimatedTokens,
+  persistUsage,
+  ZERO_API_USAGE,
+} from './usage-accounting';
 
 export const STREAM_PORT_NAME = 'luminaread-stream';
 
 export function attachStreamPort(port: chrome.runtime.Port): void {
   let controller: AbortController | null = null;
   let disconnected = false;
+  const sender = port.sender;
+
+  const resolveStreamPageUrl = (payloadUrl?: string): string =>
+    resolveAuthoritativePageUrl(payloadUrl, sender, false);
 
   const safePost = (event: StreamEvent) => {
     if (disconnected) return;
@@ -53,9 +66,38 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
     const signal = controller.signal;
 
     void (async () => {
+      let activeKind: UsageRequestKind = req.kind;
+      let activeProvider: ProviderConfig | null = null;
+      let activeCustomPricing: Settings['customModelPricing'] = {};
+      let activePageUrl = '';
+      let activePageTitle = '';
+      let activeCacheHitCount = 0;
+      let activeSavedEstimatedTokens = 0;
+      let settledUsage: { entry: UsageLogEntry; persisted: boolean } | null = null;
+
       try {
+        // Immediate short-circuit for empty TRANSLATE_BATCH before loading settings or creating any LLM client
+        if (req.kind === 'TRANSLATE_BATCH' && req.texts.length === 0) {
+          safePost({
+            type: 'DONE',
+            payload: { fullProse: '', translations: [] },
+          });
+          return;
+        }
+
         const settings = await loadSettings();
-        const client = createLlmClient(settings.primaryProvider);
+        if (signal.aborted || disconnected) return;
+
+        activeCustomPricing = settings.customModelPricing;
+        activeProvider = settings.primaryProvider;
+
+        let primaryClient: ReturnType<typeof createLlmClient> | null = null;
+        const getPrimaryClient = () => {
+          if (!primaryClient) {
+            primaryClient = createLlmClient(settings.primaryProvider);
+          }
+          return primaryClient;
+        };
 
         let rawAccumulated = '';
         let lastEmittedProse = '';
@@ -70,17 +112,36 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         };
 
         if (req.kind === 'WORD_LOOKUP') {
+          activeKind = 'WORD_LOOKUP';
+          activePageUrl = resolveStreamPageUrl(req.sourceUrl);
+          activePageTitle = req.sourceTitle;
+
           const messages = buildWordContextMessages({
             word: req.word,
             sentence: req.sentence,
             paragraph: req.paragraph,
             sourceTitle: req.sourceTitle,
           });
-          const fullRaw = await client.streamChat(messages, {
-            signal,
-            temperature: 0.3,
-            onDelta: emitProseDelta,
+          const { text: fullRaw, usage } = await getPrimaryClient().streamChatWithUsage(
+            messages,
+            {
+              signal,
+              temperature: 0.3,
+              onDelta: emitProseDelta,
+            },
+          );
+
+          // Persist completed inference before notebook autosave so autosave errors never drop spent usage
+          const persisted = await persistUsage({
+            pageUrl: activePageUrl,
+            pageTitle: activePageTitle,
+            provider: activeProvider,
+            customPricing: activeCustomPricing,
+            kind: 'WORD_LOOKUP',
+            usage,
           });
+          settledUsage = persisted;
+
           const { prose, structured } = parseWordAnalysis(fullRaw, req.word);
           const shouldAutoSave = req.autoSave ?? settings.autoSaveLookups;
 
@@ -102,13 +163,15 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               distractors: structured.distractors,
               originalSentence: req.sentence,
               surroundingParagraph: req.paragraph,
-              sourceUrl: req.sourceUrl,
+              sourceUrl: resolveNotebookSourceUrl(req.sourceUrl, sender, activePageUrl),
               sourceTitle: req.sourceTitle,
             });
             savedWord = res.word;
             savedSense = res.sense;
             deduplicated = res.deduplicated;
           }
+
+          if (disconnected || signal.aborted) return;
 
           safePost({
             type: 'DONE',
@@ -118,22 +181,42 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               savedWord,
               savedSense,
               deduplicated,
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
             },
           });
           return;
         }
 
         if (req.kind === 'SENTENCE_DISSECT') {
+          activeKind = 'SENTENCE_DISSECT';
+          activePageUrl = resolveStreamPageUrl(req.sourceUrl);
+          activePageTitle = req.sourceTitle;
+
           const messages = buildSentenceDissectionMessages({
             sentence: req.sentence,
             paragraph: req.paragraph,
             sourceTitle: req.sourceTitle,
           });
-          const fullRaw = await client.streamChat(messages, {
-            signal,
-            temperature: 0.3,
-            onDelta: emitProseDelta,
+          const { text: fullRaw, usage } = await getPrimaryClient().streamChatWithUsage(
+            messages,
+            {
+              signal,
+              temperature: 0.3,
+              onDelta: emitProseDelta,
+            },
+          );
+
+          const persisted = await persistUsage({
+            pageUrl: activePageUrl,
+            pageTitle: activePageTitle,
+            provider: activeProvider,
+            customPricing: activeCustomPricing,
+            kind: 'SENTENCE_DISSECT',
+            usage,
           });
+          settledUsage = persisted;
+
           const { prose, structured } = parseSentenceAnalysis(fullRaw);
           const shouldAutoSave = req.autoSave ?? settings.autoSaveLookups;
 
@@ -144,7 +227,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               sentence: req.sentence,
               translation: structured.translation,
               surroundingParagraph: req.paragraph,
-              sourceUrl: req.sourceUrl,
+              sourceUrl: resolveNotebookSourceUrl(req.sourceUrl, sender, activePageUrl),
               sourceTitle: req.sourceTitle,
               dissection: structured.dissection,
               extensions: structured.extensions,
@@ -153,6 +236,8 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             deduplicated = res.deduplicated;
           }
 
+          if (disconnected || signal.aborted) return;
+
           safePost({
             type: 'DONE',
             payload: {
@@ -160,12 +245,18 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               structuredSentence: structured,
               savedSentence,
               deduplicated,
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
             },
           });
           return;
         }
 
         if (req.kind === 'FOLLOW_UP') {
+          activeKind = 'FOLLOW_UP';
+          activePageUrl = resolveStreamPageUrl(req.sourceUrl);
+          activePageTitle = req.sourceTitle;
+
           const messages = buildFollowUpMessages({
             mode: req.mode,
             targetText: req.targetText,
@@ -175,7 +266,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             question: req.question,
           });
           let full = '';
-          await client.streamChat(messages, {
+          const { usage } = await getPrimaryClient().streamChatWithUsage(messages, {
             signal,
             temperature: 0.4,
             onDelta: (delta) => {
@@ -183,6 +274,16 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               safePost({ type: 'DELTA', prose: full });
             },
           });
+
+          const persisted = await persistUsage({
+            pageUrl: activePageUrl,
+            pageTitle: activePageTitle,
+            provider: activeProvider,
+            customPricing: activeCustomPricing,
+            kind: 'FOLLOW_UP',
+            usage,
+          });
+          settledUsage = persisted;
 
           const now = Date.now();
           const pair = [
@@ -195,36 +296,84 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             await appendSentenceFollowUp(req.savedSentenceId, pair).catch(() => {});
           }
 
-          safePost({ type: 'DONE', payload: { fullProse: full } });
+          if (disconnected || signal.aborted) return;
+
+          safePost({
+            type: 'DONE',
+            payload: {
+              fullProse: full,
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
+            },
+          });
           return;
         }
 
         if (req.kind === 'GENERATE_PUZZLE') {
+          activeKind = 'GENERATE_PUZZLE';
+          activePageUrl = '';
+          activePageTitle = '安静书房';
+
           const messages = buildSentencePuzzleMessages(req.sentence, req.puzzleType);
-          const raw = await client.streamChat(messages, {
+          const { text: raw, usage } = await getPrimaryClient().streamChatWithUsage(messages, {
             signal,
             temperature: 0.45,
           });
           const puzzle = parseSentencePuzzle(raw, req.sentence.id);
           if (!puzzle) {
+            const persisted = await persistUsage({
+              pageUrl: activePageUrl,
+              pageTitle: activePageTitle,
+              provider: activeProvider,
+              customPricing: activeCustomPricing,
+              kind: 'GENERATE_PUZZLE',
+              usage,
+              partialOrFailed: true,
+            });
+            settledUsage = persisted;
+            if (disconnected || signal.aborted) return;
             safePost({
               type: 'ERROR',
               error: '本次生成的题目格式略有偏差，请点击“换一道题”重新生成。',
               code: 'PARSE_ERROR',
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
             });
             return;
           }
+
+          const persisted = await persistUsage({
+            pageUrl: activePageUrl,
+            pageTitle: activePageTitle,
+            provider: activeProvider,
+            customPricing: activeCustomPricing,
+            kind: 'GENERATE_PUZZLE',
+            usage,
+          });
+          settledUsage = persisted;
+
+          if (disconnected || signal.aborted) return;
+
           safePost({
             type: 'DONE',
-            payload: { fullProse: raw, puzzle },
+            payload: {
+              fullProse: raw,
+              puzzle,
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
+            },
           });
           return;
         }
 
         if (req.kind === 'IMITATION_FEEDBACK') {
+          activeKind = 'IMITATION_FEEDBACK';
+          activePageUrl = '';
+          activePageTitle = '安静书房';
+
           const messages = buildImitationFeedbackMessages(req.sentence, req.userImitation);
           let full = '';
-          await client.streamChat(messages, {
+          const { usage } = await getPrimaryClient().streamChatWithUsage(messages, {
             signal,
             temperature: 0.4,
             onDelta: (delta) => {
@@ -232,50 +381,174 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               safePost({ type: 'DELTA', prose: full });
             },
           });
-          safePost({ type: 'DONE', payload: { fullProse: full } });
+
+          const persisted = await persistUsage({
+            pageUrl: activePageUrl,
+            pageTitle: activePageTitle,
+            provider: activeProvider,
+            customPricing: activeCustomPricing,
+            kind: 'IMITATION_FEEDBACK',
+            usage,
+          });
+          settledUsage = persisted;
+
+          if (disconnected || signal.aborted) return;
+
+          safePost({
+            type: 'DONE',
+            payload: {
+              fullProse: full,
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
+            },
+          });
           return;
         }
 
         if (req.kind === 'TRANSLATE_BATCH') {
-          if (req.texts.length === 0) {
+          const translationProvider =
+            settings.fastTranslationProvider ?? settings.primaryProvider;
+          activeKind = 'TRANSLATE_BATCH';
+          activeProvider = translationProvider;
+          activePageUrl = resolveStreamPageUrl(req.pageUrl);
+          activePageTitle = req.pageTitle;
+          const pageUrl = activePageUrl;
+
+          // Branch A: Worker-enforced 0-call auto-restore (constructs zero LLM clients)
+          if (req.cacheOnly) {
+            const lookup = await getPageScopedCachedTranslations({
+              pageUrl,
+              provider: translationProvider,
+              texts: req.texts,
+              restrictToPageKeys: true,
+            }).catch(() => ({
+              translations: {} as Record<number, string>,
+              hitKeys: [] as string[],
+              hitCount: 0,
+              matchesActiveProvider: false,
+            }));
+
+            if (signal.aborted || disconnected) return;
+
+            const finalTranslations: string[] = new Array(req.texts.length).fill('');
+            for (let i = 0; i < req.texts.length; i++) {
+              const cached = lookup.translations[i];
+              if (cached) {
+                finalTranslations[i] = cached;
+                safePost({
+                  type: 'BATCH_PROGRESS',
+                  index: i,
+                  text: cached,
+                  done: true,
+                });
+              }
+            }
+
+            let usage: UsageLogEntry | undefined;
+            let usagePersisted: boolean | undefined;
+            if (lookup.hitCount > 0) {
+              const persisted = await persistUsage({
+                pageUrl,
+                pageTitle: req.pageTitle,
+                provider: translationProvider,
+                customPricing: activeCustomPricing,
+                kind: 'TRANSLATE_BATCH',
+                usage: ZERO_API_USAGE,
+                cacheHitCount: lookup.hitCount,
+                savedEstimatedTokens: computeSavedEstimatedTokens(
+                  req.texts,
+                  lookup.translations,
+                ),
+              });
+              usage = persisted.entry;
+              usagePersisted = persisted.persisted;
+              settledUsage = persisted;
+            }
+
+            if (signal.aborted || disconnected) return;
+
             safePost({
               type: 'DONE',
-              payload: { fullProse: '', translations: [] },
+              payload: {
+                fullProse: '',
+                translations: finalTranslations,
+                ...(usage !== undefined ? { usage, usagePersisted } : {}),
+              },
             });
             return;
           }
 
-          const translationProvider =
-            settings.fastTranslationProvider ?? settings.primaryProvider;
-          const cachedMap = await getCachedTranslations(
-            translationProvider.model,
-            req.texts,
-          ).catch(() => ({} as Record<number, string>));
+          // Branch B: Live / forced retranslate
+          const prepared = await prepareBatchTranslation({
+            texts: req.texts,
+            pageUrl,
+            provider: translationProvider,
+            bypassCache: Boolean(req.bypassCache),
+            signal,
+          });
+          if (!prepared || signal.aborted || disconnected) return;
 
-          const finalTranslations: string[] = new Array(req.texts.length).fill('');
-          const missingIndices: number[] = [];
-          const missingTexts: string[] = [];
+          const {
+            epochSnap,
+            cachedMap,
+            hitKeys,
+            hitCount,
+            savedEstimatedTokens,
+            finalTranslations,
+            missingIndices,
+            missingTexts,
+          } = prepared;
+
+          activeCacheHitCount = hitCount;
+          activeSavedEstimatedTokens = savedEstimatedTokens;
 
           for (let i = 0; i < req.texts.length; i++) {
             const cached = cachedMap[i];
             if (cached) {
-              finalTranslations[i] = cached;
               safePost({
                 type: 'BATCH_PROGRESS',
                 index: i,
                 text: cached,
                 done: true,
               });
-            } else {
-              missingIndices.push(i);
-              missingTexts.push(req.texts[i]);
             }
           }
 
           if (missingTexts.length === 0) {
+            if (hitKeys.length > 0) {
+              await commitBatchCache({
+                pageUrl,
+                pageTitle: req.pageTitle,
+                provider: translationProvider,
+                hitKeys,
+                newEntries: [],
+                bypassCache: false,
+                epochSnap,
+              });
+            }
+
+            const persisted = await persistUsage({
+              pageUrl,
+              pageTitle: req.pageTitle,
+              provider: translationProvider,
+              customPricing: activeCustomPricing,
+              kind: 'TRANSLATE_BATCH',
+              usage: ZERO_API_USAGE,
+              cacheHitCount: hitCount,
+              savedEstimatedTokens: activeSavedEstimatedTokens,
+            });
+            settledUsage = persisted;
+
+            if (signal.aborted || disconnected) return;
+
             safePost({
               type: 'DONE',
-              payload: { fullProse: '', translations: finalTranslations },
+              payload: {
+                fullProse: '',
+                translations: finalTranslations,
+                usage: persisted.entry,
+                usagePersisted: persisted.persisted,
+              },
             });
             return;
           }
@@ -285,7 +558,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           const lastPartialByLocal = new Map<number, string>();
           let raw = '';
 
-          const fullRaw = await translationClient.streamChat(
+          const { text: fullRaw, usage } = await translationClient.streamChatWithUsage(
             buildSectionedBatchMessages(missingTexts, req.pageTitle),
             {
               signal,
@@ -345,11 +618,41 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             }
           }
 
-          await putCachedTranslations(translationProvider.model, newlyTranslated).catch(() => {});
+          // Always persist spent tokens before emitting DONE, even if epoch changed
+          const persisted = await persistUsage({
+            pageUrl,
+            pageTitle: req.pageTitle,
+            provider: translationProvider,
+            customPricing: activeCustomPricing,
+            kind: 'TRANSLATE_BATCH',
+            usage,
+            cacheHitCount: hitCount,
+            savedEstimatedTokens: activeSavedEstimatedTokens,
+          });
+          settledUsage = persisted;
+
+          if (!signal.aborted && !disconnected) {
+            await commitBatchCache({
+              pageUrl,
+              pageTitle: req.pageTitle,
+              provider: translationProvider,
+              hitKeys,
+              newEntries: newlyTranslated,
+              bypassCache: Boolean(req.bypassCache),
+              epochSnap,
+            });
+          }
+
+          if (signal.aborted || disconnected) return;
 
           safePost({
             type: 'DONE',
-            payload: { fullProse: fullRaw, translations: finalTranslations },
+            payload: {
+              fullProse: fullRaw,
+              translations: finalTranslations,
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
+            },
           });
           return;
         }
@@ -357,6 +660,11 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         if (req.kind === 'QUICK_TRANSLATE') {
           const translationProvider =
             settings.fastTranslationProvider ?? settings.primaryProvider;
+          activeKind = 'QUICK_TRANSLATE';
+          activeProvider = translationProvider;
+          activePageUrl = resolveStreamPageUrl(req.sourceUrl);
+          activePageTitle = req.sourceTitle;
+
           const translationClient = createLlmClient(translationProvider);
           const messages = buildQuickTranslateMessages({
             text: req.text,
@@ -364,7 +672,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             sourceTitle: req.sourceTitle,
           });
           let full = '';
-          await translationClient.streamChat(messages, {
+          const { usage } = await translationClient.streamChatWithUsage(messages, {
             signal,
             temperature: 0.2,
             onDelta: (delta) => {
@@ -372,16 +680,84 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               safePost({ type: 'DELTA', prose: full });
             },
           });
-          safePost({ type: 'DONE', payload: { fullProse: full } });
+
+          const persisted = await persistUsage({
+            pageUrl: activePageUrl,
+            pageTitle: activePageTitle,
+            provider: translationProvider,
+            customPricing: activeCustomPricing,
+            kind: 'QUICK_TRANSLATE',
+            usage,
+          });
+          settledUsage = persisted;
+
+          if (disconnected || signal.aborted) return;
+
+          safePost({
+            type: 'DONE',
+            payload: {
+              fullProse: full,
+              usage: persisted.entry,
+              usagePersisted: persisted.persisted,
+            },
+          });
           return;
         }
       } catch (err) {
-        if (disconnected || (err instanceof LlmError && err.code === 'ABORTED')) {
+        let errorUsage: UsageLogEntry | undefined = settledUsage?.entry;
+        let errorUsagePersisted: boolean | undefined = settledUsage?.persisted;
+
+        if (!settledUsage && activeProvider) {
+          if (err instanceof LlmError && err.partialUsage) {
+            const persisted = await persistUsage({
+              pageUrl: activePageUrl,
+              pageTitle: activePageTitle,
+              provider: activeProvider,
+              customPricing: activeCustomPricing,
+              kind: activeKind,
+              usage: err.partialUsage,
+              cacheHitCount: activeCacheHitCount,
+              savedEstimatedTokens: activeSavedEstimatedTokens,
+              partialOrFailed: true,
+            });
+            errorUsage = persisted.entry;
+            errorUsagePersisted = persisted.persisted;
+          } else if (activeCacheHitCount > 0) {
+            // Even if live inference failed pre-acceptance (e.g. 401/429), persist already-served cache hits
+            const persisted = await persistUsage({
+              pageUrl: activePageUrl,
+              pageTitle: activePageTitle,
+              provider: activeProvider,
+              customPricing: activeCustomPricing,
+              kind: activeKind,
+              usage: ZERO_API_USAGE,
+              cacheHitCount: activeCacheHitCount,
+              savedEstimatedTokens: activeSavedEstimatedTokens,
+              partialOrFailed: true,
+            });
+            errorUsage = persisted.entry;
+            errorUsagePersisted = persisted.persisted;
+          }
+        }
+
+        if (
+          disconnected ||
+          signal.aborted ||
+          (err instanceof LlmError && err.code === 'ABORTED')
+        ) {
           return;
         }
+
         const code = err instanceof LlmError ? err.code : 'PROVIDER_ERROR';
         const message = err instanceof Error ? err.message : String(err);
-        safePost({ type: 'ERROR', error: message, code });
+        safePost({
+          type: 'ERROR',
+          error: message,
+          code,
+          ...(errorUsage !== undefined
+            ? { usage: errorUsage, usagePersisted: errorUsagePersisted }
+            : {}),
+        });
       }
     })();
   });

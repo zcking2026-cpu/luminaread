@@ -15,6 +15,7 @@ import {
 } from './translation-cache-repo';
 
 export const MAX_PAGE_STATES = 500;
+export const MAX_CLEARED_EPOCH_RECORDS = 2000;
 
 const CACHE_META_KEY = 'singleton';
 
@@ -39,7 +40,58 @@ function defaultCacheMeta(): CacheMetaRecord {
     id: CACHE_META_KEY,
     nextEpoch: 0,
     globalClearVersion: 0,
+    clearedEpochsByUrl: {},
+    evictedClearedEpochWatermark: 0,
   };
+}
+
+function recordClearedEpoch(
+  meta: CacheMetaRecord,
+  pageUrl: string,
+  epoch: number,
+  maxClearedEpochRecords: number = MAX_CLEARED_EPOCH_RECORDS,
+): void {
+  const cap = Math.max(0, maxClearedEpochRecords);
+  const map: Record<string, number> = { ...(meta.clearedEpochsByUrl ?? {}) };
+  map[pageUrl] = Math.max(map[pageUrl] ?? 0, epoch);
+  const entries = Object.entries(map);
+  if (entries.length > cap) {
+    entries.sort((a, b) => a[1] - b[1]);
+    const excess = entries.length - cap;
+    let watermark = meta.evictedClearedEpochWatermark ?? 0;
+    for (let i = 0; i < excess; i++) {
+      watermark = Math.max(watermark, entries[i][1]);
+      delete map[entries[i][0]];
+    }
+    meta.evictedClearedEpochWatermark = watermark;
+  }
+  meta.clearedEpochsByUrl = map;
+}
+
+async function collectReferencedKeysByOtherPages(
+  pageStore: IDBPObjectStore<
+    LuminaSchema,
+    Array<'cacheMeta' | 'pageTranslationStates' | 'translationCache'>,
+    'pageTranslationStates',
+    'readwrite'
+  >,
+  excludePageUrl: string,
+): Promise<Set<string>> {
+  const referenced = new Set<string>();
+  let cursor = await pageStore.openCursor();
+  while (cursor) {
+    const other = cursor.value;
+    if (other.pageUrl !== excludePageUrl) {
+      for (const k of other.cachedKeys ?? []) {
+        referenced.add(k);
+      }
+      for (const k of Object.keys(other.pageOverrides ?? {})) {
+        referenced.add(k);
+      }
+    }
+    cursor = await cursor.continue();
+  }
+  return referenced;
 }
 
 async function enforcePageStatesCap(
@@ -170,6 +222,20 @@ export async function savePageTranslationState(params: {
   const now = params.now ?? Date.now();
   const maxPageStates = params.maxPageStates ?? MAX_PAGE_STATES;
 
+  if (!normUrl) {
+    return {
+      pageUrl: '',
+      pageTitle: params.pageTitle.trim(),
+      mode: params.mode,
+      providerFingerprint: activeFp,
+      model: modelName,
+      cacheEpoch: 0,
+      cachedKeys: [],
+      pageOverrides: {},
+      updatedAt: now,
+    };
+  }
+
   const db = await getDb();
   const tx = db.transaction(['cacheMeta', 'pageTranslationStates'], 'readwrite');
   const metaStore = tx.objectStore('cacheMeta');
@@ -179,16 +245,44 @@ export async function savePageTranslationState(params: {
   const existing = await pageStore.get(normUrl);
 
   let nextState: PageTranslationState;
-  if (!existing || existing.providerFingerprint !== activeFp) {
+  if (!existing) {
     meta.nextEpoch += 1;
     await metaStore.put(meta);
     nextState = {
       pageUrl: normUrl,
-      pageTitle: params.pageTitle.trim() || existing?.pageTitle || '',
+      pageTitle: params.pageTitle.trim(),
       mode: params.mode,
       providerFingerprint: activeFp,
       model: modelName,
       cacheEpoch: meta.nextEpoch,
+      cachedKeys: [],
+      pageOverrides: {},
+      updatedAt: now,
+    };
+  } else if (existing.providerFingerprint === '') {
+    // Promote an unvisited clear marker in-place while preserving its post-clear epoch
+    // so concurrent post-clear batches commit cleanly and pre-clear batches stay rejected.
+    nextState = {
+      ...existing,
+      pageTitle: params.pageTitle.trim() || existing.pageTitle,
+      mode: params.mode,
+      providerFingerprint: activeFp,
+      model: modelName,
+      cachedKeys: [],
+      pageOverrides: {},
+      updatedAt: now,
+    };
+  } else if (existing.providerFingerprint !== activeFp) {
+    meta.nextEpoch += 1;
+    await metaStore.put(meta);
+    nextState = {
+      pageUrl: normUrl,
+      pageTitle: params.pageTitle.trim() || existing.pageTitle,
+      mode: params.mode,
+      providerFingerprint: activeFp,
+      model: modelName,
+      cacheEpoch: meta.nextEpoch,
+      migratedFromEpoch: existing.cacheEpoch,
       cachedKeys: [],
       pageOverrides: {},
       updatedAt: now,
@@ -219,6 +313,7 @@ export async function getPageScopedCachedTranslations(params: {
 }): Promise<{
   translations: Record<number, string>;
   hitKeys: string[];
+  hitCount: number;
   matchesActiveProvider: boolean;
 }> {
   const normUrl = normalizePageUrl(params.pageUrl);
@@ -237,6 +332,7 @@ export async function getPageScopedCachedTranslations(params: {
     return {
       translations: {},
       hitKeys: [],
+      hitCount: 0,
       matchesActiveProvider: false,
     };
   }
@@ -251,6 +347,7 @@ export async function getPageScopedCachedTranslations(params: {
   const pageKeySet = new Set(pageState?.cachedKeys ?? []);
   const translations: Record<number, string> = {};
   const hitKeySet = new Set<string>();
+  let hitCount = 0;
 
   for (let i = 0; i < params.texts.length; i++) {
     const norm = normalizeSourceText(params.texts[i] ?? '');
@@ -260,6 +357,7 @@ export async function getPageScopedCachedTranslations(params: {
     if (pageOverrides && pageOverrides[key]) {
       translations[i] = pageOverrides[key];
       hitKeySet.add(key);
+      hitCount += 1;
       continue;
     }
 
@@ -271,6 +369,7 @@ export async function getPageScopedCachedTranslations(params: {
     if (entry && entry.providerFingerprint === activeFp && entry.sourceText === norm) {
       translations[i] = entry.translation;
       hitKeySet.add(key);
+      hitCount += 1;
       await cacheStore.put({ ...entry, lastUsedAt: now });
     }
   }
@@ -279,6 +378,7 @@ export async function getPageScopedCachedTranslations(params: {
   return {
     translations,
     hitKeys: Array.from(hitKeySet),
+    hitCount,
     matchesActiveProvider,
   };
 }
@@ -293,11 +393,15 @@ export async function commitBatchTranslationsAtomic(params: {
   startGlobalClearVersion: number;
   startNextEpoch: number;
   startPageEpoch: number | null;
+  startProviderFingerprint?: string | null;
   maxCacheEntries?: number;
   maxPageStates?: number;
   now?: number;
 }): Promise<{ committed: boolean; cachedKeysCount: number }> {
   const normUrl = normalizePageUrl(params.pageUrl);
+  if (!normUrl) {
+    return { committed: false, cachedKeysCount: 0 };
+  }
   const activeFp = makeProviderFingerprint(params.provider);
   const modelName = params.provider.model.trim();
   const now = params.now ?? Date.now();
@@ -322,44 +426,67 @@ export async function commitBatchTranslationsAtomic(params: {
     return { committed: false, cachedKeysCount: 0 };
   }
 
+  const pageClearedEpoch =
+    meta.clearedEpochsByUrl?.[normUrl] ?? (meta.evictedClearedEpochWatermark ?? 0);
+  let migratingProvider = false;
+
   if (params.startPageEpoch !== null) {
-    if (
-      !pageState ||
-      pageState.cacheEpoch !== params.startPageEpoch ||
-      pageState.providerFingerprint !== activeFp
-    ) {
+    if (!pageState) {
       await tx.done;
       return { committed: false, cachedKeysCount: 0 };
+    }
+    const epochMatchesDirectly = pageState.cacheEpoch === params.startPageEpoch;
+    // Allow a concurrent sibling batch from the same new provider that snapshotted the pre-migration
+    // epoch right before sibling batch #1 migrated the row (cleared on any clearPageTranslationCache).
+    const epochMatchesConcurrentMigration =
+      pageState.providerFingerprint === activeFp &&
+      pageState.migratedFromEpoch === params.startPageEpoch &&
+      Boolean(params.startProviderFingerprint) &&
+      params.startProviderFingerprint !== activeFp;
+
+    if (!epochMatchesDirectly && !epochMatchesConcurrentMigration) {
+      await tx.done;
+      return { committed: false, cachedKeysCount: 0 };
+    }
+    if (
+      epochMatchesDirectly &&
+      pageState.providerFingerprint !== activeFp &&
+      pageState.providerFingerprint !== ''
+    ) {
+      // Allow controlled provider migration ONLY if the row was already on the old provider
+      // before this batch began (never if another provider raced concurrently mid-flight).
+      if (
+        params.startProviderFingerprint &&
+        pageState.providerFingerprint === params.startProviderFingerprint
+      ) {
+        migratingProvider = true;
+      } else {
+        await tx.done;
+        return { committed: false, cachedKeysCount: 0 };
+      }
     }
   } else if (pageState) {
-    if (
-      pageState.cacheEpoch > params.startNextEpoch ||
-      pageState.providerFingerprint !== activeFp
-    ) {
+    // Allow a concurrent first-visit sibling batch that snapshotted an absent row while
+    // sibling #1 created it under the same provider, provided no page/global clear occurred.
+    const isConcurrentFirstRowSibling =
+      pageState.providerFingerprint === activeFp &&
+      pageState.migratedFromEpoch === undefined &&
+      params.startNextEpoch >= pageClearedEpoch;
+    if (!isConcurrentFirstRowSibling) {
       await tx.done;
       return { committed: false, cachedKeysCount: 0 };
     }
+  } else if (params.startNextEpoch < pageClearedEpoch) {
+    await tx.done;
+    return { committed: false, cachedKeysCount: 0 };
   }
 
   // 2. Scan other pages only when bypassCache=true so shared keys aren't overwritten for other pages
-  const referencedByOthers = new Set<string>();
-  if (params.bypassCache) {
-    let cursor = await pageStore.openCursor();
-    while (cursor) {
-      const other = cursor.value;
-      if (other.pageUrl !== normUrl) {
-        for (const k of other.cachedKeys ?? []) {
-          referencedByOthers.add(k);
-        }
-        for (const k of Object.keys(other.pageOverrides ?? {})) {
-          referencedByOthers.add(k);
-        }
-      }
-      cursor = await cursor.continue();
-    }
-  }
+  const referencedByOthers = params.bypassCache
+    ? await collectReferencedKeysByOtherPages(pageStore, normUrl)
+    : new Set<string>();
 
-  // 3. Ensure pageState exists
+  // 3. Ensure pageState exists (or cleanly migrate provider / promote clear marker)
   if (!pageState) {
     meta.nextEpoch += 1;
     await metaStore.put(meta);
@@ -374,10 +501,28 @@ export async function commitBatchTranslationsAtomic(params: {
       pageOverrides: {},
       updatedAt: now,
     };
-  } else {
+  } else if (migratingProvider) {
+    const previousEpoch = pageState.cacheEpoch;
+    meta.nextEpoch += 1;
+    await metaStore.put(meta);
     pageState = {
       ...pageState,
       pageTitle: params.pageTitle.trim() || pageState.pageTitle,
+      providerFingerprint: activeFp,
+      model: modelName,
+      cacheEpoch: meta.nextEpoch,
+      migratedFromEpoch: previousEpoch,
+      cachedKeys: [],
+      pageOverrides: {},
+      updatedAt: now,
+    };
+  } else {
+    const isPromotedMarker = pageState.providerFingerprint === '';
+    pageState = {
+      ...pageState,
+      pageTitle: params.pageTitle.trim() || pageState.pageTitle,
+      mode: isPromotedMarker ? 'bilingual' : pageState.mode,
+      providerFingerprint: isPromotedMarker ? activeFp : pageState.providerFingerprint,
       model: modelName,
       cachedKeys: [...(pageState.cachedKeys ?? [])],
       pageOverrides: { ...(pageState.pageOverrides ?? {}) },
@@ -432,6 +577,8 @@ export async function commitBatchTranslationsAtomic(params: {
 export async function clearPageTranslationCache(
   rawUrl: string,
   now: number = Date.now(),
+  maxPageStates: number = MAX_PAGE_STATES,
+  maxClearedEpochRecords: number = MAX_CLEARED_EPOCH_RECORDS,
 ): Promise<{ clearedCount: number; newEpoch: number }> {
   const normUrl = normalizePageUrl(rawUrl);
   const db = await getDb();
@@ -445,35 +592,40 @@ export async function clearPageTranslationCache(
 
   const meta = (await metaStore.get(CACHE_META_KEY)) ?? defaultCacheMeta();
   meta.nextEpoch += 1;
+  if (normUrl) {
+    recordClearedEpoch(meta, normUrl, meta.nextEpoch, maxClearedEpochRecords);
+  }
   await metaStore.put(meta);
 
   const target = normUrl ? await pageStore.get(normUrl) : undefined;
   const keysToCheck = Array.from(new Set(target?.cachedKeys ?? []));
 
   if (target) {
+    const { migratedFromEpoch: _droppedMigration, ...restTarget } = target;
     await pageStore.put({
-      ...target,
+      ...restTarget,
       cacheEpoch: meta.nextEpoch,
       cachedKeys: [],
       pageOverrides: {},
       updatedAt: now,
     });
+  } else if (normUrl) {
+    // Write a cleared marker epoch so an in-flight first-visit batch with startPageEpoch=null is rejected
+    await pageStore.put({
+      pageUrl: normUrl,
+      pageTitle: '',
+      mode: 'off',
+      providerFingerprint: '',
+      model: '',
+      cacheEpoch: meta.nextEpoch,
+      cachedKeys: [],
+      pageOverrides: {},
+      updatedAt: now,
+    });
+    await enforcePageStatesCap(pageStore, maxPageStates, normUrl);
   }
 
-  const referencedByOthers = new Set<string>();
-  let cursor = await pageStore.openCursor();
-  while (cursor) {
-    const other = cursor.value;
-    if (other.pageUrl !== normUrl) {
-      for (const k of other.cachedKeys ?? []) {
-        referencedByOthers.add(k);
-      }
-      for (const k of Object.keys(other.pageOverrides ?? {})) {
-        referencedByOthers.add(k);
-      }
-    }
-    cursor = await cursor.continue();
-  }
+  const referencedByOthers = await collectReferencedKeysByOtherPages(pageStore, normUrl);
 
   let clearedCount = 0;
   for (const key of keysToCheck) {
@@ -509,6 +661,8 @@ export async function clearAllTranslationCache(): Promise<number> {
   const meta = (await metaStore.get(CACHE_META_KEY)) ?? defaultCacheMeta();
   meta.globalClearVersion += 1;
   meta.nextEpoch += 1;
+  meta.clearedEpochsByUrl = {};
+  meta.evictedClearedEpochWatermark = 0;
   await metaStore.put(meta);
 
   await tx.done;
