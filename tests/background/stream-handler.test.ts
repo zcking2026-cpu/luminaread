@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
 import { attachStreamPort } from '../../src/background/stream-handler';
 import { META_DELIMITER } from '../../src/shared/utils/stream-parser';
+import { listSentences } from '../../src/storage/sentence-repo';
 import { listWords } from '../../src/storage/word-repo';
 import type { StreamEvent } from '../../src/shared/types/messages';
 
@@ -146,5 +147,110 @@ describe('background stream-handler', () => {
     });
     mock.emitDisconnect();
     expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it('streams QUICK_TRANSLATE via fastTranslationProvider without saving to words or sentences even when autoSaveLookups is true', async () => {
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn().mockResolvedValue({
+            luminaread_settings_v1: {
+              autoSaveLookups: true,
+              fastTranslationProvider: {
+                id: 'fast',
+                name: 'Fast',
+                type: 'openai-compatible',
+                baseUrl: 'http://127.0.0.1:7777/v1',
+                apiKey: '',
+                model: 'fast-model',
+                stripOriginHeader: true,
+              },
+            },
+          }),
+          set: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+    });
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '微妙的' } }] })}\n\n`),
+        );
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '克制' } }] })}\n\n`),
+        );
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mock = createMockPort();
+    attachStreamPort(mock.port);
+
+    mock.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'subtle restraint',
+      paragraph: 'Its strength lies in its subtle restraint.',
+      sourceTitle: 'Essay',
+    });
+
+    await vi.waitFor(() => {
+      expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:7777/v1/chat/completions');
+    const deltas = mock.posted.filter((e) => e.type === 'DELTA');
+    expect(deltas.length).toBeGreaterThanOrEqual(2);
+    expect(deltas[deltas.length - 1]).toEqual({ type: 'DELTA', prose: '微妙的克制' });
+
+    const doneEvent = mock.posted.find((e) => e.type === 'DONE');
+    expect(doneEvent).toEqual({
+      type: 'DONE',
+      payload: { fullProse: '微妙的克制' },
+    });
+
+    expect(await listWords()).toHaveLength(0);
+    expect(await listSentences()).toHaveLength(0);
+  });
+
+  it('falls back to primaryProvider for QUICK_TRANSLATE when fastTranslationProvider is null', async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: '克制' } }] })}\n\n`),
+        );
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mock = createMockPort();
+    attachStreamPort(mock.port);
+
+    mock.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'restraint',
+      paragraph: 'Its strength lies in its restraint.',
+      sourceTitle: 'Essay',
+    });
+
+    await vi.waitFor(() => {
+      expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:3425/v1/chat/completions');
+    expect(await listWords()).toHaveLength(0);
+    expect(await listSentences()).toHaveLength(0);
   });
 });

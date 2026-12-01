@@ -22,6 +22,7 @@ export interface Settings {
   mutedDomains: string[];
   theme: ThemePreference;
   bilingualStyle: BilingualStyle;
+  preferredTranslationMode: 'bilingual' | 'chinese';
 }
 
 export interface ProviderPreset {
@@ -155,4 +156,5 @@ export const DEFAULT_SETTINGS: Settings = {
   mutedDomains: [],
   theme: 'system',
   bilingualStyle: 'subtle',
+  preferredTranslationMode: 'bilingual',
 };

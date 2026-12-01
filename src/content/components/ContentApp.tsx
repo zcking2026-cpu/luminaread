@@ -197,8 +197,10 @@ export function ContentApp({
       }
 
       if (msg.type === 'GET_PAGE_STATE') {
+        const bilingualEnabled = isBilingualEnabled();
         const state: PageStateResponse = {
-          bilingualEnabled: isBilingualEnabled(),
+          bilingualEnabled,
+          translationMode: bilingualEnabled ? 'bilingual' : 'off',
           scannedCount,
           domain: currentDomain,
         };
