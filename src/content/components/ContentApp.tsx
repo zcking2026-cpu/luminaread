@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { openBgStream, sendBgMessage } from '../../shared/messaging';
-import type { ContentCommand, PageStateResponse } from '../../shared/types/messages';
+import type { ContentCommand, PageStateResponse, PageTranslationMode } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
 import type { Settings } from '../../shared/types/settings';
 import { selectDueSense } from '../../shared/utils/mastery';
@@ -13,8 +13,10 @@ import { WordEncounterBubble } from './WordEncounterBubble';
 
 export interface ContentAppProps {
   initialSettings: Settings;
-  onToggleBilingual: () => boolean;
-  isBilingualEnabled: () => boolean;
+  onToggleBilingual?: (preferred?: 'bilingual' | 'chinese') => boolean;
+  isBilingualEnabled?: () => boolean;
+  onSetTranslationMode?: (mode: PageTranslationMode) => void;
+  getTranslationMode?: () => PageTranslationMode;
   onSetBilingualStyle?: (style: Settings['bilingualStyle']) => void;
   onRunWordScan: (dueWords: WordEntry[]) => number;
   onClearWordScan: () => void;
@@ -34,6 +36,8 @@ export function ContentApp({
   initialSettings,
   onToggleBilingual,
   isBilingualEnabled,
+  onSetTranslationMode,
+  getTranslationMode,
   onSetBilingualStyle,
   onRunWordScan,
   onClearWordScan,
@@ -41,6 +45,9 @@ export function ContentApp({
   registerMarkClickHandler,
 }: ContentAppProps) {
   const [settings, setSettings] = useState<Settings>(initialSettings);
+  const [translationMode, setTranslationMode] = useState<PageTranslationMode>(
+    () => getTranslationMode?.() ?? (isBilingualEnabled?.() ? 'bilingual' : 'off'),
+  );
   const [scannedCount, setScannedCount] = useState(0);
   const [selectionTrigger, setSelectionTrigger] = useState<SelectionSnapshot | null>(null);
   const [dialogState, setDialogState] = useState<{
@@ -168,6 +175,29 @@ export function ContentApp({
     return () => document.removeEventListener('mouseup', onMouseUp);
   }, [settings.showSelectionTrigger]);
 
+  const applyTranslationMode = useCallback(
+    (nextMode: PageTranslationMode) => {
+      if (onSetTranslationMode) {
+        onSetTranslationMode(nextMode);
+      } else if (onToggleBilingual && isBilingualEnabled) {
+        const currentlyEnabled = isBilingualEnabled();
+        if ((nextMode !== 'off') !== currentlyEnabled) {
+          onToggleBilingual(nextMode === 'off' ? undefined : nextMode);
+        }
+      }
+      setTranslationMode(nextMode);
+
+      if (nextMode === 'bilingual' || nextMode === 'chinese') {
+        setSettings((prev) => ({ ...prev, preferredTranslationMode: nextMode }));
+        void sendBgMessage<Settings>({
+          type: 'SAVE_SETTINGS',
+          patch: { preferredTranslationMode: nextMode },
+        }).catch(() => {});
+      }
+    },
+    [isBilingualEnabled, onSetTranslationMode, onToggleBilingual],
+  );
+
   // Listen for background commands (Alt+Q, Alt+T, Popup toggles)
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
@@ -184,9 +214,20 @@ export function ContentApp({
         return false;
       }
 
+      if (msg.type === 'SET_TRANSLATION_MODE') {
+        applyTranslationMode(msg.mode);
+        sendResponse({ ok: true, mode: msg.mode });
+        return false;
+      }
+
       if (msg.type === 'TOGGLE_BILINGUAL') {
-        const enabled = onToggleBilingual();
-        sendResponse({ ok: true, enabled });
+        const preferred = settings.preferredTranslationMode ?? 'bilingual';
+        const nextMode: PageTranslationMode =
+          translationMode === 'off' ? preferred : 'off';
+        onToggleBilingual?.(preferred);
+        onSetTranslationMode?.(nextMode);
+        setTranslationMode(nextMode);
+        sendResponse({ ok: true, enabled: nextMode !== 'off', mode: nextMode });
         return false;
       }
 
@@ -197,10 +238,9 @@ export function ContentApp({
       }
 
       if (msg.type === 'GET_PAGE_STATE') {
-        const bilingualEnabled = isBilingualEnabled();
         const state: PageStateResponse = {
-          bilingualEnabled,
-          translationMode: bilingualEnabled ? 'bilingual' : 'off',
+          bilingualEnabled: translationMode !== 'off',
+          translationMode,
           scannedCount,
           domain: currentDomain,
         };
@@ -224,21 +264,56 @@ export function ContentApp({
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, [
+    applyTranslationMode,
     currentDomain,
-    isBilingualEnabled,
     onSetBilingualStyle,
+    onSetTranslationMode,
     onToggleBilingual,
     openDialogFromSnapshot,
     refreshWordScan,
     scannedCount,
+    settings.preferredTranslationMode,
+    translationMode,
   ]);
 
   return (
     <div className="lr-root" data-theme={settings.theme}>
+      {translationMode !== 'off' && (
+        <div
+          className="lr-mode-pill"
+          role="group"
+          aria-label="页面翻译模式切换"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {(
+            [
+              { mode: 'chinese', label: '纯中文' },
+              { mode: 'bilingual', label: '双语' },
+              { mode: 'off', label: '原文' },
+            ] as const
+          ).map((item) => {
+            const active = translationMode === item.mode;
+            return (
+              <button
+                key={item.mode}
+                type="button"
+                className={`lr-mode-pill-btn ${active ? 'lr-mode-pill-btn--active' : ''}`}
+                aria-pressed={active}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => applyTranslationMode(item.mode)}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {selectionTrigger && !dialogState && !encounter && (
         <SelectionTrigger
           rect={selectionTrigger.rect}
           onActivate={() => void openDialogFromSnapshot(selectionTrigger)}
+          onQuickTranslate={() => void openDialogFromSnapshot(selectionTrigger, 'translate')}
         />
       )}
 

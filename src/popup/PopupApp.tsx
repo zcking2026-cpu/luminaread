@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { sendBgMessage } from '../shared/messaging';
-import type { PageStateResponse } from '../shared/types/messages';
+import type { PageStateResponse, PageTranslationMode } from '../shared/types/messages';
 import { DEFAULT_SETTINGS, type Settings } from '../shared/types/settings';
 
 interface Stats {
@@ -32,7 +32,7 @@ export function PopupApp() {
   });
   const [activeTabId, setActiveTabId] = useState<number | null>(null);
   const [restricted, setRestricted] = useState(false);
-  const [bilingualEnabled, setBilingualEnabled] = useState(false);
+  const [translationMode, setTranslationMode] = useState<PageTranslationMode>('off');
   const [domain, setDomain] = useState('');
   const [shortcuts, setShortcuts] = useState<Array<{ name: string; shortcut: string }>>([]);
 
@@ -81,7 +81,9 @@ export function PopupApp() {
               type: 'GET_PAGE_STATE',
             })) as PageStateResponse | undefined;
             if (state) {
-              setBilingualEnabled(Boolean(state.bilingualEnabled));
+              setTranslationMode(
+                state.translationMode ?? (state.bilingualEnabled ? 'bilingual' : 'off'),
+              );
               if (state.domain) setDomain(state.domain);
             }
           } catch {
@@ -96,15 +98,29 @@ export function PopupApp() {
 
   const isDomainMuted = domain ? settings.mutedDomains.includes(domain) : false;
 
-  const handleToggleBilingual = async () => {
+  const handleSelectTranslationMode = async (mode: PageTranslationMode) => {
     if (!activeTabId || restricted) return;
     try {
       const res = (await chrome.tabs.sendMessage(activeTabId, {
-        type: 'TOGGLE_BILINGUAL',
-      })) as { enabled?: boolean } | undefined;
-      setBilingualEnabled(res?.enabled ?? !bilingualEnabled);
+        type: 'SET_TRANSLATION_MODE',
+        mode,
+      })) as { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      setTranslationMode(res?.mode ?? mode);
     } catch {
       setRestricted(true);
+      return;
+    }
+
+    if (mode === 'bilingual' || mode === 'chinese') {
+      try {
+        const next = await sendBgMessage<Settings>({
+          type: 'SAVE_SETTINGS',
+          patch: { preferredTranslationMode: mode },
+        });
+        setSettings(next);
+      } catch {
+        // Ignore transient background wake errors
+      }
     }
   };
 
@@ -157,16 +173,34 @@ export function PopupApp() {
         </div>
       ) : (
         <section className="popup-controls">
-          <button
-            type="button"
-            className={`popup-toggle ${bilingualEnabled ? 'popup-toggle--on' : ''}`}
-            onClick={() => void handleToggleBilingual()}
-          >
-            <span>双语对照翻译</span>
-            <span className="popup-toggle-meta">
-              {bilingualEnabled ? '已开启' : '未开启'} · {toggleBilingualShortcut}
-            </span>
-          </button>
+          <div className="popup-mode-card">
+            <div className="popup-mode-head">
+              <span>页面翻译</span>
+              <span className="popup-toggle-meta">{toggleBilingualShortcut}</span>
+            </div>
+            <div className="popup-segmented" role="group" aria-label="页面翻译模式">
+              {(
+                [
+                  { mode: 'off', label: '原文' },
+                  { mode: 'bilingual', label: '双语' },
+                  { mode: 'chinese', label: '纯中文' },
+                ] as const
+              ).map((item) => {
+                const active = translationMode === item.mode;
+                return (
+                  <button
+                    key={item.mode}
+                    type="button"
+                    className={`popup-segment-btn ${active ? 'popup-segment-btn--active' : ''}`}
+                    aria-pressed={active}
+                    onClick={() => void handleSelectTranslationMode(item.mode)}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           <button
             type="button"

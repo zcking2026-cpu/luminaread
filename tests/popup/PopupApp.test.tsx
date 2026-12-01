@@ -24,6 +24,7 @@ describe('PopupApp', () => {
     tabsQueryMock = vi.fn().mockResolvedValue([{ id: 10, url: 'https://example.com/article' }]);
     tabsSendMessageMock = vi.fn().mockResolvedValue({
       bilingualEnabled: false,
+      translationMode: 'off',
       scannedCount: 3,
       domain: 'example.com',
     });
@@ -45,7 +46,7 @@ describe('PopupApp', () => {
     });
   });
 
-  it('toggles bilingual translation, displays calm counts, and opens Quiet Study', async () => {
+  it('renders 3-state translation selector, sets mode & persists preference, and opens Quiet Study', async () => {
     render(<PopupApp />);
 
     await waitFor(() => {
@@ -53,11 +54,74 @@ describe('PopupApp', () => {
       expect(screen.getByText('4')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /双语对照翻译/ }));
-    expect(tabsSendMessageMock).toHaveBeenCalledWith(10, { type: 'TOGGLE_BILINGUAL' });
+    const originalBtn = screen.getByRole('button', { name: '原文' });
+    const bilingualBtn = screen.getByRole('button', { name: '双语' });
+    const chineseBtn = screen.getByRole('button', { name: '纯中文' });
+
+    expect(originalBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(bilingualBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(chineseBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByText('Alt+T')).toBeInTheDocument();
+
+    fireEvent.click(chineseBtn);
+    await waitFor(() => {
+      expect(tabsSendMessageMock).toHaveBeenCalledWith(10, {
+        type: 'SET_TRANSLATION_MODE',
+        mode: 'chinese',
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SAVE_SETTINGS',
+        patch: { preferredTranslationMode: 'chinese' },
+      });
+    });
+    expect(chineseBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(originalBtn).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(bilingualBtn);
+    await waitFor(() => {
+      expect(tabsSendMessageMock).toHaveBeenCalledWith(10, {
+        type: 'SET_TRANSLATION_MODE',
+        mode: 'bilingual',
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SAVE_SETTINGS',
+        patch: { preferredTranslationMode: 'bilingual' },
+      });
+    });
+    expect(bilingualBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const saveCallsBeforeOff = sendMessageMock.mock.calls.filter(
+      (c) => c[0]?.type === 'SAVE_SETTINGS',
+    ).length;
+    fireEvent.click(originalBtn);
+    await waitFor(() => {
+      expect(tabsSendMessageMock).toHaveBeenCalledWith(10, {
+        type: 'SET_TRANSLATION_MODE',
+        mode: 'off',
+      });
+    });
+    const saveCallsAfterOff = sendMessageMock.mock.calls.filter(
+      (c) => c[0]?.type === 'SAVE_SETTINGS',
+    ).length;
+    expect(saveCallsAfterOff).toBe(saveCallsBeforeOff);
+    expect(originalBtn).toHaveAttribute('aria-pressed', 'true');
 
     fireEvent.click(screen.getByRole('button', { name: /打开安静书房/ }));
     expect(sendMessageMock).toHaveBeenCalledWith({ type: 'OPEN_STUDY_TAB', hash: 'puzzle' });
+  });
+
+  it('falls back to bilingualEnabled when GET_PAGE_STATE omits translationMode', async () => {
+    tabsSendMessageMock.mockResolvedValueOnce({
+      bilingualEnabled: true,
+      scannedCount: 2,
+      domain: 'example.com',
+    });
+
+    render(<PopupApp />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '双语' })).toHaveAttribute('aria-pressed', 'true');
+    });
   });
 
   it('shows calm notice on restricted browser pages while keeping Quiet Study accessible', async () => {
