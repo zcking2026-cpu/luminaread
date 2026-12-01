@@ -168,5 +168,6 @@ export interface StreamDonePayload {
 
 export type StreamEvent =
   | { type: 'DELTA'; prose: string }
+  | { type: 'BATCH_PROGRESS'; index: number; text: string; done: boolean }
   | { type: 'DONE'; payload: StreamDonePayload }
   | { type: 'ERROR'; error: string; code: string };

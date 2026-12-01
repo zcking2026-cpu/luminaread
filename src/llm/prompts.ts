@@ -153,6 +153,22 @@ ${numbered}`,
   ];
 }
 
+export function buildSectionedBatchMessages(texts: string[], pageTitle: string): LlmMessage[] {
+  const sections = texts.map((t, i) => `<<<P${i + 1}>>>\n${t}`).join('\n\n');
+  const title = pageTitle.trim();
+  return [
+    {
+      role: 'system',
+      content:
+        'Translate numbered English sections (<<<P1>>>..<<<Pn>>>) into natural, accurate Simplified Chinese. Keep technical acronyms (AI, API, MITRE, ATT&CK, LLM, etc.) and **bold** markers intact. Preserve exact <<<Pk>>> delimiters on their own lines and output ONLY the translated sections with zero commentary.',
+    },
+    {
+      role: 'user',
+      content: title ? `Title: ${title}\n\n${sections}` : sections,
+    },
+  ];
+}
+
 const PUZZLE_TYPE_GUIDES: Record<PuzzleType, string> = {
   structure:
     '题型为【结构剥离题 (structure)】：围绕原句或其轻度同构变形句，考察核心主干识别或某个从句/非谓语修饰成分的真正逻辑归属。',

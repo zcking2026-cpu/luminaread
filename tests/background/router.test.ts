@@ -139,5 +139,18 @@ describe('background router RPC', () => {
     if (res.ok) {
       expect(res.data).toEqual(['你好世界']);
     }
+
+    // Second call with same text & provider model should hit IndexedDB cache without fetching
+    fetchMock.mockClear();
+    const resCached = await handleRuntimeMessage({
+      type: 'TRANSLATE_BATCH',
+      texts: ['Hello world'],
+      pageTitle: 'Test',
+    });
+    expect(resCached.ok).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+    if (resCached.ok) {
+      expect(resCached.data).toEqual(['你好世界']);
+    }
   });
 });

@@ -1,10 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import {
   META_DELIMITER,
+  SECTION_MARKER_PREFIX,
+  SECTION_MARKER_REGEX,
   splitStreamOutput,
   parseWordAnalysis,
   parseSentenceAnalysis,
   parseBatchTranslations,
+  parseSectionedTranslationStream,
+  finalizeSectionedTranslationStream,
   parseSentencePuzzle,
 } from '../../src/shared/utils/stream-parser';
 
@@ -105,5 +109,59 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(puzzle?.correctOptionId).toBe('a');
 
     expect(parseSentencePuzzle('broken {{{', 'sent_1')).toBeNull();
+  });
+
+  it('incrementally parses <<<P1>>> sectioned translation stream and hides trailing partial markers', () => {
+    expect(SECTION_MARKER_PREFIX).toBe('<<<P');
+    expect(SECTION_MARKER_REGEX).toBeInstanceOf(RegExp);
+
+    const chunk1 = '<<<P1>>>\n第一段正在';
+    expect(parseSectionedTranslationStream(chunk1, 2)).toEqual({
+      completed: {},
+      partial: { index: 0, text: '第一段正在' },
+    });
+
+    // Trailing partial marker fragments must never flash in partial.text
+    for (const frag of ['<', '<<', '<<<', '<<<P', '<<<P2', '<<<P2>', '<<<P2>>']) {
+      const res = parseSectionedTranslationStream(`<<<P1>>>\n第一段完成\n${frag}`, 2);
+      expect(res).toEqual({
+        completed: {},
+        partial: { index: 0, text: '第一段完成' },
+      });
+    }
+
+    // Once <<<P2>>> arrives, P1 becomes completed and P2 becomes partial
+    const chunk2 = '<<<P1>>>\n第一段完成\n<<<P2>>>\n第二段正在流式';
+    expect(parseSectionedTranslationStream(chunk2, 2)).toEqual({
+      completed: { 0: '第一段完成' },
+      partial: { index: 1, text: '第二段正在流式' },
+    });
+
+    // Strips leading markdown fence if model wrapped output
+    const fenced = '```text\n<<<P1>>>\n第一段\n<<<P2>>>\n第二段';
+    expect(parseSectionedTranslationStream(fenced, 2)).toEqual({
+      completed: { 0: '第一段' },
+      partial: { index: 1, text: '第二段' },
+    });
+  });
+
+  it('finalizes sectioned translation stream, ignores out-of-range markers, and falls back when markers are absent', () => {
+    const fenced = '```\n<<<P1>>>\n第一段译文\n\n<<<P2>>>\n第二段译文\n<<<P99>>>\n越界段落\n```';
+    expect(finalizeSectionedTranslationStream(fenced, 2)).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+    });
+
+    // Fallback to JSON array when model ignored <<<Pn>>> format
+    expect(finalizeSectionedTranslationStream('```json\n["甲", "乙"]\n```', 2)).toEqual({
+      0: '甲',
+      1: '乙',
+    });
+
+    // Fallback to numbered lines when model ignored <<<Pn>>> format
+    expect(finalizeSectionedTranslationStream('1. 段落一\n2. 段落二', 2)).toEqual({
+      0: '段落一',
+      1: '段落二',
+    });
   });
 });

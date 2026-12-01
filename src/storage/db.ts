@@ -2,7 +2,16 @@ import { openDB, deleteDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { ReviewLog, SentenceEntry, WordEntry } from '../shared/types/models';
 
 export const DB_NAME = 'luminaread-db';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
+
+export interface TranslationCacheEntry {
+  key: string;
+  model: string;
+  sourceText: string;
+  translation: string;
+  createdAt: number;
+  lastUsedAt: number;
+}
 
 export interface LuminaSchema extends DBSchema {
   words: {
@@ -27,6 +36,13 @@ export interface LuminaSchema extends DBSchema {
       'by-reviewedAt': number;
     };
   };
+  translationCache: {
+    key: string;
+    value: TranslationCacheEntry;
+    indexes: {
+      'by-lastUsedAt': number;
+    };
+  };
 }
 
 let dbPromise: Promise<IDBPDatabase<LuminaSchema>> | null = null;
@@ -47,6 +63,10 @@ export function getDb(): Promise<IDBPDatabase<LuminaSchema>> {
         if (!db.objectStoreNames.contains('reviewLogs')) {
           const logStore = db.createObjectStore('reviewLogs', { keyPath: 'id' });
           logStore.createIndex('by-reviewedAt', 'reviewedAt');
+        }
+        if (!db.objectStoreNames.contains('translationCache')) {
+          const cacheStore = db.createObjectStore('translationCache', { keyPath: 'key' });
+          cacheStore.createIndex('by-lastUsedAt', 'lastUsedAt');
         }
       },
     });

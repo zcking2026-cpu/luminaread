@@ -1,9 +1,9 @@
 import { createLlmClient } from '../llm/client';
 import {
-  buildBilingualBatchMessages,
   buildFollowUpMessages,
   buildImitationFeedbackMessages,
   buildQuickTranslateMessages,
+  buildSectionedBatchMessages,
   buildSentenceDissectionMessages,
   buildSentencePuzzleMessages,
   buildWordContextMessages,
@@ -11,7 +11,8 @@ import {
 import { LlmError } from '../llm/types';
 import type { StreamEvent, StreamRequest } from '../shared/types/messages';
 import {
-  parseBatchTranslations,
+  finalizeSectionedTranslationStream,
+  parseSectionedTranslationStream,
   parseSentenceAnalysis,
   parseSentencePuzzle,
   parseWordAnalysis,
@@ -19,6 +20,10 @@ import {
 } from '../shared/utils/stream-parser';
 import { appendSentenceFollowUp, upsertSentence } from '../storage/sentence-repo';
 import { loadSettings } from '../storage/settings-store';
+import {
+  getCachedTranslations,
+  putCachedTranslations,
+} from '../storage/translation-cache-repo';
 import { appendWordFollowUp, upsertWordSense } from '../storage/word-repo';
 
 export const STREAM_PORT_NAME = 'luminaread-stream';
@@ -232,17 +237,119 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         }
 
         if (req.kind === 'TRANSLATE_BATCH') {
+          if (req.texts.length === 0) {
+            safePost({
+              type: 'DONE',
+              payload: { fullProse: '', translations: [] },
+            });
+            return;
+          }
+
           const translationProvider =
             settings.fastTranslationProvider ?? settings.primaryProvider;
+          const cachedMap = await getCachedTranslations(
+            translationProvider.model,
+            req.texts,
+          ).catch(() => ({} as Record<number, string>));
+
+          const finalTranslations: string[] = new Array(req.texts.length).fill('');
+          const missingIndices: number[] = [];
+          const missingTexts: string[] = [];
+
+          for (let i = 0; i < req.texts.length; i++) {
+            const cached = cachedMap[i];
+            if (cached) {
+              finalTranslations[i] = cached;
+              safePost({
+                type: 'BATCH_PROGRESS',
+                index: i,
+                text: cached,
+                done: true,
+              });
+            } else {
+              missingIndices.push(i);
+              missingTexts.push(req.texts[i]);
+            }
+          }
+
+          if (missingTexts.length === 0) {
+            safePost({
+              type: 'DONE',
+              payload: { fullProse: '', translations: finalTranslations },
+            });
+            return;
+          }
+
           const translationClient = createLlmClient(translationProvider);
-          const raw = await translationClient.chat(
-            buildBilingualBatchMessages(req.texts, req.pageTitle),
-            { signal, temperature: 0.2 },
+          const emittedCompleted = new Set<number>();
+          const lastPartialByLocal = new Map<number, string>();
+          let raw = '';
+
+          const fullRaw = await translationClient.streamChat(
+            buildSectionedBatchMessages(missingTexts, req.pageTitle),
+            {
+              signal,
+              temperature: 0.2,
+              onDelta: (chunk) => {
+                raw += chunk;
+                const parsed = parseSectionedTranslationStream(raw, missingTexts.length);
+
+                for (const [localKey, text] of Object.entries(parsed.completed)) {
+                  const localIdx = Number(localKey);
+                  if (!emittedCompleted.has(localIdx)) {
+                    emittedCompleted.add(localIdx);
+                    const origIdx = missingIndices[localIdx];
+                    finalTranslations[origIdx] = text;
+                    safePost({
+                      type: 'BATCH_PROGRESS',
+                      index: origIdx,
+                      text,
+                      done: true,
+                    });
+                  }
+                }
+
+                if (parsed.partial && !emittedCompleted.has(parsed.partial.index)) {
+                  const prevPartial = lastPartialByLocal.get(parsed.partial.index);
+                  if (prevPartial !== parsed.partial.text) {
+                    lastPartialByLocal.set(parsed.partial.index, parsed.partial.text);
+                    safePost({
+                      type: 'BATCH_PROGRESS',
+                      index: missingIndices[parsed.partial.index],
+                      text: parsed.partial.text,
+                      done: false,
+                    });
+                  }
+                }
+              },
+            },
           );
-          const translations = parseBatchTranslations(raw, req.texts.length);
+
+          const finalMap = finalizeSectionedTranslationStream(fullRaw, missingTexts.length);
+          const newlyTranslated: Array<{ sourceText: string; translation: string }> = [];
+
+          for (let localIdx = 0; localIdx < missingTexts.length; localIdx++) {
+            const text = finalMap[localIdx];
+            if (!text) continue;
+            const origIdx = missingIndices[localIdx];
+            finalTranslations[origIdx] = text;
+            newlyTranslated.push({ sourceText: missingTexts[localIdx], translation: text });
+            if (!emittedCompleted.has(localIdx)) {
+              emittedCompleted.add(localIdx);
+              safePost({
+                type: 'BATCH_PROGRESS',
+                index: origIdx,
+                text,
+                done: true,
+              });
+            }
+          }
+
+          await putCachedTranslations(translationProvider.model, newlyTranslated).catch(() => {});
+
           safePost({
             type: 'DONE',
-            payload: { fullProse: raw, translations },
+            payload: { fullProse: fullRaw, translations: finalTranslations },
           });
           return;
         }
@@ -266,6 +373,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             },
           });
           safePost({ type: 'DONE', payload: { fullProse: full } });
+          return;
         }
       } catch (err) {
         if (disconnected || (err instanceof LlmError && err.code === 'ABORTED')) {
