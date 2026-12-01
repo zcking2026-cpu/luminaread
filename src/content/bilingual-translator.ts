@@ -2,11 +2,26 @@ import type { PageTranslationMode } from '../shared/types/messages';
 import type { BilingualStyle } from '../shared/types/settings';
 import { isEnglishText } from '../shared/utils/text';
 
+export type BatchProgressCallback = (index: number, text: string, done: boolean) => void;
+
 export interface BilingualTranslatorOptions {
-  translateBatch: (texts: string[], pageTitle: string, signal: AbortSignal) => Promise<string[]>;
+  translateBatch?: (texts: string[], pageTitle: string, signal: AbortSignal) => Promise<string[]>;
+  translateBatchStream?: (
+    texts: string[],
+    pageTitle: string,
+    signal: AbortSignal,
+    onProgress: BatchProgressCallback,
+  ) => Promise<string[]>;
   style: BilingualStyle;
   batchSize?: number;
+  maxBatchChars?: number;
   maxConcurrent?: number;
+}
+
+interface RenderTranslationState {
+  loading: boolean;
+  streaming: boolean;
+  isError: boolean;
 }
 
 const CANDIDATE_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, div';
@@ -16,12 +31,18 @@ const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const NEST_INSIDE_TAGS = new Set(['LI', 'TD', 'TH', 'DD']);
 const LEAF_DIV_FORBIDDEN_CHILDREN =
   'p, div, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, table, pre, section, article, nav, header, footer, aside';
-const INTERACTIVE_CHILDREN =
-  'button, form, input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+const FORM_CONTROL_CHILDREN =
+  'form, input, textarea, select, button[type="submit"], button[type="reset"], [contenteditable]:not([contenteditable="false"])';
 const NESTED_CONTAINER_CHILDREN = 'pre, ul, ol, table';
 const EMBEDDED_MEDIA_SELECTOR = 'img, picture, video, audio, figure, iframe, canvas';
 const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG']);
+
+const DEFAULT_BATCH_SIZE = 18;
+const DEFAULT_MAX_BATCH_CHARS = 3500;
+const DEFAULT_MAX_CONCURRENT = 2;
+const FLUSH_DEBOUNCE_MS = 60;
 const MUTATION_DEBOUNCE_MS = 180;
+const MIN_NON_BUTTON_TEXT_CHARS = 8;
 
 function hasEmbeddedMedia(el: HTMLElement): boolean {
   return Boolean(el.querySelector(EMBEDDED_MEDIA_SELECTOR));
@@ -33,26 +54,114 @@ function isValidNonZeroCssValue(value: string | undefined): boolean {
   return !/^0+(?:\.0+)?(?:[a-z%]+)?$/i.test(trimmed);
 }
 
-function clearHiddenNested(el: HTMLElement): void {
-  delete el.dataset.lrHiddenNested;
+function clearTypographyVars(el: HTMLElement): void {
   el.style.removeProperty('--lr-source-font-size');
   el.style.removeProperty('--lr-source-line-height');
+  el.style.removeProperty('--lr-source-font-weight');
+}
+
+function clearHiddenNested(el: HTMLElement): void {
+  delete el.dataset.lrHiddenNested;
+  clearTypographyVars(el);
+}
+
+function shouldNestInside(sourceEl: HTMLElement): boolean {
+  if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) return true;
+  const parent = sourceEl.parentElement;
+  if (!parent) return false;
+  const pcs = window.getComputedStyle(parent);
+  if (pcs.display === 'grid' || pcs.display === 'inline-grid') return true;
+  if (
+    (pcs.display === 'flex' || pcs.display === 'inline-flex') &&
+    (!pcs.flexDirection || pcs.flexDirection.startsWith('row'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function collectTextFromChildren(root: Node, excludeButtons: boolean): string {
+  let text = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (
+        node.classList.contains('lr-bilingual-block') ||
+        IGNORED_TEXT_TAGS.has(tag) ||
+        (excludeButtons && tag === 'BUTTON')
+      ) {
+        continue;
+      }
+      text += collectTextFromChildren(node, excludeButtons);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      text += node.textContent ?? '';
+    }
+  }
+  return text;
 }
 
 function extractSourceText(el: HTMLElement): string {
-  // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD or non-prose tags
-  let text = '';
-  for (const node of Array.from(el.childNodes)) {
-    if (
-      node instanceof Element &&
-      (node.classList.contains('lr-bilingual-block') ||
-        IGNORED_TEXT_TAGS.has(node.tagName.toUpperCase()))
-    ) {
-      continue;
+  // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD or flex/grid containers
+  return collectTextFromChildren(el, false).replace(/\s+/g, ' ').trim();
+}
+
+function extractTextExcludingButtons(el: HTMLElement): string {
+  return collectTextFromChildren(el, true).replace(/\s+/g, ' ').trim();
+}
+
+function collectFormattedChildren(root: Node, plainLength: number, inBold: boolean): string {
+  let out = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (node.classList.contains('lr-bilingual-block') || IGNORED_TEXT_TAGS.has(tag)) {
+        continue;
+      }
+      if (!inBold && (tag === 'STRONG' || tag === 'B')) {
+        const raw = collectTextFromChildren(node, false);
+        const inner = raw.replace(/\s+/g, ' ').trim();
+        if (inner.length >= 2 && inner.length <= 80 && inner.length < plainLength * 0.85) {
+          const lead = /^\s/.test(raw) ? ' ' : '';
+          const trail = /\s$/.test(raw) ? ' ' : '';
+          out += `${lead}**${inner}**${trail}`;
+          continue;
+        }
+        out += collectFormattedChildren(node, plainLength, true);
+        continue;
+      }
+      out += collectFormattedChildren(node, plainLength, inBold);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent ?? '';
     }
-    text += node.textContent ?? '';
   }
-  return text.replace(/\s+/g, ' ').trim();
+  return out;
+}
+
+function extractFormattedSourceText(el: HTMLElement): string {
+  const plain = extractSourceText(el);
+  if (!plain) return '';
+  return collectFormattedChildren(el, plain.length, false).replace(/\s+/g, ' ').trim();
+}
+
+function renderSafeFormattedText(container: HTMLElement, text: string): void {
+  container.replaceChildren();
+  const pattern = /\*\*([^*\n]+?)\*\*/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const strong = document.createElement('strong');
+    strong.textContent = match[1];
+    container.appendChild(strong);
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < text.length) {
+    container.appendChild(document.createTextNode(text.slice(lastIndex)));
+  }
 }
 
 function isTranslatableHeadingText(text: string): boolean {
@@ -64,14 +173,18 @@ function isTranslatableHeadingText(text: string): boolean {
   return latinMatches.length / letterTotal >= 0.5;
 }
 
-function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
+function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
   if (!root) return [];
   const all = Array.from(root.querySelectorAll<HTMLElement>(CANDIDATE_SELECTOR));
   const rawAccepted: HTMLElement[] = [];
 
   for (const el of all) {
     if (el.closest(EXCLUDED_ANCESTORS)) continue;
-    if (el.querySelector(INTERACTIVE_CHILDREN)) continue;
+    if (el.querySelector(FORM_CONTROL_CHILDREN)) continue;
+    if (el.querySelector('button')) {
+      if (el.tagName === 'DIV') continue;
+      if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
+    }
     if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
 
     if (el.tagName === 'DIV') {
@@ -113,12 +226,47 @@ function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] 
   return rawAccepted.filter((el) => !ancestorsToDrop.has(el));
 }
 
+function findTopLevelMainElements(root: ParentNode): HTMLElement[] {
+  const candidates = Array.from(root.querySelectorAll<HTMLElement>('main, [role="main"]'));
+  return candidates.filter((el) => {
+    if (el.closest(EXCLUDED_ANCESTORS)) return false;
+    const ancestorMain = el.parentElement?.closest('main, [role="main"]');
+    return !ancestorMain || !root.contains(ancestorMain);
+  });
+}
+
+function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
+  const allBlocks = collectReadableBlocksIn(root);
+  if (allBlocks.length === 0) return allBlocks;
+
+  const isBodyRoot =
+    root === document.body || (root instanceof Element && root.tagName.toUpperCase() === 'BODY');
+  if (!isBodyRoot) return allBlocks;
+
+  const mains = findTopLevelMainElements(root);
+  if (mains.length !== 1) return allBlocks;
+
+  const mainEl = mains[0];
+  const mainBlocks = allBlocks.filter((el) => mainEl.contains(el));
+  if (mainBlocks.length < 2) return allBlocks;
+
+  const allChars = allBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+  const mainChars = mainBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+  if (allChars > 0 && mainChars / allChars >= 0.5) {
+    return mainBlocks;
+  }
+
+  return allBlocks;
+}
+
 export class BilingualTranslator {
   private mode: PageTranslationMode = 'off';
   private style: BilingualStyle;
   private readonly batchSize: number;
+  private readonly maxBatchChars: number;
   private readonly maxConcurrent: number;
-  private readonly translateBatch: BilingualTranslatorOptions['translateBatch'];
+  private readonly translateBatch?: BilingualTranslatorOptions['translateBatch'];
+  private readonly translateBatchStream?: BilingualTranslatorOptions['translateBatchStream'];
   private readonly cache = new Map<string, string>();
   private readonly injectedBySource = new Map<HTMLElement, HTMLElement>();
   private readonly observedSet = new Set<HTMLElement>();
@@ -132,10 +280,15 @@ export class BilingualTranslator {
   private mutationTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: BilingualTranslatorOptions) {
+    if (!options.translateBatchStream && !options.translateBatch) {
+      throw new Error('BilingualTranslator requires translateBatchStream or translateBatch');
+    }
     this.translateBatch = options.translateBatch;
+    this.translateBatchStream = options.translateBatchStream;
     this.style = options.style;
-    this.batchSize = options.batchSize ?? 4;
-    this.maxConcurrent = options.maxConcurrent ?? 2;
+    this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
+    this.maxBatchChars = options.maxBatchChars ?? DEFAULT_MAX_BATCH_CHARS;
+    this.maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
   }
 
   getMode(): PageTranslationMode {
@@ -306,7 +459,7 @@ export class BilingualTranslator {
   }
 
   private handleMutations(mutations: MutationRecord[]): void {
-    if (this.mode === 'off') return;
+    if (this.mode === 'off' || typeof Element === 'undefined') return;
     let hasExternalAddition = false;
     let hasExternalRemoval = false;
 
@@ -357,10 +510,11 @@ export class BilingualTranslator {
   private handleVisibleBlock(el: HTMLElement): void {
     if (this.mode === 'off' || !el.isConnected) return;
     if (this.injectedBySource.has(el) || this.inFlightSet.has(el)) return;
-    const text = extractSourceText(el);
+    const text = extractFormattedSourceText(el);
+    if (!text) return;
     const cached = this.cache.get(text);
     if (cached) {
-      this.renderTranslation(el, cached, false);
+      this.renderTranslation(el, cached, { loading: false, streaming: false, isError: false });
       return;
     }
     this.pendingSet.add(el);
@@ -372,16 +526,32 @@ export class BilingualTranslator {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       this.drainQueue();
-    }, 30);
+    }, FLUSH_DEBOUNCE_MS);
   }
 
   private drainQueue(): void {
     while (this.mode !== 'off' && this.activeBatches < this.maxConcurrent && this.pendingSet.size > 0) {
-      const batch = Array.from(this.pendingSet).slice(0, this.batchSize);
+      const batch: HTMLElement[] = [];
+      let batchChars = 0;
+
+      for (const el of this.pendingSet) {
+        const textLen = extractFormattedSourceText(el).length;
+        if (
+          batch.length > 0 &&
+          (batch.length >= this.batchSize || batchChars + textLen > this.maxBatchChars)
+        ) {
+          break;
+        }
+        batch.push(el);
+        batchChars += textLen;
+      }
+
+      if (batch.length === 0) break;
+
       for (const el of batch) {
         this.pendingSet.delete(el);
         this.inFlightSet.add(el);
-        this.renderTranslation(el, '翻译中…', true);
+        this.renderTranslation(el, '翻译中…', { loading: true, streaming: false, isError: false });
       }
       void this.runBatch(batch);
     }
@@ -390,32 +560,85 @@ export class BilingualTranslator {
   private async runBatch(batch: HTMLElement[]): Promise<void> {
     if (this.mode === 'off' || !this.controller) return;
     const signal = this.controller.signal;
-    const texts = batch.map((el) => extractSourceText(el));
+    const texts = batch.map((el) => extractFormattedSourceText(el));
+    const completedIndices = new Set<number>();
     this.activeBatches += 1;
 
     try {
-      const translations = await this.translateBatch(texts, document.title || '', signal);
+      const translations = this.translateBatchStream
+        ? await this.translateBatchStream(texts, document.title || '', signal, (idx, text, done) => {
+            if (signal.aborted || !this.isEnabled()) return;
+            const el = batch[idx];
+            if (!el) return;
+
+            if (done) {
+              completedIndices.add(idx);
+              this.inFlightSet.delete(el);
+              if (!el.isConnected) return;
+              const trimmed = text.trim();
+              if (trimmed) {
+                this.cache.set(texts[idx], trimmed);
+                this.renderTranslation(el, trimmed, {
+                  loading: false,
+                  streaming: false,
+                  isError: false,
+                });
+              } else {
+                this.renderTranslation(el, '（该段译文暂缺，可重试）', {
+                  loading: false,
+                  streaming: false,
+                  isError: true,
+                });
+              }
+              return;
+            }
+
+            if (!el.isConnected) return;
+            if (!completedIndices.has(idx) && text.trim().length > 0) {
+              this.renderTranslation(el, text, {
+                loading: false,
+                streaming: true,
+                isError: false,
+              });
+            }
+          })
+        : await this.translateBatch!(texts, document.title || '', signal);
+
       if (signal.aborted || !this.isEnabled()) return;
 
       batch.forEach((el, idx) => {
+        if (completedIndices.has(idx)) return;
         this.inFlightSet.delete(el);
         const translated = translations[idx]?.trim();
         if (translated) {
           this.cache.set(texts[idx], translated);
           if (el.isConnected) {
-            this.renderTranslation(el, translated, false);
+            this.renderTranslation(el, translated, {
+              loading: false,
+              streaming: false,
+              isError: false,
+            });
           }
         } else if (el.isConnected) {
-          this.renderTranslation(el, '（该段译文暂缺，可重试）', false, true);
+          this.renderTranslation(el, '（该段译文暂缺，可重试）', {
+            loading: false,
+            streaming: false,
+            isError: true,
+          });
         }
       });
     } catch (err) {
       if (signal.aborted || !this.isEnabled()) return;
       const msg = err instanceof Error ? err.message : '翻译请求失败';
-      batch.forEach((el) => {
+      batch.forEach((el, idx) => {
+        if (completedIndices.has(idx) || !this.inFlightSet.has(el)) return;
         this.inFlightSet.delete(el);
         if (el.isConnected) {
-          this.renderTranslation(el, `翻译暂不可用：${msg}`, false, true);
+          this.renderTranslation(el, `翻译暂不可用：${msg}`, {
+            loading: false,
+            streaming: false,
+            isError: true,
+          });
         }
       });
     } finally {
@@ -428,28 +651,48 @@ export class BilingualTranslator {
 
   private applyModeToBlock(sourceEl: HTMLElement, block: HTMLElement): void {
     const isLoading = block.dataset.lrLoading === 'true';
+    const isStreaming = block.dataset.lrStreaming === 'true';
     const isError = block.dataset.lrError === 'true';
     const effectiveMode: 'bilingual' | 'chinese' =
-      this.mode === 'chinese' && !isLoading && !isError && !hasEmbeddedMedia(sourceEl)
+      this.mode === 'chinese' && !isLoading && !isStreaming && !isError && !hasEmbeddedMedia(sourceEl)
         ? 'chinese'
         : 'bilingual';
 
     block.dataset.lrMode = effectiveMode;
     block.dataset.lrTag = sourceEl.tagName.toLowerCase();
 
+    const isNested = block.parentElement === sourceEl;
+
     if (effectiveMode === 'chinese') {
-      if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
-        delete sourceEl.dataset.lrHiddenSource;
-        if (sourceEl.dataset.lrHiddenNested !== 'true') {
-          const cs = window.getComputedStyle(sourceEl);
-          if (isValidNonZeroCssValue(cs.fontSize)) {
+      if (
+        sourceEl.dataset.lrHiddenSource !== 'true' &&
+        sourceEl.dataset.lrHiddenNested !== 'true'
+      ) {
+        const cs = window.getComputedStyle(sourceEl);
+        if (isValidNonZeroCssValue(cs.fontSize)) {
+          block.style.setProperty('--lr-source-font-size', cs.fontSize);
+          if (isNested) {
             sourceEl.style.setProperty('--lr-source-font-size', cs.fontSize);
           }
-          if (isValidNonZeroCssValue(cs.lineHeight)) {
+        }
+        if (isValidNonZeroCssValue(cs.lineHeight)) {
+          block.style.setProperty('--lr-source-line-height', cs.lineHeight);
+          if (isNested) {
             sourceEl.style.setProperty('--lr-source-line-height', cs.lineHeight);
           }
-          sourceEl.dataset.lrHiddenNested = 'true';
         }
+        const fontWeight = cs.fontWeight?.trim();
+        if (fontWeight) {
+          block.style.setProperty('--lr-source-font-weight', fontWeight);
+          if (isNested) {
+            sourceEl.style.setProperty('--lr-source-font-weight', fontWeight);
+          }
+        }
+      }
+
+      if (isNested) {
+        delete sourceEl.dataset.lrHiddenSource;
+        sourceEl.dataset.lrHiddenNested = 'true';
       } else {
         clearHiddenNested(sourceEl);
         sourceEl.dataset.lrHiddenSource = 'true';
@@ -457,14 +700,14 @@ export class BilingualTranslator {
     } else {
       delete sourceEl.dataset.lrHiddenSource;
       clearHiddenNested(sourceEl);
+      clearTypographyVars(block);
     }
   }
 
   private renderTranslation(
     sourceEl: HTMLElement,
     text: string,
-    loading: boolean,
-    isError = false,
+    state: RenderTranslationState,
   ): void {
     let block = this.injectedBySource.get(sourceEl);
     if (!block) {
@@ -472,16 +715,17 @@ export class BilingualTranslator {
       block.className = 'lr-bilingual-block';
       block.dataset.lrStyle = this.style;
       block.setAttribute('lang', 'zh-CN');
-      if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
+      if (shouldNestInside(sourceEl)) {
         sourceEl.appendChild(block);
       } else {
         sourceEl.insertAdjacentElement('afterend', block);
       }
       this.injectedBySource.set(sourceEl, block);
     }
-    block.dataset.lrLoading = loading ? 'true' : 'false';
-    block.dataset.lrError = isError ? 'true' : 'false';
-    block.textContent = text;
+    block.dataset.lrLoading = state.loading ? 'true' : 'false';
+    block.dataset.lrStreaming = state.streaming ? 'true' : 'false';
+    block.dataset.lrError = state.isError ? 'true' : 'false';
+    renderSafeFormattedText(block, text);
     this.applyModeToBlock(sourceEl, block);
   }
 }

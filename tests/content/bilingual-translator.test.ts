@@ -530,7 +530,8 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     document.body.innerHTML = `
       <article>
         <ul>
-          <li id="li-btn">Step with action button <button type="button">Deploy Machine</button> should not be hidden.</li>
+          <li id="li-input">Enter target IP <input type="text" /> before continuing.</li>
+          <li id="li-btn-only"><button type="button">Deploy Machine</button></li>
           <li id="li-pre">Run command below:<pre><code>nmap -sV 10.10.10.10</code></pre></li>
           <li id="li-nested">
             Parent item introducing a sub-list that should not swallow inner items.
@@ -551,7 +552,8 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     translator.setMode('chinese');
 
     const observedIds = observers[0].elements.map((el) => el.id);
-    expect(observedIds).not.toContain('li-btn');
+    expect(observedIds).not.toContain('li-input');
+    expect(observedIds).not.toContain('li-btn-only');
     expect(observedIds).not.toContain('li-pre');
     expect(observedIds).not.toContain('li-nested');
     expect(observedIds).not.toContain('li-wrap');
@@ -655,6 +657,349 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
 
     const remainingBlock = document.querySelector('.lr-bilingual-block')!;
     expect(remainingBlock.previousElementSibling?.id).toBe('keep');
+
+    translator.destroy();
+  });
+
+  it('allows inline glossary <button> inside prose and list items while skipping standalone button toolbars and form submit/reset buttons', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p-glossary">Now that <button>AI</button> is embedded in business operations across every industry, it introduces new risks.</p>
+        <ul>
+          <li id="li-glossary">Attackers can manipulate <button type="button">training data</button> to poison downstream models.</li>
+        </ul>
+        <p id="p-btn-only"><button>Open Agent</button></p>
+        <p id="p-wrapped-btn"><span><button>Open Agent</button></span></p>
+        <p id="p-short-btn">Go <button>AI</button></p>
+        <div id="div-btn"><button>Submit Form</button></div>
+        <p id="p-submit">Click here to <button type="submit">Save Settings</button> now in the panel.</p>
+        <p id="p-reset">Click here to <button type="reset">Reset Form</button> now in the panel.</p>
+      </article>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.enable();
+
+    const observedIds = observers[0].elements.map((el) => el.id);
+    expect(observedIds).toEqual(['p-glossary', 'li-glossary']);
+    expect(observedIds).not.toContain('p-btn-only');
+    expect(observedIds).not.toContain('p-wrapped-btn');
+    expect(observedIds).not.toContain('p-short-btn');
+    expect(observedIds).not.toContain('div-btn');
+    expect(observedIds).not.toContain('p-submit');
+    expect(observedIds).not.toContain('p-reset');
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+    });
+
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+    const sentTexts = translateBatch.mock.calls[0][0];
+    expect(sentTexts[0]).toBe(
+      'Now that AI is embedded in business operations across every industry, it introduces new risks.',
+    );
+    expect(sentTexts[1]).toBe(
+      'Attackers can manipulate training data to poison downstream models.',
+    );
+
+    translator.destroy();
+  });
+
+  it('extracts concise **bold** markers safely and escapes raw HTML/script tags without innerHTML', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p-bold"><strong>Prompt Injection</strong> occurs when an attacker overrides the original instructions provided to a model.</p>
+        <p id="p-full-bold"><strong>Entire paragraph is bold and long enough to translate.</strong></p>
+      </article>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => [
+      '**提示注入**发生在<script>alert(1)</script>攻击者覆盖指令时。',
+      `整段加粗原文：${texts[1]}`,
+    ]);
+
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.enable();
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-loading="false"]')).toHaveLength(2);
+    });
+
+    const sentTexts = translateBatch.mock.calls[0][0];
+    expect(sentTexts[0]).toBe(
+      '**Prompt Injection** occurs when an attacker overrides the original instructions provided to a model.',
+    );
+    expect(sentTexts[1]).toBe('Entire paragraph is bold and long enough to translate.');
+
+    const block0 = document.getElementById('p-bold')!.nextElementSibling as HTMLElement;
+    const strongs = block0.querySelectorAll('strong');
+    expect(strongs).toHaveLength(1);
+    expect(strongs[0].textContent).toBe('提示注入');
+    expect(block0.querySelectorAll('script')).toHaveLength(0);
+    expect(block0.textContent).toBe('提示注入发生在<script>alert(1)</script>攻击者覆盖指令时。');
+
+    translator.destroy();
+  });
+
+  it('batches whole sections up to batchSize 18 by default and splits oversized batches by maxBatchChars', async () => {
+    document.body.innerHTML = `
+      <article>
+        ${Array.from({ length: 6 }, (_, i) => `<p id="s${i}">Section paragraph number ${i} with steady readable English prose.</p>`).join('')}
+      </article>
+    `;
+
+    const translateBatchDefault = vi.fn(async (texts: string[]) => texts.map((_, i) => `译${i}`));
+    const tDefault = new BilingualTranslator({ translateBatch: translateBatchDefault, style: 'subtle' });
+    tDefault.enable();
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-loading="false"]')).toHaveLength(6);
+    });
+    expect(translateBatchDefault).toHaveBeenCalledTimes(1);
+    expect(translateBatchDefault.mock.calls[0][0]).toHaveLength(6);
+    tDefault.destroy();
+
+    // Now test maxBatchChars splitting with three ~70-char paragraphs and maxBatchChars: 120
+    const p70 = 'Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo 01';
+    expect(p70.length).toBe(70);
+    document.body.innerHTML = `
+      <article>
+        <p id="c0">${p70}</p>
+        <p id="c1">${p70.replace('01', '02')}</p>
+        <p id="c2">${p70.replace('01', '03')}</p>
+      </article>
+    `;
+
+    const translateBatchCapped = vi.fn(async (texts: string[]) => texts.map((_, i) => `分批译${i}`));
+    const tCapped = new BilingualTranslator({
+      translateBatch: translateBatchCapped,
+      style: 'subtle',
+      maxBatchChars: 120,
+    });
+    tCapped.enable();
+
+    const obs = observers[observers.length - 1];
+    obs.callback(
+      obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-loading="false"]')).toHaveLength(3);
+    });
+    expect(translateBatchCapped).toHaveBeenCalledTimes(3);
+    for (const call of translateBatchCapped.mock.calls) {
+      const totalChars = call[0].reduce((sum, item) => sum + item.length, 0);
+      expect(totalChars).toBeLessThanOrEqual(120);
+    }
+    tCapped.destroy();
+  });
+
+  it('streams partial progress in chinese mode without premature source hiding and preserves completed blocks on later error', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p0">First paragraph streamed live before the second paragraph finishes.</p>
+        <p id="p1">Second paragraph still in flight when the stream later encounters an error.</p>
+      </article>
+    `;
+
+    let progressCb!: (index: number, text: string, done: boolean) => void;
+    let rejectStream!: (err: Error) => void;
+
+    const translateBatchStream = vi.fn(
+      (
+        _texts: string[],
+        _pageTitle: string,
+        _signal: AbortSignal,
+        onProgress: (index: number, text: string, done: boolean) => void,
+      ) =>
+        new Promise<string[]>((_resolve, reject) => {
+          progressCb = onProgress;
+          rejectStream = reject;
+        }),
+    );
+
+    const translator = new BilingualTranslator({ translateBatchStream, style: 'subtle' });
+    translator.setMode('chinese');
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(translateBatchStream).toHaveBeenCalledTimes(1);
+    });
+
+    const p0 = document.getElementById('p0')!;
+    const p1 = document.getElementById('p1')!;
+    const block0 = p0.nextElementSibling as HTMLElement;
+    const block1 = p1.nextElementSibling as HTMLElement;
+
+    expect(block0.dataset.lrLoading).toBe('true');
+    expect(block0.dataset.lrStreaming).toBe('false');
+    expect(block0.dataset.lrMode).toBe('bilingual');
+    expect(p0.dataset.lrHiddenSource).toBeUndefined();
+
+    // Paragraph 0 partial stream (done: false): must remain visible (bilingual)
+    progressCb(0, '第一段流式…', false);
+    expect(block0.dataset.lrLoading).toBe('false');
+    expect(block0.dataset.lrStreaming).toBe('true');
+    expect(block0.dataset.lrMode).toBe('bilingual');
+    expect(block0.textContent).toBe('第一段流式…');
+    expect(p0.dataset.lrHiddenSource).toBeUndefined();
+
+    // Paragraph 0 completes (done: true) while paragraph 1 is still in-flight: p0 hides immediately
+    progressCb(0, '第一段完成。', true);
+    expect(block0.dataset.lrStreaming).toBe('false');
+    expect(block0.dataset.lrMode).toBe('chinese');
+    expect(block0.textContent).toBe('第一段完成。');
+    expect(p0.dataset.lrHiddenSource).toBe('true');
+    expect(p1.dataset.lrHiddenSource).toBeUndefined();
+
+    // Stream rejects while paragraph 1 is still in-flight: paragraph 0 stays intact, only paragraph 1 errors
+    rejectStream(new Error('stream dropped'));
+
+    await vi.waitFor(() => {
+      expect(block1.dataset.lrError).toBe('true');
+    });
+
+    expect(block0.textContent).toBe('第一段完成。');
+    expect(block0.dataset.lrError).toBe('false');
+    expect(block0.dataset.lrMode).toBe('chinese');
+    expect(p0.dataset.lrHiddenSource).toBe('true');
+
+    expect(block1.textContent).toContain('stream dropped');
+    expect(block1.dataset.lrMode).toBe('bilingual');
+    expect(p1.dataset.lrHiddenSource).toBeUndefined();
+
+    translator.destroy();
+  });
+
+  it('nests bilingual blocks inside flex-row and grid parents, inherits typography in chinese mode, and preserves sibling injection for flex-column', async () => {
+    const cssPath = resolve(__dirname, '../../src/content/styles/page-markers.css');
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toContain('--lr-source-font-weight');
+    expect(css).toContain('[data-lr-streaming="true"]');
+    expect(css).toContain('.lr-bilingual-block strong');
+
+    document.body.innerHTML = `
+      <article>
+        <div id="flex-row" style="display: flex; flex-direction: row">
+          <p id="p-row" style="font-size: 18px; font-weight: 600; line-height: 28px;">First column paragraph with enough English text.</p>
+        </div>
+        <div id="grid-box" style="display: grid">
+          <p id="p-grid">Grid cell paragraph with enough English text to translate.</p>
+        </div>
+        <div id="flex-col" style="display: flex; flex-direction: column">
+          <p id="p-col">Flex column paragraph with enough English text to translate.</p>
+        </div>
+      </article>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((_, i) => `排版译文${i}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'bordered' });
+    translator.enable();
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-loading="false"]')).toHaveLength(3);
+    });
+
+    const flexRow = document.getElementById('flex-row')!;
+    const gridBox = document.getElementById('grid-box')!;
+    const flexCol = document.getElementById('flex-col')!;
+    const pRow = document.getElementById('p-row')!;
+    const pGrid = document.getElementById('p-grid')!;
+    const pCol = document.getElementById('p-col')!;
+
+    expect(flexRow.children).toHaveLength(1);
+    expect(pRow.querySelector(':scope > .lr-bilingual-block')).not.toBeNull();
+    expect(gridBox.children).toHaveLength(1);
+    expect(pGrid.querySelector(':scope > .lr-bilingual-block')).not.toBeNull();
+    expect(flexCol.children).toHaveLength(2);
+    expect(pCol.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+
+    // Switch to chinese mode: nested hiding & typography inheritance
+    translator.setMode('chinese');
+    const rowBlock = pRow.querySelector(':scope > .lr-bilingual-block') as HTMLElement;
+    expect(pRow.dataset.lrHiddenNested).toBe('true');
+    expect(pRow.dataset.lrHiddenSource).toBeUndefined();
+    expect(pRow.style.getPropertyValue('--lr-source-font-size')).toBe('18px');
+    expect(pRow.style.getPropertyValue('--lr-source-font-weight')).toBe('600');
+    expect(pRow.style.getPropertyValue('--lr-source-line-height')).toBe('28px');
+    expect(rowBlock.style.getPropertyValue('--lr-source-font-size')).toBe('18px');
+    expect(rowBlock.style.getPropertyValue('--lr-source-font-weight')).toBe('600');
+    expect(rowBlock.style.getPropertyValue('--lr-source-line-height')).toBe('28px');
+
+    expect(pGrid.dataset.lrHiddenNested).toBe('true');
+    expect(pGrid.dataset.lrHiddenSource).toBeUndefined();
+
+    expect(pCol.dataset.lrHiddenSource).toBe('true');
+    expect(pCol.dataset.lrHiddenNested).toBeUndefined();
+
+    // Switch back to bilingual: clears hidden attributes and inherited typography vars
+    translator.setMode('bilingual');
+    expect(pRow.dataset.lrHiddenNested).toBeUndefined();
+    expect(pRow.style.getPropertyValue('--lr-source-font-size')).toBe('');
+    expect(pRow.style.getPropertyValue('--lr-source-font-weight')).toBe('');
+    expect(pRow.style.getPropertyValue('--lr-source-line-height')).toBe('');
+    expect(rowBlock.style.getPropertyValue('--lr-source-font-size')).toBe('');
+    expect(rowBlock.style.getPropertyValue('--lr-source-font-weight')).toBe('');
+    expect(rowBlock.style.getPropertyValue('--lr-source-line-height')).toBe('');
+
+    translator.destroy();
+  });
+
+  it('scopes readable blocks to single dominant <main> or [role="main"] when >= 2 blocks and >= 50% of page text', async () => {
+    document.body.innerHTML = `
+      <main>
+        <p id="m1">First main article paragraph discussing network telemetry and threat detection.</p>
+        <p id="m2">Second main article paragraph discussing incident response workflows.</p>
+        <p id="m3">Third main article paragraph summarizing defensive security controls.</p>
+      </main>
+      <div class="promo-widget">
+        <p id="promo">Short unrelated widget copy.</p>
+      </div>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.enable();
+
+    const observedIds = observers[0].elements.map((el) => el.id);
+    expect(observedIds).toEqual(['m1', 'm2', 'm3']);
+    expect(observedIds).not.toContain('promo');
 
     translator.destroy();
   });
