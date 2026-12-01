@@ -23,6 +23,7 @@ export async function sendBgMessage<T = unknown>(req: RuntimeRequest): Promise<T
 
 export interface BgStreamHandlers {
   onDelta: (prose: string) => void;
+  onBatchProgress?: (ev: { index: number; text: string; done: boolean }) => void;
   onDone: (payload: StreamDonePayload) => void;
   onError: (err: { message: string; code: string }) => void;
 }
@@ -48,6 +49,8 @@ export const openBgStream: OpenStreamFn = (req, handlers) => {
     const ev = raw as StreamEvent;
     if (ev.type === 'DELTA') {
       handlers.onDelta(ev.prose);
+    } else if (ev.type === 'BATCH_PROGRESS') {
+      handlers.onBatchProgress?.({ index: ev.index, text: ev.text, done: ev.done });
     } else if (ev.type === 'DONE') {
       closed = true;
       handlers.onDone(ev.payload);
