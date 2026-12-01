@@ -5,6 +5,23 @@ export interface LlmMessage {
   content: string;
 }
 
+export interface RawUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  thinkingTokens?: number;
+  cacheCreationInputTokens?: number;
+  cacheReadInputTokens?: number;
+  totalTokens?: number;
+}
+
+export interface TokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  source: 'api' | 'estimated';
+  unknownOutcome?: boolean;
+}
+
 export type LlmErrorCode =
   | 'MISSING_CONFIG'
   | 'AUTH_ERROR'
@@ -18,12 +35,19 @@ export type LlmErrorCode =
 export class LlmError extends Error {
   readonly code: LlmErrorCode;
   readonly status?: number;
+  readonly partialUsage?: TokenUsage;
 
-  constructor(code: LlmErrorCode, message: string, status?: number) {
+  constructor(
+    code: LlmErrorCode,
+    message: string,
+    status?: number,
+    partialUsage?: TokenUsage,
+  ) {
     super(message);
     this.name = 'LlmError';
     this.code = code;
     this.status = status;
+    this.partialUsage = partialUsage;
   }
 }
 
@@ -31,6 +55,8 @@ export interface StreamOptions {
   signal?: AbortSignal;
   temperature?: number;
   onDelta?: (delta: string) => void;
+  onUsage?: (usage: RawUsage) => void;
+  onResponseAccepted?: () => void;
 }
 
 export interface ModelInfo {

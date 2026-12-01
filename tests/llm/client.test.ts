@@ -1,7 +1,47 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createLlmClient } from '../../src/llm/client';
+import { resetStreamOptionsDowngradeCacheForTest } from '../../src/llm/adapters/openai-compatible';
 import { LlmError } from '../../src/llm/types';
+import { estimateMessagesTokens, estimateTextTokens } from '../../src/shared/utils/pricing';
 import type { ProviderConfig } from '../../src/shared/types/settings';
+
+function makeSseResponse(chunks: string[], status = 200): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const c of chunks) {
+        controller.enqueue(encoder.encode(c));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+function makeFailingSseResponse(
+  chunks: string[],
+  error: Error,
+  status = 200,
+): Response {
+  const encoder = new TextEncoder();
+  let index = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (index < chunks.length) {
+        controller.enqueue(encoder.encode(chunks[index++]));
+      } else {
+        controller.error(error);
+      }
+    },
+  });
+  return new Response(stream, {
+    status,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
 
 const localMagpie: ProviderConfig = {
   id: 'local-magpie',
@@ -13,8 +53,33 @@ const localMagpie: ProviderConfig = {
   stripOriginHeader: true,
 };
 
+const geminiConfig: ProviderConfig = {
+  id: 'gemini',
+  name: 'Gemini',
+  type: 'gemini',
+  baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+  apiKey: 'g-key',
+  model: 'gemini-2.5-flash',
+  stripOriginHeader: false,
+};
+
+const anthropicConfig: ProviderConfig = {
+  id: 'anthropic',
+  name: 'Claude',
+  type: 'anthropic',
+  baseUrl: 'https://api.anthropic.com/v1',
+  apiKey: 'sk-ant',
+  model: 'claude-3-5-sonnet-latest',
+  stripOriginHeader: false,
+};
+
 describe('LLM client error classification and validation', () => {
+  beforeEach(() => {
+    resetStreamOptionsDowngradeCacheForTest();
+  });
+
   afterEach(() => {
+    resetStreamOptionsDowngradeCacheForTest();
     vi.restoreAllMocks();
   });
 
@@ -55,5 +120,316 @@ describe('LLM client error classification and validation', () => {
     await expect(
       createLlmClient(localMagpie).chat([{ role: 'user', content: 'hi' }], { signal: controller.signal }),
     ).rejects.toBeInstanceOf(LlmError);
+  });
+
+  it('classifies RFC1918 172.16.x.x 403 as FORBIDDEN_ORIGIN via isLocalOrLanBaseUrl', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('forbidden', { status: 403 })));
+    await expect(
+      createLlmClient({ ...localMagpie, baseUrl: 'http://172.16.0.10:8000/v1' }).chat([
+        { role: 'user', content: 'hi' },
+      ]),
+    ).rejects.toMatchObject({
+      code: 'FORBIDDEN_ORIGIN',
+    });
+  });
+});
+
+describe('LLM client usage normalization and partialUsage', () => {
+  beforeEach(() => {
+    resetStreamOptionsDowngradeCacheForTest();
+  });
+
+  afterEach(() => {
+    resetStreamOptionsDowngradeCacheForTest();
+    vi.restoreAllMocks();
+  });
+
+  it('streamChatWithUsage and chatWithUsage return source: api on exact OpenAI-compatible match', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":15,"total_tokens":55}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"World"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        ),
+    );
+
+    const client = createLlmClient(localMagpie);
+    const res1 = await client.streamChatWithUsage([{ role: 'user', content: 'Say hello' }]);
+    expect(res1).toEqual({
+      text: 'Hello',
+      usage: {
+        promptTokens: 40,
+        completionTokens: 15,
+        totalTokens: 55,
+        source: 'api',
+      },
+    });
+
+    const res2 = await client.chatWithUsage([{ role: 'user', content: 'Say world' }]);
+    expect(res2).toEqual({
+      text: 'World',
+      usage: {
+        promptTokens: 12,
+        completionTokens: 4,
+        totalTokens: 16,
+        source: 'api',
+      },
+    });
+  });
+
+  it('includes Gemini thoughtsTokenCount in completionTokens with source: api', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        makeSseResponse([
+          'data: {"candidates":[{"content":{"parts":[{"text":"Clear"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":30,"totalTokenCount":150}}\n\n',
+        ]),
+      ),
+    );
+
+    const res = await createLlmClient(geminiConfig).streamChatWithUsage([
+      { role: 'user', content: 'Explain' },
+    ]);
+    expect(res).toEqual({
+      text: 'Clear',
+      usage: {
+        promptTokens: 100,
+        completionTokens: 50,
+        totalTokens: 150,
+        source: 'api',
+      },
+    });
+  });
+
+  it('includes Anthropic cache_creation and cache_read input tokens in promptTokens with source: api', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        makeSseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":1}}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":25}}\n\n',
+        ]),
+      ),
+    );
+
+    const res = await createLlmClient(anthropicConfig).streamChatWithUsage([
+      { role: 'user', content: 'Summarize' },
+    ]);
+    expect(res).toEqual({
+      text: 'Done',
+      usage: {
+        promptTokens: 550,
+        completionTokens: 25,
+        totalTokens: 575,
+        source: 'api',
+      },
+    });
+  });
+
+  it('keeps completionTokens honest and marks source: estimated when reportedTotal !== sum', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":160}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Yo"}}]}\n\n',
+            'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":80}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        ),
+    );
+
+    const client = createLlmClient(localMagpie);
+    const higherTotal = await client.streamChatWithUsage([{ role: 'user', content: 'test' }]);
+    expect(higherTotal.usage).toEqual({
+      promptTokens: 100,
+      completionTokens: 10,
+      totalTokens: 160,
+      source: 'estimated',
+    });
+
+    const lowerTotal = await client.streamChatWithUsage([{ role: 'user', content: 'test' }]);
+    expect(lowerTotal.usage).toEqual({
+      promptTokens: 100,
+      completionTokens: 10,
+      totalTokens: 110,
+      source: 'estimated',
+    });
+  });
+
+  it('falls back to local estimates when usage is missing or partial', async () => {
+    const messages = [{ role: 'user' as const, content: 'Translate this sentence cleanly.' }];
+    const outputText = '清晰地翻译这句话。';
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            `data: ${JSON.stringify({ choices: [{ delta: { content: outputText } }] })}\n\n`,
+            'data: [DONE]\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            `data: ${JSON.stringify({ choices: [{ delta: { content: outputText } }] })}\n\n`,
+            'data: {"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":0,"total_tokens":80}}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        ),
+    );
+
+    const client = createLlmClient(localMagpie);
+    const missing = await client.streamChatWithUsage(messages);
+    const expPrompt = estimateMessagesTokens(messages);
+    const expCompletion = estimateTextTokens(outputText);
+    expect(missing.usage).toEqual({
+      promptTokens: expPrompt,
+      completionTokens: expCompletion,
+      totalTokens: expPrompt + expCompletion,
+      source: 'estimated',
+    });
+
+    const partial = await client.streamChatWithUsage(messages);
+    expect(partial.usage).toEqual({
+      promptTokens: 80,
+      completionTokens: expCompletion,
+      totalTokens: 80 + expCompletion,
+      source: 'estimated',
+    });
+  });
+
+  it('attaches partialUsage with unknownOutcome: true on post-res.ok disconnect before first delta/usage, and omits partialUsage on pre-res.ok errors', async () => {
+    const messages = [{ role: 'user' as const, content: 'Analyze this paragraph.' }];
+    const expPrompt = estimateMessagesTokens(messages);
+
+    // 1) Post-res.ok abort before any delta or usage
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeFailingSseResponse(
+          [],
+          Object.assign(new Error('aborted mid-stream'), { name: 'AbortError' }),
+        ),
+      ),
+    );
+
+    let caughtEarlyAbort: unknown;
+    try {
+      await createLlmClient(localMagpie).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtEarlyAbort = err;
+    }
+    expect(caughtEarlyAbort).toBeInstanceOf(LlmError);
+    expect((caughtEarlyAbort as LlmError).code).toBe('ABORTED');
+    expect((caughtEarlyAbort as LlmError).partialUsage).toEqual({
+      promptTokens: expPrompt,
+      completionTokens: 0,
+      totalTokens: expPrompt,
+      source: 'estimated',
+      unknownOutcome: true,
+    });
+
+    // 2) Post-res.ok disconnect AFTER partial delta (and eager usage)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeFailingSseResponse(
+          [
+            'data: {"candidates":[{"content":{"parts":[{"text":"Partial output"}]}}],"usageMetadata":{"promptTokenCount":55,"candidatesTokenCount":4,"totalTokenCount":59}}\n\n',
+          ],
+          new TypeError('network reset'),
+        ),
+      ),
+    );
+
+    let caughtAfterUsage: unknown;
+    try {
+      await createLlmClient(geminiConfig).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtAfterUsage = err;
+    }
+    expect(caughtAfterUsage).toBeInstanceOf(LlmError);
+    expect((caughtAfterUsage as LlmError).code).toBe('NETWORK_ERROR');
+    expect((caughtAfterUsage as LlmError).partialUsage).toEqual({
+      promptTokens: 55,
+      completionTokens: 4,
+      totalTokens: 59,
+      source: 'api',
+    });
+
+    // 3) Pre-res.ok HTTP 401 and 429 must NOT attach partialUsage
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(new Response('unauthorized', { status: 401 })),
+    );
+    let caught401: unknown;
+    try {
+      await createLlmClient(localMagpie).streamChatWithUsage(messages);
+    } catch (err) {
+      caught401 = err;
+    }
+    expect(caught401).toBeInstanceOf(LlmError);
+    expect((caught401 as LlmError).code).toBe('AUTH_ERROR');
+    expect((caught401 as LlmError).partialUsage).toBeUndefined();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(new Response('rate limited', { status: 429 })),
+    );
+    let caught429: unknown;
+    try {
+      await createLlmClient(localMagpie).streamChatWithUsage(messages);
+    } catch (err) {
+      caught429 = err;
+    }
+    expect(caught429).toBeInstanceOf(LlmError);
+    expect((caught429 as LlmError).code).toBe('RATE_LIMIT');
+    expect((caught429 as LlmError).partialUsage).toBeUndefined();
+  });
+
+  it('testConnection returns { ok: true, latencyMs, usage }', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n',
+          'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":1,"total_tokens":12}}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+      ),
+    );
+
+    const res = await createLlmClient(localMagpie).testConnection();
+    expect(res.ok).toBe(true);
+    expect(typeof res.latencyMs).toBe('number');
+    expect(res.usage).toEqual({
+      promptTokens: 11,
+      completionTokens: 1,
+      totalTokens: 12,
+      source: 'api',
+    });
   });
 });

@@ -1,5 +1,42 @@
 import type { ProviderConfig } from '../../shared/types/settings';
-import type { LlmAdapter, LlmMessage, ModelInfo, StreamOptions } from '../types';
+import { normalizeBaseUrl } from '../../shared/utils/url';
+import type { LlmAdapter, LlmMessage, ModelInfo, RawUsage, StreamOptions } from '../types';
+
+const endpointsWithoutStreamOptions = new Set<string>();
+
+export function resetStreamOptionsDowngradeCacheForTest(): void {
+  endpointsWithoutStreamOptions.clear();
+}
+
+interface OpenAiUsagePayload {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+}
+
+function emitOpenAiUsage(
+  usage: OpenAiUsagePayload | null | undefined,
+  onUsage?: StreamOptions['onUsage'],
+): void {
+  if (!usage || typeof usage !== 'object' || !onUsage) return;
+  const raw: RawUsage = {};
+  let hasAny = false;
+  if (typeof usage.prompt_tokens === 'number') {
+    raw.promptTokens = usage.prompt_tokens;
+    hasAny = true;
+  }
+  if (typeof usage.completion_tokens === 'number') {
+    raw.completionTokens = usage.completion_tokens;
+    hasAny = true;
+  }
+  if (typeof usage.total_tokens === 'number') {
+    raw.totalTokens = usage.total_tokens;
+    hasAny = true;
+  }
+  if (hasAny) {
+    onUsage(raw);
+  }
+}
 
 function trimTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -12,8 +49,9 @@ async function consumeSseLines(
   if (!response.body) {
     const text = await response.text();
     for (const line of text.split(/\r?\n/)) {
-      if (line.startsWith('data:')) {
-        onData(line.slice(5).trim());
+      const trimmed = line.trim();
+      if (trimmed.startsWith('data:')) {
+        onData(trimmed.slice(5).trim());
       }
     }
     return;
@@ -37,8 +75,12 @@ async function consumeSseLines(
     }
   }
 
-  if (buffer.trim().startsWith('data:')) {
-    onData(buffer.trim().slice(5).trim());
+  buffer += decoder.decode();
+  for (const line of buffer.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('data:')) {
+      onData(trimmed.slice(5).trim());
+    }
   }
 }
 
@@ -49,6 +91,8 @@ export const openAiCompatibleAdapter = {
     options: StreamOptions,
   ): Promise<string> {
     const endpoint = `${trimTrailingSlash(config.baseUrl)}/chat/completions`;
+    const normBase = normalizeBaseUrl(config.baseUrl);
+    const includeStreamOptions = !normBase || !endpointsWithoutStreamOptions.has(normBase);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -57,17 +101,33 @@ export const openAiCompatibleAdapter = {
       headers['Authorization'] = `Bearer ${apiKey}`;
     }
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      signal: options.signal,
-      body: JSON.stringify({
+    const buildBody = (withStreamOptions: boolean): string =>
+      JSON.stringify({
         model: config.model.trim(),
         messages,
         temperature: options.temperature ?? 0.3,
         stream: true,
-      }),
+        ...(withStreamOptions ? { stream_options: { include_usage: true } } : {}),
+      });
+
+    let res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      signal: options.signal,
+      body: buildBody(includeStreamOptions),
     });
+
+    if (includeStreamOptions && res.status === 400) {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal: options.signal,
+        body: buildBody(false),
+      });
+      if (res.ok && normBase) {
+        endpointsWithoutStreamOptions.add(normBase);
+      }
+    }
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
@@ -76,14 +136,18 @@ export const openAiCompatibleAdapter = {
       throw err;
     }
 
+    options.onResponseAccepted?.();
+
     const contentType = res.headers.get('content-type') ?? '';
     // Graceful fallback if local gateway ignores stream=true and returns plain JSON
     if (contentType.includes('application/json')) {
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
+        usage?: OpenAiUsagePayload | null;
       };
       const text = data.choices?.[0]?.message?.content ?? '';
       if (text) options.onDelta?.(text);
+      emitOpenAiUsage(data.usage, options.onUsage);
       return text;
     }
 
@@ -93,6 +157,7 @@ export const openAiCompatibleAdapter = {
       try {
         const parsed = JSON.parse(data) as {
           choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+          usage?: OpenAiUsagePayload | null;
         };
         const delta =
           parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? '';
@@ -100,6 +165,7 @@ export const openAiCompatibleAdapter = {
           full += delta;
           options.onDelta?.(delta);
         }
+        emitOpenAiUsage(parsed.usage, options.onUsage);
       } catch {
         // Ignore non-JSON keepalive lines
       }

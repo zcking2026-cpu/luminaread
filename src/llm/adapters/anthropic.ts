@@ -1,5 +1,37 @@
 import type { ProviderConfig } from '../../shared/types/settings';
-import type { LlmAdapter, LlmMessage, StreamOptions } from '../types';
+import type { LlmAdapter, LlmMessage, RawUsage, StreamOptions } from '../types';
+
+interface AnthropicUsagePayload {
+  input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+  output_tokens?: number;
+}
+
+function mergeAnthropicUsage(
+  target: RawUsage,
+  usage: AnthropicUsagePayload | null | undefined,
+): boolean {
+  if (!usage || typeof usage !== 'object') return false;
+  let updated = false;
+  if (typeof usage.input_tokens === 'number') {
+    target.promptTokens = usage.input_tokens;
+    updated = true;
+  }
+  if (typeof usage.cache_creation_input_tokens === 'number') {
+    target.cacheCreationInputTokens = usage.cache_creation_input_tokens;
+    updated = true;
+  }
+  if (typeof usage.cache_read_input_tokens === 'number') {
+    target.cacheReadInputTokens = usage.cache_read_input_tokens;
+    updated = true;
+  }
+  if (typeof usage.output_tokens === 'number') {
+    target.completionTokens = usage.output_tokens;
+    updated = true;
+  }
+  return updated;
+}
 
 function trimTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -52,12 +84,15 @@ export const anthropicAdapter: LlmAdapter = {
       throw err;
     }
 
+    options.onResponseAccepted?.();
+
     let full = '';
     if (!res.body) return full;
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    const runningUsage: RawUsage = {};
 
     const handleLine = (line: string) => {
       const trimmed = line.trim();
@@ -68,10 +103,24 @@ export const anthropicAdapter: LlmAdapter = {
         const parsed = JSON.parse(payload) as {
           type?: string;
           delta?: { type?: string; text?: string };
+          message?: { usage?: AnthropicUsagePayload | null };
+          usage?: AnthropicUsagePayload | null;
         };
+        if (parsed.type === 'message_start') {
+          if (mergeAnthropicUsage(runningUsage, parsed.message?.usage)) {
+            options.onUsage?.({ ...runningUsage });
+          }
+          return;
+        }
         if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
           full += parsed.delta.text;
           options.onDelta?.(parsed.delta.text);
+          return;
+        }
+        if (parsed.type === 'message_delta') {
+          if (mergeAnthropicUsage(runningUsage, parsed.usage)) {
+            options.onUsage?.({ ...runningUsage });
+          }
         }
       } catch {
         // Ignore keepalive frames
@@ -86,7 +135,8 @@ export const anthropicAdapter: LlmAdapter = {
       buffer = lines.pop() ?? '';
       lines.forEach(handleLine);
     }
-    if (buffer) handleLine(buffer);
+    buffer += decoder.decode();
+    if (buffer) buffer.split(/\r?\n/).forEach(handleLine);
 
     return full;
   },
