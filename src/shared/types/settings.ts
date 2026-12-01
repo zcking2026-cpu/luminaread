@@ -38,11 +38,11 @@ export interface ProviderPreset {
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   {
     id: 'local-magpie',
-    label: '本地映射模型（Magpie / sol6.2 / 本地 OpenAI 兼容）',
-    description: '优先适配本地 Magpie 映射端口或本地网关，API Key 可留空，自动剥离 Origin 请求头。',
+    label: '本地 Magpie 网关（codex/gpt-6.2-sol）',
+    description: '直连本机 Magpie 网关 http://127.0.0.1:3425/v1，默认模型 codex/gpt-6.2-sol（GPT-6.2-Sol），API Key 可留空，自动剥离 Origin 请求头。',
     type: 'openai-compatible',
-    defaultBaseUrl: 'http://127.0.0.1:8000/v1',
-    defaultModel: 'sol6.2',
+    defaultBaseUrl: 'http://127.0.0.1:3425/v1',
+    defaultModel: 'codex/gpt-6.2-sol',
     allowEmptyApiKey: true,
     defaultStripOriginHeader: true,
   },
@@ -141,11 +141,11 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
 export const DEFAULT_SETTINGS: Settings = {
   primaryProvider: {
     id: 'local-magpie',
-    name: '本地映射模型（Magpie）',
+    name: '本地 Magpie 网关（codex/gpt-6.2-sol）',
     type: 'openai-compatible',
-    baseUrl: 'http://127.0.0.1:8000/v1',
+    baseUrl: 'http://127.0.0.1:3425/v1',
     apiKey: '',
-    model: 'sol6.2',
+    model: 'codex/gpt-6.2-sol',
     stripOriginHeader: true,
   },
   fastTranslationProvider: null,

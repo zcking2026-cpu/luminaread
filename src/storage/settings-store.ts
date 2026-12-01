@@ -4,13 +4,25 @@ const SETTINGS_KEY = 'luminaread_settings_v1';
 
 function mergeSettings(raw: Partial<Settings> | undefined): Settings {
   if (!raw) return structuredClone(DEFAULT_SETTINGS);
+  const primaryProvider = {
+    ...DEFAULT_SETTINGS.primaryProvider,
+    ...(raw.primaryProvider ?? {}),
+  };
+  // Migrate initial placeholder local-magpie (8000 / sol6.2) to actual local Magpie (3425 / codex/gpt-6.2-sol)
+  if (
+    primaryProvider.id === 'local-magpie' &&
+    primaryProvider.baseUrl === 'http://127.0.0.1:8000/v1' &&
+    primaryProvider.model === 'sol6.2'
+  ) {
+    primaryProvider.baseUrl = DEFAULT_SETTINGS.primaryProvider.baseUrl;
+    primaryProvider.model = DEFAULT_SETTINGS.primaryProvider.model;
+    primaryProvider.name = DEFAULT_SETTINGS.primaryProvider.name;
+  }
+
   return {
     ...DEFAULT_SETTINGS,
     ...raw,
-    primaryProvider: {
-      ...DEFAULT_SETTINGS.primaryProvider,
-      ...(raw.primaryProvider ?? {}),
-    },
+    primaryProvider,
     fastTranslationProvider:
       raw.fastTranslationProvider === undefined
         ? DEFAULT_SETTINGS.fastTranslationProvider

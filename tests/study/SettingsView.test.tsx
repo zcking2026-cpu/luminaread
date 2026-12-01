@@ -14,7 +14,7 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
         return { ok: true, data: { ...DEFAULT_SETTINGS, ...req.patch } };
       }
       if (req.type === 'LIST_MODELS') {
-        return { ok: true, data: [{ id: 'sol6.2' }, { id: 'qwen2.5-local' }] };
+        return { ok: true, data: [{ id: 'codex/gpt-6.2-sol' }, { id: 'qwen2.5-local' }] };
       }
       if (req.type === 'TEST_CONNECTION') {
         return { ok: true, data: { ok: true, latencyMs: 42 } };
@@ -35,12 +35,12 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     });
   });
 
-  it('saves local Magpie sol6.2 with blank API key, lists /models, tests connection, and links to chrome shortcuts', async () => {
+  it('saves local Magpie codex/gpt-6.2-sol with blank API key, lists /models, tests connection, and links to chrome shortcuts', async () => {
     const onSettingsChanged = vi.fn();
     render(<SettingsView onSettingsChanged={onSettingsChanged} />);
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue('sol6.2')).toBeInTheDocument();
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
     });
 
     // Pull models
@@ -68,7 +68,7 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
             primaryProvider: expect.objectContaining({
               baseUrl: 'http://127.0.0.1:8088/v1',
               apiKey: '',
-              model: 'sol6.2',
+              model: 'codex/gpt-6.2-sol',
               stripOriginHeader: true,
             }),
           }),
@@ -86,7 +86,7 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     render(<SettingsView />);
 
     await waitFor(() => {
-      expect(screen.getByDisplayValue('sol6.2')).toBeInTheDocument();
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
     });
 
     const presetSelect = screen.getByLabelText(/模型服务预设/);

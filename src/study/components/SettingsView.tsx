@@ -176,8 +176,8 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         <div>
           <h2 className="study-card-title">主 AI 大模型配置（划词讲解 · 长难句拆解 · 冷静出题）</h2>
           <p className="study-muted" style={{ margin: '4px 0 0' }}>
-            所有请求由插件后台直连，API Key 仅保存在你的本机浏览器中。使用本地 Magpie 映射的
-            sol6.2 或 Ollama 时，API Key 可留空。
+            所有请求由插件后台直连，API Key 仅保存在你的本机浏览器中。使用本地 Magpie 网关（
+            codex/gpt-6.2-sol）或 Ollama 时，API Key 可留空。
           </p>
         </div>
 
@@ -205,7 +205,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
               className="study-input"
               value={settings.primaryProvider.baseUrl}
               onChange={(e) => updatePrimary({ baseUrl: e.target.value })}
-              placeholder="http://127.0.0.1:8000/v1"
+              placeholder="http://127.0.0.1:3425/v1"
             />
           </label>
 
@@ -216,7 +216,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
               className="study-input"
               value={settings.primaryProvider.model}
               onChange={(e) => updatePrimary({ model: e.target.value })}
-              placeholder="sol6.2"
+              placeholder="codex/gpt-6.2-sol"
             />
           </label>
         </div>
