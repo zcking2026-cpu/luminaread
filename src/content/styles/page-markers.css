@@ -1,0 +1,72 @@
+.lr-bilingual-block {
+  display: block;
+  margin: 0.35em 0 0.85em 0;
+  padding: 0.25em 0.65em;
+  font-size: 0.94em;
+  line-height: 1.65;
+  color: #4f5954;
+  border-left: 2px solid rgba(76, 107, 93, 0.35);
+  background: transparent;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  user-select: text;
+}
+
+.lr-bilingual-block[data-lr-style="bordered"] {
+  background: rgba(76, 107, 93, 0.05);
+  border-left: 2.5px solid rgba(76, 107, 93, 0.55);
+  border-radius: 0 6px 6px 0;
+  padding: 0.4em 0.75em;
+}
+
+.lr-bilingual-block[data-lr-loading="true"] {
+  opacity: 0.65;
+  font-style: italic;
+}
+
+.lr-bilingual-block[data-lr-error="true"] {
+  color: #8c4a3c;
+  border-left-color: rgba(140, 74, 60, 0.45);
+}
+
+.lr-encounter-mark {
+  display: inline;
+  border-bottom: 1.5px dotted rgba(76, 107, 93, 0.72);
+  padding-bottom: 1px;
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.lr-encounter-mark::after {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  margin-left: 2px;
+  vertical-align: super;
+  border-radius: 50%;
+  background: rgba(76, 107, 93, 0.65);
+}
+
+.lr-encounter-mark:hover,
+.lr-encounter-mark:focus-visible {
+  background-color: rgba(76, 107, 93, 0.11);
+  border-bottom-color: rgba(76, 107, 93, 0.95);
+  outline: none;
+  border-radius: 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .lr-bilingual-block {
+    color: #b4beb8;
+    border-left-color: rgba(144, 181, 162, 0.4);
+  }
+  .lr-bilingual-block[data-lr-style="bordered"] {
+    background: rgba(144, 181, 162, 0.07);
+  }
+  .lr-encounter-mark {
+    border-bottom-color: rgba(144, 181, 162, 0.72);
+  }
+  .lr-encounter-mark::after {
+    background: rgba(144, 181, 162, 0.7);
+  }
+}
