@@ -8,11 +8,18 @@ describe('ContentApp controller', () => {
   let commandListener:
     | ((msg: ContentCommand, sender: unknown, sendResponse: (res: unknown) => void) => void)
     | null = null;
+  let storageChangeListener:
+    | ((
+        changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+        areaName: string,
+      ) => void)
+    | null = null;
   let sendMessageMock: ReturnType<typeof vi.fn>;
   let postMessageMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     commandListener = null;
+    storageChangeListener = null;
     document.body.innerHTML = '<p>A calm paragraph for testing commands.</p>';
     postMessageMock = vi.fn();
     sendMessageMock = vi.fn(async (req: { type: string }) => {
@@ -38,6 +45,14 @@ describe('ContentApp controller', () => {
           postMessage: postMessageMock,
           disconnect: vi.fn(),
         })),
+      },
+      storage: {
+        onChanged: {
+          addListener: vi.fn((fn) => {
+            storageChangeListener = fn;
+          }),
+          removeListener: vi.fn(),
+        },
       },
     });
   });
@@ -264,5 +279,67 @@ describe('ContentApp controller', () => {
     } finally {
       getSelectionSpy.mockRestore();
     }
+  });
+
+  it('live-syncs preferredTranslationMode and DND settings via chrome.storage.onChanged so Alt+T uses latest mode without double-invoking callbacks', async () => {
+    let currentMode: PageTranslationMode = 'off';
+    const onSetTranslationMode = vi.fn((mode: PageTranslationMode) => {
+      currentMode = mode;
+    });
+    const onToggleBilingual = vi.fn((preferred: 'bilingual' | 'chinese' = 'bilingual') => {
+      currentMode = currentMode === 'off' ? preferred : 'off';
+      return currentMode !== 'off';
+    });
+    const onClearWordScan = vi.fn();
+    const onSetBilingualStyle = vi.fn();
+
+    render(
+      <ContentApp
+        initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'bilingual' }}
+        onToggleBilingual={onToggleBilingual}
+        isBilingualEnabled={() => currentMode !== 'off'}
+        onSetTranslationMode={onSetTranslationMode}
+        getTranslationMode={() => currentMode}
+        onSetBilingualStyle={onSetBilingualStyle}
+        onRunWordScan={vi.fn().mockReturnValue(0)}
+        onClearWordScan={onClearWordScan}
+        onWordSolvedOnPage={vi.fn()}
+        registerMarkClickHandler={vi.fn()}
+      />,
+    );
+
+    expect(storageChangeListener).not.toBeNull();
+
+    // Simulate another tab updating preferredTranslationMode to 'chinese', bilingualStyle to 'bordered', and globalDoNotDisturb to true
+    await act(async () => {
+      storageChangeListener?.(
+        {
+          luminaread_settings_v1: {
+            oldValue: { ...DEFAULT_SETTINGS, preferredTranslationMode: 'bilingual' },
+            newValue: {
+              ...DEFAULT_SETTINGS,
+              preferredTranslationMode: 'chinese',
+              bilingualStyle: 'bordered',
+              globalDoNotDisturb: true,
+            },
+          },
+        },
+        'local',
+      );
+    });
+
+    expect(onSetBilingualStyle).toHaveBeenCalledWith('bordered');
+    expect(onClearWordScan).toHaveBeenCalled();
+
+    const onRes = vi.fn();
+    await act(async () => {
+      commandListener?.({ type: 'TOGGLE_BILINGUAL' }, {}, onRes);
+    });
+
+    expect(onSetTranslationMode).toHaveBeenCalledTimes(1);
+    expect(onSetTranslationMode).toHaveBeenCalledWith('chinese');
+    expect(onToggleBilingual).not.toHaveBeenCalled();
+    expect(onRes).toHaveBeenCalledWith({ ok: true, enabled: true, mode: 'chinese' });
+    expect(screen.getByRole('button', { name: '纯中文' })).toHaveAttribute('aria-pressed', 'true');
   });
 });

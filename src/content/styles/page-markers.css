@@ -90,13 +90,18 @@
   line-height: 0 !important;
 }
 
+[data-lr-hidden-nested="true"]::marker {
+  font-size: var(--lr-source-font-size, 1rem);
+  line-height: var(--lr-source-line-height, 1.65);
+}
+
 [data-lr-hidden-nested="true"] > :not(.lr-bilingual-block) {
   display: none !important;
 }
 
 [data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-mode="chinese"] {
-  font-size: 1rem;
-  line-height: 1.65;
+  font-size: var(--lr-source-font-size, 1rem);
+  line-height: var(--lr-source-line-height, 1.65);
   margin: 0;
 }
 

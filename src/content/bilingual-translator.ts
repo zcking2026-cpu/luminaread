@@ -18,8 +18,26 @@ const LEAF_DIV_FORBIDDEN_CHILDREN =
   'p, div, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, table, pre, section, article, nav, header, footer, aside';
 const INTERACTIVE_CHILDREN =
   'button, form, input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+const NESTED_CONTAINER_CHILDREN = 'pre, ul, ol, table';
+const EMBEDDED_MEDIA_SELECTOR = 'img, picture, video, audio, figure, iframe, canvas';
 const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG']);
 const MUTATION_DEBOUNCE_MS = 180;
+
+function hasEmbeddedMedia(el: HTMLElement): boolean {
+  return Boolean(el.querySelector(EMBEDDED_MEDIA_SELECTOR));
+}
+
+function isValidNonZeroCssValue(value: string | undefined): boolean {
+  const trimmed = value?.trim();
+  if (!trimmed) return false;
+  return !/^0+(?:\.0+)?(?:[a-z%]+)?$/i.test(trimmed);
+}
+
+function clearHiddenNested(el: HTMLElement): void {
+  delete el.dataset.lrHiddenNested;
+  el.style.removeProperty('--lr-source-font-size');
+  el.style.removeProperty('--lr-source-line-height');
+}
 
 function extractSourceText(el: HTMLElement): string {
   // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD or non-prose tags
@@ -53,10 +71,11 @@ function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] 
 
   for (const el of all) {
     if (el.closest(EXCLUDED_ANCESTORS)) continue;
+    if (el.querySelector(INTERACTIVE_CHILDREN)) continue;
+    if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
 
     if (el.tagName === 'DIV') {
       if (el.querySelector(LEAF_DIV_FORBIDDEN_CHILDREN)) continue;
-      if (el.querySelector(INTERACTIVE_CHILDREN)) continue;
       const text = extractSourceText(el);
       if (text.length < 25 || !isEnglishText(text)) continue;
       rawAccepted.push(el);
@@ -230,7 +249,7 @@ export class BilingualTranslator {
     for (const [sourceEl, block] of this.injectedBySource.entries()) {
       block.remove();
       delete sourceEl.dataset.lrHiddenSource;
-      delete sourceEl.dataset.lrHiddenNested;
+      clearHiddenNested(sourceEl);
     }
     this.injectedBySource.clear();
 
@@ -238,12 +257,33 @@ export class BilingualTranslator {
       '[data-lr-hidden-source], [data-lr-hidden-nested]',
     )) {
       delete leftover.dataset.lrHiddenSource;
-      delete leftover.dataset.lrHiddenNested;
+      clearHiddenNested(leftover);
+    }
+  }
+
+  private pruneDisconnectedBlocks(): void {
+    for (const [sourceEl, block] of Array.from(this.injectedBySource.entries())) {
+      if (sourceEl.isConnected) continue;
+      block.remove();
+      this.injectedBySource.delete(sourceEl);
+      this.observedSet.delete(sourceEl);
+      this.pendingSet.delete(sourceEl);
+      this.inFlightSet.delete(sourceEl);
+      this.observer?.unobserve(sourceEl);
+    }
+
+    for (const sourceEl of Array.from(this.observedSet)) {
+      if (sourceEl.isConnected) continue;
+      this.observedSet.delete(sourceEl);
+      this.pendingSet.delete(sourceEl);
+      this.inFlightSet.delete(sourceEl);
+      this.observer?.unobserve(sourceEl);
     }
   }
 
   private observeReadableBlocks(): void {
     if (this.mode === 'off' || !this.observer) return;
+    this.pruneDisconnectedBlocks();
     const blocks = collectReadableBlocks(document.body);
     for (const el of blocks) {
       if (
@@ -268,22 +308,40 @@ export class BilingualTranslator {
   private handleMutations(mutations: MutationRecord[]): void {
     if (this.mode === 'off') return;
     let hasExternalAddition = false;
+    let hasExternalRemoval = false;
 
     for (const mutation of mutations) {
-      if (mutation.type !== 'childList' || mutation.addedNodes.length === 0) continue;
+      if (mutation.type !== 'childList') continue;
       if (this.isOwnUiNode(mutation.target)) continue;
 
-      for (const added of Array.from(mutation.addedNodes)) {
-        if (this.isOwnUiNode(added)) continue;
-        if (
-          added instanceof Element ||
-          (added.nodeType === Node.TEXT_NODE && (added.textContent?.trim().length ?? 0) > 0)
-        ) {
-          hasExternalAddition = true;
-          break;
+      if (!hasExternalAddition && mutation.addedNodes.length > 0) {
+        for (const added of Array.from(mutation.addedNodes)) {
+          if (this.isOwnUiNode(added)) continue;
+          if (
+            added instanceof Element ||
+            (added.nodeType === Node.TEXT_NODE && (added.textContent?.trim().length ?? 0) > 0)
+          ) {
+            hasExternalAddition = true;
+            break;
+          }
         }
       }
-      if (hasExternalAddition) break;
+
+      if (!hasExternalRemoval && mutation.removedNodes.length > 0) {
+        for (const removed of Array.from(mutation.removedNodes)) {
+          if (this.isOwnUiNode(removed)) continue;
+          if (removed instanceof Element) {
+            hasExternalRemoval = true;
+            break;
+          }
+        }
+      }
+
+      if (hasExternalAddition && hasExternalRemoval) break;
+    }
+
+    if (hasExternalRemoval) {
+      this.pruneDisconnectedBlocks();
     }
 
     if (!hasExternalAddition) return;
@@ -297,7 +355,7 @@ export class BilingualTranslator {
   }
 
   private handleVisibleBlock(el: HTMLElement): void {
-    if (this.mode === 'off') return;
+    if (this.mode === 'off' || !el.isConnected) return;
     if (this.injectedBySource.has(el) || this.inFlightSet.has(el)) return;
     const text = extractSourceText(el);
     const cached = this.cache.get(text);
@@ -344,8 +402,10 @@ export class BilingualTranslator {
         const translated = translations[idx]?.trim();
         if (translated) {
           this.cache.set(texts[idx], translated);
-          this.renderTranslation(el, translated, false);
-        } else {
+          if (el.isConnected) {
+            this.renderTranslation(el, translated, false);
+          }
+        } else if (el.isConnected) {
           this.renderTranslation(el, '（该段译文暂缺，可重试）', false, true);
         }
       });
@@ -354,7 +414,9 @@ export class BilingualTranslator {
       const msg = err instanceof Error ? err.message : '翻译请求失败';
       batch.forEach((el) => {
         this.inFlightSet.delete(el);
-        this.renderTranslation(el, `翻译暂不可用：${msg}`, false, true);
+        if (el.isConnected) {
+          this.renderTranslation(el, `翻译暂不可用：${msg}`, false, true);
+        }
       });
     } finally {
       this.activeBatches = Math.max(0, this.activeBatches - 1);
@@ -368,7 +430,9 @@ export class BilingualTranslator {
     const isLoading = block.dataset.lrLoading === 'true';
     const isError = block.dataset.lrError === 'true';
     const effectiveMode: 'bilingual' | 'chinese' =
-      this.mode === 'chinese' && !isLoading && !isError ? 'chinese' : 'bilingual';
+      this.mode === 'chinese' && !isLoading && !isError && !hasEmbeddedMedia(sourceEl)
+        ? 'chinese'
+        : 'bilingual';
 
     block.dataset.lrMode = effectiveMode;
     block.dataset.lrTag = sourceEl.tagName.toLowerCase();
@@ -376,14 +440,23 @@ export class BilingualTranslator {
     if (effectiveMode === 'chinese') {
       if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
         delete sourceEl.dataset.lrHiddenSource;
-        sourceEl.dataset.lrHiddenNested = 'true';
+        if (sourceEl.dataset.lrHiddenNested !== 'true') {
+          const cs = window.getComputedStyle(sourceEl);
+          if (isValidNonZeroCssValue(cs.fontSize)) {
+            sourceEl.style.setProperty('--lr-source-font-size', cs.fontSize);
+          }
+          if (isValidNonZeroCssValue(cs.lineHeight)) {
+            sourceEl.style.setProperty('--lr-source-line-height', cs.lineHeight);
+          }
+          sourceEl.dataset.lrHiddenNested = 'true';
+        }
       } else {
-        delete sourceEl.dataset.lrHiddenNested;
+        clearHiddenNested(sourceEl);
         sourceEl.dataset.lrHiddenSource = 'true';
       }
     } else {
       delete sourceEl.dataset.lrHiddenSource;
-      delete sourceEl.dataset.lrHiddenNested;
+      clearHiddenNested(sourceEl);
     }
   }
 

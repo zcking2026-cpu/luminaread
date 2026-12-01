@@ -517,10 +517,145 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
       expect(getComputedStyle(document.getElementById('hidden-p')!).display).toBe('none');
       expect(getComputedStyle(document.getElementById('hidden-li')!).fontSize).toBe('0px');
       expect(getComputedStyle(document.getElementById('nested-span')!).display).toBe('none');
-      expect(getComputedStyle(document.getElementById('nested-zh')!).fontSize).toBe('1rem');
+      expect(getComputedStyle(document.getElementById('nested-zh')!).fontSize).toBe(
+        'var(--lr-source-font-size, 1rem)',
+      );
       expect(getComputedStyle(document.getElementById('nested-zh')!).display).toBe('block');
     } finally {
       styleEl.remove();
     }
+  });
+
+  it('excludes li with interactive controls, code blocks, or nested lists while keeping inner prose and embedded media visible in chinese mode', async () => {
+    document.body.innerHTML = `
+      <article>
+        <ul>
+          <li id="li-btn">Step with action button <button type="button">Deploy Machine</button> should not be hidden.</li>
+          <li id="li-pre">Run command below:<pre><code>nmap -sV 10.10.10.10</code></pre></li>
+          <li id="li-nested">
+            Parent item introducing a sub-list that should not swallow inner items.
+            <ul>
+              <li id="li-inner">Nested leaf list item with enough English text to translate cleanly.</li>
+            </ul>
+          </li>
+          <li id="li-wrap">
+            <p id="p-inner">Inner paragraph inside a list item should still translate cleanly.</p>
+          </li>
+        </ul>
+        <p id="p-img"><img src="https://example.com/diagram.png" alt="network diagram" />This paragraph explains the architecture diagram shown above.</p>
+      </article>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const observedIds = observers[0].elements.map((el) => el.id);
+    expect(observedIds).not.toContain('li-btn');
+    expect(observedIds).not.toContain('li-pre');
+    expect(observedIds).not.toContain('li-nested');
+    expect(observedIds).not.toContain('li-wrap');
+    expect(observedIds).toContain('li-inner');
+    expect(observedIds).toContain('p-inner');
+    expect(observedIds).toContain('p-img');
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(3);
+    });
+
+    const pImg = document.getElementById('p-img')!;
+    expect(pImg.dataset.lrHiddenSource).toBeUndefined();
+    expect(pImg.nextElementSibling?.getAttribute('data-lr-mode')).toBe('bilingual');
+    expect(document.getElementById('li-inner')?.dataset.lrHiddenNested).toBe('true');
+    expect(document.getElementById('p-inner')?.dataset.lrHiddenSource).toBe('true');
+
+    translator.destroy();
+  });
+
+  it('captures original font-size and line-height for ::marker preservation on nested containers and clears them on off/bilingual', async () => {
+    const cssPath = resolve(__dirname, '../../src/content/styles/page-markers.css');
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toContain('[data-lr-hidden-nested="true"]::marker');
+    expect(css).toContain('var(--lr-source-font-size, 1rem)');
+    expect(css).toContain('var(--lr-source-line-height, 1.65)');
+
+    document.body.innerHTML = `
+      <ol>
+        <li id="li-pure" style="font-size: 15px; line-height: 24px;">Pure text ordered list item that should preserve its list number marker.</li>
+      </ol>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-mode="chinese"]')).toHaveLength(1);
+    });
+
+    const li = document.getElementById('li-pure')!;
+    expect(li.dataset.lrHiddenNested).toBe('true');
+    expect(li.style.getPropertyValue('--lr-source-font-size')).toBe('15px');
+    expect(li.style.getPropertyValue('--lr-source-line-height')).toBe('24px');
+
+    translator.setMode('off');
+    expect(li.dataset.lrHiddenNested).toBeUndefined();
+    expect(li.style.getPropertyValue('--lr-source-font-size')).toBe('');
+    expect(li.style.getPropertyValue('--lr-source-line-height')).toBe('');
+
+    translator.destroy();
+  });
+
+  it('prunes orphaned sibling .lr-bilingual-block nodes when React SPA conditionally unmounts source elements', async () => {
+    document.body.innerHTML = `
+      <main id="spa-container">
+        <p id="cond">Conditional React paragraph with enough English text.</p>
+        <p id="keep">Persistent React paragraph that stays mounted on screen.</p>
+      </main>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block[data-lr-mode="chinese"]')).toHaveLength(2);
+    });
+
+    // Simulate React conditional unmount of #cond (only removes #cond, leaving sibling .lr-bilingual-block behind initially)
+    document.getElementById('cond')!.remove();
+
+    await vi.waitFor(
+      () => {
+        expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(1);
+      },
+      { timeout: 1500 },
+    );
+
+    const remainingBlock = document.querySelector('.lr-bilingual-block')!;
+    expect(remainingBlock.previousElementSibling?.id).toBe('keep');
+
+    translator.destroy();
   });
 });
