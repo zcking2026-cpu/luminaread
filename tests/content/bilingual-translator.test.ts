@@ -526,13 +526,18 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
       expect(getComputedStyle(document.getElementById('nested-zh')!).fontSize).toBe(
         'var(--lr-source-font-size, 1rem)',
       );
-      expect(getComputedStyle(document.getElementById('nested-zh')!).display).toBe('block');
+      expect(getComputedStyle(document.getElementById('nested-zh')!).display).toBe('inline');
     } finally {
       styleEl.remove();
     }
   });
 
   it('excludes li with interactive controls, code blocks, or nested lists while keeping inner prose and embedded media visible in chinese mode', async () => {
+    const cssPath = resolve(__dirname, '../../src/content/styles/page-markers.css');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = readFileSync(cssPath, 'utf8');
+    document.head.appendChild(styleEl);
+
     document.body.innerHTML = `
       <article>
         <ul>
@@ -549,42 +554,70 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
             <p id="p-inner">Inner paragraph inside a list item should still translate cleanly.</p>
           </li>
         </ul>
-        <p id="p-img"><img src="https://example.com/diagram.png" alt="network diagram" />This paragraph explains the architecture diagram shown above.</p>
+        <p id="p-img"><img id="inline-img" src="https://example.com/diagram.png" alt="network diagram" />This paragraph explains the architecture diagram shown above.</p>
+        <p id="p-linked-img"><a id="img-link" href="#zoom"><img id="nested-img" src="https://example.com/zoom.png" alt="zoomable" /></a>Click the diagram to inspect its details closely.</p>
       </article>
     `;
 
     const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
     const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
-    translator.setMode('chinese');
+    try {
+      translator.setMode('chinese');
 
-    const observedIds = observers[0].elements.map((el) => el.id);
-    expect(observedIds).not.toContain('li-input');
-    expect(observedIds).not.toContain('li-btn-only');
-    expect(observedIds).not.toContain('li-pre');
-    expect(observedIds).not.toContain('li-nested');
-    expect(observedIds).not.toContain('li-wrap');
-    expect(observedIds).toContain('li-inner');
-    expect(observedIds).toContain('p-inner');
-    expect(observedIds).toContain('p-img');
+      const observedIds = observers[0].elements.map((el) => el.id);
+      expect(observedIds).not.toContain('li-input');
+      expect(observedIds).not.toContain('li-btn-only');
+      expect(observedIds).not.toContain('li-pre');
+      expect(observedIds).not.toContain('li-nested');
+      expect(observedIds).not.toContain('li-wrap');
+      expect(observedIds).toContain('li-inner');
+      expect(observedIds).toContain('p-inner');
+      expect(observedIds).toContain('p-img');
+      expect(observedIds).toContain('p-linked-img');
 
-    observers[0].callback(
-      observers[0].elements.map(
-        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
-      ),
-      {} as IntersectionObserver,
-    );
+      observers[0].callback(
+        observers[0].elements.map(
+          (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
 
-    await vi.waitFor(() => {
-      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(3);
-    });
+      await vi.waitFor(() => {
+        expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(4);
+      });
 
-    const pImg = document.getElementById('p-img')!;
-    expect(pImg.dataset.lrHiddenSource).toBeUndefined();
-    expect(pImg.nextElementSibling?.getAttribute('data-lr-mode')).toBe('bilingual');
-    expect(document.getElementById('li-inner')?.dataset.lrHiddenNested).toBe('true');
-    expect(document.getElementById('p-inner')?.dataset.lrHiddenSource).toBe('true');
+      const pImg = document.getElementById('p-img')!;
+      const pImgBlock = pImg.querySelector('.lr-bilingual-block') as HTMLElement | null;
+      expect(pImg.dataset.lrHiddenSource).toBeUndefined();
+      expect(pImg.dataset.lrHiddenNested).toBe('true');
+      expect(pImgBlock?.tagName).toBe('SPAN');
+      expect(pImgBlock?.dataset.lrMode).toBe('chinese');
+      expect(getComputedStyle(document.getElementById('inline-img')!).display).not.toBe('none');
 
-    translator.destroy();
+      const pLinkedImg = document.getElementById('p-linked-img')!;
+      const imgLink = document.getElementById('img-link')!;
+      const pLinkedBlock = pLinkedImg.querySelector('.lr-bilingual-block') as HTMLElement | null;
+      expect(pLinkedImg.dataset.lrHiddenNested).toBe('true');
+      expect(pLinkedBlock?.dataset.lrMode).toBe('chinese');
+      expect(imgLink.dataset.lrPreserveMedia).toBe('true');
+      expect(getComputedStyle(imgLink).display).not.toBe('none');
+
+      // Switching back to bilingual clears data-lr-preserve-media cleanly
+      translator.setMode('bilingual');
+      expect(pLinkedImg.dataset.lrHiddenNested).toBeUndefined();
+      expect(imgLink.dataset.lrPreserveMedia).toBeUndefined();
+
+      expect(document.getElementById('li-inner')?.dataset.lrHiddenNested).toBeUndefined();
+      expect(document.getElementById('p-inner')?.dataset.lrHiddenSource).toBeUndefined();
+
+      translator.setMode('chinese');
+      expect(document.getElementById('li-inner')?.dataset.lrHiddenNested).toBe('true');
+      expect(document.getElementById('p-inner')?.dataset.lrHiddenSource).toBe('true');
+      expect(imgLink.dataset.lrPreserveMedia).toBe('true');
+    } finally {
+      translator.destroy();
+      styleEl.remove();
+    }
   });
 
   it('captures original font-size and line-height for ::marker preservation on nested containers and clears them on off/bilingual', async () => {
@@ -2058,7 +2091,7 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     translator.destroy();
   });
 
-  it('routes descendant control attribute mutations bidirectionally and keeps inline buttons operable in Chinese mode even with unchanged text (F-007)', async () => {
+  it('routes descendant control attribute mutations bidirectionally, renders text glossary buttons cleanly in Chinese mode, and keeps icon-only buttons operable even with unchanged text (F-007)', async () => {
     document.body.innerHTML = `
       <form id="f1"></form>
       <p id="p-explicit">Check the <button id="btn-explicit" type="button">SSH</button> configuration carefully.</p>
@@ -2092,32 +2125,37 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     await vi.waitFor(() => {
       expect(pIconToggle.dataset.lrHiddenSource).toBe('true');
     });
-    // Inline non-submit buttons keep bilingual fallback in Chinese mode so they stay clickable!
-    expect(pExplicit.dataset.lrHiddenSource).toBeUndefined();
-    expect((pExplicit.nextElementSibling as HTMLElement).dataset.lrMode).toBe('bilingual');
-    expect(pOmitted.dataset.lrHiddenSource).toBeUndefined();
+    // Text-bearing inline glossary buttons (e.g. TryHackMe <button>SSH</button> / <button>LLM</button>)
+    // respect pure Chinese mode instead of forcing bilingual side-by-side fallback.
+    expect(pExplicit.dataset.lrHiddenSource).toBe('true');
+    expect((pExplicit.nextElementSibling as HTMLElement).dataset.lrMode).toBe('chinese');
+    expect(pOmitted.dataset.lrHiddenSource).toBe('true');
+    expect((pOmitted.nextElementSibling as HTMLElement).dataset.lrMode).toBe('chinese');
 
-    // 1. Explicit type="button" stays eligible & operable even after gaining form="f1"
+    // 1. Explicit type="button" stays eligible even after gaining form="f1"
     const btnExplicit = document.getElementById('btn-explicit')!;
     btnExplicit.setAttribute('form', 'f1');
     await new Promise((r) => setTimeout(r, 550));
     expect(pExplicit.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+    expect(pExplicit.dataset.lrHiddenSource).toBe('true');
 
-    // 2. Omitted-type button gaining form="f1" becomes form-associated submit -> routes to ancestor <p> and removes translation!
+    // 2. Omitted-type button gaining form="f1" becomes form-associated submit -> routes to ancestor <p>, unhides source, and removes translation!
     const btnOmitted = document.getElementById('btn-omitted')!;
     btnOmitted.setAttribute('form', 'f1');
     await vi.waitFor(
       () => {
         expect(pOmitted.nextElementSibling?.classList.contains('lr-bilingual-block')).toBeFalsy();
+        expect(pOmitted.dataset.lrHiddenSource).toBeUndefined();
       },
       { timeout: 1200 },
     );
 
-    // 3. Explicit type="button" mutated to type="submit" -> routes to ancestor <p> and removes translation!
+    // 3. Explicit type="button" mutated to type="submit" -> routes to ancestor <p>, unhides source, and removes translation!
     btnExplicit.setAttribute('type', 'submit');
     await vi.waitFor(
       () => {
         expect(pExplicit.nextElementSibling?.classList.contains('lr-bilingual-block')).toBeFalsy();
+        expect(pExplicit.dataset.lrHiddenSource).toBeUndefined();
       },
       { timeout: 1200 },
     );
@@ -3051,5 +3089,90 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
 
     translator.destroy();
     await resetDbForTest();
+  });
+
+  it('translates single-word and short English table headers/cells while skipping numbers, acronyms, code tokens, and pure code cells', async () => {
+    document.body.innerHTML = `
+      <main>
+        <table>
+          <thead>
+            <tr>
+              <th id="th-range">Temperature Range</th>
+              <th id="th-behaviour">Behaviour</th>
+              <th id="th-best">Best For</th>
+              <th id="th-status"><p id="p-status">Status</p></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td id="td-num">0.0 - 0.3</td>
+              <td id="td-desc">Always picks the highest probability token</td>
+              <td id="td-enabled">Enabled</td>
+              <td id="td-no">No</td>
+            </tr>
+            <tr>
+              <td id="td-plus">1.5+</td>
+              <td id="td-acronym">SSH</td>
+              <td id="td-camel">maxTokens</td>
+              <td id="td-snake">snake_case</td>
+            </tr>
+            <tr>
+              <td id="td-flag">--verbose</td>
+              <td id="td-pure-code"><code>temperature</code></td>
+              <td id="td-mixed-code">Set <code>temperature</code> lower for deterministic output</td>
+              <td id="td-zh">温度范围</td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const observedIds = obs.elements.map((el) => el.id);
+
+    // Translatable table headers & cells (including single words & <p> inside <th>)
+    expect(observedIds).toContain('th-range');
+    expect(observedIds).toContain('th-behaviour');
+    expect(observedIds).toContain('th-best');
+    expect(observedIds).toContain('p-status');
+    expect(observedIds).not.toContain('th-status'); // wrapper <th> skipped in favor of inner <p>
+    expect(observedIds).toContain('td-desc');
+    expect(observedIds).toContain('td-enabled');
+    expect(observedIds).toContain('td-no');
+    expect(observedIds).toContain('td-mixed-code');
+
+    // Non-translatable cells skipped cleanly
+    expect(observedIds).not.toContain('td-num');
+    expect(observedIds).not.toContain('td-plus');
+    expect(observedIds).not.toContain('td-acronym');
+    expect(observedIds).not.toContain('td-camel');
+    expect(observedIds).not.toContain('td-snake');
+    expect(observedIds).not.toContain('td-flag');
+    expect(observedIds).not.toContain('td-pure-code');
+    expect(observedIds).not.toContain('td-zh');
+
+    obs.callback(
+      obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.getElementById('th-behaviour')?.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：Behaviour',
+      );
+      expect(document.getElementById('td-enabled')?.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：Enabled',
+      );
+      expect(document.getElementById('td-no')?.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：No',
+      );
+      expect(document.getElementById('p-status')?.nextElementSibling?.textContent).toBe('译：Status');
+    });
+
+    translator.destroy();
   });
 });

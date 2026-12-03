@@ -63,6 +63,52 @@ export function isTranslatableProseText(
   return true;
 }
 
+const SHORT_TWO_LETTER_TABLE_WORDS = new Set(['no', 'on', 'up', 'by', 'to', 'or', 'in']);
+
+export function isTranslatableTableCellText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (PURE_URL_OR_PATH_REGEX.test(trimmed)) return false;
+
+  const latinMatches = trimmed.match(/[A-Za-z]/g) ?? [];
+  if (latinMatches.length === 0) return false;
+
+  const cjkMatches = trimmed.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? [];
+  const letterTotal = latinMatches.length + cjkMatches.length;
+  if (letterTotal === 0 || latinMatches.length / letterTotal < 0.5) return false;
+
+  const hasWhitespace = /\s/.test(trimmed);
+
+  // Full multi-word prose inside a table cell (may legitimately cite code, flags, or versions inline)
+  if (
+    hasWhitespace &&
+    !/^--[A-Za-z]/.test(trimmed) &&
+    isTranslatableProseText(trimmed, { minChars: 8, minLatin: 6 })
+  ) {
+    return true;
+  }
+
+  // Reject single-token or short code literals, CLI flags, dotted identifiers/versions, camelCase, and digit-glued units
+  if (/[`{}[\]<>\\_=|@$%^&*+]/.test(trimmed)) return false;
+  if (/^[-./]/.test(trimmed)) return false;
+  if (/[A-Za-z0-9]\.[A-Za-z0-9]/.test(trimmed)) return false;
+  if (/[a-z][A-Z]/.test(trimmed)) return false;
+  if (/[A-Za-z]\d|\d[A-Za-z]/.test(trimmed)) return false;
+
+  const words = trimmed.match(/[A-Za-z]+(?:[-'][A-Za-z]+)*/g) ?? [];
+  if (words.length === 0) return false;
+
+  if (words.length === 1) {
+    const word = words[0];
+    // Skip short all-caps technical acronyms (ID, IP, OK, API, SSH, TCP, HTTP, JSON, URL, N/A, etc.)
+    if (/^[A-Z-]+$/.test(word) && word.length <= 5) return false;
+    if (word.length >= 3) return true;
+    return !/^[A-Z]+$/.test(word) && SHORT_TWO_LETTER_TABLE_WORDS.has(word.toLowerCase());
+  }
+
+  return latinMatches.length >= 3;
+}
+
 export function truncateContextAround(
   paragraph: string,
   target: string,

@@ -5,7 +5,7 @@ import type {
   TranslationStyle,
 } from '../shared/types/settings';
 import { parseSafeInlineMarkup } from '../shared/utils/inline-markup';
-import { isTranslatableProseText } from '../shared/utils/text';
+import { isTranslatableProseText, isTranslatableTableCellText } from '../shared/utils/text';
 import { normalizePageUrl } from '../shared/utils/url';
 
 export type BatchProgressCallback = (
@@ -224,6 +224,11 @@ function clearTypographyVars(el: HTMLElement): void {
 
 function clearHiddenNested(el: HTMLElement): void {
   delete el.dataset.lrHiddenNested;
+  for (const child of Array.from(el.children)) {
+    if (child instanceof HTMLElement && child.dataset.lrPreserveMedia === 'true') {
+      delete child.dataset.lrPreserveMedia;
+    }
+  }
   clearTypographyVars(el);
 }
 
@@ -240,6 +245,9 @@ function getNestingPlacement(sourceEl: HTMLElement): {
   }
   if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
     return { nest: true, styledCard: false, phrasingNest: false };
+  }
+  if (hasEmbeddedMedia(sourceEl)) {
+    return { nest: true, styledCard: false, phrasingNest: sourceEl.tagName === 'P' };
   }
   const parent = sourceEl.parentElement;
   if (parent && isHorizontalLayout(window.getComputedStyle(parent))) {
@@ -484,9 +492,49 @@ function hasOperableInlineControl(el: HTMLElement): boolean {
   if (el.querySelector('label, summary')) return true;
   const buttons = el.querySelectorAll('button');
   for (const btn of Array.from(buttons)) {
-    if (!isBlockingFormControl(btn)) return true;
+    // Text-bearing inline glossary buttons (e.g. TryHackMe <button>LLM</button>) are part of the
+    // translated prose and should respect pure Chinese mode; only empty icon-only action buttons
+    // (no text equivalent in the translation) require keeping the source visible.
+    if (!isBlockingFormControl(btn) && (btn.textContent?.trim().length ?? 0) === 0) {
+      return true;
+    }
   }
   return false;
+}
+
+function isTableCellElement(el: HTMLElement): boolean {
+  return (
+    el.tagName === 'TH' ||
+    el.tagName === 'TD' ||
+    (el.tagName === 'P' && el.closest('td, th') !== null)
+  );
+}
+
+function collectNonCodeText(root: Node): string {
+  let out = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (
+        node.classList.contains('lr-bilingual-block') ||
+        IGNORED_TEXT_TAGS.has(tag) ||
+        tag === 'CODE' ||
+        tag === 'KBD' ||
+        tag === 'SAMP'
+      ) {
+        continue;
+      }
+      out += collectNonCodeText(node);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent ?? '';
+    }
+  }
+  return out;
+}
+
+function isPureCodeCell(el: HTMLElement): boolean {
+  if (!el.querySelector('code, kbd, samp')) return false;
+  return collectNonCodeText(el).trim().length === 0;
 }
 
 function isEligibleReadableElement(el: HTMLElement): boolean {
@@ -503,6 +551,10 @@ function isEligibleReadableElement(el: HTMLElement): boolean {
 function isTranslatableElementText(el: HTMLElement, text: string): boolean {
   if (SHORT_LABEL_TAGS.has(el.tagName)) {
     return isTranslatableHeadingText(text);
+  }
+  if (isTableCellElement(el)) {
+    if (isPureCodeCell(el)) return false;
+    return isTranslatableTableCellText(text);
   }
   if (el.tagName === 'DIV') {
     return isTranslatableProseText(text, { minChars: 12, minLatin: 8 });
@@ -544,6 +596,15 @@ function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
       if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
       const text = extractSourceText(el);
       if (!isTranslatableHeadingText(text)) continue;
+      rawAccepted.push(el);
+      continue;
+    }
+
+    if (isTableCellElement(el)) {
+      if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
+      if (isPureCodeCell(el)) continue;
+      const text = extractSourceText(el);
+      if (!isTranslatableTableCellText(text)) continue;
       rawAccepted.push(el);
       continue;
     }
@@ -1894,20 +1955,19 @@ export class BilingualTranslator {
     const isLoading = block.dataset.lrLoading === 'true';
     const isStreaming = block.dataset.lrStreaming === 'true';
     const isError = block.dataset.lrError === 'true';
+    const isNested = block.parentElement === sourceEl;
     const effectiveMode: 'bilingual' | 'chinese' =
       this.mode === 'chinese' &&
       !isLoading &&
       !isStreaming &&
       !isError &&
-      !hasEmbeddedMedia(sourceEl) &&
+      !(hasEmbeddedMedia(sourceEl) && !isNested) &&
       !hasOperableInlineControl(sourceEl)
         ? 'chinese'
         : 'bilingual';
 
     block.dataset.lrMode = effectiveMode;
     block.dataset.lrTag = sourceEl.tagName.toLowerCase();
-
-    const isNested = block.parentElement === sourceEl;
 
     if (effectiveMode === 'chinese') {
       if (
@@ -1939,6 +1999,21 @@ export class BilingualTranslator {
       if (isNested) {
         delete sourceEl.dataset.lrHiddenSource;
         sourceEl.dataset.lrHiddenNested = 'true';
+        const containsMedia = hasEmbeddedMedia(sourceEl);
+        for (const child of Array.from(sourceEl.children)) {
+          if (!(child instanceof HTMLElement) || child.classList.contains('lr-bilingual-block')) {
+            continue;
+          }
+          if (
+            containsMedia &&
+            !child.matches(EMBEDDED_MEDIA_SELECTOR) &&
+            child.querySelector(EMBEDDED_MEDIA_SELECTOR)
+          ) {
+            child.dataset.lrPreserveMedia = 'true';
+          } else if (child.dataset.lrPreserveMedia === 'true') {
+            delete child.dataset.lrPreserveMedia;
+          }
+        }
       } else {
         clearHiddenNested(sourceEl);
         sourceEl.dataset.lrHiddenSource = 'true';

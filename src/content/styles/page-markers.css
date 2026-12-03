@@ -138,11 +138,12 @@
   line-height: var(--lr-source-line-height, 1.65);
 }
 
-[data-lr-hidden-nested="true"] > :not(.lr-bilingual-block) {
+[data-lr-hidden-nested="true"] > :not(.lr-bilingual-block):not(img):not(picture):not(video):not(audio):not(figure):not(iframe):not(canvas):not([data-lr-preserve-media="true"]) {
   display: none !important;
 }
 
 [data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-mode="chinese"] {
+  display: inline;
   font-size: var(--lr-source-font-size, 1rem);
   font-weight: var(--lr-source-font-weight, inherit);
   line-height: var(--lr-source-line-height, 1.65);

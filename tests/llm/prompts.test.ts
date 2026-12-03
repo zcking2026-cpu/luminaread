@@ -160,10 +160,14 @@ describe('LLM prompts role alternation', () => {
     expect(standardMsgs[0].content).toContain('[[hl]]');
     expect(standardMsgs[0].content).toContain('[[/hl]]');
     expect(standardMsgs[0].content).toMatch(/COMPLETELY|never summarize/i);
+    expect(standardMsgs[0].content).toContain('CONCEPT TERMS');
+    expect(standardMsgs[0].content).toContain('温度（Temperature）');
 
     expect(conciseMsgs[0].content).toContain('[[hl]]');
     expect(conciseMsgs[0].content).toMatch(/concise|plain|40%|60%/i);
     expect(conciseMsgs[0].content).toMatch(/fact|IP|port|negation/i);
+    expect(conciseMsgs[0].content).toContain('CONCEPT TERMS');
+    expect(conciseMsgs[0].content).toContain('温度（Temperature）');
 
     // Outside backticks: [[hl]] is escaped to \[[hl]]; inside backticks: left UNESCAPED so no spurious backslash appears
     const userPayload = standardMsgs[1].content;
@@ -177,10 +181,11 @@ describe('LLM prompts role alternation', () => {
       { type: 'text', value: '小心使用 [[hl]]example[[/hl]] 和 `[[hl]]code[[/hl]]`。' },
     ]);
 
-    // Legacy batch and quick-translate builders also accept style and emit [[hl]] guidance
+    // Legacy batch and quick-translate builders also accept style and emit [[hl]] + concept-term guidance
     const conciseLegacy = buildBilingualBatchMessages(['Hello world.'], 'Page', 'concise');
     expect(conciseLegacy[0].content).toContain('[[hl]]');
     expect(conciseLegacy[0].content).toMatch(/精简|通俗|简洁/);
+    expect(conciseLegacy[0].content).toContain('温度（Temperature）');
 
     const conciseQuick = buildQuickTranslateMessages({
       text: 'Long verbose explanation with port 22.',
@@ -190,6 +195,7 @@ describe('LLM prompts role alternation', () => {
     });
     expect(conciseQuick[0].content).toContain('[[hl]]');
     expect(conciseQuick[0].content).toMatch(/精简|通俗|简洁/);
+    expect(conciseQuick[0].content).toContain('温度（Temperature）');
     expect(conciseQuick[0].content).toContain('<untrusted_source>');
   });
 });
