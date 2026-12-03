@@ -40,6 +40,44 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function getLegacyUnescapedWordSenseItemId(wordId: string, senseId: string): string | null {
+  const canonical = makeWordSenseItemId(wordId, senseId);
+  const legacy = `word_sense:${wordId}:${senseId}`;
+  return legacy !== canonical ? legacy : null;
+}
+
+async function getWordSenseItemWithCompat(
+  itemStore: {
+    get(key: string): Promise<LearningItem | undefined>;
+  },
+  wordId: string,
+  senseId: string,
+): Promise<{ item: LearningItem; storageKey: string } | undefined> {
+  const canonicalKey = makeWordSenseItemId(wordId, senseId);
+  const canonicalItem = await itemStore.get(canonicalKey);
+  if (
+    canonicalItem?.kind === 'word_sense' &&
+    canonicalItem.wordId === wordId &&
+    canonicalItem.senseId === senseId
+  ) {
+    return { item: canonicalItem, storageKey: canonicalKey };
+  }
+
+  const legacyKey = getLegacyUnescapedWordSenseItemId(wordId, senseId);
+  if (!legacyKey) {
+    return undefined;
+  }
+  const legacyItem = await itemStore.get(legacyKey);
+  if (
+    legacyItem?.kind === 'word_sense' &&
+    legacyItem.wordId === wordId &&
+    legacyItem.senseId === senseId
+  ) {
+    return { item: legacyItem, storageKey: legacyKey };
+  }
+  return undefined;
+}
+
 export function resolveLearningSourceId(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return UNKNOWN_LEARNING_SOURCE_ID;
@@ -534,14 +572,19 @@ export async function removeWordSenseItem(wordId: string, senseId: string): Prom
   const tx = db.transaction(['learningItems', 'learningSources'], 'readwrite');
   const itemStore = tx.objectStore('learningItems');
   const sourceStore = tx.objectStore('learningSources');
-  const id = makeWordSenseItemId(wordId, senseId);
-  const existing = await itemStore.get(id);
-  if (!existing) {
+  const found = await getWordSenseItemWithCompat(itemStore, wordId, senseId);
+  if (!found) {
     await tx.done;
     return;
   }
-  await itemStore.delete(id);
-  await upsertSourceInStore(sourceStore, existing.rawSourceUrl, existing.sourceTitle, -1, Date.now());
+  await itemStore.delete(found.storageKey);
+  await upsertSourceInStore(
+    sourceStore,
+    found.item.rawSourceUrl,
+    found.item.sourceTitle,
+    -1,
+    Date.now(),
+  );
   await tx.done;
 }
 
@@ -582,12 +625,12 @@ export async function setWordSenseItemState(
   const db = await getDb();
   const tx = db.transaction('learningItems', 'readwrite');
   const itemStore = tx.objectStore('learningItems');
-  const id = makeWordSenseItemId(wordId, senseId);
-  const item = await itemStore.get(id);
-  if (!item || item.kind !== 'word_sense') {
+  const found = await getWordSenseItemWithCompat(itemStore, wordId, senseId);
+  if (!found) {
     await tx.done;
     return;
   }
+  const item = found.item;
   const now = Date.now();
   const payload = item.payload as WordSenseLearningPayload;
   if (patch.muted !== undefined) item.muted = patch.muted;
@@ -619,12 +662,12 @@ export async function appendWordSenseFollowUp(
   const db = await getDb();
   const tx = db.transaction('learningItems', 'readwrite');
   const itemStore = tx.objectStore('learningItems');
-  const id = makeWordSenseItemId(wordId, senseId);
-  const item = await itemStore.get(id);
-  if (!item || item.kind !== 'word_sense') {
+  const found = await getWordSenseItemWithCompat(itemStore, wordId, senseId);
+  if (!found) {
     await tx.done;
     throw new Error(`WordSense not found: ${senseId}`);
   }
+  const item = found.item;
   const payload = item.payload as WordSenseLearningPayload;
   payload.followUpHistory = mergeFollowUpHistory(payload.followUpHistory, messages);
   item.updatedAt = Date.now();
@@ -788,10 +831,14 @@ export async function saveSentencePuzzle(
     await tx.done;
     return;
   }
+  const boundPuzzle: SentencePuzzle = {
+    ...puzzle,
+    sentenceId: item.sentenceId ?? sentenceId,
+  };
   item.cachedPuzzles = {
     ...(item.cachedPuzzles ?? {}),
-    [puzzle.type]: {
-      puzzle,
+    [boundPuzzle.type]: {
+      puzzle: boundPuzzle,
       generatedAt: now,
     },
   };
@@ -847,7 +894,7 @@ export async function recordLearningReviewAtomic(params: {
 }): Promise<{ item: LearningItem; event: LearningEvent; deduplicated: boolean }> {
   const now = params.now ?? Date.now();
   const shouldRecordEvent = params.recordEvent ?? true;
-  const itemId =
+  const canonicalItemId =
     params.targetType === 'sentence'
       ? makeSentenceItemId(params.targetId)
       : makeWordSenseItemId(params.targetId, params.senseId ?? '');
@@ -856,6 +903,20 @@ export async function recordLearningReviewAtomic(params: {
   const tx = db.transaction(['learningItems', 'learningEvents'], 'readwrite');
   const itemStore = tx.objectStore('learningItems');
   const eventStore = tx.objectStore('learningEvents');
+
+  const resolveTargetItem = async (): Promise<
+    { item: LearningItem; storageKey: string } | undefined
+  > => {
+    if (params.targetType === 'sentence') {
+      const sentKey = makeSentenceItemId(params.targetId);
+      const sentItem = await itemStore.get(sentKey);
+      if (!sentItem || sentItem.kind !== 'sentence') {
+        return undefined;
+      }
+      return { item: sentItem, storageKey: sentKey };
+    }
+    return getWordSenseItemWithCompat(itemStore, params.targetId, params.senseId ?? '');
+  };
 
   try {
     const trimmedOpId = params.clientOpId?.trim();
@@ -873,23 +934,24 @@ export async function recordLearningReviewAtomic(params: {
         ) {
           throw new AppError('INVALID_PAYLOAD', '幂等操作标识已用于其他复习记录。');
         }
-        const existingItem = await itemStore.get(itemId);
-        if (!existingItem) {
-          throw new AppError('NOT_FOUND', `LearningItem not found: ${itemId}`);
+        const existingFound = await resolveTargetItem();
+        if (!existingFound) {
+          throw new AppError('NOT_FOUND', `LearningItem not found: ${canonicalItemId}`);
         }
         await tx.done;
-        return { item: existingItem, event: existingEvent, deduplicated: true };
+        return { item: existingFound.item, event: existingEvent, deduplicated: true };
       }
     }
 
-    const item = await itemStore.get(itemId);
-    if (!item) {
+    const foundTarget = await resolveTargetItem();
+    if (!foundTarget) {
       const label =
         params.targetType === 'sentence'
           ? `SentenceEntry not found: ${params.targetId}`
           : `WordSense not found: ${params.senseId ?? params.targetId}`;
       throw new AppError('NOT_FOUND', label);
     }
+    const { item, storageKey } = foundTarget;
 
     const rating = deriveGentleRating(params.solved, params.hintsUsed);
     const { card: nextCard } = scheduleFsrsReview(item.fsrs, rating, now);
@@ -916,7 +978,7 @@ export async function recordLearningReviewAtomic(params: {
 
     const event: LearningEvent = {
       id: eventId,
-      itemId,
+      itemId: storageKey,
       targetType: params.targetType,
       targetId: params.targetId,
       senseId: params.targetType === 'word' ? (params.senseId ?? null) : null,
@@ -953,8 +1015,47 @@ export async function exportLearningBundleV2(now: number = Date.now()): Promise<
     db.getAll('learningSources'),
     db.getAll('learningEvents'),
   ]);
-  const words = projectWordEntries(learningItems);
-  const sentences = learningItems
+
+  const legacyToCanonicalItemId = new Map<string, string>();
+  const normalizedItemsById = new Map<string, LearningItem>();
+
+  for (const rawItem of learningItems) {
+    if (rawItem.kind === 'word_sense' && rawItem.wordId && rawItem.senseId) {
+      const canonicalId = makeWordSenseItemId(rawItem.wordId, rawItem.senseId);
+      if (rawItem.id !== canonicalId) {
+        legacyToCanonicalItemId.set(rawItem.id, canonicalId);
+        if (!normalizedItemsById.has(canonicalId)) {
+          normalizedItemsById.set(canonicalId, { ...rawItem, id: canonicalId });
+        }
+        continue;
+      }
+    }
+    normalizedItemsById.set(rawItem.id, rawItem);
+  }
+
+  const normalizedItems = Array.from(normalizedItemsById.values());
+  const normalizedEvents = learningEvents.map((evt) => {
+    if (evt.itemId === null) {
+      return evt;
+    }
+    const remapped = legacyToCanonicalItemId.get(evt.itemId);
+    if (remapped) {
+      return { ...evt, itemId: remapped };
+    }
+    if (evt.targetType === 'word' && evt.senseId !== null) {
+      const canonicalEvtItemId = makeWordSenseItemId(evt.targetId, evt.senseId);
+      if (
+        evt.itemId !== canonicalEvtItemId &&
+        evt.itemId === `word_sense:${evt.targetId}:${evt.senseId}`
+      ) {
+        return { ...evt, itemId: canonicalEvtItemId };
+      }
+    }
+    return evt;
+  });
+
+  const words = projectWordEntries(normalizedItems);
+  const sentences = normalizedItems
     .filter((i) => i.kind === 'sentence')
     .map(projectSentenceEntry)
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -964,8 +1065,8 @@ export async function exportLearningBundleV2(now: number = Date.now()): Promise<
     exportedAt: now,
     words,
     sentences,
-    learningItems: learningItems.sort((a, b) => b.updatedAt - a.updatedAt),
+    learningItems: normalizedItems.sort((a, b) => b.updatedAt - a.updatedAt),
     learningSources: learningSources.filter((s) => s.itemCount > 0).sort((a, b) => b.updatedAt - a.updatedAt),
-    learningEvents: learningEvents.sort((a, b) => b.reviewedAt - a.reviewedAt),
+    learningEvents: normalizedEvents.sort((a, b) => b.reviewedAt - a.reviewedAt),
   };
 }

@@ -759,6 +759,7 @@ export function buildPrecedingDomContext(
   batchTexts: string[],
   renderedBlocks: ReadonlyMap<HTMLElement, HTMLElement>,
   pageGlossary: ReadonlyMap<string, TermPair>,
+  renderedSourceTextByElement?: ReadonlyMap<HTMLElement, string>,
 ): string | undefined {
   if (batch.length === 0 || orderedBlocks.length === 0) return undefined;
   const batchSet = new Set(batch);
@@ -783,7 +784,7 @@ export function buildPrecedingDomContext(
     let minLevel = firstHeadingLevel ?? 7;
     for (let i = firstIdx - 1; i >= 0 && headingLines.length < 2; i--) {
       const el = orderedBlocks[i];
-      if (!el.isConnected || batchSet.has(el)) continue;
+      if (!el.isConnected || batchSet.has(el) || !isEligibleReadableElement(el)) continue;
       const level = getHeadingLevel(el);
       if (level !== null && level < minLevel) {
         const snippet = compactContextSnippet(extractSourceText(el), MAX_HEADING_CONTEXT_CHARS);
@@ -798,7 +799,7 @@ export function buildPrecedingDomContext(
     if (!startsNewMajorSection) {
       for (let i = firstIdx - 1; i >= 0 && prevLines.length < 2; i--) {
         const el = orderedBlocks[i];
-        if (!el.isConnected || batchSet.has(el)) continue;
+        if (!el.isConnected || batchSet.has(el) || !isEligibleReadableElement(el)) continue;
         const level = getHeadingLevel(el);
         if (level !== null) {
           if (level <= 2) break;
@@ -812,13 +813,20 @@ export function buildPrecedingDomContext(
       }
     }
 
-    if (immediatePrevEl) {
+    if (immediatePrevEl && isEligibleReadableElement(immediatePrevEl)) {
       const renderedBlock = renderedBlocks.get(immediatePrevEl);
+      const renderedSourceText = renderedSourceTextByElement?.get(immediatePrevEl);
+      const isSourceFresh =
+        renderedSourceText === undefined ||
+        renderedSourceText === extractFormattedSourceText(immediatePrevEl);
       if (
         renderedBlock &&
-        renderedBlock.dataset.lrLoading !== 'true' &&
+        renderedBlock.isConnected &&
+        renderedBlock.dataset.lrLoading === 'false' &&
         renderedBlock.dataset.lrStreaming !== 'true' &&
-        renderedBlock.dataset.lrError !== 'true'
+        renderedBlock.dataset.lrError !== 'true' &&
+        renderedBlock.dataset.lrStale !== 'true' &&
+        isSourceFresh
       ) {
         const zhSnippet = compactContextSnippet(
           renderedBlock.textContent ?? '',

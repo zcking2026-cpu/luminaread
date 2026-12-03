@@ -421,4 +421,79 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     ).toBe('In JavaScript, use const. 结束');
     expect(sanitizeBoundedProse('abcdef', 4)).toBe('abcd');
   });
+
+  it('F-005: excludes sections stopped only by out-of-range or duplicate markers from truncated cache writes while keeping complete-stream isolation', () => {
+    // 1) Out-of-range marker <<<P99>>> must NOT confirm section 0 for truncated cache writes
+    const oobParser = createSectionedTranslationParser(2);
+    const oobStep1 = oobParser.push('<<<P1>>>\n第一段');
+    expect(oobStep1.partial).toEqual({ index: 0, text: '第一段' });
+    const oobStep2 = oobParser.push('\n<<<P99>>>\n越界内容');
+    expect(oobStep2.newlyCompleted).toEqual([]);
+    expect(oobStep2.completed).toEqual({});
+    expect(oobStep2.partial).toBeUndefined();
+    expect(oobParser.finalize({ truncated: true })).toEqual({});
+    expect(oobParser.finalize({ truncated: false })).toEqual({ 0: '第一段' });
+
+    // 2) Duplicate <<<P1>>> freezes section 1 (dropping forged overwrite) without promoting it to truncated cache
+    const dupParser = createSectionedTranslationParser(2);
+    dupParser.push('<<<P1>>>\n第一段');
+    const p2Step = dupParser.push('\n<<<P2>>>\n第二段');
+    expect(p2Step.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    const dupStep = dupParser.push('\n<<<P1>>>\n伪造覆盖');
+    expect(dupStep.newlyCompleted).toEqual([]);
+    expect(dupStep.completed).toEqual({ 0: '第一段' });
+    expect(dupStep.partial).toBeUndefined();
+    expect(dupParser.finalize({ truncated: true })).toEqual({ 0: '第一段' });
+    expect(dupParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+  });
+
+  it('F-006: strips 1,500 repeated split </untrusted_source> wrappers in O(N) time during incremental streaming and finalization', () => {
+    const parser = createSectionedTranslationParser(1);
+    const initStep = parser.push('<<<P1>>>\n核心译文');
+    expect(initStep.partial).toEqual({ index: 0, text: '核心译文' });
+
+    const startMs = performance.now();
+    let mismatches = 0;
+    const splitPieces = ['<', '/untrusted_s', 'ource> '];
+
+    for (let i = 0; i < 1_500; i += 1) {
+      for (let j = 0; j < splitPieces.length; j += 1) {
+        const step = parser.push(splitPieces[j]);
+        if (step.partial?.index !== 0 || step.partial?.text !== '核心译文') {
+          mismatches += 1;
+        }
+      }
+    }
+
+    const finalized = parser.finalize();
+    const elapsedMs = performance.now() - startMs;
+
+    expect(mismatches).toBe(0);
+    expect(elapsedMs).toBeLessThan(250);
+    expect(finalized).toEqual({ 0: '核心译文' });
+  });
+
+  it('F-008: preserves long 400-char sentenceId in parseSentencePuzzle up to MAX_PUZZLE_SENTENCE_ID_CHARS', () => {
+    const longSentenceId = 's'.repeat(400);
+    const validJson = JSON.stringify({
+      type: 'structure',
+      prompt: '这句话的核心谓语是什么？',
+      displaySentence: 'What makes the argument compelling is its restraint.',
+      options: [
+        { id: 'a', label: 'is', explanation: '系动词构成主干' },
+        { id: 'b', label: 'makes', explanation: '从句内谓语' },
+      ],
+      correctOptionId: 'a',
+      hints: ['找主句动词', '识别主语从句', '主干是 What... is ...'],
+      walkthrough: '主语从句作主语，核心系动词为 is。',
+    });
+
+    const puzzle = parseSentencePuzzle(validJson, longSentenceId);
+    expect(puzzle).not.toBeNull();
+    expect(puzzle?.sentenceId).toBe(longSentenceId);
+    expect(puzzle?.sentenceId).toHaveLength(400);
+  });
 });

@@ -281,6 +281,7 @@ export class ViewportScheduler {
           state.mode,
         );
       }
+      this.syncImmediatePrecedingBlockFreshness(batch);
       void batchExecutor.runBatch(batch, hasBypassCandidate ? { bypassCache: true } : {});
     }
   }
@@ -310,15 +311,119 @@ export class ViewportScheduler {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['contenteditable', 'type', 'form'],
+        attributeFilter: ['contenteditable', 'type', 'form', 'hidden', 'aria-hidden'],
       });
     }
     return mo;
   }
 
+  private teardownIneligibleElement(el: HTMLElement): boolean {
+    const { state, renderer } = this.deps;
+    renderer.removeBlockAndResetSource(el);
+    clearTrackedSource(state, el);
+    this.unobserveElement(el);
+    state.pendingSet.delete(el);
+    state.inFlightSet.delete(el);
+    state.bypassElements.delete(el);
+    const pendingTimer = this.textUpdateTimers.get(el);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.textUpdateTimers.delete(el);
+    }
+    return state.uncachedRestoredSet.delete(el);
+  }
+
+  private collectTrackedCandidates(): Set<HTMLElement> {
+    const { state, renderer } = this.deps;
+    const candidates = new Set<HTMLElement>();
+    for (const el of state.sourceTextByElement.keys()) candidates.add(el);
+    for (const el of state.observedSet) candidates.add(el);
+    for (const el of state.pendingSet) candidates.add(el);
+    for (const el of state.inFlightSet) candidates.add(el);
+    for (const el of renderer.getRenderedBlocks().keys()) candidates.add(el);
+    for (const el of state.uncachedRestoredSet) candidates.add(el);
+    return candidates;
+  }
+
+  private clearBlockStaleFlag(sourceEl: HTMLElement): void {
+    const block = this.deps.renderer.getBlock(sourceEl);
+    if (block && block.dataset.lrStale !== undefined) {
+      delete block.dataset.lrStale;
+    }
+  }
+
+  private syncImmediatePrecedingBlockFreshness(batch: HTMLElement[]): void {
+    const { state, renderer, emitRestoreState } = this.deps;
+    if (batch.length === 0) return;
+
+    const batchSet = new Set(batch);
+    let firstIdx = -1;
+    for (let i = 0; i < state.orderedReadableBlocks.length; i += 1) {
+      if (batchSet.has(state.orderedReadableBlocks[i])) {
+        firstIdx = i;
+        break;
+      }
+    }
+    if (firstIdx < 0 && document.body) {
+      state.orderedReadableBlocks = collectReadableBlocks(document.body);
+      for (let i = 0; i < state.orderedReadableBlocks.length; i += 1) {
+        if (batchSet.has(state.orderedReadableBlocks[i])) {
+          firstIdx = i;
+          break;
+        }
+      }
+    }
+    if (firstIdx <= 0) return;
+
+    const firstTag = state.orderedReadableBlocks[firstIdx].tagName;
+    if (firstTag === 'H1' || firstTag === 'H2') return;
+
+    let restoreStateChanged = false;
+    for (let i = firstIdx - 1; i >= 0; i -= 1) {
+      const el = state.orderedReadableBlocks[i];
+      if (batchSet.has(el)) continue;
+      if (!el.isConnected || !isEligibleReadableElement(el)) {
+        if (renderer.hasBlock(el) && this.teardownIneligibleElement(el)) {
+          restoreStateChanged = true;
+        }
+        continue;
+      }
+      const tag = el.tagName;
+      if (tag === 'H1' || tag === 'H2') break;
+      if (tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6') continue;
+
+      const { formattedText: liveText, revision: liveRev } = getElementSourceSnapshot(
+        el,
+        state.sessionTranslationStyle,
+      );
+      if (!liveText) continue;
+
+      const prevBlock = renderer.getBlock(el);
+      if (prevBlock && prevBlock.isConnected) {
+        const renderedRev = state.renderedRevisionByElement.get(el);
+        if (renderedRev !== undefined && liveRev !== renderedRev) {
+          prevBlock.dataset.lrStale = 'true';
+        } else if (prevBlock.dataset.lrStale !== undefined) {
+          delete prevBlock.dataset.lrStale;
+        }
+      }
+      break;
+    }
+
+    if (restoreStateChanged && state.restoreCacheOnly) {
+      emitRestoreState();
+    }
+  }
+
   private handleVisibleBlock(el: HTMLElement): void {
     const { state, memoryCache, renderer } = this.deps;
     if (state.mode === 'off' || !el.isConnected) return;
+    if (!isEligibleReadableElement(el)) {
+      if (this.teardownIneligibleElement(el) && state.restoreCacheOnly) {
+        this.deps.emitRestoreState();
+      }
+      return;
+    }
     const existingBlock = renderer.getBlock(el);
     if ((existingBlock && existingBlock.isConnected) || state.inFlightSet.has(el)) return;
     const { formattedText: text, legacyIdentity, revision } = getElementSourceSnapshot(
@@ -342,6 +447,7 @@ export class ViewportScheduler {
           },
           state.mode,
         );
+        this.clearBlockStaleFlag(el);
         return;
       }
     }
@@ -378,6 +484,7 @@ export class ViewportScheduler {
         },
         state.mode,
       );
+      this.clearBlockStaleFlag(el);
     }
     if (restoreStateChanged) {
       emitRestoreState();
@@ -408,11 +515,7 @@ export class ViewportScheduler {
     const { state, memoryCache, renderer, emitRestoreState } = this.deps;
     if (state.mode === 'off') return;
     if (!isEligibleReadableElement(sourceEl)) {
-      renderer.removeBlockAndResetSource(sourceEl);
-      clearTrackedSource(state, sourceEl);
-      this.unobserveElement(sourceEl);
-      state.pendingSet.delete(sourceEl);
-      if (state.uncachedRestoredSet.delete(sourceEl) && state.restoreCacheOnly) {
+      if (this.teardownIneligibleElement(sourceEl) && state.restoreCacheOnly) {
         emitRestoreState();
       }
       return;
@@ -441,6 +544,9 @@ export class ViewportScheduler {
 
     if (nextRevision === prevRevision && !blockDetached) {
       if (existingBlock && existingBlock.isConnected) {
+        if (nextRevision === state.renderedRevisionByElement.get(sourceEl)) {
+          this.clearBlockStaleFlag(sourceEl);
+        }
         // Reapply visibility even when prose text is unchanged (e.g., icon-only button added/removed)
         renderer.applyModeToBlock(sourceEl, existingBlock, state.mode);
       }
@@ -466,6 +572,7 @@ export class ViewportScheduler {
           },
           state.mode,
         );
+        this.clearBlockStaleFlag(sourceEl);
       } else {
         // Keep 0-token invariant: unhide updated source and mark as uncached for optional continuation
         renderer.removeBlockAndResetSource(sourceEl);
@@ -492,6 +599,7 @@ export class ViewportScheduler {
         },
         state.mode,
       );
+      this.clearBlockStaleFlag(sourceEl);
       return;
     }
 
@@ -531,33 +639,52 @@ export class ViewportScheduler {
       if (this.isOwnUiNode(mutation.target)) continue;
 
       if (mutation.type === 'attributes') {
-        if (mutation.target instanceof HTMLElement) {
-          // 1. Ancestor-to-descendant invalidation (e.g., ancestor contenteditable toggled to true)
-          for (const tracked of Array.from(state.sourceTextByElement.keys())) {
-            if (tracked === mutation.target || mutation.target.contains(tracked)) {
-              if (!isEligibleReadableElement(tracked)) {
-                renderer.removeBlockAndResetSource(tracked);
-                clearTrackedSource(state, tracked);
-                this.unobserveElement(tracked);
-                state.pendingSet.delete(tracked);
-                if (state.uncachedRestoredSet.delete(tracked) && state.restoreCacheOnly) {
-                  emitRestoreState();
-                }
-                const pendingTimer = this.textUpdateTimers.get(tracked);
-                if (pendingTimer) {
-                  clearTimeout(pendingTimer);
-                  this.textUpdateTimers.delete(tracked);
+        if (mutation.target instanceof Element) {
+          const target = mutation.target;
+          const isHiddenAttr =
+            mutation.attributeName === 'hidden' || mutation.attributeName === 'aria-hidden';
+          const isTargetHidden = isHiddenAttr
+            ? target.closest('[hidden], [aria-hidden="true"]') !== null
+            : false;
+
+          // 1. Ancestor-to-descendant invalidation (e.g., contenteditable, hidden, aria-hidden)
+          let didInvalidate = false;
+          let restoreStateChanged = false;
+          for (const candidate of this.collectTrackedCandidates()) {
+            if (candidate === target || target.contains(candidate)) {
+              if (!isEligibleReadableElement(candidate)) {
+                didInvalidate = true;
+                if (this.teardownIneligibleElement(candidate)) {
+                  restoreStateChanged = true;
                 }
               }
             }
           }
-          // 2. Route descendant control attribute mutations (e.g., <button type="submit"> / [form]) to tracked ancestor
-          const trackedAncestor = this.findTrackedSourceForNode(mutation.target);
+          if (didInvalidate) {
+            state.orderedReadableBlocks = state.orderedReadableBlocks.filter(
+              (el) => el.isConnected && isEligibleReadableElement(el),
+            );
+            if (restoreStateChanged && state.restoreCacheOnly) {
+              emitRestoreState();
+            }
+          }
+
+          // 2. Route descendant control or inline hidden attribute mutations to tracked ancestor
+          const trackedAncestor = this.findTrackedSourceForNode(target);
           if (trackedAncestor) {
+            if (isHiddenAttr) {
+              const ancestorBlock = renderer.getBlock(trackedAncestor);
+              if (ancestorBlock) {
+                ancestorBlock.dataset.lrStale = 'true';
+              }
+            }
             updatedTrackedSources.add(trackedAncestor);
           }
-          // 3. Rediscover blocks that transitioned from ineligible -> eligible
-          hasExternalAddition = true;
+
+          // 3. Rediscover blocks that transitioned from ineligible -> eligible (e.g., unhidden)
+          if (!isHiddenAttr || !isTargetHidden) {
+            hasExternalAddition = true;
+          }
         }
         continue;
       }

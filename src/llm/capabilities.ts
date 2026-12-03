@@ -7,10 +7,18 @@ function extractModelBaseName(model: string): string {
   return slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
 }
 
+function isGpt5Model(baseName: string): boolean {
+  return /^gpt-5(?=$|[-:.])/.test(baseName);
+}
+
+function isGpt5ChatModel(baseName: string): boolean {
+  return /^gpt-5(?:\.\d+)?-chat(?=$|[-:.])/.test(baseName);
+}
+
 function isOpenAiReasoningModel(baseName: string): boolean {
   return (
     /^o[134](?:$|-|:)/.test(baseName) ||
-    /^gpt-5(?:$|-mini|-nano|-pro|-codex)/.test(baseName) ||
+    (isGpt5Model(baseName) && !isGpt5ChatModel(baseName)) ||
     baseName.includes('deepseek-reasoner') ||
     /^deepseek-r1(?:$|-|:)/.test(baseName) ||
     /^qwq(?:$|-|:)/.test(baseName)
@@ -20,7 +28,7 @@ function isOpenAiReasoningModel(baseName: string): boolean {
 function resolveOpenAiMaxTokensParam(
   baseName: string,
 ): LlmModelCapabilities['maxTokensParam'] {
-  if (/^o[134](?:$|-|:)/.test(baseName) || /^gpt-5(?=$|[-:.])/.test(baseName)) {
+  if (/^o[134](?:$|-|:)/.test(baseName) || isGpt5Model(baseName)) {
     return 'max_completion_tokens';
   }
   return 'max_tokens';

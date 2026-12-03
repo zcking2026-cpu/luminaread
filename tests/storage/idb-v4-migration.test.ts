@@ -18,6 +18,7 @@ import {
   listLearningEvents,
   listLearningItems,
   listLearningSources,
+  projectReviewLog,
   saveSentenceImitation,
   saveSentencePuzzle,
 } from '../../src/storage/learning-repo';
@@ -26,8 +27,15 @@ import {
   recordSentenceReviewAtomic,
   recordWordEncounterAtomic,
 } from '../../src/storage/review-repo';
-import { listSentences, upsertSentence } from '../../src/storage/sentence-repo';
-import { listWords, upsertWordSense } from '../../src/storage/word-repo';
+import { deleteSentence, listSentences, upsertSentence } from '../../src/storage/sentence-repo';
+import {
+  appendWordFollowUp,
+  listWords,
+  removeWordSense,
+  setSenseState,
+  upsertWordSense,
+} from '../../src/storage/word-repo';
+import { createInitialFsrsCard } from '../../src/shared/srs/fsrs';
 import {
   escapeLearningKeyComponent,
   makeEventId,
@@ -43,6 +51,7 @@ import {
   type SentenceLearningPayload,
   type WordSenseLearningPayload,
 } from '../../src/shared/types/learning';
+import { parseSentencePuzzle } from '../../src/shared/utils/stream-parser';
 import { validateExportBundleJson } from '../../src/shared/validation/runtime-schemas';
 import type {
   ExportBundle,
@@ -1806,7 +1815,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     );
   });
 
-  it('Drill 10 (F-003): v2 merge remaps linked learningEvents & embedded cachedPuzzles sentenceId while leaving detached historical events untouched', async () => {
+  it('Drill 10 (F-003): v2 merge remaps linked learningEvents & embedded cachedPuzzles sentenceId, preserves non-colliding detached events, and isolates colliding detached events', async () => {
     const t0 = 1_700_000_000_000;
     // 1. Seed existing local word ("address") and existing local sentence
     const localWordRes = await upsertWordSense(
@@ -2008,7 +2017,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
           rating: 2,
           reviewedAt: t0 + 1_400,
         },
-        // Detached historical events (item absent from bundle) MUST remain untouched
+        // Detached historical events: non-colliding stays untouched; colliding targetId gets isolated
         {
           id: 'event:evt-detached-deleted',
           itemId: makeWordSenseItemId('deleted_word_99', 'deleted_sense_99'),
@@ -2105,21 +2114,362 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
       senseId: null,
     });
 
-    // Detached historical events remain completely untouched
+    // Non-colliding detached historical event remains completely untouched
     expect(events.find((e) => e.id === 'event:evt-detached-deleted')).toMatchObject({
       itemId: makeWordSenseItemId('deleted_word_99', 'deleted_sense_99'),
       targetId: 'deleted_word_99',
       senseId: 'deleted_sense_99',
     });
-    expect(events.find((e) => e.id === 'event:evt-detached-shared-targetid')).toMatchObject({
-      itemId: makeWordSenseItemId(localWordId, 'deleted_old_sense'),
-      targetId: localWordId,
-      senseId: 'deleted_old_sense',
+
+    // Colliding detached historical events are isolated away from Destination's live localWordId ("address")
+    const sharedTargetDetached = events.find((e) => e.id === 'event:evt-detached-shared-targetid')!;
+    expect(sharedTargetDetached).toBeDefined();
+    expect(sharedTargetDetached.targetId).not.toBe(localWordId);
+    expect(sharedTargetDetached.targetId.startsWith('detached_target:')).toBe(true);
+    expect(sharedTargetDetached.senseId).toBe('deleted_old_sense');
+    expect(sharedTargetDetached.itemId).toBe(
+      makeWordSenseItemId(sharedTargetDetached.targetId, 'deleted_old_sense'),
+    );
+    expect(sharedTargetDetached.rating).toBe(4);
+    expect(sharedTargetDetached.reviewedAt).toBe(t0 + 1_600);
+
+    const nullItemDetached = events.find((e) => e.id === 'event:evt-detached-null-itemid')!;
+    expect(nullItemDetached).toBeDefined();
+    expect(nullItemDetached.itemId).toBeNull();
+    expect(nullItemDetached.senseId).toBeNull();
+    expect(nullItemDetached.targetId).not.toBe(localWordId);
+    expect(nullItemDetached.targetId.startsWith('detached_target:')).toBe(true);
+    expect(nullItemDetached.rating).toBe(4);
+    expect(nullItemDetached.reviewedAt).toBe(t0 + 1_700);
+  });
+
+  it('Drill 11 (Phase 4 F-003 regression): isolates deleted source sentence detached event when merging into destination with unrelated live sentence sharing the same ID', async () => {
+    const t0 = 1_700_000_000_000;
+    const sharedSentenceId = 'S-shared';
+
+    // 1. Source DB: seed sentence S-shared, record a review, delete S-shared (leaving detached event), export v2
+    const sourceSeedBundle: ExportBundle = {
+      version: 1,
+      exportedAt: t0,
+      words: [],
+      sentences: [
+        makeSentence({
+          id: sharedSentenceId,
+          sentence: 'Source original sentence.',
+          translation: '源库原始句子。',
+          sourceUrl: 'https://source.example.com/original',
+          sourceTitle: 'Source Doc',
+          masteryLevel: 0,
+          reviewCount: 0,
+          lastReviewedAt: undefined,
+          nextEligibleAt: t0,
+          createdAt: t0,
+          updatedAt: t0,
+        }),
+      ],
+    };
+    await importBundleFromJson(JSON.stringify(sourceSeedBundle));
+    await recordSentenceReviewAtomic({
+      sentenceId: sharedSentenceId,
+      solved: true,
+      puzzleType: 'structure',
+      hintsUsed: 1,
+      reflection: '源库复习记录',
+      clientOpId: 'op-source-s-shared',
+      now: t0 + 1_000,
     });
-    expect(events.find((e) => e.id === 'event:evt-detached-null-itemid')).toMatchObject({
-      itemId: null,
-      targetId: localWordId,
+    await deleteSentence(sharedSentenceId);
+    expect(await getSentenceEntryById(sharedSentenceId)).toBeUndefined();
+
+    const sourceV2Bundle = await exportLearningBundleV2(t0 + 2_000);
+    expect(sourceV2Bundle.sentences).toHaveLength(0);
+    expect(sourceV2Bundle.learningEvents).toHaveLength(1);
+    expect(sourceV2Bundle.learningEvents[0]).toMatchObject({
+      itemId: makeSentenceItemId(sharedSentenceId),
+      targetType: 'sentence',
+      targetId: sharedSentenceId,
       senseId: null,
     });
+
+    // 2. Destination DB: seed a DIFFERENT live sentence with id = 'S-shared', then merge Source's v2 bundle
+    await resetDbForTest();
+    const destSeedBundle: ExportBundle = {
+      version: 1,
+      exportedAt: t0,
+      words: [],
+      sentences: [
+        makeSentence({
+          id: sharedSentenceId,
+          sentence: 'Completely unrelated live destination sentence.',
+          translation: '目标库完全无关的在线句子。',
+          sourceUrl: 'https://dest.example.com/unrelated',
+          sourceTitle: 'Destination Doc',
+          masteryLevel: 0,
+          reviewCount: 0,
+          lastReviewedAt: undefined,
+          nextEligibleAt: t0,
+          createdAt: t0,
+          updatedAt: t0,
+        }),
+      ],
+    };
+    await importBundleFromJson(JSON.stringify(destSeedBundle));
+    expect(await listLearningEvents()).toHaveLength(0);
+
+    await importBundleFromJson(JSON.stringify(sourceV2Bundle));
+
+    // 3. Assert live sentence S-shared is intact & uncorrupted, while detached event is preserved & isolated
+    const liveDestSentence = await getSentenceEntryById(sharedSentenceId);
+    expect(liveDestSentence).toBeDefined();
+    expect(liveDestSentence?.sentence).toBe('Completely unrelated live destination sentence.');
+    expect(liveDestSentence?.reviewCount).toBe(0);
+
+    const destEvents = await listLearningEvents();
+    expect(destEvents).toHaveLength(1);
+    const preservedDetached = destEvents[0];
+    expect(preservedDetached.id).toBe('op:op-source-s-shared');
+    expect(preservedDetached.targetType).toBe('sentence');
+    expect(preservedDetached.senseId).toBeNull();
+    expect(preservedDetached.solved).toBe(true);
+    expect(preservedDetached.rating).toBe(3);
+    expect(preservedDetached.reviewedAt).toBe(t0 + 1_000);
+    expect(preservedDetached.reflection).toBe('源库复习记录');
+    expect(preservedDetached.itemId).not.toBe(makeSentenceItemId(sharedSentenceId));
+    expect(preservedDetached.targetId).not.toBe(sharedSentenceId);
+    expect(preservedDetached.itemId).toBe(makeSentenceItemId(preservedDetached.targetId));
+    expect(projectReviewLog(preservedDetached).targetId).not.toBe(sharedSentenceId);
+
+    // 4. Re-export v2 from Destination and restore cleanly into a fresh DB
+    const reExportedV2 = await exportLearningBundleV2(t0 + 3_000);
+    const reExportJson = JSON.stringify(reExportedV2);
+    expect(validateExportBundleJson(reExportJson).ok).toBe(true);
+
+    await resetDbForTest();
+    const restoreRes = await importBundleFromJson(reExportJson);
+    expect(restoreRes.sentencesAdded).toBe(1);
+
+    const restoredSentence = await getSentenceEntryById(sharedSentenceId);
+    expect(restoredSentence?.sentence).toBe('Completely unrelated live destination sentence.');
+    const restoredEvents = await listLearningEvents();
+    expect(restoredEvents).toHaveLength(1);
+    expect(restoredEvents[0]).toEqual(preservedDetached);
+  });
+
+  it('Drill 12 (Phase 4 F-008 regression): rebinds generated & truncated puzzle sentenceId to 400-char parent sentence ID and round-trips v2 backup', async () => {
+    const t0 = 1_700_000_000_000;
+    const longSentenceId = `long_sent_${'x'.repeat(390)}`;
+    expect(longSentenceId).toHaveLength(400);
+
+    const seedBundle: ExportBundle = {
+      version: 1,
+      exportedAt: t0,
+      words: [],
+      sentences: [
+        makeSentence({
+          id: longSentenceId,
+          sentence: 'Long IDs must remain bound inside cached sentence puzzles across backups.',
+          sourceUrl: 'https://longid.example.com/article',
+          createdAt: t0,
+          updatedAt: t0,
+        }),
+      ],
+    };
+    await importBundleFromJson(JSON.stringify(seedBundle));
+
+    const rawPuzzle = JSON.stringify({
+      type: 'structure',
+      prompt: 'Identify the main clause structure.',
+      displaySentence: 'Long IDs must remain bound inside cached sentence puzzles across backups.',
+      options: [
+        { id: 'a', label: 'Long IDs must remain bound', explanation: 'Core subject + modal predicate' },
+        { id: 'b', label: 'across backups', explanation: 'Prepositional modifier' },
+      ],
+      correctOptionId: 'a',
+      hints: ['Find the modal verb.', 'Check the main subject.', 'Option a captures the trunk.'],
+      walkthrough: 'Long IDs must remain bound forms the core clause.',
+    });
+    const parsedPuzzle = parseSentencePuzzle(rawPuzzle, longSentenceId);
+    expect(parsedPuzzle).not.toBeNull();
+    expect(parsedPuzzle!.sentenceId).toBe(longSentenceId);
+
+    // Pass a puzzle whose sentenceId was truncated to 256 chars into saveSentencePuzzle to verify repo rebinding
+    const truncatedPuzzle: SentencePuzzle = {
+      ...parsedPuzzle!,
+      sentenceId: longSentenceId.slice(0, 256),
+    };
+    expect(truncatedPuzzle.sentenceId).toHaveLength(256);
+
+    await saveSentencePuzzle(longSentenceId, truncatedPuzzle, t0 + 500);
+    const savedBeforeExport = await getSentenceEntryById(longSentenceId);
+    expect(savedBeforeExport?.cachedPuzzles?.structure?.puzzle.sentenceId).toBe(longSentenceId);
+
+    const exportedV2 = await exportLearningBundleV2(t0 + 1_000);
+    const exportedJson = JSON.stringify(exportedV2);
+    expect(validateExportBundleJson(exportedJson).ok).toBe(true);
+
+    await resetDbForTest();
+    const restoreRes = await importBundleFromJson(exportedJson);
+    expect(restoreRes.sentencesAdded).toBe(1);
+
+    const restored = await getSentenceEntryById(longSentenceId);
+    expect(restored?.cachedPuzzles?.structure?.puzzle.sentenceId).toBe(longSentenceId);
+  });
+
+  it('Drill 13 (Phase 5 F-007 regression): handles prior unescaped v4 word_sense keys across review, mute, follow-up, v2 export/restore, and removal without false split matches', async () => {
+    const t0 = 1_700_000_000_000;
+    const wordId = 'ns:word';
+    const senseId = 's:1';
+    const legacyStorageKey = `word_sense:${wordId}:${senseId}`;
+    expect(legacyStorageKey).toBe('word_sense:ns:word:s:1');
+    expect(legacyStorageKey).not.toBe(makeWordSenseItemId(wordId, senseId));
+
+    const db = await getDb();
+    const fsrs = createInitialFsrsCard(t0);
+    const legacyItem: LearningItem = {
+      id: legacyStorageKey,
+      kind: 'word_sense',
+      wordId,
+      senseId,
+      senseOrder: 0,
+      lemma: 'colonword',
+      displayWord: 'colonword',
+      inflections: ['colonword'],
+      wordMuted: false,
+      sourceId: 'https://legacykey.example.com/post',
+      rawSourceUrl: 'https://legacykey.example.com/post',
+      sourceTitle: 'Legacy Key Post',
+      dedupeKey: makeWordSenseDedupeKey('colonword', 'https://legacykey.example.com/post', 'Legacy colon key test.'),
+      payload: {
+        kind: 'word_sense',
+        wordForm: 'colonword',
+        contextMeaning: '冒号兼容义项',
+        nuanceNote: '测试未转义旧键兼容读取',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Legacy colon key test.',
+        surroundingParagraph: 'Legacy colon key test paragraph.',
+        followUpHistory: [],
+      },
+      fsrs,
+      masteryLevel: 0,
+      dueAt: t0,
+      muted: false,
+      reviewCount: 0,
+      createdAt: t0,
+      updatedAt: t0,
+    };
+    const legacyEvent: LearningEvent = {
+      id: 'event:evt-legacy-unescaped',
+      itemId: legacyStorageKey,
+      targetType: 'word',
+      targetId: wordId,
+      senseId,
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 0,
+      solved: true,
+      rating: 4,
+      reviewedAt: t0 + 100,
+    };
+    await db.put('learningItems', legacyItem);
+    await db.put('learningEvents', legacyEvent);
+    await db.put('learningSources', {
+      id: 'https://legacykey.example.com/post',
+      normalizedUrl: 'https://legacykey.example.com/post',
+      title: 'Legacy Key Post',
+      itemCount: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    // 1. Ambiguous split ('ns', 'word:s:1') must NOT falsely match legacyStorageKey ('word_sense:ns:word:s:1')
+    await expect(
+      recordWordEncounterAtomic({
+        wordId: 'ns',
+        senseId: 'word:s:1',
+        solved: true,
+        clientOpId: 'op-wrong-colon-split',
+        now: t0 + 200,
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+
+    const reviewRes = await recordWordEncounterAtomic({
+      wordId,
+      senseId,
+      solved: true,
+      clientOpId: 'op-legacy-compat-review',
+      now: t0 + 300,
+    });
+    expect(reviewRes.deduplicated).toBe(false);
+    expect(reviewRes.sense.encounterCount).toBe(1);
+    expect(reviewRes.sense.masteryLevel).toBe(1);
+
+    // Idempotent replay also finds legacy-keyed record cleanly
+    const replayRes = await recordWordEncounterAtomic({
+      wordId,
+      senseId,
+      solved: true,
+      clientOpId: 'op-legacy-compat-review',
+      now: t0 + 400,
+    });
+    expect(replayRes.deduplicated).toBe(true);
+    expect(replayRes.sense.encounterCount).toBe(1);
+
+    // 2. Mute/state update and follow-up update find and update legacy-keyed record cleanly
+    await setSenseState('ns', 'word:s:1', { muted: true, userNote: 'must-not-apply' });
+    await setSenseState(wordId, senseId, { muted: true, userNote: '已兼容更新笔记' });
+    const afterFollowUp = await appendWordFollowUp(wordId, senseId, [
+      { role: 'user', content: '兼容旧键追问测试？', createdAt: t0 + 500 },
+      { role: 'assistant', content: '可以正常追加追问。', createdAt: t0 + 501 },
+    ]);
+    expect(afterFollowUp.id).toBe(wordId);
+    expect(afterFollowUp.senses[0]).toMatchObject({
+      senseId,
+      muted: true,
+      userNote: '已兼容更新笔记',
+    });
+    expect(afterFollowUp.senses[0].followUpHistory).toHaveLength(2);
+
+    // 3. Export v2 produces a canonical valid v2 bundle
+    const exportedV2 = await exportLearningBundleV2(t0 + 600);
+    const canonicalItemId = makeWordSenseItemId(wordId, senseId);
+    expect(exportedV2.learningItems).toHaveLength(1);
+    expect(exportedV2.learningItems[0].id).toBe(canonicalItemId);
+    expect(exportedV2.learningEvents).toHaveLength(2);
+    for (const evt of exportedV2.learningEvents) {
+      expect(evt.itemId).toBe(canonicalItemId);
+    }
+    const exportedJson = JSON.stringify(exportedV2);
+    expect(validateExportBundleJson(exportedJson).ok).toBe(true);
+
+    // 4. removeWordSense('ns', 'word:s:1') does nothing; removeWordSense('ns:word', 's:1') removes legacy record cleanly
+    await removeWordSense('ns', 'word:s:1');
+    expect(await listLearningItems()).toHaveLength(1);
+    await removeWordSense(wordId, senseId);
+    expect(await listLearningItems()).toHaveLength(0);
+    expect(await listWords()).toHaveLength(0);
+
+    // 5. Round-trip v2 restore into fresh DB preserves item, state, and both events
+    await resetDbForTest();
+    const restoreRes = await importBundleFromJson(exportedJson);
+    expect(restoreRes).toEqual({
+      wordsAdded: 1,
+      wordsMerged: 0,
+      sentencesAdded: 0,
+      sanitizedUrlsCount: 0,
+    });
+    const restoredWords = await listWords();
+    expect(restoredWords).toHaveLength(1);
+    expect(restoredWords[0].id).toBe(wordId);
+    expect(restoredWords[0].senses[0]).toMatchObject({
+      senseId,
+      muted: true,
+      userNote: '已兼容更新笔记',
+      encounterCount: 1,
+      masteryLevel: 1,
+    });
+    expect(restoredWords[0].senses[0].followUpHistory).toHaveLength(2);
+    const restoredEvents = await listLearningEvents();
+    expect(restoredEvents).toHaveLength(2);
+    expect(restoredEvents.every((e) => e.itemId === canonicalItemId)).toBe(true);
   });
 });

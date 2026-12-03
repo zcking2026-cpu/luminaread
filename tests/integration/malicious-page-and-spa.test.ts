@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BilingualTranslator } from '../../src/content/bilingual-translator';
+import { buildPrecedingDomContext } from '../../src/content/translator/dom-eligibility';
 import { renderInlineHighlightedText } from '../../src/content/translator/dom-renderer';
 import { WordScanner } from '../../src/content/word-scanner';
 import { buildSectionedBatchMessages } from '../../src/llm/prompts';
@@ -618,6 +619,225 @@ describe('Phase 5 integration: malicious webpage security & large SPA dynamic DO
         expect(span).not.toBeNull();
         expect(span!.outerHTML).toBe(hiddenSnapshots.get(id));
       }
+    });
+
+    it('tears down dynamically hidden/aria-hidden blocks, strips them and stale ZH from contextBefore (both debounced and synchronous), and rediscovers on unhide', async () => {
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <h2 id="dyn-h2">Secret Section Heading</h2>
+            <p id="dyn-p1">Previously visible sensitive paragraph one.</p>
+            <p id="dyn-p2">Later visible paragraph two awaiting translation.</p>
+            <h2 id="sync-boundary-h2">Visible Synchronous Boundary</h2>
+            <section id="sync-wrap">
+              <h3 id="sync-h3">Synchronous Hidden Subheading</h3>
+              <p id="sync-p1">Synchronously hidden sensitive paragraph before debounce.</p>
+            </section>
+            <p id="sync-p2">Later paragraph triggered immediately after synchronous hide.</p>
+            <h2 id="stale-boundary-h2">Inline Stale Boundary</h2>
+            <p id="stale-p1">Visible context lead <span id="stale-inline-secret">INLINE_DYNAMIC_SECRET</span> and visible tail.</p>
+            <p id="stale-p2">Following paragraph checks stale Prev ZH suppression.</p>
+          </article>
+        </main>
+      `;
+
+      const capturedBatches: Array<{ texts: string[]; contextBefore: string | undefined }> = [];
+      const translateBatch = vi.fn(
+        async (
+          texts: string[],
+          _pageTitle: string,
+          _signal: AbortSignal,
+          options?: { contextBefore?: string },
+        ) => {
+          capturedBatches.push({
+            texts: [...texts],
+            contextBefore: options?.contextBefore,
+          });
+          return texts.map((t) => {
+            if (t.includes('Previously visible sensitive paragraph one')) {
+              return '敏感第一段旧译文';
+            }
+            if (t.includes('Synchronously hidden sensitive paragraph')) {
+              return '同步隐藏敏感旧译文';
+            }
+            if (t.includes('INLINE_DYNAMIC_SECRET')) {
+              return '内联秘密旧译文_LEAK_GUARD';
+            }
+            return `译文：${t}`;
+          });
+        },
+      );
+
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+      translator.enable();
+
+      expect(ioRecords).toHaveLength(1);
+      const dynH2 = document.getElementById('dyn-h2')!;
+      const dynP1 = document.getElementById('dyn-p1')!;
+      const dynP2 = document.getElementById('dyn-p2')!;
+      const syncBoundaryH2 = document.getElementById('sync-boundary-h2')!;
+      const syncWrap = document.getElementById('sync-wrap')!;
+      const syncH3 = document.getElementById('sync-h3')!;
+      const syncP1 = document.getElementById('sync-p1')!;
+      const syncP2 = document.getElementById('sync-p2')!;
+      const staleP1 = document.getElementById('stale-p1')!;
+      const staleInlineSecret = document.getElementById('stale-inline-secret')!;
+      const staleP2 = document.getElementById('stale-p2')!;
+
+      // 1. Discover and translate dyn-h2 and dyn-p1 first
+      triggerVisible(ioRecords[0], [dynH2, dynP1]);
+      await vi.waitFor(() => {
+        const dynP1Block = dynP1.nextElementSibling as HTMLElement | null;
+        const dynH2Block = dynH2.nextElementSibling as HTMLElement | null;
+        expect(dynH2Block?.className).toBe('lr-bilingual-block');
+        expect(dynH2Block?.dataset.lrLoading).toBe('false');
+        expect(dynP1Block?.className).toBe('lr-bilingual-block');
+        expect(dynP1Block?.dataset.lrLoading).toBe('false');
+        expect(dynP1Block?.textContent).toBe('敏感第一段旧译文');
+      });
+
+      // 2. Dynamically hide dyn-h2 (aria-hidden) and dyn-p1 (hidden) BEFORE dyn-p2 becomes visible
+      dynH2.setAttribute('aria-hidden', 'true');
+      dynP1.hidden = true;
+
+      // Wait for MutationObserver teardown & debounce processing
+      await vi.waitFor(() => {
+        expect(dynH2.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+          false,
+        );
+        expect(dynP1.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+          false,
+        );
+        expect(ioRecords[0].elements.has(dynH2)).toBe(false);
+        expect(ioRecords[0].elements.has(dynP1)).toBe(false);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 220));
+
+      // 3. Trigger visibility for dyn-p2 and verify zero context leak from hidden dyn-h2 / dyn-p1
+      triggerVisible(ioRecords[0], [dynP2]);
+      await vi.waitFor(() => {
+        const dynP2Block = dynP2.nextElementSibling as HTMLElement | null;
+        expect(dynP2Block?.className).toBe('lr-bilingual-block');
+        expect(dynP2Block?.dataset.lrLoading).toBe('false');
+      });
+
+      expect(dynP1.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+        false,
+      );
+      const dynP2Batch = capturedBatches.find((b) =>
+        b.texts.some((t) => t.includes('Later visible paragraph two awaiting translation.')),
+      );
+      expect(dynP2Batch).toBeDefined();
+      const dynP2Context = dynP2Batch?.contextBefore ?? '';
+      expect(dynP2Context).not.toContain('Secret Section Heading');
+      expect(dynP2Context).not.toContain('Previously visible sensitive paragraph one');
+      expect(dynP2Context).not.toContain('敏感第一段旧译文');
+
+      // 4. Synchronous immediate ancestor hide BEFORE MutationObserver/debounce fires:
+      //    verify BOTH direct buildPrecedingDomContext() AND end-to-end BilingualTranslator!
+      triggerVisible(ioRecords[0], [syncH3, syncP1]);
+      await vi.waitFor(() => {
+        const syncP1Block = syncP1.nextElementSibling as HTMLElement | null;
+        const syncH3Block = syncH3.nextElementSibling as HTMLElement | null;
+        expect(syncH3Block?.className).toBe('lr-bilingual-block');
+        expect(syncH3Block?.dataset.lrLoading).toBe('false');
+        expect(syncP1Block?.className).toBe('lr-bilingual-block');
+        expect(syncP1Block?.dataset.lrLoading).toBe('false');
+        expect(syncP1Block?.textContent).toBe('同步隐藏敏感旧译文');
+      });
+
+      const connectedSyncP1Block = syncP1.nextElementSibling as HTMLElement;
+      // Hide ancestor container synchronously in the same tick without awaiting microtasks or debounce
+      syncWrap.hidden = true;
+
+      // Direct check on buildPrecedingDomContext while orderedBlocks & renderedBlocks are still un-pruned
+      const directContext = buildPrecedingDomContext(
+        [syncP2],
+        [syncBoundaryH2, syncH3, syncP1, syncP2],
+        ['Later paragraph triggered immediately after synchronous hide.'],
+        new Map<HTMLElement, HTMLElement>([[syncP1, connectedSyncP1Block]]),
+        new Map(),
+      );
+      expect(directContext).toBe('[Heading] Visible Synchronous Boundary');
+      expect(directContext).not.toContain('Synchronous Hidden Subheading');
+      expect(directContext).not.toContain('Synchronously hidden sensitive paragraph');
+      expect(directContext).not.toContain('同步隐藏敏感旧译文');
+
+      // Immediately trigger sync-p2 in the exact same synchronous turn before debounce fires
+      triggerVisible(ioRecords[0], [syncP2]);
+      await vi.waitFor(() => {
+        const syncP2Block = syncP2.nextElementSibling as HTMLElement | null;
+        expect(syncP2Block?.className).toBe('lr-bilingual-block');
+        expect(syncP2Block?.dataset.lrLoading).toBe('false');
+      });
+
+      // Ancestor hide tore down both sync-h3 and sync-p1 blocks and prevented context leak
+      expect(syncH3.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+        false,
+      );
+      expect(syncP1.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+        false,
+      );
+      expect(syncWrap.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+      const syncP2Batch = capturedBatches.find((b) =>
+        b.texts.some((t) => t.includes('Later paragraph triggered immediately after synchronous hide.')),
+      );
+      expect(syncP2Batch).toBeDefined();
+      const syncP2Context = syncP2Batch?.contextBefore ?? '';
+      expect(syncP2Context).toContain('[Heading] Visible Synchronous Boundary');
+      expect(syncP2Context).not.toContain('Synchronous Hidden Subheading');
+      expect(syncP2Context).not.toContain('Synchronously hidden sensitive paragraph');
+      expect(syncP2Context).not.toContain('同步隐藏敏感旧译文');
+
+      // 5. Synchronous inline child hide before TEXT_UPDATE_DEBOUNCE_MS suppresses stale [Prev ZH]
+      triggerVisible(ioRecords[0], [staleP1]);
+      await vi.waitFor(() => {
+        const staleP1Block = staleP1.nextElementSibling as HTMLElement | null;
+        expect(staleP1Block?.className).toBe('lr-bilingual-block');
+        expect(staleP1Block?.dataset.lrLoading).toBe('false');
+        expect(staleP1Block?.textContent).toBe('内联秘密旧译文_LEAK_GUARD');
+      });
+
+      staleInlineSecret.hidden = true;
+      triggerVisible(ioRecords[0], [staleP2]);
+      await vi.waitFor(() => {
+        const staleP2Block = staleP2.nextElementSibling as HTMLElement | null;
+        expect(staleP2Block?.className).toBe('lr-bilingual-block');
+        expect(staleP2Block?.dataset.lrLoading).toBe('false');
+      });
+
+      const staleP2Batch = capturedBatches.find((b) =>
+        b.texts.some((t) => t.includes('Following paragraph checks stale Prev ZH suppression.')),
+      );
+      expect(staleP2Batch).toBeDefined();
+      const staleP2Context = staleP2Batch?.contextBefore ?? '';
+      expect(staleP2Context).toContain('[Prev] Visible context lead and visible tail.');
+      expect(staleP2Context).not.toContain('INLINE_DYNAMIC_SECRET');
+      expect(staleP2Context).not.toContain('内联秘密旧译文_LEAK_GUARD');
+      expect(staleP2Context).not.toContain('[Prev ZH]');
+
+      // 6. Unhide dyn-p1 and sync-wrap and verify clean rediscovery & re-translation
+      dynP1.hidden = false;
+      syncWrap.hidden = false;
+
+      await vi.waitFor(
+        () => {
+          expect(ioRecords[0].elements.has(dynP1)).toBe(true);
+          expect(ioRecords[0].elements.has(syncH3)).toBe(true);
+          expect(ioRecords[0].elements.has(syncP1)).toBe(true);
+        },
+        { timeout: 1_200 },
+      );
+
+      triggerVisible(ioRecords[0], [dynP1]);
+      await vi.waitFor(() => {
+        const restoredBlock = dynP1.nextElementSibling as HTMLElement | null;
+        expect(restoredBlock?.className).toBe('lr-bilingual-block');
+        expect(restoredBlock?.dataset.lrLoading).toBe('false');
+        expect(restoredBlock?.textContent).toBe('敏感第一段旧译文');
+      });
     });
   });
 

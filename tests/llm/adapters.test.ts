@@ -700,4 +700,143 @@ describe('LLM adapters', () => {
     });
     expect(gemFinish2).toEqual([]);
   });
+
+  it('enforces strict field attribution in isStreamOptionsUnsupported400 and refuses unrelated/cross-clause 400 resends (F-004)', async () => {
+    // 1) Non-stream_options structured param, FastAPI loc, cross-clause free text, and split JSON key/message MUST NOT resend
+    const noResendBodies = [
+      JSON.stringify({
+        error: {
+          param: 'temperature',
+          message: 'unsupported parameter; note stream_options is ok',
+        },
+      }),
+      JSON.stringify({
+        detail: [
+          {
+            loc: ['body', 'messages'],
+            type: 'value_error',
+            msg: 'invalid; stream_options ignored',
+          },
+        ],
+      }),
+      'Invalid API schema for messages. Docs mention stream_options.',
+      JSON.stringify({
+        error: {
+          code: 'invalid',
+          message: 'Docs mention stream_options.',
+        },
+      }),
+    ];
+
+    const noResendFetch = vi.fn();
+    for (const body of noResendBodies) {
+      noResendFetch.mockResolvedValueOnce(new Response(body, { status: 400 }));
+    }
+    noResendFetch.mockResolvedValueOnce(
+      makeSseResponse([
+        'data: {"choices":[{"delta":{"content":"Still includes stream_options"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', noResendFetch);
+
+    for (let i = 0; i < noResendBodies.length; i += 1) {
+      await expect(
+        openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: 'hi' }], {}),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    const probeAfter = await openAiCompatibleAdapter.streamChat(
+      baseOpenAiConfig,
+      [{ role: 'user', content: 'hi' }],
+      {},
+    );
+    expect(probeAfter).toBe('Still includes stream_options');
+    expect(noResendFetch).toHaveBeenCalledTimes(noResendBodies.length + 1);
+    expect(
+      JSON.parse(String(noResendFetch.mock.calls[noResendBodies.length][1].body)).stream_options,
+    ).toEqual({ include_usage: true });
+
+    // 2) Genuine rejections (plain-text clause, OpenAI error.param, FastAPI detail[].loc) DO downgrade and succeed
+    const genuineBodies = [
+      'Unrecognized request argument supplied: stream_options',
+      JSON.stringify({ error: { param: 'stream_options', message: 'Unsupported parameter' } }),
+      JSON.stringify({
+        detail: [
+          {
+            loc: ['body', 'stream_options'],
+            type: 'extra_forbidden',
+            msg: 'Extra inputs are not permitted',
+          },
+        ],
+      }),
+    ];
+
+    for (const [idx, body] of genuineBodies.entries()) {
+      resetStreamOptionsDowngradeCacheForTest();
+      const genuineFetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(body, { status: 400 }))
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            `data: {"choices":[{"delta":{"content":"Downgraded ${idx}"}}]}\n\n`,
+            'data: [DONE]\n\n',
+          ]),
+        );
+      vi.stubGlobal('fetch', genuineFetch);
+
+      const text = await openAiCompatibleAdapter.streamChat(
+        baseOpenAiConfig,
+        [{ role: 'user', content: 'hi' }],
+        {},
+      );
+      expect(text).toBe(`Downgraded ${idx}`);
+      expect(genuineFetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(genuineFetch.mock.calls[0][1].body)).stream_options).toEqual({
+        include_usage: true,
+      });
+      expect(
+        JSON.parse(String(genuineFetch.mock.calls[1][1].body)).stream_options,
+      ).toBeUndefined();
+    }
+  });
+
+  it('omits temperature and uses max_completion_tokens for dated gpt-5-2025-08-07 while keeping temperature for gpt-5-chat-latest (F-010)', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"Reasoning OK"}}]}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+      )
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"Chat OK"}}]}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const reasoningRes = await openAiCompatibleAdapter.streamChat(
+      { ...baseOpenAiConfig, baseUrl: 'https://api.openai.com/v1', model: 'gpt-5-2025-08-07' },
+      [{ role: 'user', content: 'hi' }],
+      { temperature: 0.3, maxTokens: 512 },
+    );
+    expect(reasoningRes).toBe('Reasoning OK');
+    const reasoningBody = JSON.parse(String(fetchMock.mock.calls[0][1].body));
+    expect(reasoningBody.temperature).toBeUndefined();
+    expect(reasoningBody.max_completion_tokens).toBe(512);
+    expect(reasoningBody.max_tokens).toBeUndefined();
+
+    const chatRes = await openAiCompatibleAdapter.streamChat(
+      { ...baseOpenAiConfig, baseUrl: 'https://api.openai.com/v1', model: 'gpt-5-chat-latest' },
+      [{ role: 'user', content: 'hi' }],
+      { temperature: 0.3, maxTokens: 512 },
+    );
+    expect(chatRes).toBe('Chat OK');
+    const chatBody = JSON.parse(String(fetchMock.mock.calls[1][1].body));
+    expect(chatBody.temperature).toBe(0.3);
+    expect(chatBody.max_completion_tokens).toBe(512);
+    expect(chatBody.max_tokens).toBeUndefined();
+  });
 });

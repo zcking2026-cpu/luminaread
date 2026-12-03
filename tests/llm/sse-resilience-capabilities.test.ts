@@ -33,7 +33,20 @@ function makeChunkedSseResponse(chunks: string[], status = 200): Response {
 
 describe('resolveModelCapabilities', () => {
   it('identifies OpenAI reasoning models with temperature disabled, thinking enabled, decoupled maxTokensParam, and o1-mini system-role restriction', () => {
-    const openAiReasoningModels = ['o1', 'o3-mini', 'o4-mini', 'gpt-5-codex'];
+    const openAiReasoningModels = [
+      'o1',
+      'o3-mini',
+      'o4-mini',
+      'gpt-5',
+      'gpt-5-2025-08-07',
+      'gpt-5-mini-2025-08-07',
+      'gpt-5-nano-2025-08-07',
+      'gpt-5-pro-2025-10-06',
+      'gpt-5-codex',
+      'gpt-5.1',
+      'gpt-5.2',
+      'openai/gpt-5-2025-08-07',
+    ];
 
     for (const model of openAiReasoningModels) {
       const caps = resolveModelCapabilities({
@@ -61,13 +74,21 @@ describe('resolveModelCapabilities', () => {
       expect(caps.maxTokensParam, model).toBe('max_tokens');
     }
 
-    const gpt5ChatCaps = resolveModelCapabilities({
-      type: 'openai-compatible',
-      baseUrl: 'https://api.openai.com/v1',
-      model: 'gpt-5-chat',
-    });
-    expect(gpt5ChatCaps.supportsTemperature).toBe(true);
-    expect(gpt5ChatCaps.maxTokensParam).toBe('max_completion_tokens');
+    for (const chatModel of [
+      'gpt-5-chat',
+      'gpt-5-chat-latest',
+      'gpt-5-chat-2025-08-07',
+      'gpt-5.1-chat-latest',
+    ]) {
+      const gpt5ChatCaps = resolveModelCapabilities({
+        type: 'openai-compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        model: chatModel,
+      });
+      expect(gpt5ChatCaps.supportsTemperature, chatModel).toBe(true);
+      expect(gpt5ChatCaps.supportsThinking, chatModel).toBe(false);
+      expect(gpt5ChatCaps.maxTokensParam, chatModel).toBe('max_completion_tokens');
+    }
 
     const o1MiniCaps = resolveModelCapabilities({
       type: 'openai-compatible',

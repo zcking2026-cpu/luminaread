@@ -281,11 +281,15 @@ export function createLlmClient(config: ProviderConfig) {
 
       const finalText = result.text || accumulatedText;
       const usage = adapter.normalizeUsage(capturedRawUsage, messages, finalText);
+      const finalUsage: TokenUsage =
+        mode === 'stream' && result.finishReason === 'unknown'
+          ? { ...usage, unknownOutcome: true }
+          : usage;
       const usageBreakdown = extractUsageBreakdown(capturedRawUsage);
       return {
         text: finalText,
         ...(result.thinking ? { thinking: result.thinking } : {}),
-        usage,
+        usage: finalUsage,
         ...(usageBreakdown ? { usageBreakdown } : {}),
         finishReason: result.finishReason,
       };

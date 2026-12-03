@@ -15,6 +15,7 @@ import type {
   TabWordSaveReceipt,
 } from '../../shared/types/messages';
 import type { PublicSettings } from '../../shared/types/settings';
+import type { SentencePuzzle } from '../../shared/types/puzzle';
 import {
   parseFollowUpMeta,
   parseImitationFeedbackMeta,
@@ -500,6 +501,7 @@ export async function handleStudyStream(
         });
         return;
       }
+      const boundPuzzle: SentencePuzzle = { ...puzzle, sentenceId: req.sentence.id };
 
       const persisted = await persistUsage({
         pageUrl: '',
@@ -513,13 +515,13 @@ export async function handleStudyStream(
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
 
-      await saveSentencePuzzle(req.sentence.id, puzzle).catch(() => {});
+      await saveSentencePuzzle(req.sentence.id, boundPuzzle).catch(() => {});
 
       session.emitTerminal({
         type: 'DONE',
         payload: {
           fullProse: raw,
-          puzzle,
+          puzzle: boundPuzzle,
           usage: persistedInfo.usage,
           usagePersisted: persistedInfo.usagePersisted,
         },

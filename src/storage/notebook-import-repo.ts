@@ -32,6 +32,70 @@ function makeImportId(prefix: string): string {
 
 const PUZZLE_TYPE_KEYS: readonly PuzzleType[] = ['structure', 'nuance', 'pivot'];
 const MAX_MERGED_IMITATIONS_PER_SENTENCE = 50;
+const MAX_DETACHED_TARGET_ID_CHARS = 2048;
+
+function fnv1a32Hex(input: string, seed: number): string {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function makeDetachedTargetSlug(rawTargetId: string): string {
+  const safe = rawTargetId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+  return safe || 'id';
+}
+
+function resolveCollisionFreeDetachedTargetId(
+  evt: LearningEvent,
+  liveLocalTargetIds: ReadonlySet<string>,
+  liveLocalItemIds: ReadonlySet<string>,
+  detachedTargetBySource: Map<string, string>,
+  usedDetachedTargets: Set<string>,
+): string {
+  const sourceKey = `${evt.targetType}\u0000${evt.targetId}`;
+  const deriveItemId = (targetId: string): string | null => {
+    if (evt.itemId === null) return null;
+    if (evt.targetType === 'sentence') {
+      return makeSentenceItemId(targetId);
+    }
+    return makeWordSenseItemId(targetId, evt.senseId ?? 'detached');
+  };
+
+  const cached = detachedTargetBySource.get(sourceKey);
+  if (cached) {
+    const derived = deriveItemId(cached);
+    if (!liveLocalTargetIds.has(cached) && (derived === null || !liveLocalItemIds.has(derived))) {
+      return cached;
+    }
+  }
+
+  const hashHex = `${fnv1a32Hex(sourceKey, 0x811c9dc5)}${fnv1a32Hex(sourceKey, 0x9e3779b9)}`;
+  const slug = makeDetachedTargetSlug(evt.targetId);
+  let counter = 0;
+  while (true) {
+    const rawCandidate =
+      counter === 0
+        ? `detached_target:${slug}:${hashHex}`
+        : `detached_target:${slug}:${hashHex}:${counter}`;
+    const candidate = rawCandidate.slice(0, MAX_DETACHED_TARGET_ID_CHARS);
+    const derivedItemId = deriveItemId(candidate);
+    const clashesWithOtherSource =
+      usedDetachedTargets.has(candidate) && detachedTargetBySource.get(sourceKey) !== candidate;
+    if (
+      !clashesWithOtherSource &&
+      !liveLocalTargetIds.has(candidate) &&
+      (derivedItemId === null || !liveLocalItemIds.has(derivedItemId))
+    ) {
+      detachedTargetBySource.set(sourceKey, candidate);
+      usedDetachedTargets.add(candidate);
+      return candidate;
+    }
+    counter += 1;
+  }
+}
 
 function rebindCachedPuzzlesSentenceId(
   cachedPuzzles: CachedSentencePuzzles | undefined,
@@ -143,8 +207,26 @@ async function importValidatedBundleAtomic(
     const existingWordIds = new Set<string>();
     const existingSentenceByDedupe = new Map<string, LearningItem>();
     const existingSentenceIds = new Set<string>();
+    const liveLocalItemIds = new Set<string>();
+    const liveLocalTargetIds = new Set<string>();
+
+    const trackLiveItem = (item: LearningItem): void => {
+      liveLocalItemIds.add(item.id);
+      if (item.kind === 'word_sense') {
+        if (item.wordId) {
+          liveLocalTargetIds.add(item.wordId);
+          if (item.senseId) {
+            liveLocalItemIds.add(makeWordSenseItemId(item.wordId, item.senseId));
+          }
+        }
+      } else if (item.kind === 'sentence' && item.sentenceId) {
+        liveLocalTargetIds.add(item.sentenceId);
+        liveLocalItemIds.add(makeSentenceItemId(item.sentenceId));
+      }
+    };
 
     for (const item of existingItems) {
+      trackLiveItem(item);
       if (item.kind === 'word_sense') {
         if (item.wordId) existingWordIds.add(item.wordId);
         if (item.lemma) {
@@ -316,6 +398,7 @@ async function importValidatedBundleAtomic(
             updatedAt: s.updatedAt,
           };
           await itemStore.put(item);
+          trackLiveItem(item);
           existingSiblings.push(item);
           existingByDedupe.set(dedupeKey, item);
         }
@@ -391,6 +474,7 @@ async function importValidatedBundleAtomic(
             updatedAt: s.updatedAt,
           };
           await itemStore.put(item);
+          trackLiveItem(item);
           inserted.push(item);
         }
         existingWordByLemma.set(normalizedLemma, inserted);
@@ -501,6 +585,7 @@ async function importValidatedBundleAtomic(
         updatedAt: sentence.updatedAt,
       };
       await itemStore.put(item);
+      trackLiveItem(item);
       existingSentenceByDedupe.set(dedupeKey, item);
       existingSentenceIds.add(resolvedSentenceId);
       sentencesAdded += 1;
@@ -531,20 +616,57 @@ async function importValidatedBundleAtomic(
     }
 
     // Restore non-conflicting v2 learningEvents atomically, remapping linked item references
+    // and isolating detached historical events whose stale IDs collide with live local items
     if (bundle.version === 2 && bundle.learningEvents.length > 0) {
+      const detachedTargetBySource = new Map<string, string>();
+      const usedDetachedTargets = new Set<string>();
       for (const evt of bundle.learningEvents) {
         const existingEvt = await eventStore.get(evt.id);
         if (!existingEvt) {
           const resolved =
             evt.itemId !== null ? incomingItemIdToResolved.get(evt.itemId) : undefined;
-          const toPut: LearningEvent = resolved
-            ? {
+          let toPut: LearningEvent;
+          if (resolved) {
+            toPut = {
+              ...evt,
+              itemId: resolved.itemId,
+              targetId: resolved.targetId,
+              senseId: evt.targetType === 'word' ? (resolved.senseId ?? evt.senseId) : null,
+            };
+          } else {
+            const collidesWithLiveLocal =
+              (evt.itemId !== null && liveLocalItemIds.has(evt.itemId)) ||
+              liveLocalTargetIds.has(evt.targetId);
+            if (collidesWithLiveLocal) {
+              const detachedTargetId = resolveCollisionFreeDetachedTargetId(
+                evt,
+                liveLocalTargetIds,
+                liveLocalItemIds,
+                detachedTargetBySource,
+                usedDetachedTargets,
+              );
+              const detachedSenseId =
+                evt.targetType === 'word'
+                  ? evt.itemId !== null
+                    ? (evt.senseId ?? 'detached')
+                    : evt.senseId
+                  : null;
+              const detachedItemId =
+                evt.itemId === null
+                  ? null
+                  : evt.targetType === 'sentence'
+                    ? makeSentenceItemId(detachedTargetId)
+                    : makeWordSenseItemId(detachedTargetId, detachedSenseId ?? 'detached');
+              toPut = {
                 ...evt,
-                itemId: resolved.itemId,
-                targetId: resolved.targetId,
-                senseId: evt.targetType === 'word' ? (resolved.senseId ?? evt.senseId) : null,
-              }
-            : { ...evt };
+                itemId: detachedItemId,
+                targetId: detachedTargetId,
+                senseId: detachedSenseId,
+              };
+            } else {
+              toPut = { ...evt };
+            }
+          }
           await eventStore.put(toPut);
         }
       }

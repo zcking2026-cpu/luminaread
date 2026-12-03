@@ -30,8 +30,9 @@ interface TextToken {
   contiguousFromPrev: boolean;
 }
 
-interface MatchCandidate {
-  endTokenIdx: number;
+interface ActiveCandidate {
+  startIdx: number;
+  endIdx: number;
   lemma: string;
 }
 
@@ -82,6 +83,7 @@ export class WordScanner {
   private lemmaToOutputs = new Map<string, AcNode[]>();
   private markedLemmas = new Set<string>();
   private pendingLemmas = new Set<string>();
+  private maxPhraseTokens = 1;
   private totalMarks = 0;
   private observer: MutationObserver | null = null;
   private scanRoot: HTMLElement | null = null;
@@ -116,6 +118,7 @@ export class WordScanner {
     }
     this.markedLemmas.clear();
     this.pendingLemmas.clear();
+    this.maxPhraseTokens = 1;
     this.totalMarks = 0;
     this.acRoot = null;
     this.lemmaToOutputs.clear();
@@ -176,6 +179,7 @@ export class WordScanner {
   private compileVocabulary(dueWords: Array<WordEntry | ScanVocabularyEntry>): void {
     const root = createAcNode();
     root.fail = root;
+    this.maxPhraseTokens = 1;
     let hasPatterns = false;
 
     const insertPattern = (tokens: string[], lemma: string, overwriteExisting: boolean): void => {
@@ -191,6 +195,9 @@ export class WordScanner {
       }
       if (!overwriteExisting && node.output !== null) return;
       node.output = { lemma, tokenCount: tokens.length };
+      if (tokens.length > this.maxPhraseTokens) {
+        this.maxPhraseTokens = tokens.length;
+      }
       hasPatterns = true;
     };
 
@@ -327,76 +334,102 @@ export class WordScanner {
     return tokens;
   }
 
+  private getLongestActiveOutput(node: AcNode): AcNode | null {
+    if (node.output !== null) return node;
+    let cur = node.dictLink;
+    if (cur === null || cur.output !== null) {
+      return cur;
+    }
+    while (cur !== null && cur.output === null) {
+      cur = cur.dictLink;
+    }
+    // Path-compress traversed deactivated nodes so each is skipped at most once
+    let p: AcNode | null = node;
+    while (p !== null && p !== cur) {
+      const next: AcNode | null = p.dictLink;
+      p.dictLink = cur;
+      p = next;
+    }
+    return cur;
+  }
+
   private findHitsInText(content: string): TextHit[] {
     const root = this.acRoot;
-    if (!root || this.pendingLemmas.size === 0) return [];
+    const remainingMarks = MAX_MARKS_PER_PAGE - this.totalMarks;
+    if (!root || this.pendingLemmas.size === 0 || remainingMarks <= 0) return [];
 
     const tokens = this.tokenizeText(content);
     if (tokens.length === 0) return [];
 
-    const candidatesByStart = new Map<number, MatchCandidate[]>();
+    const hits: TextHit[] = [];
     let state = root;
+    let activeCandidate: ActiveCandidate | null = null;
+
+    const commitCandidate = (cand: ActiveCandidate): boolean => {
+      this.markedLemmas.add(cand.lemma);
+      this.deactivateLemma(cand.lemma);
+      const startOffset = tokens[cand.startIdx].start;
+      const endOffset = tokens[cand.endIdx].end;
+      hits.push({
+        start: startOffset,
+        end: endOffset,
+        matchText: content.slice(startOffset, endOffset),
+        lemma: cand.lemma,
+      });
+      return hits.length >= remainingMarks || this.pendingLemmas.size === 0;
+    };
 
     for (let i = 0; i < tokens.length; i += 1) {
       const tok = tokens[i];
       if (i > 0 && !tok.contiguousFromPrev) {
-        state = root;
+        if (activeCandidate !== null) {
+          const cand = activeCandidate;
+          activeCandidate = null;
+          state = root;
+          if (commitCandidate(cand)) {
+            return hits;
+          }
+          if (cand.endIdx < i - 1) {
+            i = cand.endIdx;
+            continue;
+          }
+        } else {
+          state = root;
+        }
       }
+
       while (state !== root && !state.children.has(tok.norm)) {
         state = state.fail!;
       }
       state = state.children.get(tok.norm) ?? root;
 
-      let outNode: AcNode | null = state.output !== null ? state : state.dictLink;
-      while (outNode !== null) {
-        const out = outNode.output;
-        if (out !== null && !this.markedLemmas.has(out.lemma)) {
-          const startIdx = i - out.tokenCount + 1;
-          let list = candidatesByStart.get(startIdx);
-          if (!list) {
-            list = [];
-            candidatesByStart.set(startIdx, list);
-          }
-          list.push({ endTokenIdx: i, lemma: out.lemma });
-        }
-        outNode = outNode.dictLink;
-      }
-    }
-
-    if (candidatesByStart.size === 0) return [];
-
-    const hits: TextHit[] = [];
-    let tokenIdx = 0;
-
-    while (tokenIdx < tokens.length && this.totalMarks + hits.length < MAX_MARKS_PER_PAGE) {
-      const candidates = candidatesByStart.get(tokenIdx);
-      let chosen: MatchCandidate | null = null;
-      if (candidates) {
-        // Candidates for a fixed startIdx are appended in increasing endTokenIdx order;
-        // scanning from back to front picks the longest eligible unmarked match.
-        for (let j = candidates.length - 1; j >= 0; j -= 1) {
-          const cand = candidates[j];
-          if (!this.markedLemmas.has(cand.lemma)) {
-            chosen = cand;
-            break;
-          }
+      const outNode = this.getLongestActiveOutput(state);
+      if (outNode !== null && outNode.output !== null) {
+        const startIdx = i - outNode.output.tokenCount + 1;
+        if (
+          activeCandidate === null ||
+          startIdx < activeCandidate.startIdx ||
+          (startIdx === activeCandidate.startIdx && i > activeCandidate.endIdx)
+        ) {
+          activeCandidate = {
+            startIdx,
+            endIdx: i,
+            lemma: outNode.output.lemma,
+          };
         }
       }
 
-      if (chosen) {
-        this.markedLemmas.add(chosen.lemma);
-        this.deactivateLemma(chosen.lemma);
-        const startOffset = tokens[tokenIdx].start;
-        const endOffset = tokens[chosen.endTokenIdx].end;
-        hits.push({
-          start: startOffset,
-          end: endOffset,
-          matchText: content.slice(startOffset, endOffset),
-          lemma: chosen.lemma,
-        });
-        tokenIdx = chosen.endTokenIdx + 1;
-      } else {
-        tokenIdx += 1;
+      if (
+        activeCandidate !== null &&
+        (i - activeCandidate.startIdx + 1 >= this.maxPhraseTokens || i === tokens.length - 1)
+      ) {
+        const cand = activeCandidate;
+        activeCandidate = null;
+        state = root;
+        if (commitCandidate(cand)) {
+          return hits;
+        }
+        i = cand.endIdx;
       }
     }
 

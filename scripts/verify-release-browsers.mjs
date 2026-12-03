@@ -1656,7 +1656,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
         );
 
         const autoAttachUrl = `${pageUrl}?autoattach=1`;
-        const autoAttachPage = await openTrackedTarget(cdp, autoAttachUrl);
+        const autoAttachPage = await openTrackedTarget(cdp, autoAttachUrl, { activate: true });
         await waitForCondition(
           async () => {
             const count = await evalInSession(
@@ -1672,23 +1672,83 @@ async function runScenario2GrantedRuntime(browser, servers) {
             description: 'dynamic auto-attach #luminaread-root mount',
           },
         );
-        const autoAttachPing = await evalInSession(
+        const autoAttachTabInfo = await evalInSession(
           cdp,
           swSession,
           `(async () => {
             const tabs = await chrome.tabs.query({ url: ${JSON.stringify(pageUrl + '*')} });
             const targetTab = tabs.find((t) => t.url === ${JSON.stringify(autoAttachUrl)});
             if (!targetTab || typeof targetTab.id !== 'number') return null;
-            return await chrome.tabs.sendMessage(
+            const ping = await chrome.tabs.sendMessage(
               targetTab.id,
               { type: 'PING_CONTENT_READY', expectedUrl: ${JSON.stringify(autoAttachUrl)} },
               { frameId: 0 },
             );
+            return { tabId: targetTab.id, ping };
           })()`,
         );
+        const autoAttachPing = autoAttachTabInfo?.ping ?? null;
         assert(
-          autoAttachPing?.ok === true && autoAttachPing?.ready === true,
-          `Auto-attached content script PING_CONTENT_READY failed: ${JSON.stringify(autoAttachPing)}`,
+          typeof autoAttachTabInfo?.tabId === 'number' &&
+            autoAttachPing?.ok === true &&
+            autoAttachPing?.ready === true,
+          `Auto-attached content script PING_CONTENT_READY failed: ${JSON.stringify(autoAttachTabInfo)}`,
+        );
+
+        const autoAttachModeRes = await evalInSession(
+          cdp,
+          swSession,
+          `(async () => await chrome.tabs.sendMessage(
+            ${autoAttachTabInfo.tabId},
+            { type: 'SET_TRANSLATION_MODE', mode: 'bilingual' },
+            { frameId: 0 },
+          ))()`,
+        );
+        assert(
+          autoAttachModeRes?.ok === true && autoAttachModeRes?.mode === 'bilingual',
+          `Auto-attached SET_TRANSLATION_MODE(bilingual) failed: ${JSON.stringify(autoAttachModeRes)}`,
+        );
+
+        const autoAttachTranslateCheck = await waitForCondition(
+          async () => {
+            const snap = await evalInSession(
+              cdp,
+              autoAttachPage.sessionId,
+              `({
+                roots: document.querySelectorAll('#luminaread-root').length,
+                blocks: Array.from(document.querySelectorAll('.lr-bilingual-block')).map((el) => ({
+                  text: (el.textContent || '').trim(),
+                  loading: el.dataset.lrLoading,
+                  streaming: el.dataset.lrStreaming,
+                  error: el.dataset.lrError
+                }))
+              })`,
+            );
+            if (
+              snap.roots === 1 &&
+              snap.blocks.length >= 1 &&
+              snap.blocks.every(
+                (b) =>
+                  b.loading === 'false' &&
+                  b.streaming === 'false' &&
+                  b.error === 'false' &&
+                  b.text.length > 0,
+              )
+            ) {
+              return snap;
+            }
+            return null;
+          },
+          {
+            timeoutMs: 10_000,
+            intervalMs: 150,
+            description: 'auto-attached bilingual translation DOM render on ?autoattach=1',
+          },
+        );
+        assert(
+          autoAttachTranslateCheck.blocks.length >= 1 &&
+            autoAttachTranslateCheck.blocks.every((b) => b.loading === 'false'),
+          `Expected completed .lr-bilingual-block nodes on auto-attached tab, got ${JSON.stringify(autoAttachTranslateCheck)}`,
         );
 
         const disableAutoAttachRes = await evalInSession(
@@ -1718,18 +1778,25 @@ async function runScenario2GrantedRuntime(browser, servers) {
         );
         await waitForCondition(
           async () => {
-            const count = await evalInSession(
+            const snap = await evalInSession(
               cdp,
               autoAttachPage.sessionId,
-              `document.querySelectorAll('#luminaread-root').length`,
+              `({
+                roots: document.querySelectorAll('#luminaread-root').length,
+                blocks: document.querySelectorAll('.lr-bilingual-block').length
+              })`,
             );
-            return count === 0;
+            return snap.roots === 0 && snap.blocks === 0;
           },
           {
             timeoutMs: 6_000,
             intervalMs: 120,
-            description: 'auto-attach teardown after SET_SITE_AUTO_ATTACH disable',
+            description: 'auto-attach full teardown (#luminaread-root and .lr-bilingual-block) after SET_SITE_AUTO_ATTACH disable',
           },
+        );
+        assert(
+          autoAttachPage.exceptions.length === 0,
+          `Uncaught exceptions on ?autoattach=1: ${JSON.stringify(autoAttachPage.exceptions)}`,
         );
         autoAttachPage.unsubscribe();
 
@@ -1797,6 +1864,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
             registeredScriptId: registeredAfterEnable[0].id,
             registeredMatches: registeredAfterEnable[0].matches,
             autoAttachedPingReady: autoAttachPing.ready === true,
+            autoAttachedTranslatedBlocks: autoAttachTranslateCheck.blocks.length,
             unregisteredAfterDisable: registeredAfterDisable.length === 0,
           },
           maliciousPage: {

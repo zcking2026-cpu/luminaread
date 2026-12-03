@@ -544,4 +544,238 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
       loopGuardObserver.disconnect();
     }
   });
+
+  it('preserves exact leftmost-longest selection, rewind, punctuation reset, and trailing matches across overlapping phrase edge cases (F-006)', () => {
+    // 1) Longer leftmost phrase "a b c" beats interior shorter word "b"
+    {
+      document.body.innerHTML = `<article><p id="case1">alpha beta gamma</p></article>`;
+      const scanner = trackScanner(new WordScanner());
+      const count = scanner.scan([makeWord('beta'), makeWord('alpha beta gamma')]);
+      expect(count).toBe(1);
+      const marks = Array.from(document.querySelectorAll<HTMLElement>('#case1 .lr-encounter-mark'));
+      expect(marks.map((m) => ({ text: m.textContent, lemma: m.dataset.lrLemma }))).toEqual([
+        { text: 'alpha beta gamma', lemma: 'alpha beta gamma' },
+      ]);
+    }
+
+    // 2) Failed longer phrase "a b c" on "a b d" commits "a" and rewinds to still match "b"
+    {
+      document.body.innerHTML = `<article><p id="case2">alpha beta delta</p></article>`;
+      const scanner = trackScanner(new WordScanner());
+      const count = scanner.scan([
+        makeWord('alpha'),
+        makeWord('beta'),
+        makeWord('alpha beta gamma'),
+      ]);
+      expect(count).toBe(2);
+      const marks = Array.from(document.querySelectorAll<HTMLElement>('#case2 .lr-encounter-mark'));
+      expect(marks.map((m) => ({ text: m.textContent, lemma: m.dataset.lrLemma }))).toEqual([
+        { text: 'alpha', lemma: 'alpha' },
+        { text: 'beta', lemma: 'beta' },
+      ]);
+    }
+
+    // 3) Punctuation boundary commits pending shorter candidate, rewinds across interior tokens, and resets state
+    {
+      document.body.innerHTML = `<article><p id="case3">alpha beta, delta</p></article>`;
+      const scanner = trackScanner(new WordScanner());
+      const count = scanner.scan([
+        makeWord('alpha'),
+        makeWord('beta'),
+        makeWord('delta'),
+        makeWord('alpha beta gamma'),
+      ]);
+      expect(count).toBe(3);
+      const marks = Array.from(document.querySelectorAll<HTMLElement>('#case3 .lr-encounter-mark'));
+      expect(marks.map((m) => ({ text: m.textContent, lemma: m.dataset.lrLemma }))).toEqual([
+        { text: 'alpha', lemma: 'alpha' },
+        { text: 'beta', lemma: 'beta' },
+        { text: 'delta', lemma: 'delta' },
+      ]);
+      expect(document.getElementById('case3')?.textContent).toBe('alpha beta, delta');
+    }
+
+    // 4) Trailing candidate after an earlier shorter commit when maxPhraseTokens exceeds text length
+    {
+      document.body.innerHTML = `<article><p id="case4">take care resilient</p></article>`;
+      const scanner = trackScanner(new WordScanner());
+      const count = scanner.scan([
+        makeWord('take care'),
+        makeWord('resilient'),
+        makeWord('take care alpha beta gamma'),
+      ]);
+      expect(count).toBe(2);
+      const marks = Array.from(document.querySelectorAll<HTMLElement>('#case4 .lr-encounter-mark'));
+      expect(marks.map((m) => ({ text: m.textContent, lemma: m.dataset.lrLemma }))).toEqual([
+        { text: 'take care', lemma: 'take care' },
+        { text: 'resilient', lemma: 'resilient' },
+      ]);
+    }
+
+    // 5) Mid-node MAX_MARKS_PER_PAGE cap stops immediately after remainingMarks without over-marking
+    {
+      const priorWords = Array.from({ length: MAX_MARKS_PER_PAGE - 1 }, (_, i) => `preword${i}`);
+      const tailWords = ['tailalpha', 'tailbeta', 'tailgamma', 'taildelta'];
+      document.body.innerHTML = `
+        <article>
+          <p id="prior-p">${priorWords.join(' ')}</p>
+          <p id="tail-p">${tailWords.join(' ')}</p>
+        </article>
+      `;
+      const scanner = trackScanner(new WordScanner());
+      const count = scanner.scan([...priorWords, ...tailWords].map((w) => makeWord(w)));
+      expect(count).toBe(MAX_MARKS_PER_PAGE);
+      const tailMarks = Array.from(
+        document.querySelectorAll<HTMLElement>('#tail-p .lr-encounter-mark'),
+      );
+      expect(tailMarks).toHaveLength(1);
+      expect(tailMarks[0].dataset.lrLemma).toBe('tailalpha');
+    }
+  });
+
+  it('bounds dense overlapping output selection by MAX_MARKS_PER_PAGE independently of total overlapping matches (F-006)', () => {
+    const cycleLen = 32;
+    const cycleTokens = Array.from({ length: cycleLen }, (_, idx) => `dense${idx}`);
+
+    // Register 32 nested overlapping phrases starting at every offset (1,024 distinct lemmas total),
+    // so every token after position 30 matches 32 overlapping phrases simultaneously.
+    const vocab: ScanVocabularyEntry[] = [];
+    for (let offset = 0; offset < cycleLen; offset += 1) {
+      for (let len = 1; len <= cycleLen; len += 1) {
+        const phraseTokens: string[] = [];
+        for (let k = 0; k < len; k += 1) {
+          phraseTokens.push(cycleTokens[(offset + k) % cycleLen]);
+        }
+        vocab.push({
+          lemma: phraseTokens.join(' '),
+          inflections: [],
+        });
+      }
+    }
+    expect(vocab.length).toBe(1024);
+
+    // 125 cycles x 32 tokens = 4,000 tokens (> 120,000 theoretical overlapping matches)
+    const repeatedTokens: string[] = [];
+    for (let rep = 0; rep < 125; rep += 1) {
+      repeatedTokens.push(...cycleTokens);
+    }
+    expect(repeatedTokens).toHaveLength(4000);
+
+    const article = document.createElement('article');
+    const denseP = document.createElement('p');
+    denseP.textContent = repeatedTokens.join(' ');
+    article.appendChild(denseP);
+    document.body.innerHTML = '';
+    document.body.appendChild(article);
+
+    const scanner = trackScanner(new WordScanner());
+    const startMs = performance.now();
+    const count = scanner.scan(vocab, article);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(count).toBe(MAX_MARKS_PER_PAGE);
+    const marks = Array.from(article.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+    expect(marks).toHaveLength(MAX_MARKS_PER_PAGE);
+
+    // Verify exact leftmost-longest selection + lemma deduplication across the 15 marks
+    const expectedLemmas: string[] = [];
+    const seen = new Set<string>();
+    let cursor = 0;
+    for (let m = 0; m < MAX_MARKS_PER_PAGE; m += 1) {
+      const offset = cursor % cycleLen;
+      let pickedLen = cycleLen;
+      let pickedLemma = '';
+      while (pickedLen >= 1) {
+        const candidate = Array.from(
+          { length: pickedLen },
+          (_, k) => cycleTokens[(offset + k) % cycleLen],
+        ).join(' ');
+        if (!seen.has(candidate)) {
+          pickedLemma = candidate;
+          break;
+        }
+        pickedLen -= 1;
+      }
+      seen.add(pickedLemma);
+      expectedLemmas.push(pickedLemma);
+      cursor += pickedLen;
+    }
+
+    expect(marks.map((m) => m.dataset.lrLemma)).toEqual(expectedLemmas);
+    expect(new Set(marks.map((m) => m.dataset.lrLemma)).size).toBe(MAX_MARKS_PER_PAGE);
+    expect(elapsedMs).toBeLessThan(100);
+
+    // Also verify amortized O(1) dictLink path compression across 4,000 tokens and active-fallback after deactivated layers
+    {
+      const chainLen = 35;
+      const chainTokens = Array.from({ length: chainLen }, (_, idx) => `layer${idx}`);
+      const compressedVocab: ScanVocabularyEntry[] = [];
+
+      // 14 lemmas consumed in preP whose multi-word inflections populate a 34-layer deactivated dictLink chain
+      for (let d = 0; d < 14; d += 1) {
+        const inflections: string[] = [];
+        for (let len = 2 + d; len <= chainLen; len += 14) {
+          inflections.push(chainTokens.slice(chainLen - len).join(' '));
+        }
+        compressedVocab.push({ lemma: `deact${d}`, inflections });
+      }
+      compressedVocab.push({ lemma: 'tailtarget', inflections: [] });
+
+      const fillerRepeat = Array.from({ length: 114 }, () => chainTokens.join(' ')).join(' ');
+      const compressedArticle = document.createElement('article');
+      const preP = document.createElement('p');
+      preP.textContent = Array.from({ length: 14 }, (_, d) => `deact${d}`).join(' ');
+      const bodyP = document.createElement('p');
+      bodyP.textContent = `${fillerRepeat} tailtarget`;
+      compressedArticle.appendChild(preP);
+      compressedArticle.appendChild(bodyP);
+      document.body.innerHTML = '';
+      document.body.appendChild(compressedArticle);
+
+      const compressedScanner = trackScanner(new WordScanner());
+      const t2Start = performance.now();
+      const marked = compressedScanner.scan(compressedVocab, compressedArticle);
+      const t2Elapsed = performance.now() - t2Start;
+
+      expect(marked).toBe(MAX_MARKS_PER_PAGE);
+      const bodyMarks = Array.from(bodyP.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+      expect(bodyMarks.map((m) => m.dataset.lrLemma)).toEqual(['tailtarget']);
+      expect(t2Elapsed).toBeLessThan(100);
+    }
+
+    // Verify dictLink skips 14 deactivated suffix layers and selects the longest remaining active suffix
+    {
+      const chainLen = 20;
+      const chainTokens = Array.from({ length: chainLen }, (_, idx) => `sublayer${idx}`);
+      const suffixVocab: ScanVocabularyEntry[] = [];
+      for (let len = 1; len <= chainLen; len += 1) {
+        suffixVocab.push({
+          lemma: chainTokens.slice(chainLen - len).join(' '),
+          inflections: [],
+        });
+      }
+
+      const suffixArticle = document.createElement('article');
+      const preP = document.createElement('p');
+      // Consume the top 14 longest suffixes (lengths 7..20) in preP
+      preP.textContent = suffixVocab
+        .slice(6, chainLen)
+        .map((v) => v.lemma)
+        .join(', ');
+      const bodyP = document.createElement('p');
+      bodyP.textContent = chainTokens.join(' ');
+      suffixArticle.appendChild(preP);
+      suffixArticle.appendChild(bodyP);
+      document.body.innerHTML = '';
+      document.body.appendChild(suffixArticle);
+
+      const suffixScanner = trackScanner(new WordScanner());
+      const marked = suffixScanner.scan(suffixVocab, suffixArticle);
+      expect(marked).toBe(MAX_MARKS_PER_PAGE);
+      const bodyMarks = Array.from(bodyP.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+      expect(bodyMarks).toHaveLength(1);
+      // Longest remaining active suffix after lengths 7..20 were deactivated is length 6
+      expect(bodyMarks[0].dataset.lrLemma).toBe(chainTokens.slice(chainLen - 6).join(' '));
+    }
+  });
 });

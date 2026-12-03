@@ -260,9 +260,17 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
 function stripOuterCodeFences(raw: string): string {
   const trimmedStart = raw.trimStart();
   if (!trimmedStart.startsWith('```')) return raw;
-  return trimmedStart
-    .replace(/^```[a-zA-Z0-9_-]*\s*(?:\r?\n|$)/i, '')
-    .replace(/\s*```\s*$/i, '');
+  const strippedStart = trimmedStart.replace(/^```[a-zA-Z0-9_-]*\s*(?:\r?\n|$)/i, '');
+  const wsEnd = trimTrailingWhitespaceEnd(strippedStart, strippedStart.length);
+  if (
+    wsEnd >= 3 &&
+    strippedStart.charCodeAt(wsEnd - 1) === 96 &&
+    strippedStart.charCodeAt(wsEnd - 2) === 96 &&
+    strippedStart.charCodeAt(wsEnd - 3) === 96
+  ) {
+    return strippedStart.slice(0, trimTrailingWhitespaceEnd(strippedStart, wsEnd - 3));
+  }
+  return strippedStart;
 }
 
 const OPENING_WRAPPER_TAGS = ['<untrusted_source>', '<untrusted_title>', '<untrusted_context>'];
@@ -276,6 +284,114 @@ const CLOSE_TITLE_REGEX = /<\/untrusted_title>/i;
 const CLOSE_CONTEXT_REGEX = /<\/untrusted_context>/i;
 const CLOSE_TITLE_LEN = '</untrusted_title>'.length;
 const CLOSE_CONTEXT_LEN = '</untrusted_context>'.length;
+
+function matchesTagPrefixAt(
+  text: string,
+  start: number,
+  len: number,
+  lowerTag: string,
+): boolean {
+  if (len <= 0 || len > lowerTag.length || start < 0 || start + len > text.length) {
+    return false;
+  }
+  for (let i = 0; i < len; i += 1) {
+    let code = text.charCodeAt(start + i);
+    if (code >= 65 && code <= 90) {
+      code += 32;
+    }
+    if (code !== lowerTag.charCodeAt(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findTrailingClosingTagMatch(
+  text: string,
+  end: number,
+  allowPartial: boolean,
+): { len: number; isComplete: boolean } | null {
+  if (end <= 0) return null;
+  if (!allowPartial && text.charCodeAt(end - 1) !== 62) {
+    return null;
+  }
+  const minStart = Math.max(0, end - MAX_CLOSING_WRAPPER_TAG_LEN);
+  let ltPos = -1;
+  for (let i = end - 1; i >= minStart; i -= 1) {
+    if (text.charCodeAt(i) === 60) {
+      ltPos = i;
+      break;
+    }
+  }
+  if (ltPos === -1) {
+    return null;
+  }
+  const candidateLen = end - ltPos;
+  for (let t = 0; t < CLOSING_WRAPPER_TAGS.length; t += 1) {
+    const tag = CLOSING_WRAPPER_TAGS[t];
+    if (candidateLen > tag.length) continue;
+    const isComplete = candidateLen === tag.length;
+    if (!allowPartial && !isComplete) continue;
+    if (matchesTagPrefixAt(text, ltPos, candidateLen, tag)) {
+      return { len: candidateLen, isComplete };
+    }
+  }
+  return null;
+}
+
+function resolveStrippedEnd(
+  text: string,
+  end: number,
+  hasLeadingFence: boolean,
+  cache?: Map<number, number>,
+): number {
+  let cur = end;
+  const visited: number[] | undefined = cache ? [] : undefined;
+
+  while (cur > 0) {
+    if (cache) {
+      const cached = cache.get(cur);
+      if (cached !== undefined) {
+        cur = cached;
+        break;
+      }
+      visited!.push(cur);
+    }
+
+    const wsEnd = trimTrailingWhitespaceEnd(text, cur);
+    if (wsEnd < cur) {
+      cur = wsEnd;
+      continue;
+    }
+
+    if (
+      hasLeadingFence &&
+      cur >= 3 &&
+      text.charCodeAt(cur - 1) === 96 &&
+      text.charCodeAt(cur - 2) === 96 &&
+      text.charCodeAt(cur - 3) === 96
+    ) {
+      cur -= 3;
+      continue;
+    }
+
+    const tagMatch = findTrailingClosingTagMatch(text, cur, false);
+    if (tagMatch) {
+      cur -= tagMatch.len;
+      continue;
+    }
+
+    break;
+  }
+
+  if (cache && visited && visited.length > 0) {
+    for (let i = 0; i < visited.length; i += 1) {
+      cache.set(visited[i], cur);
+    }
+  }
+
+  return cur;
+}
 
 function stripTrailingPartialTag(text: string, tags: string[]): string {
   const lower = text.toLowerCase();
@@ -296,30 +412,90 @@ function isLeadingPartialTagPrefix(text: string, tags: string[]): boolean {
   return tags.some((tag) => tag.startsWith(trimmed) && trimmed.length < tag.length);
 }
 
-function stripSectionWrappers(body: string): string {
-  let out = body;
-  let prev = '';
-  while (out !== prev) {
-    prev = out;
-    out = out
-      .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
-      .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '');
+function stripSectionWrappers(body: string, hasLeadingFence = false): string {
+  let start = 0;
+  const len = body.length;
+  const openTag = '<untrusted_source>';
+  while (start < len) {
+    while (start < len && isWhitespaceCode(body.charCodeAt(start))) {
+      start += 1;
+    }
+    if (matchesTagPrefixAt(body, start, openTag.length, openTag)) {
+      start += openTag.length;
+      continue;
+    }
+    break;
   }
-  return out.trim();
+  if (start >= len) {
+    return '';
+  }
+  const end = resolveStrippedEnd(body, len, hasLeadingFence);
+  if (end <= start) {
+    return '';
+  }
+  return start === 0 && end === len ? body : body.slice(start, end);
 }
 
 export function stripOuterWrappers(raw: string): string {
-  let out = stripOuterCodeFences(raw);
-  let prev = '';
-  while (out !== prev) {
-    prev = out;
-    out = out
-      .replace(/^\s*<untrusted_title>[\s\S]*?<\/untrusted_title>\s*/i, '')
-      .replace(/^\s*<untrusted_context>[\s\S]*?<\/untrusted_context>\s*/i, '')
-      .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
-      .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '');
+  const out = stripOuterCodeFences(raw);
+  const len = out.length;
+  let start = 0;
+  let lowerOut: string | null = null;
+  const openTitle = '<untrusted_title>';
+  const closeTitle = '</untrusted_title>';
+  const openContext = '<untrusted_context>';
+  const closeContext = '</untrusted_context>';
+  const openSource = '<untrusted_source>';
+  const closeSource = '</untrusted_source>';
+
+  while (start < len) {
+    let ws = start;
+    while (ws < len && isWhitespaceCode(out.charCodeAt(ws))) {
+      ws += 1;
+    }
+    if (matchesTagPrefixAt(out, ws, openTitle.length, openTitle)) {
+      lowerOut ??= out.toLowerCase();
+      const closeIdx = lowerOut.indexOf(closeTitle, ws + openTitle.length);
+      if (closeIdx !== -1) {
+        start = closeIdx + closeTitle.length;
+        while (start < len && isWhitespaceCode(out.charCodeAt(start))) {
+          start += 1;
+        }
+        continue;
+      }
+    }
+    if (matchesTagPrefixAt(out, ws, openContext.length, openContext)) {
+      lowerOut ??= out.toLowerCase();
+      const closeIdx = lowerOut.indexOf(closeContext, ws + openContext.length);
+      if (closeIdx !== -1) {
+        start = closeIdx + closeContext.length;
+        while (start < len && isWhitespaceCode(out.charCodeAt(start))) {
+          start += 1;
+        }
+        continue;
+      }
+    }
+    if (matchesTagPrefixAt(out, ws, openSource.length, openSource)) {
+      start = ws + openSource.length;
+      while (start < len && isWhitespaceCode(out.charCodeAt(start))) {
+        start += 1;
+      }
+      continue;
+    }
+    break;
   }
-  return out;
+
+  let end = len;
+  while (end > start) {
+    const wsEnd = trimTrailingWhitespaceEnd(out, end);
+    if (matchesTagPrefixAt(out, wsEnd - closeSource.length, closeSource.length, closeSource)) {
+      end = trimTrailingWhitespaceEnd(out, wsEnd - closeSource.length);
+      continue;
+    }
+    break;
+  }
+
+  return start === 0 && end === len ? out : end <= start ? '' : out.slice(start, end);
 }
 
 export function stripQuickTranslateWrappers(
@@ -370,15 +546,18 @@ export function stripStreamingOuterWrappers(raw: string): string {
 }
 
 function isWhitespaceCode(code: number): boolean {
+  if (code === 32 || (code >= 9 && code <= 13)) return true;
+  if (code < 160 || (code > 0x3000 && code !== 0xfeff)) return false;
   return (
-    code === 32 || // ' '
-    code === 9 || // '\t'
-    code === 10 || // '\n'
-    code === 13 || // '\r'
-    code === 12 || // '\f'
-    code === 11 || // '\v'
-    code === 160 || // NBSP
-    code === 0xfeff // BOM
+    code === 160 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
   );
 }
 
@@ -452,6 +631,7 @@ export class SectionedTranslationStreamParser {
   private readonly expectedCount: number;
   private readonly seenIndices = new Set<number>();
   private readonly completed: Record<number, string> = {};
+  private readonly unconfirmedClosed: Record<number, string> = {};
   private activeIndex: number | null = null;
   private foundValidMarker = false;
   private fallbackRawChunks: string[] = [];
@@ -477,8 +657,9 @@ export class SectionedTranslationStreamParser {
   private activeVisibleEnd = 0;
   private activeRecentTail = '';
   private cachedPartialVisibleEnd = -1;
+  private cachedPartialSliceEnd = -1;
   private cachedPartialText = '';
-  private readonly wsTrimCache = new Map<number, number>();
+  private readonly suffixBoundaryCache = new Map<number, number>();
 
   constructor(expectedCount: number) {
     this.expectedCount =
@@ -519,7 +700,8 @@ export class SectionedTranslationStreamParser {
     }
 
     if (options?.truncated === true) {
-      // Truncated/aborted streams only emit sections explicitly closed by a subsequent valid marker.
+      // Truncated/aborted streams only emit sections explicitly confirmed closed by an
+      // in-range, first-seen subsequent marker (excluding unconfirmedClosed & activeIndex).
       return { ...this.completed };
     }
 
@@ -527,13 +709,10 @@ export class SectionedTranslationStreamParser {
       return finalizeSectionedTranslationStream(this.fallbackRawChunks.join(''), this.expectedCount);
     }
 
-    const result: Record<number, string> = { ...this.completed };
+    const result: Record<number, string> = { ...this.unconfirmedClosed, ...this.completed };
     if (this.activeIndex !== null) {
-      let rawActive = this.activeLeadingBuf + this.activeCleanText + this.pendingLine;
-      if (this.hasLeadingFence) {
-        rawActive = rawActive.replace(/\s*```\s*$/, '');
-      }
-      const body = stripSectionWrappers(rawActive);
+      const rawActive = this.activeLeadingBuf + this.activeCleanText + this.pendingLine;
+      const body = stripSectionWrappers(rawActive, this.hasLeadingFence);
       if (body) {
         result[this.activeIndex] = body;
       }
@@ -926,39 +1105,43 @@ export class SectionedTranslationStreamParser {
     this.activeVisibleEnd = 0;
     this.activeRecentTail = '';
     this.cachedPartialVisibleEnd = -1;
+    this.cachedPartialSliceEnd = -1;
     this.cachedPartialText = '';
-    this.wsTrimCache.clear();
+    this.suffixBoundaryCache.clear();
   }
 
   private handleMarker(
     idx: number,
     newlyCompleted: Array<{ index: number; text: string }>,
   ): void {
+    const isValidNextMarker =
+      idx >= 0 && idx < this.expectedCount && !this.seenIndices.has(idx);
+
     // Close any currently open active section first.
     if (this.activeIndex !== null) {
       const rawBody = this.activeLeadingBuf + this.activeCleanText;
       const body = stripSectionWrappers(rawBody);
       if (body) {
-        this.completed[this.activeIndex] = body;
-        newlyCompleted.push({ index: this.activeIndex, text: body });
+        if (isValidNextMarker) {
+          this.completed[this.activeIndex] = body;
+          newlyCompleted.push({ index: this.activeIndex, text: body });
+        } else {
+          // Freeze sections terminated by out-of-range or duplicate markers to drop
+          // trailing garbage while keeping them ineligible for truncated cache writes.
+          this.unconfirmedClosed[this.activeIndex] = body;
+        }
       }
       this.activeIndex = null;
       this.resetActiveSectionBuffers();
     }
 
-    if (idx < 0 || idx >= this.expectedCount) {
+    if (!isValidNextMarker) {
       return;
     }
 
     if (!this.foundValidMarker) {
       this.foundValidMarker = true;
       this.fallbackRawChunks = [];
-    }
-
-    // First-seen wins: ignore duplicate markers so injected duplicates never overwrite
-    // or populate an earlier blank section.
-    if (this.seenIndices.has(idx)) {
-      return;
     }
 
     this.seenIndices.add(idx);
@@ -1010,43 +1193,20 @@ export class SectionedTranslationStreamParser {
       this.activeVisibleEnd = trimTrailingWhitespaceEnd(trimmed, trimmed.length);
       this.activeRecentTail = trimmed.length > 32 ? trimmed.slice(-32) : trimmed;
       this.cachedPartialVisibleEnd = -1;
+      this.cachedPartialSliceEnd = -1;
       this.cachedPartialText = '';
-      this.wsTrimCache.clear();
+      this.suffixBoundaryCache.clear();
       this.activeLeadingBuf = '';
       this.activeLeadingState = 'resolved';
       return;
     }
   }
 
-  private cachedTrimTrailingWhitespaceEnd(text: string, end: number): number {
-    const cached = this.wsTrimCache.get(end);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const trimmed = trimTrailingWhitespaceEnd(text, end);
-    if (end - trimmed >= 16) {
-      if (this.wsTrimCache.size >= 64) {
-        this.wsTrimCache.clear();
-      }
-      this.wsTrimCache.set(end, trimmed);
-    }
-    return trimmed;
-  }
-
   private tailMightBeWrapperOrFence(tail: string): boolean {
     if (this.hasLeadingFence && tail.endsWith('```')) {
       return true;
     }
-    const lower = tail.toLowerCase();
-    for (const tag of CLOSING_WRAPPER_TAGS) {
-      const maxCheck = Math.min(lower.length, tag.length);
-      for (let len = maxCheck; len >= 2; len--) {
-        if (lower.endsWith(tag.slice(0, len))) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return findTrailingClosingTagMatch(tail, tail.length, true) !== null;
   }
 
   private getPartialText(): string {
@@ -1061,36 +1221,44 @@ export class SectionedTranslationStreamParser {
     }
 
     const text = this.activeCleanText;
-    if (
-      this.activeVisibleEnd === text.length &&
-      !this.tailMightBeWrapperOrFence(this.activeRecentTail)
-    ) {
+    const isAtExactTail = this.activeVisibleEnd === text.length;
+    if (isAtExactTail && !this.tailMightBeWrapperOrFence(this.activeRecentTail)) {
       this.cachedPartialVisibleEnd = this.activeVisibleEnd;
+      this.cachedPartialSliceEnd = text.length;
       this.cachedPartialText = text;
       return text;
     }
 
-    let end = this.activeVisibleEnd;
-    while (end > 0) {
-      let changed = false;
-      if (this.hasLeadingFence && end >= 3 && text.slice(end - 3, end) === '```') {
-        end = this.cachedTrimTrailingWhitespaceEnd(text, end - 3);
-        changed = true;
-        continue;
+    let cur = this.activeVisibleEnd;
+    if (isAtExactTail) {
+      const partialMatch = findTrailingClosingTagMatch(text, cur, true);
+      if (partialMatch && !partialMatch.isComplete) {
+        cur -= partialMatch.len;
       }
-      const windowStart = Math.max(0, end - MAX_CLOSING_WRAPPER_TAG_LEN);
-      const tail = text.slice(windowStart, end);
-      const strippedTail = stripTrailingPartialTag(tail, CLOSING_WRAPPER_TAGS);
-      if (strippedTail.length < tail.length) {
-        const cut = tail.length - strippedTail.length;
-        end = this.cachedTrimTrailingWhitespaceEnd(text, end - cut);
-        changed = true;
-      }
-      if (!changed) break;
     }
 
-    const result = end === 0 ? '' : end === text.length ? text : text.slice(0, end);
+    const end = resolveStrippedEnd(
+      text,
+      cur,
+      this.hasLeadingFence,
+      this.suffixBoundaryCache,
+    );
+
+    if (end === 0) {
+      this.cachedPartialVisibleEnd = this.activeVisibleEnd;
+      this.cachedPartialSliceEnd = 0;
+      this.cachedPartialText = '';
+      return '';
+    }
+
+    if (end === this.cachedPartialSliceEnd) {
+      this.cachedPartialVisibleEnd = this.activeVisibleEnd;
+      return this.cachedPartialText;
+    }
+
+    const result = end === text.length ? text : text.slice(0, end);
     this.cachedPartialVisibleEnd = this.activeVisibleEnd;
+    this.cachedPartialSliceEnd = end;
     this.cachedPartialText = result;
     return result;
   }
@@ -1159,10 +1327,13 @@ export function parseSectionedTranslationStream(
         return { completed };
       }
       tail = tail.replace(/(?:^|\r?\n)[ \t]*<{1,3}(?:P\d*>*)?$/, '').trimEnd();
-      let prevTail = '';
-      while (tail !== prevTail) {
-        prevTail = tail;
-        tail = stripTrailingPartialTag(tail, CLOSING_WRAPPER_TAGS).trimEnd();
+      const partialMatch = findTrailingClosingTagMatch(tail, tail.length, true);
+      if (partialMatch && !partialMatch.isComplete) {
+        tail = tail.slice(0, tail.length - partialMatch.len);
+      }
+      const strippedEnd = resolveStrippedEnd(tail, tail.length, false);
+      if (strippedEnd < tail.length) {
+        tail = tail.slice(0, strippedEnd);
       }
       if (tail) {
         return { completed, partial: { index: idx, text: tail } };

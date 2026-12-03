@@ -199,7 +199,7 @@ describe('LLM client usage normalization and partialUsage', () => {
       'fetch',
       vi.fn().mockResolvedValue(
         makeSseResponse([
-          'data: {"candidates":[{"content":{"parts":[{"text":"Clear"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":30,"totalTokenCount":150}}\n\n',
+          'data: {"candidates":[{"content":{"parts":[{"text":"Clear"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":30,"totalTokenCount":150}}\n\n',
         ]),
       ),
     );
@@ -223,7 +223,7 @@ describe('LLM client usage normalization and partialUsage', () => {
       'fetch',
       vi.fn().mockResolvedValue(
         makeSseResponse([
-          'data: {"usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":30}}\n\n',
+          'data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":30}}\n\n',
         ]),
       ),
     );
@@ -249,7 +249,8 @@ describe('LLM client usage normalization and partialUsage', () => {
         makeSseResponse([
           'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":200,"cache_read_input_tokens":300,"output_tokens":1}}}\n\n',
           'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done"}}\n\n',
-          'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":25}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
         ]),
       ),
     );
@@ -632,6 +633,7 @@ describe('LLM client usage normalization and partialUsage', () => {
 
     expect(unknownRes.text).toBe('Truncated stream');
     expect(unknownRes.finishReason).toBe('unknown');
+    expect(unknownRes.usage.unknownOutcome).toBe(true);
     expect(finishReasonsUnknown).toEqual(['unknown']);
     expect(eventsUnknown).toEqual([
       { type: 'text_delta', text: 'Truncated stream' },
@@ -660,6 +662,7 @@ describe('LLM client usage normalization and partialUsage', () => {
     );
 
     expect(doneRes.finishReason).toBe('stop');
+    expect(doneRes.usage.unknownOutcome).toBeUndefined();
     expect(finishReasonsDone).toEqual(['stop']);
     expect(eventsDone.filter((e) => e.type === 'done')).toEqual([{ type: 'done', reason: 'stop' }]);
 
@@ -678,5 +681,86 @@ describe('LLM client usage normalization and partialUsage', () => {
     const jsonRes = await createLlmClient(localMagpie).complete([{ role: 'user', content: 'hi' }]);
     expect(jsonRes.text).toBe('JSON reply');
     expect(jsonRes.finishReason).toBe('length');
+    expect(jsonRes.usage.unknownOutcome).toBeUndefined();
+  });
+
+  it('marks usage.unknownOutcome: true on unconfirmed paid-stream EOF across OpenAI, Anthropic, and Gemini while preserving partial text, token counts, and breakdown without resending (F-003)', async () => {
+    const messages = [{ role: 'user' as const, content: 'Translate this paragraph.' }];
+    const expPrompt = estimateMessagesTokens(messages);
+
+    // 1) OpenAI-compatible SSE EOF without [DONE] and without finish_reason
+    const openAiFetch = vi.fn().mockResolvedValueOnce(
+      makeSseResponse([
+        'data: {"choices":[{"delta":{"content":"OpenAI partial"}}]}\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', openAiFetch);
+
+    const openAiRes = await createLlmClient(localMagpie).stream(messages);
+    expect(openAiFetch).toHaveBeenCalledTimes(1);
+    expect(openAiRes.text).toBe('OpenAI partial');
+    expect(openAiRes.finishReason).toBe('unknown');
+    expect(openAiRes.usage).toEqual({
+      promptTokens: expPrompt,
+      completionTokens: estimateTextTokens('OpenAI partial'),
+      totalTokens: expPrompt + estimateTextTokens('OpenAI partial'),
+      source: 'estimated',
+      unknownOutcome: true,
+    });
+
+    // streamChatWithUsage also forwards unknownOutcome: true for usage accounting
+    const openAiUsageFetch = vi.fn().mockResolvedValueOnce(
+      makeSseResponse([
+        'data: {"choices":[{"delta":{"content":"OpenAI usage EOF"}}]}\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', openAiUsageFetch);
+    const openAiWithUsage = await createLlmClient(localMagpie).streamChatWithUsage(messages);
+    expect(openAiUsageFetch).toHaveBeenCalledTimes(1);
+    expect(openAiWithUsage.text).toBe('OpenAI usage EOF');
+    expect(openAiWithUsage.usage.unknownOutcome).toBe(true);
+
+    // 2) Anthropic SSE EOF without message_stop and without stop_reason
+    const anthropicFetch = vi.fn().mockResolvedValueOnce(
+      makeSseResponse([
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":40,"cache_read_input_tokens":100,"output_tokens":1}}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Anthropic partial"}}\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', anthropicFetch);
+
+    const anthropicRes = await createLlmClient(anthropicConfig).stream(messages);
+    expect(anthropicFetch).toHaveBeenCalledTimes(1);
+    expect(anthropicRes.text).toBe('Anthropic partial');
+    expect(anthropicRes.finishReason).toBe('unknown');
+    expect(anthropicRes.usage).toEqual({
+      promptTokens: 140,
+      completionTokens: 1,
+      totalTokens: 141,
+      source: 'api',
+      unknownOutcome: true,
+    });
+    expect(anthropicRes.usageBreakdown).toEqual({ cachedInputTokens: 100 });
+
+    // 3) Gemini SSE EOF without finishReason
+    const geminiFetch = vi.fn().mockResolvedValueOnce(
+      makeSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"Gemini partial"}]}}],"usageMetadata":{"promptTokenCount":60,"candidatesTokenCount":8,"thoughtsTokenCount":12,"totalTokenCount":80}}\n\n',
+      ]),
+    );
+    vi.stubGlobal('fetch', geminiFetch);
+
+    const geminiRes = await createLlmClient(geminiConfig).stream(messages);
+    expect(geminiFetch).toHaveBeenCalledTimes(1);
+    expect(geminiRes.text).toBe('Gemini partial');
+    expect(geminiRes.finishReason).toBe('unknown');
+    expect(geminiRes.usage).toEqual({
+      promptTokens: 60,
+      completionTokens: 20,
+      totalTokens: 80,
+      source: 'api',
+      unknownOutcome: true,
+    });
+    expect(geminiRes.usageBreakdown).toEqual({ reasoningTokens: 12 });
   });
 });
