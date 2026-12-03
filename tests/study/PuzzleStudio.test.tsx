@@ -308,4 +308,118 @@ describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
     expect(logs[0].targetId).toBe(entry.id);
     expect(logs[0].id).toBe(`op:${reviewCalls[0].clientOpId}`);
   });
+
+  it('retains a deferred failed review across advancing to the next sentence and retries with the same clientOpId', async () => {
+    const { entry: firstEntry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+    const { entry: secondEntry } = await upsertSentence({
+      sentence: 'What sustains curiosity is not certainty, but attentive doubt.',
+      translation: '维系好奇心的不是笃定，而是专注的怀疑。',
+      surroundingParagraph: 'What sustains curiosity is not certainty, but attentive doubt.',
+      sourceUrl: 'https://example.com/curiosity',
+      sourceTitle: 'On Curiosity',
+      dissection: { coreTrunk: '[What sustains...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    let resolveFirstReview: ((res: unknown) => void) | null = null;
+    let reviewCallCount = 0;
+    sendMessageMock.mockImplementation(async (req: unknown) => {
+      const typed = req as { type?: string };
+      if (typed.type === 'RECORD_SENTENCE_REVIEW') {
+        reviewCallCount += 1;
+        if (reviewCallCount === 1) {
+          return new Promise((resolve) => {
+            resolveFirstReview = resolve;
+          });
+        }
+      }
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+    });
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onDataChanged = vi.fn();
+
+    render(
+      <PuzzleStudio
+        openStream={openStream}
+        onOpenSettings={vi.fn()}
+        onDataChanged={onDataChanged}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(openStream).toHaveBeenCalledTimes(1);
+    });
+    const initialSentenceId = (openStream.mock.calls[0][0] as { sentence: { id: string } }).sentence.id;
+    expect([firstEntry.id, secondEntry.id]).toContain(initialSentenceId);
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '',
+        puzzle: { ...samplePuzzle, sentenceId: initialSentenceId },
+      });
+    });
+
+    // Submit answer, then immediately advance to the next sentence BEFORE the review RPC settles
+    fireEvent.click(
+      screen.getByRole('button', { name: /What makes the argument compelling/ }),
+    );
+    await waitFor(() => {
+      expect(resolveFirstReview).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '下一句' }));
+    await waitFor(() => {
+      expect(openStream).toHaveBeenCalledTimes(2);
+    });
+
+    // Deferred first review RPC now fails AFTER the user advanced to the second sentence
+    await act(async () => {
+      resolveFirstReview!({ ok: false, error: '后台重启导致保存失败', code: 'NETWORK_ERROR' });
+    });
+
+    await waitFor(() => {
+      const alertBanner = screen.getByRole('alert');
+      expect(alertBanner).toHaveTextContent('后台重启导致保存失败');
+      expect(screen.getByRole('button', { name: '重试保存复习记录' })).toBeInTheDocument();
+    });
+    expect(onDataChanged).not.toHaveBeenCalled();
+
+    // Retry from the second sentence view — must resend the exact same sentenceId & clientOpId
+    fireEvent.click(screen.getByRole('button', { name: '重试保存复习记录' }));
+
+    await waitFor(() => {
+      expect(onDataChanged).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    const reviewCalls = sendMessageMock.mock.calls
+      .map((call) => call[0] as { type?: string; sentenceId?: string; clientOpId?: string })
+      .filter((req) => req.type === 'RECORD_SENTENCE_REVIEW');
+    expect(reviewCalls).toHaveLength(2);
+    expect(reviewCalls[0].sentenceId).toBe(initialSentenceId);
+    expect(reviewCalls[1].sentenceId).toBe(initialSentenceId);
+    expect(reviewCalls[1].clientOpId).toBe(reviewCalls[0].clientOpId);
+
+    const logs = await listReviewLogs();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].targetId).toBe(initialSentenceId);
+    expect(logs[0].id).toBe(`op:${reviewCalls[0].clientOpId}`);
+  });
 });
