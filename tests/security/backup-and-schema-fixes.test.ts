@@ -1,0 +1,609 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { FollowUpMessage, SentenceEntry, WordEntry } from '../../src/shared/types/models';
+import {
+  escapeMarkdownText,
+  exportToMarkdown,
+  formatMarkdownSafeLink,
+  importBundle,
+  importBundleFromJson,
+  type ExportBundle,
+} from '../../src/shared/utils/export';
+import {
+  MAX_EXPORT_BUNDLE_BYTES,
+  MAX_FOLLOWUP_HISTORY_TURNS,
+  MAX_FOLLOWUP_TURN_CHARS,
+} from '../../src/shared/validation/limits';
+import {
+  validateExportBundleJson,
+  validateExportBundleObject,
+  validateStreamRequest,
+} from '../../src/shared/validation/runtime-schemas';
+import { resetDbForTest } from '../../src/storage/db';
+import { listSentences } from '../../src/storage/sentence-repo';
+import { listWords } from '../../src/storage/word-repo';
+
+function makeWord(overrides?: Partial<WordEntry>): WordEntry {
+  const now = 1_700_000_000_000;
+  return {
+    id: 'word_fix_1',
+    lemma: 'nuance',
+    displayWord: 'nuance',
+    inflections: ['nuances'],
+    senses: [
+      {
+        senseId: 'sense_1',
+        wordForm: 'nuance',
+        phonetic: '/ˈnjuːɑːns/',
+        partOfSpeech: 'n.',
+        contextMeaning: '细微差别',
+        nuanceNote: '强调微妙层次',
+        otherSenses: ['微差'],
+        distractors: [{ meaning: '剧烈冲突', distinctionNote: '语气过重' }],
+        originalSentence: 'Every nuance matters.',
+        surroundingParagraph: 'Every nuance matters in careful writing.',
+        sourceUrl: 'https://example.com/article',
+        sourceTitle: 'Careful Writing',
+        followUpHistory: [],
+        masteryLevel: 1,
+        encounterCount: 1,
+        muted: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    muted: false,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function makeSentence(overrides?: Partial<SentenceEntry>): SentenceEntry {
+  const now = 1_700_000_000_000;
+  return {
+    id: 'sent_fix_1',
+    sentence: 'What makes the argument compelling is not its novelty, but its restraint.',
+    translation: '让这一论证令人信服的并非它的新奇，而是它的克制。',
+    surroundingParagraph: 'In craft and reasoning alike, restraint matters.',
+    sourceUrl: 'https://example.com/essay',
+    sourceTitle: 'Essay on Craft',
+    dissection: {
+      coreTrunk: 'What makes the argument compelling is not X, but Y',
+      clauses: [{ text: 'What makes...', role: '主语从句', explanation: '整句主语' }],
+      grammarPoints: ['not A, but B'],
+    },
+    extensions: {
+      patterns: [{ template: 'What makes X compelling is not A, but B.', explanation: '对比强调' }],
+      examples: [{ en: 'What makes it work is clarity.', zh: '让它奏效的是清晰。' }],
+    },
+    followUpHistory: [],
+    masteryLevel: 1,
+    reviewCount: 1,
+    muted: false,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function makeLongHistory(turns: number, assistantChars: number): FollowUpMessage[] {
+  const history: FollowUpMessage[] = [];
+  for (let i = 0; i < turns; i += 1) {
+    history.push({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: i % 2 === 0 ? `User question ${i}` : `Reply ${i}: ${'x'.repeat(assistantChars)}`,
+      createdAt: 1_700_000_000_000 + i,
+    });
+  }
+  return history;
+}
+
+/**
+ * Strict CommonMark-aware inline link/image scanner:
+ * ignores inline code spans and backslash-escaped syntax, and extracts every active
+ * `[label](dest)` or `![alt](dest)` construct from Markdown text.
+ */
+function extractActiveMarkdownLinksAndImages(
+  markdown: string,
+): Array<{ isImage: boolean; label: string; destination: string }> {
+  const found: Array<{ isImage: boolean; label: string; destination: string }> = [];
+  let i = 0;
+
+  while (i < markdown.length) {
+    const ch = markdown[i];
+
+    // Skip inline code spans (matching backtick fence runs)
+    if (ch === '`') {
+      let fenceLen = 0;
+      while (i + fenceLen < markdown.length && markdown[i + fenceLen] === '`') {
+        fenceLen += 1;
+      }
+      const fence = '`'.repeat(fenceLen);
+      const closeIdx = markdown.indexOf(fence, i + fenceLen);
+      if (closeIdx >= 0) {
+        i = closeIdx + fenceLen;
+        continue;
+      }
+      i += fenceLen;
+      continue;
+    }
+
+    // Backslash escape of ASCII punctuation
+    if (ch === '\\' && i + 1 < markdown.length) {
+      i += 2;
+      continue;
+    }
+
+    const isImage = ch === '!' && markdown[i + 1] === '[';
+    const isLinkStart = ch === '[';
+    if (isImage || isLinkStart) {
+      const labelStart = isImage ? i + 2 : i + 1;
+      let j = labelStart;
+      let foundCloseBracket = false;
+      while (j < markdown.length) {
+        if (markdown[j] === '\\' && j + 1 < markdown.length) {
+          j += 2;
+          continue;
+        }
+        if (markdown[j] === ']') {
+          foundCloseBracket = true;
+          break;
+        }
+        j += 1;
+      }
+
+      if (foundCloseBracket && markdown[j + 1] === '(') {
+        const destStart = j + 2;
+        let k = destStart;
+        let foundCloseParen = false;
+        while (k < markdown.length && markdown[k] !== '\n' && markdown[k] !== '\r') {
+          if (markdown[k] === '\\' && k + 1 < markdown.length) {
+            k += 2;
+            continue;
+          }
+          if (markdown[k] === ')') {
+            foundCloseParen = true;
+            break;
+          }
+          k += 1;
+        }
+
+        if (foundCloseParen) {
+          found.push({
+            isImage,
+            label: markdown.slice(labelStart, j),
+            destination: markdown.slice(destStart, k),
+          });
+          i = k + 1;
+          continue;
+        }
+      }
+    }
+
+    i += 1;
+  }
+
+  return found;
+}
+
+describe('Study stream validation (F-004 / Batch 3 F-005)', () => {
+  it('allows GENERATE_PUZZLE and IMITATION_FEEDBACK for sentences with 60-turn followUpHistory and 5,000-char assistant replies', () => {
+    const sentenceWithLargeHistory = makeSentence({
+      followUpHistory: makeLongHistory(60, 5_000),
+      userNote: 'n'.repeat(5_000),
+      sourceUrl: 'javascript:alert(1)',
+    });
+
+    const puzzleRes = validateStreamRequest({
+      kind: 'GENERATE_PUZZLE',
+      sentence: sentenceWithLargeHistory,
+      puzzleType: 'structure',
+    });
+    expect(puzzleRes.ok).toBe(true);
+    if (puzzleRes.ok && puzzleRes.value.kind === 'GENERATE_PUZZLE') {
+      expect(puzzleRes.value.sentence.id).toBe(sentenceWithLargeHistory.id);
+      expect(puzzleRes.value.sentence.sentence).toBe(sentenceWithLargeHistory.sentence);
+      expect(puzzleRes.value.sentence.translation).toBe(sentenceWithLargeHistory.translation);
+      expect(puzzleRes.value.sentence.dissection.coreTrunk).toBe(
+        sentenceWithLargeHistory.dissection.coreTrunk,
+      );
+      expect(puzzleRes.value.sentence.dissection.grammarPoints).toEqual(
+        sentenceWithLargeHistory.dissection.grammarPoints,
+      );
+      // Unconsumed stored history is stripped rather than forwarded
+      expect(puzzleRes.value.sentence.followUpHistory).toEqual([]);
+    }
+
+    const imitationRes = validateStreamRequest({
+      kind: 'IMITATION_FEEDBACK',
+      sentence: sentenceWithLargeHistory,
+      userImitation: 'What makes a design durable is not its complexity, but its clarity.',
+    });
+    expect(imitationRes.ok).toBe(true);
+    if (imitationRes.ok && imitationRes.value.kind === 'IMITATION_FEEDBACK') {
+      expect(imitationRes.value.sentence.extensions.patterns[0]?.template).toBe(
+        sentenceWithLargeHistory.extensions.patterns[0].template,
+      );
+    }
+  });
+
+  it('still validates consumed study fields and rejects prototype pollution or invalid fields', () => {
+    const badMissingId = validateStreamRequest({
+      kind: 'GENERATE_PUZZLE',
+      sentence: makeSentence({ id: '' }),
+      puzzleType: 'nuance',
+    });
+    expect(badMissingId).toMatchObject({ ok: false, code: 'INVALID_PAYLOAD' });
+
+    const oversizedSentence = validateStreamRequest({
+      kind: 'IMITATION_FEEDBACK',
+      sentence: makeSentence({ sentence: 's'.repeat(10_000) }),
+      userImitation: 'Test imitation.',
+    });
+    expect(oversizedSentence).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
+
+    const protoPolluted = JSON.parse(
+      JSON.stringify({
+        kind: 'GENERATE_PUZZLE',
+        sentence: makeSentence(),
+        puzzleType: 'pivot',
+      }).replace('"followUpHistory":[]', '"followUpHistory":[{"__proto__":{"polluted":true}}]'),
+    );
+    expect(validateStreamRequest(protoPolluted)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+  });
+
+  it('keeps strict live FOLLOW_UP history caps unchanged', () => {
+    expect(
+      validateStreamRequest({
+        kind: 'FOLLOW_UP',
+        mode: 'sentence',
+        targetText: 'Sample',
+        paragraph: 'Context',
+        sourceTitle: 'Doc',
+        history: makeLongHistory(MAX_FOLLOWUP_HISTORY_TURNS + 1, 20),
+        question: 'Why?',
+      }),
+    ).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
+
+    expect(
+      validateStreamRequest({
+        kind: 'FOLLOW_UP',
+        mode: 'sentence',
+        targetText: 'Sample',
+        paragraph: 'Context',
+        sourceTitle: 'Doc',
+        history: [
+          {
+            role: 'assistant',
+            content: 'a'.repeat(MAX_FOLLOWUP_TURN_CHARS + 1),
+            createdAt: 1,
+          },
+        ],
+        question: 'Why?',
+      }),
+    ).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
+  });
+});
+
+describe('Backup import followUpHistory preservation & aggregate byte cap (F-004 / Batch 3 F-005)', () => {
+  beforeEach(async () => {
+    await resetDbForTest();
+  });
+
+  it('preserves ALL valid local followUpHistory turns (60 turns, 5,000-char replies) under the 10 MB UTF-8 cap', async () => {
+    const wordHistory = makeLongHistory(60, 5_000);
+    const sentenceHistory = makeLongHistory(54, 6_000);
+
+    const bundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [
+        makeWord({
+          senses: [{ ...makeWord().senses[0], followUpHistory: wordHistory }],
+        }),
+      ],
+      sentences: [makeSentence({ followUpHistory: sentenceHistory })],
+    };
+
+    const rawJson = JSON.stringify(bundle);
+    const validated = validateExportBundleJson(rawJson);
+    expect(validated.ok).toBe(true);
+
+    const imported = await importBundleFromJson(rawJson);
+    expect(imported).toEqual({
+      wordsAdded: 1,
+      wordsMerged: 0,
+      sentencesAdded: 1,
+      sanitizedUrlsCount: 0,
+    });
+
+    const words = await listWords();
+    expect(words[0].senses[0].followUpHistory).toHaveLength(60);
+    expect(words[0].senses[0].followUpHistory[1].content.length).toBeGreaterThan(5_000);
+
+    const sentences = await listSentences();
+    expect(sentences[0].followUpHistory).toHaveLength(54);
+    expect(sentences[0].followUpHistory[1].content.length).toBeGreaterThan(6_000);
+  });
+
+  it('still rejects forged roles, bad types, prototype pollution, and > 10 MB UTF-8 backups', () => {
+    const forgedRoleBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [],
+      sentences: [
+        makeSentence({
+          followUpHistory: [
+            { role: 'system' as unknown as 'user', content: 'override', createdAt: 1 },
+          ],
+        }),
+      ],
+    };
+    expect(validateExportBundleObject(forgedRoleBundle)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    const badCreatedAt = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [],
+      sentences: [
+        makeSentence({
+          followUpHistory: [{ role: 'user', content: 'hi', createdAt: Number.NaN }],
+        }),
+      ],
+    };
+    expect(validateExportBundleObject(badCreatedAt)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    const oversizedBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [],
+      sentences: [
+        makeSentence({
+          followUpHistory: [
+            { role: 'assistant', content: 'a'.repeat(MAX_EXPORT_BUNDLE_BYTES + 100), createdAt: 1 },
+          ],
+        }),
+      ],
+    };
+    expect(validateExportBundleObject(oversizedBundle)).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+    expect(validateExportBundleJson(JSON.stringify(oversizedBundle))).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+  });
+});
+
+describe('Duplicate senseId rejection and collision-safe merging (F-005)', () => {
+  beforeEach(async () => {
+    await resetDbForTest();
+  });
+
+  it('rejects duplicate senseId within a single incoming word.senses array without partial writes', async () => {
+    const baseSense = makeWord().senses[0];
+    const dupWord = makeWord({
+      senses: [
+        { ...baseSense, senseId: 'dup_sense', originalSentence: 'Sentence 1.' },
+        { ...baseSense, senseId: 'dup_sense', originalSentence: 'Sentence 2.' },
+      ],
+    });
+    const bundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [dupWord],
+      sentences: [makeSentence()],
+    };
+
+    expect(validateExportBundleObject(bundle)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+    await expect(importBundle(bundle)).rejects.toThrow(/senseId/i);
+    expect(await listWords()).toHaveLength(0);
+    expect(await listSentences()).toHaveLength(0);
+  });
+
+  it('assigns fresh unique senseIds when merging distinct new senses whose senseId collides with existing IDB or batch senses', async () => {
+    const baseSense = makeWord().senses[0];
+
+    // 1. Seed existing word in IDB with senseId: "sense_shared"
+    await importBundle({
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [
+        makeWord({
+          id: 'word_initial',
+          lemma: 'nuance',
+          senses: [
+            {
+              ...baseSense,
+              senseId: 'sense_shared',
+              sourceUrl: 'https://example.com/a',
+              originalSentence: 'Sentence A.',
+            },
+          ],
+        }),
+      ],
+      sentences: [],
+    });
+
+    // 2. Import bundle containing TWO word entries for the same normalized lemma ("nuance" and "NUANCE"),
+    //    both using colliding senseId "sense_shared" for distinct sentences + one source-deduplicated repeat.
+    const mergeBundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_001_000,
+      words: [
+        makeWord({
+          id: 'word_incoming_1',
+          lemma: 'nuance',
+          senses: [
+            {
+              ...baseSense,
+              senseId: 'sense_shared',
+              sourceUrl: 'https://example.com/b',
+              originalSentence: 'Sentence B.',
+            },
+            {
+              ...baseSense,
+              senseId: 'sense_dup_source',
+              sourceUrl: 'https://example.com/a',
+              originalSentence: 'Sentence A.', // exact same source+sentence -> deduplicated
+            },
+          ],
+        }),
+        makeWord({
+          id: 'word_incoming_2',
+          lemma: 'NUANCE',
+          senses: [
+            {
+              ...baseSense,
+              senseId: 'sense_shared',
+              sourceUrl: 'https://example.com/c',
+              originalSentence: 'Sentence C.',
+            },
+          ],
+        }),
+      ],
+      sentences: [],
+    };
+
+    const res = await importBundleFromJson(JSON.stringify(mergeBundle));
+    expect(res).toEqual({
+      wordsAdded: 0,
+      wordsMerged: 2,
+      sentencesAdded: 0,
+      sanitizedUrlsCount: 0,
+    });
+
+    const words = await listWords();
+    expect(words).toHaveLength(1);
+    expect(words[0].senses).toHaveLength(3);
+    expect(words[0].senses.map((s) => s.originalSentence)).toEqual([
+      'Sentence A.',
+      'Sentence B.',
+      'Sentence C.',
+    ]);
+
+    const senseIds = words[0].senses.map((s) => s.senseId);
+    expect(new Set(senseIds).size).toBe(3);
+    expect(senseIds[0]).toBe('sense_shared');
+    expect(senseIds[1]).not.toBe('sense_shared');
+    expect(senseIds[2]).not.toBe('sense_shared');
+    expect(senseIds[1]).not.toBe(senseIds[2]);
+  });
+});
+
+describe('Markdown export escaping and safe link formatting (F-006)', () => {
+  it('escapeMarkdownText and formatMarkdownSafeLink neutralize all Markdown injection vectors', () => {
+    const escaped = escapeMarkdownText(
+      'Click [evil](javascript:alert(1)) ![track](https://evil.test/x.png)\n# Heading *em* _u_ `code` <tag>',
+    );
+    expect(escaped).not.toContain('\n');
+    expect(extractActiveMarkdownLinksAndImages(escaped)).toEqual([]);
+
+    // Unsafe URL outputs literal escaped label with ZERO [...](...) syntax
+    const unsafeLink = formatMarkdownSafeLink(
+      'javascript:alert(1)',
+      'Click [evil](javascript:alert(1)) ![track](https://evil.test/x.png)',
+    );
+    expect(extractActiveMarkdownLinksAndImages(unsafeLink)).toEqual([]);
+    expect(unsafeLink).not.toMatch(/(?<!\\)\]\(/);
+
+    // Safe URL with parentheses, spaces, and breakout attempt encodes destination cleanly
+    const safeLink = formatMarkdownSafeLink(
+      'https://example.com/path_(1) )![track](https://evil.test/x.png',
+      'Click [evil](javascript:alert(1)) ![track](https://evil.test/x.png)',
+    );
+    const parsed = extractActiveMarkdownLinksAndImages(safeLink);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].isImage).toBe(false);
+    expect(parsed[0].destination).toBe(
+      'https://example.com/path_%281%29%20%29!%5Btrack%5D%28https://evil.test/x.png',
+    );
+    expect(parsed[0].destination).not.toMatch(/[()\s<>]/);
+  });
+
+  it('produces zero unescaped evil links or images across full word and sentence Markdown exports', () => {
+    const evilTitle = 'Click [evil](javascript:alert(1)) ![track](https://evil.test/x.png)';
+    const word = makeWord({
+      displayWord: 'word ![w](https://evil.test/w.png)',
+      senses: [
+        {
+          ...makeWord().senses[0],
+          contextMeaning: 'meaning [m](javascript:alert(1))',
+          nuanceNote: 'nuance ![n](https://evil.test/n.png)',
+          originalSentence: 'orig [o](javascript:alert(2))',
+          sourceUrl: 'https://example.com/doc_(1) test',
+          sourceTitle: evilTitle,
+          userNote: 'note ![u](https://evil.test/u.png)\n[ref]: javascript:alert(3)',
+          followUpHistory: [
+            { role: 'user', content: 'Q ![q](https://evil.test/q.png)', createdAt: 1 },
+            { role: 'assistant', content: 'A [a](javascript:alert(4))', createdAt: 2 },
+          ],
+        },
+        {
+          ...makeWord().senses[0],
+          senseId: 'sense_2',
+          sourceUrl: 'javascript:alert(1)',
+          sourceTitle: evilTitle,
+        },
+      ],
+    });
+
+    const sentence = makeSentence({
+      sentence: 'Sent ![s](https://evil.test/s.png)',
+      translation: 'Trans [t](javascript:alert(5))',
+      sourceUrl: 'https://example.com/essay_(2) final',
+      sourceTitle: evilTitle,
+      userNote: 'Note [un](javascript:alert(6))',
+      dissection: {
+        coreTrunk: 'Core ![c](https://evil.test/c.png)',
+        clauses: [
+          {
+            text: 'a` [cl](javascript:alert(7)) `b',
+            role: 'role ![r](https://evil.test/r.png)',
+            explanation: 'exp [e](javascript:alert(8))',
+          },
+        ],
+        grammarPoints: ['gp ![gp](https://evil.test/gp.png)'],
+      },
+      extensions: {
+        patterns: [
+          {
+            template: 'pat` ![pt](https://evil.test/pt.png) `end',
+            explanation: 'pe [pe](javascript:alert(9))',
+          },
+        ],
+        examples: [
+          {
+            en: 'en [en](javascript:alert(10))',
+            zh: 'zh ![zh](https://evil.test/zh.png)',
+          },
+        ],
+      },
+    });
+
+    const md = exportToMarkdown([word], [sentence]);
+    const activeLinks = extractActiveMarkdownLinksAndImages(md);
+
+    // Strictly ZERO images, and ONLY the 2 sanitized https://example.com/ links exist
+    expect(activeLinks.filter((item) => item.isImage)).toEqual([]);
+    expect(activeLinks.map((item) => item.destination)).toEqual([
+      'https://example.com/doc_%281%29%20test',
+      'https://example.com/essay_%282%29%20final',
+    ]);
+    // No reference-link definition line injected from userNote
+    expect(md).not.toMatch(/^\[ref\]:/m);
+  });
+});

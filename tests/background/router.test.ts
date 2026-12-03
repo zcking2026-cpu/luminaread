@@ -482,6 +482,12 @@ describe('background router RPC', () => {
       contentSender,
     );
     expect(saveRes.ok).toBe(true);
+    if (saveRes.ok) {
+      expect(Object.keys(saveRes.data as Record<string, unknown>).sort()).toEqual([
+        'mode',
+        'updatedAt',
+      ]);
+    }
     expect((await getPageTranslationState(room1, provider))?.mode).toBe('chinese');
     expect((await getPageTranslationState(room2, provider))?.mode).toBe('bilingual');
 
@@ -509,14 +515,27 @@ describe('background router RPC', () => {
     expect(state2?.cachedKeys).toContain(makeCacheKey(fp, 'Room2 text'));
     expect(state2?.hasLiveCache).toBe(true);
 
-    // Own URL read succeeds; mismatched same-origin, cross-origin, and blob: spoofs are rejected fail-closed
+    // Own URL read succeeds and returns projected ContentPageTranslationStateView (zero providerFingerprint/cachedKeys/styleBuckets);
+    // mismatched same-origin, cross-origin, and blob: spoofs are rejected fail-closed
     const readOwn = await handleRuntimeMessage(
       { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: room1 },
       contentSender,
     );
     expect(readOwn.ok).toBe(true);
     if (readOwn.ok) {
-      expect((readOwn.data as { pageUrl: string } | null)?.pageUrl).toBe(room1);
+      expect(readOwn.data).toMatchObject({
+        mode: 'chinese',
+        hasLiveCache: false,
+        liveCacheCount: 0,
+        matchesActiveProvider: true,
+      });
+      expect(Object.keys(readOwn.data as Record<string, unknown>).sort()).toEqual([
+        'hasLiveCache',
+        'liveCacheCount',
+        'matchesActiveProvider',
+        'mode',
+        'updatedAt',
+      ]);
     }
 
     const readOtherPage = await handleRuntimeMessage(

@@ -62,7 +62,7 @@ function countDiagnosticSlots(): number {
 function countTabSlots(tabId: number): number {
   let count = 0;
   for (const slot of activeSlots) {
-    if (slot.kind !== 'diagnostic' && slot.tabId === tabId) count += 1;
+    if (slot.tabId === tabId) count += 1;
   }
   return count;
 }
@@ -77,22 +77,20 @@ function safeAbort(controller: AbortController | undefined): void {
 }
 
 export function acquireLlmSlot(params: AcquireLlmSlotParams): AcquireLlmSlotResult {
-  if (params.kind === 'diagnostic') {
-    if (countDiagnosticSlots() >= MAX_CONCURRENT_DIAGNOSTIC_TASKS) {
-      return {
-        ok: false,
-        code: 'CONCURRENCY_LIMIT',
-        error: '当前已有连接测试或模型列表诊断任务正在运行，请稍后再试。',
-      };
-    }
-  } else if (params.tabId !== undefined) {
-    if (countTabSlots(params.tabId) >= MAX_CONCURRENT_STREAMS_PER_TAB) {
-      return {
-        ok: false,
-        code: 'CONCURRENCY_LIMIT',
-        error: `当前标签页并发 AI 请求数已达上限（${MAX_CONCURRENT_STREAMS_PER_TAB}），请稍候重试。`,
-      };
-    }
+  if (params.kind === 'diagnostic' && countDiagnosticSlots() >= MAX_CONCURRENT_DIAGNOSTIC_TASKS) {
+    return {
+      ok: false,
+      code: 'CONCURRENCY_LIMIT',
+      error: '当前已有连接测试或模型列表诊断任务正在运行，请稍后再试。',
+    };
+  }
+
+  if (params.tabId !== undefined && countTabSlots(params.tabId) >= MAX_CONCURRENT_STREAMS_PER_TAB) {
+    return {
+      ok: false,
+      code: 'CONCURRENCY_LIMIT',
+      error: `当前标签页并发 AI 请求数已达上限（${MAX_CONCURRENT_STREAMS_PER_TAB}），请稍候重试。`,
+    };
   }
 
   if (activeSlots.size >= MAX_CONCURRENT_LLM_TASKS_GLOBAL) {

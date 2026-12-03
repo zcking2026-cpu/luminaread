@@ -40,12 +40,21 @@ export class DnrConflictBusyError extends Error {
 interface EndpointUseEntry {
   stripTrue: number;
   stripFalse: number;
-  waiters: Set<() => void>;
+}
+
+interface ActiveDiagnosticEntry {
+  id: number;
+  urlFilter: string;
+  stripOriginHeader: boolean;
+  origin: string;
+  suppressedRuleIds: number[];
 }
 
 interface SuppressedCommittedEntry {
+  id: number;
+  urlFilter: string;
+  rule: chrome.declarativeNetRequest.Rule;
   refCount: number;
-  removedRules: chrome.declarativeNetRequest.Rule[];
   epochAtRemove: number;
 }
 
@@ -53,9 +62,12 @@ let dnrMutexTail: Promise<void> = Promise.resolve();
 let dnrReadyPromise: Promise<void> | null = null;
 let committedSynced = false;
 let committedSyncEpoch = 0;
+let nextDiagnosticId = 1;
 const activeTempRuleIds = new Set<number>();
 const activeEndpointUses = new Map<string, EndpointUseEntry>();
-const suppressedCommittedByFilter = new Map<string, SuppressedCommittedEntry>();
+const activeDiagnostics = new Map<number, ActiveDiagnosticEntry>();
+const suppressedCommittedById = new Map<number, SuppressedCommittedEntry>();
+const drainWaiters = new Set<() => void>();
 
 function getExtensionId(): string | null {
   if (typeof chrome === 'undefined') return null;
@@ -136,6 +148,54 @@ export function extractHostFilter(baseUrl: string): string | null {
   return extractEndpointUrlFilter(baseUrl);
 }
 
+function parseEndpointFilter(filter: string): { origin: string; path: string } | null {
+  if (typeof filter !== 'string' || !filter) return null;
+  let raw = filter.startsWith('|') ? filter.slice(1) : filter;
+  if (raw.endsWith('/*')) {
+    raw = raw.slice(0, -2);
+  } else if (raw.endsWith('*')) {
+    raw = raw.slice(0, -1);
+  }
+  try {
+    const parsed = new URL(raw);
+    const origin = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}`;
+    const path = parsed.pathname.replace(/\/+$/, '');
+    return {
+      origin,
+      path: path === '/' ? '' : path,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Matches Chrome's case-sensitive, path-segment-bounded DNR urlFilter rules:
+ * two filters overlap iff they share the same scheme/host/port origin and one
+ * is a case-sensitive path-segment prefix of the other.
+ */
+export function endpointFiltersOverlap(filterA: string, filterB: string): boolean {
+  if (filterA === filterB) return true;
+  const a = parseEndpointFilter(filterA);
+  const b = parseEndpointFilter(filterB);
+  if (!a || !b) return false;
+  if (a.origin !== b.origin) return false;
+  if (a.path === b.path) return true;
+  if (a.path === '' || b.path === '') return true;
+  return b.path.startsWith(`${a.path}/`) || a.path.startsWith(`${b.path}/`);
+}
+
+function endpointFilterCovers(broaderFilter: string, narrowerFilter: string): boolean {
+  if (broaderFilter === narrowerFilter) return true;
+  const a = parseEndpointFilter(broaderFilter);
+  const b = parseEndpointFilter(narrowerFilter);
+  if (!a || !b) return false;
+  if (a.origin !== b.origin) return false;
+  if (a.path === '') return true;
+  if (a.path === b.path) return true;
+  return b.path.startsWith(`${a.path}/`);
+}
+
 export function runDnrSerialized<T>(fn: () => Promise<T>): Promise<T> {
   const next = dnrMutexTail.then(fn, fn);
   dnrMutexTail = next.then(
@@ -148,7 +208,7 @@ export function runDnrSerialized<T>(fn: () => Promise<T>): Promise<T> {
 function getOrCreateEndpointEntry(filter: string): EndpointUseEntry {
   let entry = activeEndpointUses.get(filter);
   if (!entry) {
-    entry = { stripTrue: 0, stripFalse: 0, waiters: new Set() };
+    entry = { stripTrue: 0, stripFalse: 0 };
     activeEndpointUses.set(filter, entry);
   }
   return entry;
@@ -157,40 +217,50 @@ function getOrCreateEndpointEntry(filter: string): EndpointUseEntry {
 function pruneEndpointEntryIfEmpty(filter: string): void {
   const entry = activeEndpointUses.get(filter);
   if (!entry) return;
-  if (entry.stripTrue === 0 && entry.stripFalse === 0 && entry.waiters.size === 0) {
+  if (entry.stripTrue === 0 && entry.stripFalse === 0) {
     activeEndpointUses.delete(filter);
   }
 }
 
-function getTotalActiveCount(filter: string): number {
-  const entry = activeEndpointUses.get(filter);
-  if (!entry) return 0;
-  return entry.stripTrue + entry.stripFalse;
+function notifyAllDrainWaiters(): void {
+  for (const waiter of Array.from(drainWaiters)) {
+    waiter();
+  }
 }
 
-function notifyEndpointWaiters(filter: string): void {
-  const current = activeEndpointUses.get(filter);
-  if (!current) return;
-  if (current.waiters.size > 0) {
-    for (const waiter of Array.from(current.waiters)) {
-      waiter();
+function hasConflictingUseForDiagnostic(targetFilter: string, desiredStrip: boolean): boolean {
+  for (const [filter, entry] of activeEndpointUses.entries()) {
+    if (!endpointFiltersOverlap(filter, targetFilter)) continue;
+    if (desiredStrip && entry.stripFalse > 0) return true;
+    if (!desiredStrip && entry.stripTrue > 0) return true;
+  }
+
+  for (const diag of activeDiagnostics.values()) {
+    if (
+      diag.stripOriginHeader !== desiredStrip &&
+      endpointFiltersOverlap(diag.urlFilter, targetFilter)
+    ) {
+      return true;
     }
   }
-  pruneEndpointEntryIfEmpty(filter);
-}
 
-function isFilterBusyForTransition(filter: string, desiredStrip: boolean): boolean {
-  if (getTotalActiveCount(filter) > 0) return true;
-  if (desiredStrip && suppressedCommittedByFilter.has(filter)) return true;
+  if (desiredStrip) {
+    for (const suppressed of suppressedCommittedById.values()) {
+      if (endpointFiltersOverlap(suppressed.urlFilter, targetFilter)) {
+        return true;
+      }
+    }
+  }
+
   return false;
 }
 
-function waitForEndpointDrain(
+function waitForConflictDrain(
   filter: string,
   desiredStrip: boolean,
   timeoutMs: number,
 ): Promise<boolean> {
-  if (!isFilterBusyForTransition(filter, desiredStrip)) {
+  if (!hasConflictingUseForDiagnostic(filter, desiredStrip)) {
     return Promise.resolve(true);
   }
   if (timeoutMs <= 0) {
@@ -198,18 +268,16 @@ function waitForEndpointDrain(
   }
 
   return new Promise<boolean>((resolve) => {
-    const entry = getOrCreateEndpointEntry(filter);
     let settled = false;
 
     const cleanup = () => {
-      entry.waiters.delete(onRelease);
+      drainWaiters.delete(onStateChange);
       clearTimeout(timer);
-      pruneEndpointEntryIfEmpty(filter);
     };
 
-    const onRelease = () => {
+    const onStateChange = () => {
       if (settled) return;
-      if (!isFilterBusyForTransition(filter, desiredStrip)) {
+      if (!hasConflictingUseForDiagnostic(filter, desiredStrip)) {
         settled = true;
         cleanup();
         resolve(true);
@@ -220,25 +288,39 @@ function waitForEndpointDrain(
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(!isFilterBusyForTransition(filter, desiredStrip));
+      resolve(!hasConflictingUseForDiagnostic(filter, desiredStrip));
     }, timeoutMs);
 
-    entry.waiters.add(onRelease);
+    drainWaiters.add(onStateChange);
   });
 }
 
-export function acquireEndpointUse(baseUrl: string, stripOriginHeader: boolean): () => void {
+export async function acquireEndpointUse(
+  baseUrl: string,
+  stripOriginHeader: boolean,
+): Promise<() => void> {
   const filter = extractEndpointUrlFilter(baseUrl);
   if (!filter) {
     return () => {};
   }
 
-  const entry = getOrCreateEndpointEntry(filter);
-  if (stripOriginHeader) {
-    entry.stripTrue += 1;
-  } else {
-    entry.stripFalse += 1;
-  }
+  await runDnrSerialized(async () => {
+    for (const diag of activeDiagnostics.values()) {
+      if (
+        diag.stripOriginHeader !== stripOriginHeader &&
+        endpointFiltersOverlap(diag.urlFilter, filter)
+      ) {
+        throw new DnrConflictBusyError();
+      }
+    }
+
+    const entry = getOrCreateEndpointEntry(filter);
+    if (stripOriginHeader) {
+      entry.stripTrue += 1;
+    } else {
+      entry.stripFalse += 1;
+    }
+  });
 
   let released = false;
   return () => {
@@ -253,7 +335,8 @@ export function acquireEndpointUse(baseUrl: string, stripOriginHeader: boolean):
       current.stripFalse = Math.max(0, current.stripFalse - 1);
     }
 
-    notifyEndpointWaiters(filter);
+    pruneEndpointEntryIfEmpty(filter);
+    notifyAllDrainWaiters();
   };
 }
 
@@ -282,7 +365,7 @@ async function syncOriginStripRulesLocked(
     });
 
   const extensionId = getExtensionId();
-  const addRules: chrome.declarativeNetRequest.Rule[] = [];
+  const candidateRules: chrome.declarativeNetRequest.Rule[] = [];
 
   if (extensionId) {
     const providers: DnrProviderLike[] = [settings.primaryProvider];
@@ -306,8 +389,54 @@ async function syncOriginStripRulesLocked(
     let idx = 0;
     for (const urlFilter of uniqueFilters) {
       if (idx >= maxCommitted) break;
-      addRules.push(buildOriginStripRule(DNR_COMMITTED_ID_BASE + idx, urlFilter, extensionId));
+      candidateRules.push(buildOriginStripRule(DNR_COMMITTED_ID_BASE + idx, urlFilter, extensionId));
       idx += 1;
+    }
+  }
+
+  if (sweepAllTempRules) {
+    activeTempRuleIds.clear();
+    activeDiagnostics.clear();
+    suppressedCommittedById.clear();
+    committedSyncEpoch += 1;
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds,
+      addRules: candidateRules,
+    });
+    committedSynced = true;
+    notifyAllDrainWaiters();
+    return;
+  }
+
+  committedSyncEpoch += 1;
+  suppressedCommittedById.clear();
+  for (const diag of activeDiagnostics.values()) {
+    diag.suppressedRuleIds = [];
+  }
+
+  const addRules: chrome.declarativeNetRequest.Rule[] = [];
+  for (const rule of candidateRules) {
+    const ruleFilter = rule.condition?.urlFilter ?? '';
+    const blockingDiagnostics: ActiveDiagnosticEntry[] = [];
+    for (const diag of activeDiagnostics.values()) {
+      if (!diag.stripOriginHeader && endpointFiltersOverlap(diag.urlFilter, ruleFilter)) {
+        blockingDiagnostics.push(diag);
+      }
+    }
+
+    if (blockingDiagnostics.length > 0) {
+      suppressedCommittedById.set(rule.id, {
+        id: rule.id,
+        urlFilter: ruleFilter,
+        rule,
+        refCount: blockingDiagnostics.length,
+        epochAtRemove: committedSyncEpoch,
+      });
+      for (const diag of blockingDiagnostics) {
+        diag.suppressedRuleIds.push(rule.id);
+      }
+    } else {
+      addRules.push(rule);
     }
   }
 
@@ -316,12 +445,8 @@ async function syncOriginStripRulesLocked(
     addRules,
   });
 
-  if (sweepAllTempRules) {
-    activeTempRuleIds.clear();
-  }
-  suppressedCommittedByFilter.clear();
-  committedSyncEpoch += 1;
   committedSynced = true;
+  notifyAllDrainWaiters();
 }
 
 export async function syncOriginStripRules(
@@ -384,69 +509,118 @@ export async function withTemporaryOriginStripRule<T>(
   const deadline = Date.now() + Math.max(0, drainTimeoutMs);
 
   type TransitionPlan =
-    | { kind: 'noop' }
-    | { kind: 'temp_added'; tempId: number }
-    | { kind: 'committed_suppressed'; filter: string };
+    | { kind: 'noop'; diagId: number }
+    | { kind: 'temp_added'; diagId: number; tempId: number }
+    | { kind: 'committed_suppressed'; diagId: number };
 
-  let plan: TransitionPlan = { kind: 'noop' };
+  let plan: TransitionPlan;
 
   while (true) {
     const step = await runDnrSerialized(
       async (): Promise<{ status: 'busy' } | { status: 'ready'; plan: TransitionPlan }> => {
-        const suppressed = suppressedCommittedByFilter.get(targetFilter);
-        if (suppressed) {
-          if (!desiredStrip) {
-            suppressed.refCount += 1;
-            return {
-              status: 'ready',
-              plan: { kind: 'committed_suppressed', filter: targetFilter },
-            };
-          }
+        if (hasConflictingUseForDiagnostic(targetFilter, desiredStrip)) {
           return { status: 'busy' };
         }
 
         const existing = await chrome.declarativeNetRequest.getDynamicRules();
-        const matchingCommitted = existing.filter(
-          (r) =>
-            r.id >= DNR_COMMITTED_ID_BASE &&
-            r.id < DNR_COMMITTED_ID_MAX &&
-            r.condition?.urlFilter === targetFilter,
+        const committedRules = existing.filter(
+          (r) => r.id >= DNR_COMMITTED_ID_BASE && r.id < DNR_COMMITTED_ID_MAX,
         );
-        const inCommitted = matchingCommitted.length > 0;
 
-        if (inCommitted === desiredStrip) {
-          return { status: 'ready', plan: { kind: 'noop' } };
-        }
+        const diagId = nextDiagnosticId++;
 
-        if (isFilterBusyForTransition(targetFilter, desiredStrip)) {
-          return { status: 'busy' };
-        }
+        if (!desiredStrip) {
+          const matchingCommitted = committedRules.filter(
+            (r) =>
+              typeof r.condition?.urlFilter === 'string' &&
+              endpointFiltersOverlap(r.condition.urlFilter, targetFilter),
+          );
+          const matchingSuppressed: SuppressedCommittedEntry[] = [];
+          for (const suppressed of suppressedCommittedById.values()) {
+            if (endpointFiltersOverlap(suppressed.urlFilter, targetFilter)) {
+              matchingSuppressed.push(suppressed);
+            }
+          }
 
-        if (inCommitted && !desiredStrip) {
-          const epochAtRemove = committedSyncEpoch;
-          await chrome.declarativeNetRequest.updateDynamicRules({
-            removeRuleIds: matchingCommitted.map((r) => r.id),
-            addRules: [],
+          if (matchingCommitted.length > 0) {
+            const epochAtRemove = committedSyncEpoch;
+            await chrome.declarativeNetRequest.updateDynamicRules({
+              removeRuleIds: matchingCommitted.map((r) => r.id),
+              addRules: [],
+            });
+            for (const rule of matchingCommitted) {
+              suppressedCommittedById.set(rule.id, {
+                id: rule.id,
+                urlFilter: rule.condition?.urlFilter ?? targetFilter,
+                rule,
+                refCount: 1,
+                epochAtRemove,
+              });
+            }
+          }
+
+          for (const suppressed of matchingSuppressed) {
+            suppressed.refCount += 1;
+          }
+
+          const suppressedRuleIds = [
+            ...matchingCommitted.map((r) => r.id),
+            ...matchingSuppressed.map((s) => s.id),
+          ];
+
+          activeDiagnostics.set(diagId, {
+            id: diagId,
+            urlFilter: targetFilter,
+            stripOriginHeader: false,
+            origin: checked.origin,
+            suppressedRuleIds,
           });
-          suppressedCommittedByFilter.set(targetFilter, {
-            refCount: 1,
-            removedRules: matchingCommitted,
-            epochAtRemove,
-          });
+
           return {
             status: 'ready',
-            plan: { kind: 'committed_suppressed', filter: targetFilter },
+            plan: { kind: 'committed_suppressed', diagId },
           };
+        }
+
+        // desiredStrip === true
+        const alreadyCovered = committedRules.some(
+          (r) =>
+            typeof r.condition?.urlFilter === 'string' &&
+            endpointFilterCovers(r.condition.urlFilter, targetFilter),
+        );
+        if (alreadyCovered) {
+          activeDiagnostics.set(diagId, {
+            id: diagId,
+            urlFilter: targetFilter,
+            stripOriginHeader: true,
+            origin: checked.origin,
+            suppressedRuleIds: [],
+          });
+          return { status: 'ready', plan: { kind: 'noop', diagId } };
         }
 
         const extensionId = getExtensionId();
         if (!extensionId) {
-          return { status: 'ready', plan: { kind: 'noop' } };
+          activeDiagnostics.set(diagId, {
+            id: diagId,
+            urlFilter: targetFilter,
+            stripOriginHeader: true,
+            origin: checked.origin,
+            suppressedRuleIds: [],
+          });
+          return { status: 'ready', plan: { kind: 'noop', diagId } };
         }
 
         const permitted = await hasOriginPermission(checked.originPattern, true);
         if (!permitted) {
-          return { status: 'ready', plan: { kind: 'noop' } };
+          activeDiagnostics.set(diagId, {
+            id: diagId,
+            urlFilter: targetFilter,
+            stripOriginHeader: true,
+            origin: checked.origin,
+            suppressedRuleIds: [],
+          });
+          return { status: 'ready', plan: { kind: 'noop', diagId } };
         }
 
         const usedIds = new Set<number>(existing.map((r) => r.id));
@@ -477,7 +651,15 @@ export async function withTemporaryOriginStripRule<T>(
           throw err;
         }
 
-        return { status: 'ready', plan: { kind: 'temp_added', tempId } };
+        activeDiagnostics.set(diagId, {
+          id: diagId,
+          urlFilter: targetFilter,
+          stripOriginHeader: true,
+          origin: checked.origin,
+          suppressedRuleIds: [],
+        });
+
+        return { status: 'ready', plan: { kind: 'temp_added', diagId, tempId } };
       },
     );
 
@@ -491,7 +673,7 @@ export async function withTemporaryOriginStripRule<T>(
       throw new DnrConflictBusyError();
     }
 
-    const drained = await waitForEndpointDrain(targetFilter, desiredStrip, remainingMs);
+    const drained = await waitForConflictDrain(targetFilter, desiredStrip, remainingMs);
     if (!drained) {
       throw new DnrConflictBusyError();
     }
@@ -500,39 +682,45 @@ export async function withTemporaryOriginStripRule<T>(
   try {
     return await fn();
   } finally {
-    if (plan.kind === 'temp_added') {
-      const tempIdToRemove = plan.tempId;
-      await runDnrSerialized(async () => {
-        try {
-          await chrome.declarativeNetRequest.updateDynamicRules({
-            removeRuleIds: [tempIdToRemove],
-            addRules: [],
-          });
-        } finally {
-          activeTempRuleIds.delete(tempIdToRemove);
-        }
-      });
-    } else if (plan.kind === 'committed_suppressed') {
-      const filterToRestore = plan.filter;
-      await runDnrSerialized(async () => {
-        const entry = suppressedCommittedByFilter.get(filterToRestore);
-        if (!entry) return;
-        entry.refCount -= 1;
-        if (entry.refCount > 0) return;
-        suppressedCommittedByFilter.delete(filterToRestore);
-        try {
-          if (committedSyncEpoch !== entry.epochAtRemove) {
-            return;
+    await runDnrSerialized(async () => {
+      const diag = activeDiagnostics.get(plan.diagId);
+      activeDiagnostics.delete(plan.diagId);
+
+      try {
+        if (plan.kind === 'temp_added') {
+          const tempIdToRemove = plan.tempId;
+          try {
+            await chrome.declarativeNetRequest.updateDynamicRules({
+              removeRuleIds: [tempIdToRemove],
+              addRules: [],
+            });
+          } finally {
+            activeTempRuleIds.delete(tempIdToRemove);
           }
-          await chrome.declarativeNetRequest.updateDynamicRules({
-            removeRuleIds: entry.removedRules.map((r) => r.id),
-            addRules: entry.removedRules,
-          });
-        } finally {
-          notifyEndpointWaiters(filterToRestore);
+        } else if (plan.kind === 'committed_suppressed' && diag) {
+          const rulesToRestore: chrome.declarativeNetRequest.Rule[] = [];
+          for (const ruleId of diag.suppressedRuleIds) {
+            const entry = suppressedCommittedById.get(ruleId);
+            if (!entry) continue;
+            entry.refCount -= 1;
+            if (entry.refCount <= 0) {
+              suppressedCommittedById.delete(ruleId);
+              if (committedSyncEpoch === entry.epochAtRemove) {
+                rulesToRestore.push(entry.rule);
+              }
+            }
+          }
+          if (rulesToRestore.length > 0) {
+            await chrome.declarativeNetRequest.updateDynamicRules({
+              removeRuleIds: rulesToRestore.map((r) => r.id),
+              addRules: rulesToRestore,
+            });
+          }
         }
-      });
-    }
+      } finally {
+        notifyAllDrainWaiters();
+      }
+    });
   }
 }
 
@@ -541,10 +729,10 @@ export function resetDnrStateForTest(): void {
   dnrReadyPromise = null;
   committedSynced = false;
   committedSyncEpoch = 0;
+  nextDiagnosticId = 1;
   activeTempRuleIds.clear();
-  suppressedCommittedByFilter.clear();
-  for (const entry of activeEndpointUses.values()) {
-    entry.waiters.clear();
-  }
+  activeDiagnostics.clear();
+  suppressedCommittedById.clear();
   activeEndpointUses.clear();
+  drainWaiters.clear();
 }

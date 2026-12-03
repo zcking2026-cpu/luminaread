@@ -19,6 +19,7 @@ import {
 import { normalizePageUrl } from '../../shared/utils/url';
 import {
   MAX_FOLLOWUP_HISTORY_TURNS,
+  MAX_FOLLOWUP_TURN_CHARS,
   MAX_PAGE_TITLE_CHARS,
   MAX_PERSISTED_FOLLOWUP_TURNS,
 } from '../../shared/validation/limits';
@@ -74,6 +75,17 @@ function computeInitialPos(rect: SelectionSnapshot['rect']) {
     top = Math.max(12, Math.min(vh - 220, top));
   }
   return { left, top };
+}
+
+function boundOutboundFollowUps(
+  messages: FollowUpMessage[],
+  maxTurns: number,
+): FollowUpMessage[] {
+  return messages.slice(-maxTurns).map((m) =>
+    m.content.length > MAX_FOLLOWUP_TURN_CHARS
+      ? { ...m, content: m.content.slice(0, MAX_FOLLOWUP_TURN_CHARS) }
+      : m,
+  );
 }
 
 function renderSafeTranslationMarkup(text: string, streaming: boolean): React.ReactNode[] {
@@ -382,7 +394,7 @@ export function DialogBubble({
             surroundingParagraph: snapshot.paragraph,
             sourceUrl: snapshot.sourceUrl,
             sourceTitle: boundedSourceTitle,
-            followUpHistory: followUps.slice(-MAX_PERSISTED_FOLLOWUP_TURNS),
+            followUpHistory: boundOutboundFollowUps(followUps, MAX_PERSISTED_FOLLOWUP_TURNS),
           });
           setSavedWordRef({
             wordId: receipt.wordId,
@@ -416,7 +428,7 @@ export function DialogBubble({
             sourceTitle: boundedSourceTitle,
             dissection: structuredSentence.dissection,
             extensions: structuredSentence.extensions,
-            followUpHistory: followUps.slice(-MAX_PERSISTED_FOLLOWUP_TURNS),
+            followUpHistory: boundOutboundFollowUps(followUps, MAX_PERSISTED_FOLLOWUP_TURNS),
           });
           setSavedSentenceRef({
             sentenceId: receipt.sentenceId,
@@ -457,7 +469,7 @@ export function DialogBubble({
     const question = followUpDraft.trim();
     if (!question || followUpStreaming) return;
 
-    const outgoingHistory = followUps.slice(-MAX_FOLLOWUP_HISTORY_TURNS);
+    const outgoingHistory = boundOutboundFollowUps(followUps, MAX_FOLLOWUP_HISTORY_TURNS);
     const userMsg: FollowUpMessage = { role: 'user', content: question, createdAt: Date.now() };
     const nextHistory = [...followUps, userMsg];
     setFollowUps(nextHistory);

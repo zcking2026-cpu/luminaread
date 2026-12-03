@@ -8,7 +8,13 @@ import {
 import { projectContentSettings } from '../storage/settings-store';
 import { cancelOriginTasks, cancelTabTasks } from './concurrency';
 import { syncOriginStripRules } from './dnr';
-import { clearActiveDocumentForTab, recordActiveDocument, revokeTabTokens } from './trust';
+import {
+  clearActiveDocumentForTab,
+  getTrackedActiveDocumentForTab,
+  getTrackedActiveDocuments,
+  recordActiveDocument,
+  revokeTabTokens,
+} from './trust';
 
 export const SITE_CONTENT_SCRIPT_ID = 'luminaread-site-content';
 
@@ -250,9 +256,24 @@ export async function reconcilePermissionsChange(params: {
     .map((o) => o.trim())
     .filter(Boolean);
 
-  const effectiveMatches = await syncRegisteredContentScripts(pubSettings.siteAutoAttach);
+  const trackedDocs = await getTrackedActiveDocuments();
 
-  let torndownTabs = 0;
+  let effectiveMatches: string[];
+  try {
+    effectiveMatches = await syncRegisteredContentScripts(pubSettings.siteAutoAttach);
+  } catch {
+    const grantedOrigins = await getGrantedOrigins();
+    effectiveMatches = computeEffectiveSiteScriptMatches(pubSettings.siteAutoAttach, grantedOrigins);
+  }
+
+  const candidateTabs = new Map<number, { url?: string; documentId?: string }>();
+  for (const tracked of trackedDocs) {
+    candidateTabs.set(tracked.tabId, {
+      url: tracked.url,
+      ...(tracked.documentId !== undefined ? { documentId: tracked.documentId } : {}),
+    });
+  }
+
   if (typeof chrome !== 'undefined' && typeof chrome.tabs?.query === 'function') {
     let tabs: chrome.tabs.Tab[] = [];
     try {
@@ -262,35 +283,50 @@ export async function reconcilePermissionsChange(params: {
     }
 
     for (const tab of tabs) {
-      if (tab.id === undefined || !tab.url) continue;
-      const safeTabUrl = sanitizeHttpUrl(tab.url);
-      if (!safeTabUrl) continue;
+      if (tab.id === undefined) continue;
+      const existing = candidateTabs.get(tab.id);
+      const liveTabUrl = typeof tab.url === 'string' && tab.url.length > 0 ? tab.url : undefined;
+      const resolvedUrl = liveTabUrl ?? existing?.url;
+      candidateTabs.set(tab.id, {
+        ...(resolvedUrl !== undefined ? { url: resolvedUrl } : {}),
+        ...(existing?.documentId !== undefined ? { documentId: existing.documentId } : {}),
+      });
+    }
+  }
 
-      const stillCovered = effectiveMatches.some((pattern) =>
-        originPatternMatchesUrl(pattern, safeTabUrl),
-      );
-      if (stillCovered) continue;
+  let torndownTabs = 0;
+  for (const [tabId, candidate] of candidateTabs.entries()) {
+    const safeTabUrl = sanitizeHttpUrl(candidate.url);
+    if (!safeTabUrl) continue;
 
-      const affectedByRemoval =
-        removedOrigins.length === 0 ||
-        removedOrigins.some((pattern) => originPatternMatchesUrl(pattern, safeTabUrl));
-      if (!affectedByRemoval) continue;
+    const stillCovered = effectiveMatches.some((pattern) =>
+      originPatternMatchesUrl(pattern, safeTabUrl),
+    );
+    if (stillCovered) continue;
 
-      cancelTabTasks(tab.id);
-      revokeTabTokens(tab.id);
-      clearActiveDocumentForTab(tab.id);
+    const affectedByRemoval =
+      removedOrigins.length === 0 ||
+      removedOrigins.some((pattern) => originPatternMatchesUrl(pattern, safeTabUrl));
+    if (!affectedByRemoval) continue;
 
-      if (typeof chrome.tabs.sendMessage === 'function') {
-        const teardownCmd: ContentCommand = {
-          type: 'TEARDOWN_CONTENT_INSTANCE',
-          reason: 'permission_revoked',
-        };
-        try {
-          await chrome.tabs.sendMessage(tab.id, teardownCmd, { frameId: 0 });
-          torndownTabs += 1;
-        } catch {
-          // Tab may not have a mounted content script
-        }
+    cancelTabTasks(tabId);
+    await revokeTabTokens(tabId);
+    await clearActiveDocumentForTab(tabId);
+
+    if (typeof chrome !== 'undefined' && typeof chrome.tabs?.sendMessage === 'function') {
+      const teardownCmd: ContentCommand = {
+        type: 'TEARDOWN_CONTENT_INSTANCE',
+        reason: 'permission_revoked',
+      };
+      const targetOptions: chrome.tabs.MessageSendOptions = {
+        frameId: 0,
+        ...(candidate.documentId !== undefined ? { documentId: candidate.documentId } : {}),
+      };
+      try {
+        await chrome.tabs.sendMessage(tabId, teardownCmd, targetOptions);
+        torndownTabs += 1;
+      } catch {
+        // Tab may not have a mounted content script or already navigated
       }
     }
   }
@@ -323,7 +359,11 @@ export async function reconcilePermissionsChange(params: {
   }
 
   if (providerOriginAffected || removedOrigins.length > 0) {
-    await syncOriginStripRules(pubSettings);
+    try {
+      await syncOriginStripRules(pubSettings);
+    } catch {
+      // Ignore DNR sync errors during permission cleanup
+    }
   }
 
   return { torndownTabs, cancelledModelTasks };
@@ -406,9 +446,17 @@ export async function ensureAndDispatchTabCommand(
     }
   }
 
-  recordActiveDocument(tabId, {
+  if (isMounted && documentId === undefined) {
+    const tracked = await getTrackedActiveDocumentForTab(tabId);
+    if (tracked?.documentId && !tracked.needsRevalidation) {
+      documentId = tracked.documentId;
+    }
+  }
+
+  await recordActiveDocument(tabId, {
     ...(documentId !== undefined ? { documentId } : {}),
     url: safeUrl,
+    preserveDocumentIdIfMissing: isMounted,
   });
 
   const targetOptions: chrome.tabs.MessageSendOptions = {

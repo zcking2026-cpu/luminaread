@@ -30,6 +30,8 @@ import {
   recordActiveDocument,
   resetTrustStateForTest,
   revokeTabTokens,
+  simulateWorkerRestartForTest,
+  TRUST_SESSION_STORAGE_KEY,
   verifyContentPageBinding,
   verifyEncounterToken,
   verifyFollowUpWriteToken,
@@ -599,13 +601,13 @@ describe('export bundle validation, atomic import, and Markdown URL sanitization
 });
 
 describe('fail-closed sender classification, active document binding, and capability tokens', () => {
-  beforeEach(() => {
-    resetTrustStateForTest();
+  beforeEach(async () => {
+    await resetTrustStateForTest();
     stubExtensionRuntime();
   });
 
-  afterEach(() => {
-    resetTrustStateForTest();
+  afterEach(async () => {
+    await resetTrustStateForTest();
     vi.unstubAllGlobals();
   });
 
@@ -692,14 +694,14 @@ describe('fail-closed sender classification, active document binding, and capabi
     ).toEqual({ kind: 'untrusted', reason: 'invalid_content_url' });
   });
 
-  it('tracks active documents and rejects STALE_DOCUMENT and PAGE_MISMATCH', () => {
-    recordActiveDocument(10, { documentId: 'doc-2', url: 'https://example.com/b' });
-    expect(isDocumentCurrentForTab(10, 'doc-2')).toBe(true);
-    expect(isDocumentCurrentForTab(10, 'doc-1')).toBe(false);
+  it('tracks active documents and rejects STALE_DOCUMENT and PAGE_MISMATCH', async () => {
+    await recordActiveDocument(10, { documentId: 'doc-2', url: 'https://example.com/b' });
+    expect(await isDocumentCurrentForTab(10, 'doc-2')).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'doc-1')).toBe(false);
 
     // Stale document rejected even if URL matches
     expect(
-      verifyContentPageBinding(
+      await verifyContentPageBinding(
         {
           kind: 'content',
           tabId: 10,
@@ -713,7 +715,7 @@ describe('fail-closed sender classification, active document binding, and capabi
 
     // Page mismatch rejected
     expect(
-      verifyContentPageBinding(
+      await verifyContentPageBinding(
         {
           kind: 'content',
           tabId: 10,
@@ -727,7 +729,7 @@ describe('fail-closed sender classification, active document binding, and capabi
 
     // Matching normalized URL succeeds (stripping tracking query params)
     expect(
-      verifyContentPageBinding(
+      await verifyContentPageBinding(
         {
           kind: 'content',
           tabId: 10,
@@ -740,25 +742,37 @@ describe('fail-closed sender classification, active document binding, and capabi
     ).toEqual({ ok: true, pageUrl: 'https://example.com/b' });
   });
 
-  it('enforces scoped encounterToken, one-time undoToken, record-bound followUpWriteToken, TTL, capacity, and tab revocation', () => {
+  it('enforces scoped encounterToken, one-time undoToken, record-bound followUpWriteToken, TTL, capacity, and tab revocation', async () => {
     const t0 = 1_700_000_000_000;
 
     // Encounter token
-    const enc = issueEncounterToken(
+    const enc = await issueEncounterToken(
       { tabId: 5, documentId: 'doc-5', wordId: 'w1', senseId: 's1' },
       t0,
     );
     expect(
-      verifyEncounterToken(enc, { tabId: 5, documentId: 'doc-5', wordId: 'w1', senseId: 's1' }, t0),
+      await verifyEncounterToken(
+        enc,
+        { tabId: 5, documentId: 'doc-5', wordId: 'w1', senseId: 's1' },
+        t0,
+      ),
     ).toBe(true);
     expect(
-      verifyEncounterToken(enc, { tabId: 5, documentId: 'doc-5', wordId: 'w1', senseId: 's2' }, t0),
+      await verifyEncounterToken(
+        enc,
+        { tabId: 5, documentId: 'doc-5', wordId: 'w1', senseId: 's2' },
+        t0,
+      ),
     ).toBe(false);
     expect(
-      verifyEncounterToken(enc, { tabId: 6, documentId: 'doc-5', wordId: 'w1', senseId: 's1' }, t0),
+      await verifyEncounterToken(
+        enc,
+        { tabId: 6, documentId: 'doc-5', wordId: 'w1', senseId: 's1' },
+        t0,
+      ),
     ).toBe(false);
     expect(
-      verifyEncounterToken(
+      await verifyEncounterToken(
         enc,
         { tabId: 5, documentId: 'doc-5', wordId: 'w1', senseId: 's1' },
         t0 + CAPABILITY_TOKEN_TTL_MS + 1,
@@ -766,7 +780,7 @@ describe('fail-closed sender classification, active document binding, and capabi
     ).toBe(false);
 
     // One-time undo token
-    const undo = issueUndoToken(
+    const undo = await issueUndoToken(
       {
         tabId: 5,
         documentId: 'doc-5',
@@ -777,18 +791,18 @@ describe('fail-closed sender classification, active document binding, and capabi
       t0,
     );
     // Mismatched tab cannot consume another tab's token
-    expect(consumeUndoToken(undo, { tabId: 99, documentId: 'doc-5' }, t0)).toBeNull();
+    expect(await consumeUndoToken(undo, { tabId: 99, documentId: 'doc-5' }, t0)).toBeNull();
     // Rightful tab consumes once
-    expect(consumeUndoToken(undo, { tabId: 5, documentId: 'doc-5' }, t0)).toEqual({
+    expect(await consumeUndoToken(undo, { tabId: 5, documentId: 'doc-5' }, t0)).toEqual({
       targetKind: 'word',
       targetId: 'w1',
       senseId: 's1',
     });
     // Second use fails
-    expect(consumeUndoToken(undo, { tabId: 5, documentId: 'doc-5' }, t0)).toBeNull();
+    expect(await consumeUndoToken(undo, { tabId: 5, documentId: 'doc-5' }, t0)).toBeNull();
 
     // Follow-up write token bound strictly to target record & tab/doc
-    const fup = issueFollowUpWriteToken(
+    const fup = await issueFollowUpWriteToken(
       {
         tabId: 7,
         documentId: 'doc-7',
@@ -798,14 +812,14 @@ describe('fail-closed sender classification, active document binding, and capabi
       t0,
     );
     expect(
-      verifyFollowUpWriteToken(
+      await verifyFollowUpWriteToken(
         fup,
         { tabId: 7, documentId: 'doc-7', targetKind: 'sentence', targetId: 'sent_9' },
         t0,
       ),
     ).toBe(true);
     expect(
-      verifyFollowUpWriteToken(
+      await verifyFollowUpWriteToken(
         fup,
         { tabId: 7, documentId: 'doc-7', targetKind: 'sentence', targetId: 'sent_other' },
         t0,
@@ -813,9 +827,9 @@ describe('fail-closed sender classification, active document binding, and capabi
     ).toBe(false);
 
     // Revoking tab invalidates all tokens for that tab
-    revokeTabTokens(7);
+    await revokeTabTokens(7);
     expect(
-      verifyFollowUpWriteToken(
+      await verifyFollowUpWriteToken(
         fup,
         { tabId: 7, documentId: 'doc-7', targetKind: 'sentence', targetId: 'sent_9' },
         t0,
@@ -823,13 +837,92 @@ describe('fail-closed sender classification, active document binding, and capabi
     ).toBe(false);
 
     // Bounded capacity (evicts oldest once MAX_CAPABILITY_TOKENS exceeded)
-    const firstToken = issueEncounterToken({ tabId: 8, wordId: 'w0', senseId: 's0' }, t0);
-    for (let i = 1; i <= MAX_CAPABILITY_TOKENS; i += 1) {
-      issueEncounterToken({ tabId: 8, wordId: `w${i}`, senseId: `s${i}` }, t0);
-    }
-    expect(verifyEncounterToken(firstToken, { tabId: 8, wordId: 'w0', senseId: 's0' }, t0)).toBe(
-      false,
+    const firstToken = await issueEncounterToken(
+      { tabId: 8, wordId: 'w0', senseId: 's0' },
+      t0,
     );
+    for (let i = 1; i <= MAX_CAPABILITY_TOKENS; i += 1) {
+      await issueEncounterToken({ tabId: 8, wordId: `w${i}`, senseId: `s${i}` }, t0);
+    }
+    expect(
+      await verifyEncounterToken(firstToken, { tabId: 8, wordId: 'w0', senseId: 's0' }, t0),
+    ).toBe(false);
+  });
+
+  it('persists activeDocuments and capability tokens in chrome.storage.session across SW restarts and serializes single-use undoToken consumption (B3-F-006)', async () => {
+    const sessionStore: Record<string, unknown> = {};
+    const setAccessLevel = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (path: string) => `chrome-extension://${EXT_ID}/${path}`,
+      },
+      storage: {
+        session: {
+          get: vi.fn(async (key?: string) =>
+            key ? { [key]: sessionStore[key] } : { ...sessionStore },
+          ),
+          set: vi.fn(async (items: Record<string, unknown>) => {
+            Object.assign(sessionStore, items);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete sessionStore[key];
+          }),
+          setAccessLevel,
+        },
+      },
+    });
+
+    const t0 = 1_700_000_000_000;
+    await recordActiveDocument(12, { documentId: 'doc-12-old', url: 'https://a.example.com' });
+    await recordActiveDocument(12, { documentId: 'doc-12-cur', url: 'https://a.example.com/2' });
+
+    const enc = await issueEncounterToken(
+      { tabId: 12, documentId: 'doc-12-cur', wordId: 'w1', senseId: 's1' },
+      t0,
+    );
+    const undo = await issueUndoToken(
+      { tabId: 12, documentId: 'doc-12-cur', targetKind: 'word', targetId: 'w1', senseId: 's1' },
+      t0,
+    );
+    const fup = await issueFollowUpWriteToken(
+      { tabId: 12, documentId: 'doc-12-cur', targetKind: 'word', targetId: 'w1', senseId: 's1' },
+      t0,
+    );
+
+    expect(setAccessLevel).toHaveBeenCalledWith({ accessLevel: 'TRUSTED_CONTEXTS' });
+    expect(sessionStore[TRUST_SESSION_STORAGE_KEY]).toBeDefined();
+
+    // Simulate MV3 Service Worker suspension & cold restart (clears in-memory maps ONLY)
+    simulateWorkerRestartForTest();
+
+    expect(await isDocumentCurrentForTab(12, 'doc-12-cur')).toBe(true);
+    expect(await isDocumentCurrentForTab(12, 'doc-12-old')).toBe(false);
+    expect(
+      await verifyEncounterToken(
+        enc,
+        { tabId: 12, documentId: 'doc-12-cur', wordId: 'w1', senseId: 's1' },
+        t0,
+      ),
+    ).toBe(true);
+    expect(
+      await verifyFollowUpWriteToken(
+        fup,
+        { tabId: 12, documentId: 'doc-12-cur', targetKind: 'word', targetId: 'w1', senseId: 's1' },
+        t0,
+      ),
+    ).toBe(true);
+
+    // Concurrent consumeUndoToken calls after SW restart MUST allow exactly 1 winner
+    const [c1, c2] = await Promise.all([
+      consumeUndoToken(undo, { tabId: 12, documentId: 'doc-12-cur' }, t0),
+      consumeUndoToken(undo, { tabId: 12, documentId: 'doc-12-cur' }, t0),
+    ]);
+    expect([c1, c2].filter((r) => r !== null)).toHaveLength(1);
+
+    // Simulate another SW restart: consumed undoToken MUST remain gone
+    simulateWorkerRestartForTest();
+    expect(await consumeUndoToken(undo, { tabId: 12, documentId: 'doc-12-cur' }, t0)).toBeNull();
   });
 });
 
@@ -930,14 +1023,14 @@ describe('background LLM concurrency limiter', () => {
 });
 
 describe('permissions controller and dynamic content-script lifecycle', () => {
-  beforeEach(() => {
-    resetTrustStateForTest();
+  beforeEach(async () => {
+    await resetTrustStateForTest();
     resetConcurrencyForTest();
     resetDnrStateForTest();
   });
 
-  afterEach(() => {
-    resetTrustStateForTest();
+  afterEach(async () => {
+    await resetTrustStateForTest();
     resetConcurrencyForTest();
     resetDnrStateForTest();
     vi.unstubAllGlobals();
@@ -1045,7 +1138,7 @@ describe('permissions controller and dynamic content-script lifecycle', () => {
       origin: 'https://api.openai.com',
       controller: siteController,
     });
-    const tabToken = issueEncounterToken({ tabId: 101, wordId: 'w1', senseId: 's1' });
+    const tabToken = await issueEncounterToken({ tabId: 101, wordId: 'w1', senseId: 's1' });
 
     // Revoke site origin
     const siteRes = await reconcilePermissionsChange({
@@ -1060,7 +1153,9 @@ describe('permissions controller and dynamic content-script lifecycle', () => {
       { frameId: 0 },
     );
     expect(siteController.signal.aborted).toBe(true);
-    expect(verifyEncounterToken(tabToken, { tabId: 101, wordId: 'w1', senseId: 's1' })).toBe(false);
+    expect(await verifyEncounterToken(tabToken, { tabId: 101, wordId: 'w1', senseId: 's1' })).toBe(
+      false,
+    );
 
     // Revoke model origin: cancels in-flight model tasks & updates DNR without tearing down site tabs
     sendMessage.mockClear();
@@ -1138,8 +1233,20 @@ describe('permissions controller and dynamic content-script lifecycle', () => {
       { type: 'OPEN_DIALOG_BUBBLE', expectedUrl: 'https://reader.example.com/essay' },
       { frameId: 0, documentId: 'doc-injected-9' },
     );
-    expect(isDocumentCurrentForTab(55, 'doc-injected-9')).toBe(true);
-    expect(isDocumentCurrentForTab(55, 'doc-old')).toBe(false);
+    expect(await isDocumentCurrentForTab(55, 'doc-injected-9')).toBe(true);
+    expect(await isDocumentCurrentForTab(55, 'doc-old')).toBe(false);
+
+    // Subsequent command when already mounted and PING returns no documentId preserves 'doc-injected-9'
+    sendMessage.mockResolvedValueOnce({ ok: true, ready: true }).mockResolvedValueOnce({ ok: true });
+    const resMounted = await ensureAndDispatchTabCommand(55, { type: 'TOGGLE_BILINGUAL' });
+    expect(resMounted).toEqual({ delivered: true, injected: false });
+    expect(sendMessage).toHaveBeenLastCalledWith(
+      55,
+      { type: 'TOGGLE_BILINGUAL', expectedUrl: 'https://reader.example.com/essay' },
+      { frameId: 0, documentId: 'doc-injected-9' },
+    );
+    expect(await isDocumentCurrentForTab(55, 'doc-injected-9')).toBe(true);
+    expect(await isDocumentCurrentForTab(55, 'doc-old')).toBe(false);
 
     // Restricted Web Store URL is skipped without injection
     executeScript.mockClear();

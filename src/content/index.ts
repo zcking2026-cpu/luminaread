@@ -312,6 +312,9 @@ export async function bootstrapContentRuntime(): Promise<void> {
 
   injectPageMarkerStyles();
 
+  const isRuntimeActive = (): boolean =>
+    !runtimeState.aborted && getContentRuntimeState() === runtimeState;
+
   let translatorCallbacks: {
     onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
     onBatchSettled: (info: BatchUsageCallbackPayload) => void;
@@ -323,11 +326,13 @@ export async function bootstrapContentRuntime(): Promise<void> {
     highlightKeyPoints: initialSettings.highlightKeyPoints,
     getPageUrl: () => window.location.href,
     onRestoreStateChange: (state) => {
+      if (!isRuntimeActive()) return;
       translatorCallbacks?.onRestoreStateChange(state);
     },
     translateBatchStream: createTranslateBatchStreamBridge({
       getPageUrl: () => window.location.href,
       onBatchSettled: (info) => {
+        if (!isRuntimeActive()) return;
         translatorCallbacks?.onBatchSettled(info);
       },
     }),
@@ -395,20 +400,49 @@ export async function bootstrapContentRuntime(): Promise<void> {
     createElement(ContentApp, {
       initialSettings,
       registerCommandHandler,
-      onToggleBilingual: (preferred) => activeTranslator.toggle(preferred) !== 'off',
+      onToggleBilingual: (preferred) =>
+        isRuntimeActive() ? activeTranslator.toggle(preferred) !== 'off' : false,
       isBilingualEnabled: () => activeTranslator.isEnabled(),
-      onSetTranslationMode: (mode) => activeTranslator.setMode(mode),
+      onSetTranslationMode: (mode) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.setMode(mode);
+      },
       getTranslationMode: () => activeTranslator.getMode(),
-      onSetBilingualStyle: (style) => activeTranslator.setStyle(style),
-      onSetTranslationStyle: (style, opts) => activeTranslator.setTranslationStyle(style, opts),
-      onSetHighlightKeyPoints: (enabled) => activeTranslator.setHighlightKeyPoints(enabled),
-      onRestoreCachedMode: (mode) => activeTranslator.restoreCachedMode(mode),
-      onContinueLiveTranslation: () => activeTranslator.continueLiveTranslation(),
-      onRetranslatePage: (mode, intent) => activeTranslator.retranslateCurrentPage(mode, intent),
-      onClearMemoryCache: () => activeTranslator.clearMemoryCache(),
-      onResetForNavigation: () => activeTranslator.resetForNavigation(),
+      onSetBilingualStyle: (style) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.setStyle(style);
+      },
+      onSetTranslationStyle: (style, opts) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.setTranslationStyle(style, opts);
+      },
+      onSetHighlightKeyPoints: (enabled) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.setHighlightKeyPoints(enabled);
+      },
+      onRestoreCachedMode: (mode) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.restoreCachedMode(mode);
+      },
+      onContinueLiveTranslation: () => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.continueLiveTranslation();
+      },
+      onRetranslatePage: (mode, intent) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.retranslateCurrentPage(mode, intent);
+      },
+      onClearMemoryCache: () => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.clearMemoryCache();
+      },
+      onResetForNavigation: () => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.resetForNavigation();
+      },
       getRestoreState: () => activeTranslator.getRestoreState(),
       registerTranslatorCallbacks: (cbs) => {
+        if (!isRuntimeActive()) return () => {};
         translatorCallbacks = cbs;
         return () => {
           if (translatorCallbacks === cbs) {
@@ -416,10 +450,22 @@ export async function bootstrapContentRuntime(): Promise<void> {
           }
         };
       },
-      onRunWordScan: (vocab) => activeScanner.scan(vocab, document.body),
-      onClearWordScan: () => activeScanner.clear(),
-      onWordSolvedOnPage: (lemma) => activeScanner.markSolved(lemma),
-      registerMarkClickHandler: (cb) => activeScanner.onMarkClick(cb),
+      onRunWordScan: (vocab) => {
+        if (!isRuntimeActive()) return 0;
+        return activeScanner.scan(vocab, document.body);
+      },
+      onClearWordScan: () => {
+        if (!isRuntimeActive()) return;
+        activeScanner.clear();
+      },
+      onWordSolvedOnPage: (lemma) => {
+        if (!isRuntimeActive()) return;
+        activeScanner.markSolved(lemma);
+      },
+      registerMarkClickHandler: (cb) => {
+        if (!isRuntimeActive()) return;
+        activeScanner.onMarkClick(cb);
+      },
     }),
   );
 }

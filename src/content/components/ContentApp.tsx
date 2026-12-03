@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { openBgStream, sendBgMessage } from '../../shared/messaging';
 import type {
   ContentCommand,
+  ContentPageTranslationStateView,
   PageStateResponse,
   PageTranslationMode,
   ScanVocabularyEntry,
@@ -13,7 +14,6 @@ import type { ContentPublicSettings, TranslationStyle } from '../../shared/types
 import { classifySelection, normalizeLemma } from '../../shared/utils/text';
 import { normalizePageUrl } from '../../shared/utils/url';
 import { MAX_PAGE_TITLE_CHARS } from '../../shared/validation/limits';
-import type { PageTranslationStateSnapshot } from '../../storage/page-state-repo';
 import type { PageUsageSummary } from '../../storage/usage-repo';
 import type {
   BatchUsageCallbackPayload,
@@ -100,13 +100,17 @@ function isValidPageUsageSummary(val: unknown): val is PageUsageSummary {
   );
 }
 
-function isValidPageStateSnapshot(val: unknown): val is PageTranslationStateSnapshot {
+function isValidPageStateSnapshot(val: unknown): val is ContentPageTranslationStateView {
+  if (typeof val !== 'object' || val === null) return false;
+  const candidate = val as Record<string, unknown>;
   return (
-    typeof val === 'object' &&
-    val !== null &&
-    'mode' in val &&
-    'hasLiveCache' in val &&
-    'matchesActiveProvider' in val
+    (candidate.mode === 'off' ||
+      candidate.mode === 'bilingual' ||
+      candidate.mode === 'chinese') &&
+    typeof candidate.hasLiveCache === 'boolean' &&
+    typeof candidate.matchesActiveProvider === 'boolean' &&
+    (candidate.liveCacheCount === undefined || typeof candidate.liveCacheCount === 'number') &&
+    (candidate.updatedAt === undefined || typeof candidate.updatedAt === 'number')
   );
 }
 
@@ -148,6 +152,8 @@ export function ContentApp({
     () => getTranslationMode?.() ?? (isBilingualEnabled?.() ? 'bilingual' : 'off'),
   );
   const activePageUrlRef = useRef<string>(normalizePageUrl(window.location.href));
+  const mountedRef = useRef<boolean>(true);
+  const scanSeqRef = useRef<number>(0);
   const pageGenerationRef = useRef<number>(0);
   const intentSeqRef = useRef<number>(0);
   const pendingAutoRestoreBaselineIntentRef = useRef<number | null>(null);
@@ -225,6 +231,7 @@ export function ContentApp({
           pageUrl: targetUrl,
         });
         if (
+          mountedRef.current &&
           pageGenerationRef.current === expectedGen &&
           normalizePageUrl(window.location.href) === targetUrl &&
           isValidPageUsageSummary(summary)
@@ -263,6 +270,7 @@ export function ContentApp({
       })
         .then((summary) => {
           if (
+            mountedRef.current &&
             pageGenerationRef.current === startGen &&
             normalizePageUrl(window.location.href) === targetUrl &&
             isValidPageUsageSummary(summary)
@@ -272,13 +280,14 @@ export function ContentApp({
         })
         .catch(() => {});
 
-      void sendBgMessage<PageTranslationStateSnapshot | null>({
+      void sendBgMessage<ContentPageTranslationStateView | null>({
         type: 'GET_PAGE_TRANSLATION_STATE',
         pageUrl: targetUrl,
         translationStyle: capturedStyle,
       })
         .then((state) => {
           if (
+            !mountedRef.current ||
             pageGenerationRef.current !== startGen ||
             normalizePageUrl(window.location.href) !== targetUrl ||
             profileVersionRef.current !== startProfileVersion
@@ -305,6 +314,7 @@ export function ContentApp({
         })
         .catch(() => {
           if (
+            mountedRef.current &&
             pageGenerationRef.current === startGen &&
             normalizePageUrl(window.location.href) === targetUrl &&
             profileVersionRef.current === startProfileVersion
@@ -367,6 +377,8 @@ export function ContentApp({
 
   const refreshWordScan = useCallback(
     async (activeSettings: ContentPublicSettings) => {
+      const seq = ++scanSeqRef.current;
+      if (!mountedRef.current) return;
       if (activeSettings.globalDoNotDisturb || activeSettings.isCurrentDomainMuted) {
         onClearWordScan();
         setScannedCount(0);
@@ -376,6 +388,7 @@ export function ContentApp({
         const vocab = await sendBgMessage<ScanVocabularyEntry[]>({
           type: 'GET_SCAN_VOCABULARY',
         });
+        if (!mountedRef.current || scanSeqRef.current !== seq) return;
         const count = onRunWordScan(Array.isArray(vocab) ? vocab : []);
         setScannedCount(count);
       } catch {
@@ -387,9 +400,12 @@ export function ContentApp({
 
   // Initial scan, page state auto-restore, and usage load on mount
   useEffect(() => {
+    mountedRef.current = true;
     void refreshWordScan(settingsRef.current);
     void loadPageStateAndUsage(activePageUrlRef.current);
     return () => {
+      mountedRef.current = false;
+      scanSeqRef.current += 1;
       if (offRefreshTimerRef.current) {
         clearTimeout(offRefreshTimerRef.current);
         offRefreshTimerRef.current = null;
@@ -1176,6 +1192,10 @@ export function ContentApp({
         const reqSyncVersion = settingsSyncVersionRef.current;
         void sendBgMessage<ContentPublicSettings>({ type: 'GET_PUBLIC_SETTINGS' })
           .then((latest) => {
+            if (!mountedRef.current) {
+              sendResponse({ ok: false });
+              return;
+            }
             if (latest && typeof latest === 'object') {
               const applied = applyIncomingSettingsSnapshot(latest, 'rpc', {
                 expectedSyncVersion: reqSyncVersion,
@@ -1356,6 +1376,7 @@ export function ContentApp({
               encounterToken: encounter.wordView.encounterToken,
             })
               .then(() => {
+                if (!mountedRef.current) return;
                 onWordSolvedOnPage(encounter.lemma);
               })
               .catch(() => {});

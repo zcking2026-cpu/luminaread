@@ -36,6 +36,44 @@ function mergeNormalizedInflections(
   return Array.from(set);
 }
 
+function encodeMarkdownLinkDestination(url: string): string {
+  return url.replace(/[\s()<>\\`"'[\]]/g, (ch) => {
+    if (ch === '(') return '%28';
+    if (ch === ')') return '%29';
+    if (ch === "'") return '%27';
+    return encodeURIComponent(ch);
+  });
+}
+
+export function escapeMarkdownText(text: string): string {
+  return text
+    .replace(/\r\n?|\n/g, ' ')
+    .replace(/[\\[\]()!<>`*_]/g, (ch) => `\\${ch}`);
+}
+
+export function formatMarkdownSafeLink(url: string, label: string): string {
+  const safeUrl = sanitizeHttpUrl(url);
+  const effectiveLabel = label.trim() ? label : safeUrl ?? '未知来源';
+  const safeLabel = escapeMarkdownText(effectiveLabel);
+  if (!safeUrl) {
+    return safeLabel;
+  }
+  const safeDest = encodeMarkdownLinkDestination(safeUrl);
+  return `[${safeLabel}](${safeDest})`;
+}
+
+function formatMarkdownInlineCode(text: string): string {
+  const singleLine = text.replace(/\r\n?|\n/g, ' ');
+  const backtickRuns = singleLine.match(/`+/g);
+  const maxRun = backtickRuns ? Math.max(...backtickRuns.map((r) => r.length)) : 0;
+  const fence = '`'.repeat(maxRun + 1);
+  const needsPadding =
+    singleLine.startsWith('`') ||
+    singleLine.endsWith('`') ||
+    (singleLine.startsWith(' ') && singleLine.endsWith(' ') && singleLine.trim().length > 0);
+  return needsPadding ? `${fence} ${singleLine} ${fence}` : `${fence}${singleLine}${fence}`;
+}
+
 export function exportToMarkdown(words: WordEntry[], sentences: SentenceEntry[]): string {
   const lines: string[] = [
     '# LuminaRead 英语学习记录',
@@ -49,29 +87,28 @@ export function exportToMarkdown(words: WordEntry[], sentences: SentenceEntry[])
     lines.push('（暂无生词记录）', '');
   } else {
     for (const word of words) {
-      lines.push(`### ${word.displayWord}${word.muted ? '（已静音）' : ''}`, '');
+      lines.push(`### ${escapeMarkdownText(word.displayWord)}${word.muted ? '（已静音）' : ''}`, '');
       for (const [idx, sense] of word.senses.entries()) {
         const label = MASTERY_LABELS[sense.masteryLevel] ?? '初遇';
         lines.push(
-          `#### 义项 ${idx + 1}：${sense.contextMeaning} ${sense.partOfSpeech ? `(${sense.partOfSpeech})` : ''} · ${label}`,
+          `#### 义项 ${idx + 1}：${escapeMarkdownText(sense.contextMeaning)} ${sense.partOfSpeech ? `(${escapeMarkdownText(sense.partOfSpeech)})` : ''} · ${label}`,
         );
-        if (sense.phonetic) lines.push(`- **音标**：${sense.phonetic}`);
-        if (sense.nuanceNote) lines.push(`- **语境辨析**：${sense.nuanceNote}`);
+        if (sense.phonetic) lines.push(`- **音标**：${escapeMarkdownText(sense.phonetic)}`);
+        if (sense.nuanceNote) lines.push(`- **语境辨析**：${escapeMarkdownText(sense.nuanceNote)}`);
         if (sense.otherSenses.length > 0) {
-          lines.push(`- **常见其他义项**：${sense.otherSenses.join('；')}`);
+          lines.push(
+            `- **常见其他义项**：${sense.otherSenses.map(escapeMarkdownText).join('；')}`,
+          );
         }
-        lines.push(`- **原句**：${sense.originalSentence}`);
-        const safeSenseUrl = sanitizeHttpUrl(sense.sourceUrl);
-        if (safeSenseUrl) {
-          lines.push(`- **来源**：[${sense.sourceTitle || safeSenseUrl}](${safeSenseUrl})`);
-        } else {
-          lines.push(`- **来源**：${sense.sourceTitle || '未知来源'}`);
-        }
-        if (sense.userNote) lines.push(`- **个人备注**：${sense.userNote}`);
+        lines.push(`- **原句**：${escapeMarkdownText(sense.originalSentence)}`);
+        lines.push(`- **来源**：${formatMarkdownSafeLink(sense.sourceUrl, sense.sourceTitle)}`);
+        if (sense.userNote) lines.push(`- **个人备注**：${escapeMarkdownText(sense.userNote)}`);
         if (sense.followUpHistory.length > 0) {
           lines.push('- **追问笔记**：');
           for (const msg of sense.followUpHistory) {
-            lines.push(`  - ${msg.role === 'user' ? '问' : '答'}：${msg.content}`);
+            lines.push(
+              `  - ${msg.role === 'user' ? '问' : '答'}：${escapeMarkdownText(msg.content)}`,
+            );
           }
         }
         lines.push('');
@@ -85,40 +122,41 @@ export function exportToMarkdown(words: WordEntry[], sentences: SentenceEntry[])
   } else {
     for (const [idx, s] of sentences.entries()) {
       const label = MASTERY_LABELS[s.masteryLevel] ?? '初遇';
-      lines.push(`### ${idx + 1}. ${s.sentence}`, '');
-      lines.push(`- **参考译文**：${s.translation}`);
+      lines.push(`### ${idx + 1}. ${escapeMarkdownText(s.sentence)}`, '');
+      lines.push(`- **参考译文**：${escapeMarkdownText(s.translation)}`);
       lines.push(`- **掌握度**：${label}`);
-      const safeSentenceUrl = sanitizeHttpUrl(s.sourceUrl);
-      if (safeSentenceUrl) {
-        lines.push(`- **来源**：[${s.sourceTitle || safeSentenceUrl}](${safeSentenceUrl})`);
-      } else {
-        lines.push(`- **来源**：${s.sourceTitle || '未知来源'}`);
-      }
+      lines.push(`- **来源**：${formatMarkdownSafeLink(s.sourceUrl, s.sourceTitle)}`);
       if (s.dissection.coreTrunk) {
-        lines.push(`- **核心主干**：${s.dissection.coreTrunk}`);
+        lines.push(`- **核心主干**：${escapeMarkdownText(s.dissection.coreTrunk)}`);
       }
       if (s.dissection.clauses.length > 0) {
         lines.push('- **结构拆解**：');
         for (const c of s.dissection.clauses) {
-          lines.push(`  - **${c.role}**（\`${c.text}\`）：${c.explanation}`);
+          lines.push(
+            `  - **${escapeMarkdownText(c.role)}**（${formatMarkdownInlineCode(c.text)}）：${escapeMarkdownText(c.explanation)}`,
+          );
         }
       }
       if (s.dissection.grammarPoints.length > 0) {
-        lines.push(`- **语法要点**：${s.dissection.grammarPoints.join('；')}`);
+        lines.push(
+          `- **语法要点**：${s.dissection.grammarPoints.map(escapeMarkdownText).join('；')}`,
+        );
       }
       if (s.extensions.patterns.length > 0) {
         lines.push('- **可迁移句型**：');
         for (const p of s.extensions.patterns) {
-          lines.push(`  - \`${p.template}\` — ${p.explanation}`);
+          lines.push(
+            `  - ${formatMarkdownInlineCode(p.template)} — ${escapeMarkdownText(p.explanation)}`,
+          );
         }
       }
       if (s.extensions.examples.length > 0) {
         lines.push('- **拓展例句**：');
         for (const ex of s.extensions.examples) {
-          lines.push(`  - ${ex.en}（${ex.zh}）`);
+          lines.push(`  - ${escapeMarkdownText(ex.en)}（${escapeMarkdownText(ex.zh)}）`);
         }
       }
-      if (s.userNote) lines.push(`- **个人备注**：${s.userNote}`);
+      if (s.userNote) lines.push(`- **个人备注**：${escapeMarkdownText(s.userNote)}`);
       lines.push('');
     }
   }
@@ -172,11 +210,17 @@ async function importValidatedBundleAtomic(
         const existingKeys = new Set(
           existing.senses.map((s) => `${s.sourceUrl}::${s.originalSentence.trim()}`),
         );
+        const usedSenseIds = new Set(existing.senses.map((s) => s.senseId));
         const mergedSenses = [...existing.senses];
         for (const s of sanitizedSenses) {
           const key = `${s.sourceUrl}::${s.originalSentence.trim()}`;
           if (!existingKeys.has(key)) {
-            mergedSenses.push(s);
+            let uniqueSenseId = s.senseId;
+            while (usedSenseIds.has(uniqueSenseId)) {
+              uniqueSenseId = makeImportId('sense');
+            }
+            usedSenseIds.add(uniqueSenseId);
+            mergedSenses.push(uniqueSenseId === s.senseId ? s : { ...s, senseId: uniqueSenseId });
             existingKeys.add(key);
           }
         }
@@ -195,12 +239,21 @@ async function importValidatedBundleAtomic(
       } else {
         const conflictingById = await wordStore.get(word.id);
         const targetId = conflictingById ? makeImportId('word') : word.id;
+        const usedSenseIds = new Set<string>();
+        const uniqueSenses = sanitizedSenses.map((s) => {
+          let uniqueSenseId = s.senseId;
+          while (usedSenseIds.has(uniqueSenseId)) {
+            uniqueSenseId = makeImportId('sense');
+          }
+          usedSenseIds.add(uniqueSenseId);
+          return uniqueSenseId === s.senseId ? s : { ...s, senseId: uniqueSenseId };
+        });
         const wordToPut: WordEntry = {
           ...word,
           id: targetId,
           lemma: normalizedLemma,
           inflections: normalizedInflections,
-          senses: sanitizedSenses,
+          senses: uniqueSenses,
         };
         await wordStore.put(wordToPut);
         wordsAdded += 1;

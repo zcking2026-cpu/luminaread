@@ -29,12 +29,17 @@ import {
   splitStreamOutput,
   stripQuickTranslateWrappers,
 } from '../shared/utils/stream-parser';
+import { makeProviderFingerprint } from '../shared/utils/url';
 import { validateStreamRequest } from '../shared/validation/runtime-schemas';
 import { sanitizeHttpUrl } from '../shared/validation/url-security';
 import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
 import { getPageScopedCachedTranslations } from '../storage/page-state-repo';
 import { appendSentenceFollowUp, upsertSentence } from '../storage/sentence-repo';
-import { loadPublicSettings, resolveRuntimeProviderConfig } from '../storage/settings-store';
+import {
+  loadPublicSettings,
+  makePublicProviderFingerprint,
+  resolveRuntimeProviderConfig,
+} from '../storage/settings-store';
 import { appendWordFollowUp, upsertWordSense } from '../storage/word-repo';
 import { commitBatchCache, prepareBatchTranslation } from './batch-cache';
 import { buildEffectiveBatchContext } from './batch-context';
@@ -57,6 +62,14 @@ import {
 } from './usage-accounting';
 
 export const STREAM_PORT_NAME = 'luminaread-stream';
+
+const TASK_CANCELLED_MESSAGE = '当前任务因权限变更或标签页状态变化已取消。';
+
+interface ActivePortRequestState {
+  token: number;
+  callerCancelled: boolean;
+  controller: AbortController;
+}
 
 export function attachStreamPort(port: chrome.runtime.Port): void {
   const sender = port.sender;
@@ -82,7 +95,8 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
   const isTrusted = ctx.kind === 'popup' || ctx.kind === 'study';
   const senderTabId = ctx.kind === 'popup' ? undefined : ctx.tabId;
 
-  let controller: AbortController | null = null;
+  let activeRequestToken = 0;
+  let activeRequestState: ActivePortRequestState | null = null;
   let slotRelease: (() => void) | null = null;
   let disconnected = false;
 
@@ -108,12 +122,19 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
 
   port.onDisconnect.addListener(() => {
     disconnected = true;
-    controller?.abort();
+    if (activeRequestState) {
+      activeRequestState.callerCancelled = true;
+      activeRequestState.controller.abort();
+    }
     releaseActiveSlot();
   });
 
   port.onMessage.addListener((rawMsg: unknown) => {
-    controller?.abort();
+    if (activeRequestState) {
+      activeRequestState.callerCancelled = true;
+      activeRequestState.controller.abort();
+      activeRequestState = null;
+    }
     releaseActiveSlot();
 
     let validated: ReturnType<typeof validateStreamRequest>;
@@ -138,8 +159,14 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
     }
 
     const req = validated.value;
+    const myRequestToken = ++activeRequestToken;
     const currentController = new AbortController();
-    controller = currentController;
+    const myRequestState: ActivePortRequestState = {
+      token: myRequestToken,
+      callerCancelled: false,
+      controller: currentController,
+    };
+    activeRequestState = myRequestState;
     const signal = currentController.signal;
 
     void (async () => {
@@ -152,9 +179,47 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
       let activeSavedEstimatedTokens = 0;
       let settledUsage: { entry: UsageLogEntry; persisted: boolean } | null = null;
       let mySlotRelease: (() => void) | null = null;
+      let terminalEmitted = false;
+
+      const emitTerminal = (event: StreamEvent): void => {
+        if (terminalEmitted) return;
+        terminalEmitted = true;
+        safePost(event);
+      };
+
+      const emitExternalCancelIfNeeded = (usageInfo?: {
+        usage: UsageLogEntry;
+        usagePersisted: boolean;
+      }): void => {
+        if (
+          !disconnected &&
+          !myRequestState.callerCancelled &&
+          activeRequestState?.token === myRequestToken
+        ) {
+          emitTerminal({
+            type: 'ERROR',
+            code: 'TASK_CANCELLED',
+            error: TASK_CANCELLED_MESSAGE,
+            ...(usageInfo
+              ? { usage: usageInfo.usage, usagePersisted: usageInfo.usagePersisted }
+              : {}),
+          });
+        }
+      };
+
+      const abortEarly = (usageInfo?: {
+        usage: UsageLogEntry;
+        usagePersisted: boolean;
+      }): boolean => {
+        if (!disconnected && !signal.aborted) return false;
+        if (signal.aborted) {
+          emitExternalCancelIfNeeded(usageInfo);
+        }
+        return true;
+      };
 
       const acquireStreamSlot = (provider: ProviderConfig): boolean => {
-        if (signal.aborted || disconnected) return false;
+        if (abortEarly()) return false;
         const providerOrigin = new URL(provider.baseUrl).origin;
         const slot = acquireLlmSlot({
           kind: 'stream',
@@ -163,7 +228,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           controller: currentController,
         });
         if (!slot.ok) {
-          safePost({
+          emitTerminal({
             type: 'ERROR',
             code: slot.code,
             error: slot.error,
@@ -171,7 +236,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           return false;
         }
         mySlotRelease = slot.release;
-        if (controller === currentController) {
+        if (activeRequestState?.token === myRequestToken) {
           slotRelease = slot.release;
         }
         return true;
@@ -181,9 +246,9 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         slotName: 'primary' | 'fast',
       ): Promise<ProviderConfig | null> => {
         const resolved = await resolveRuntimeProviderConfig(slotName);
-        if (signal.aborted || disconnected) return null;
+        if (abortEarly()) return null;
         if (!resolved.ok) {
-          safePost({
+          emitTerminal({
             type: 'ERROR',
             code: resolved.code,
             error: resolved.error,
@@ -191,7 +256,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           return null;
         }
         if (!resolved.provider) {
-          safePost({
+          emitTerminal({
             type: 'ERROR',
             code: 'MISSING_CONFIG',
             error: '请先在“安静书房 → 模型设置”中配置模型接口。',
@@ -207,7 +272,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           (req.kind === 'GENERATE_PUZZLE' || req.kind === 'IMITATION_FEEDBACK') &&
           !isTrusted
         ) {
-          safePost({
+          emitTerminal({
             type: 'ERROR',
             code: 'FORBIDDEN',
             error: '无权从网页上下文调用书房出题或仿写接口。',
@@ -219,9 +284,13 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         let contentBoundBatchUrl = '';
         if (ctx.kind === 'content') {
           if (req.kind === 'TRANSLATE_BATCH') {
-            const binding = verifyContentPageBinding(ctx, req.expectedPageUrl ?? req.pageUrl);
+            const binding = await verifyContentPageBinding(
+              ctx,
+              req.expectedPageUrl ?? req.pageUrl,
+            );
+            if (abortEarly()) return;
             if (!binding.ok) {
-              safePost({
+              emitTerminal({
                 type: 'ERROR',
                 code: binding.code,
                 error: binding.error,
@@ -230,8 +299,10 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             }
             contentBoundBatchUrl = binding.pageUrl;
           } else {
-            if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
-              safePost({
+            const docCurrent = await isDocumentCurrentForTab(ctx.tabId, ctx.documentId);
+            if (abortEarly()) return;
+            if (!docCurrent) {
+              emitTerminal({
                 type: 'ERROR',
                 code: 'STALE_DOCUMENT',
                 error: '当前页面文档已过期，请刷新页面后重试。',
@@ -239,15 +310,16 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               return;
             }
             if (req.kind === 'FOLLOW_UP' && (req.savedWordId || req.savedSentenceId)) {
-              const tokenValid = verifyFollowUpWriteToken(req.followUpWriteToken ?? '', {
+              const tokenValid = await verifyFollowUpWriteToken(req.followUpWriteToken ?? '', {
                 tabId: ctx.tabId,
                 documentId: ctx.documentId,
                 targetKind: req.savedWordId ? 'word' : 'sentence',
                 targetId: (req.savedWordId ?? req.savedSentenceId)!,
                 ...(req.savedWordId ? { senseId: req.savedSenseId } : {}),
               });
+              if (abortEarly()) return;
               if (!tokenValid) {
-                safePost({
+                emitTerminal({
                   type: 'ERROR',
                   code: 'FORBIDDEN',
                   error: '缺少有效的追问写入凭证。',
@@ -260,7 +332,8 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
 
         // 3. Immediate short-circuit for empty TRANSLATE_BATCH before loading settings or creating any LLM client
         if (req.kind === 'TRANSLATE_BATCH' && req.texts.length === 0) {
-          safePost({
+          if (abortEarly()) return;
+          emitTerminal({
             type: 'DONE',
             payload: { fullProse: '', translations: [] },
           });
@@ -268,7 +341,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         }
 
         const pub = await loadPublicSettings();
-        if (signal.aborted || disconnected) return;
+        if (abortEarly()) return;
         activeCustomPricing = pub.customModelPricing;
 
         let rawAccumulated = '';
@@ -318,6 +391,8 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             usage,
           });
           settledUsage = persisted;
+          const persistedUsageInfo = { usage: persisted.entry, usagePersisted: persisted.persisted };
+          if (abortEarly(persistedUsageInfo)) return;
 
           const { prose, structured } = parseWordAnalysis(fullRaw, req.word);
           const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
@@ -350,7 +425,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             deduplicated = res.deduplicated;
             if (ctx.kind === 'content') {
               const undoToken = !res.deduplicated
-                ? issueUndoToken({
+                ? await issueUndoToken({
                     tabId: ctx.tabId,
                     documentId: ctx.documentId,
                     targetKind: 'word',
@@ -358,7 +433,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
                     senseId: res.sense.senseId,
                   })
                 : undefined;
-              followUpWriteToken = issueFollowUpWriteToken({
+              followUpWriteToken = await issueFollowUpWriteToken({
                 tabId: ctx.tabId,
                 documentId: ctx.documentId,
                 targetKind: 'word',
@@ -381,9 +456,9 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             }
           }
 
-          if (disconnected || signal.aborted) return;
+          if (abortEarly(persistedUsageInfo)) return;
 
-          safePost({
+          emitTerminal({
             type: 'DONE',
             payload: {
               fullProse: prose,
@@ -432,6 +507,8 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             usage,
           });
           settledUsage = persisted;
+          const persistedUsageInfo = { usage: persisted.entry, usagePersisted: persisted.persisted };
+          if (abortEarly(persistedUsageInfo)) return;
 
           const { prose, structured } = parseSentenceAnalysis(fullRaw);
           const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
@@ -456,14 +533,14 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             deduplicated = res.deduplicated;
             if (ctx.kind === 'content') {
               const undoToken = !res.deduplicated
-                ? issueUndoToken({
+                ? await issueUndoToken({
                     tabId: ctx.tabId,
                     documentId: ctx.documentId,
                     targetKind: 'sentence',
                     targetId: res.entry.id,
                   })
                 : undefined;
-              followUpWriteToken = issueFollowUpWriteToken({
+              followUpWriteToken = await issueFollowUpWriteToken({
                 tabId: ctx.tabId,
                 documentId: ctx.documentId,
                 targetKind: 'sentence',
@@ -480,9 +557,9 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             }
           }
 
-          if (disconnected || signal.aborted) return;
+          if (abortEarly(persistedUsageInfo)) return;
 
-          safePost({
+          emitTerminal({
             type: 'DONE',
             payload: {
               fullProse: prose,
@@ -538,6 +615,8 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             usage,
           });
           settledUsage = persisted;
+          const persistedUsageInfo = { usage: persisted.entry, usagePersisted: persisted.persisted };
+          if (abortEarly(persistedUsageInfo)) return;
 
           const now = Date.now();
           const pair = [
@@ -550,9 +629,9 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             await appendSentenceFollowUp(req.savedSentenceId, pair).catch(() => {});
           }
 
-          if (disconnected || signal.aborted) return;
+          if (abortEarly(persistedUsageInfo)) return;
 
-          safePost({
+          emitTerminal({
             type: 'DONE',
             payload: {
               fullProse: full,
@@ -593,8 +672,10 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               partialOrFailed: true,
             });
             settledUsage = persisted;
-            if (disconnected || signal.aborted) return;
-            safePost({
+            if (abortEarly({ usage: persisted.entry, usagePersisted: persisted.persisted })) {
+              return;
+            }
+            emitTerminal({
               type: 'ERROR',
               error: '本次生成的题目格式略有偏差，请点击“换一道题”重新生成。',
               code: 'PARSE_ERROR',
@@ -614,9 +695,11 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           });
           settledUsage = persisted;
 
-          if (disconnected || signal.aborted) return;
+          if (abortEarly({ usage: persisted.entry, usagePersisted: persisted.persisted })) {
+            return;
+          }
 
-          safePost({
+          emitTerminal({
             type: 'DONE',
             payload: {
               fullProse: raw,
@@ -662,9 +745,11 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           });
           settledUsage = persisted;
 
-          if (disconnected || signal.aborted) return;
+          if (abortEarly({ usage: persisted.entry, usagePersisted: persisted.persisted })) {
+            return;
+          }
 
-          safePost({
+          emitTerminal({
             type: 'DONE',
             payload: {
               fullProse: full,
@@ -691,6 +776,29 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             const pubTranslationProvider = pub.fastTranslationProvider ?? pub.primaryProvider;
             activeProvider = pubTranslationProvider;
 
+            if (
+              req.expectedProviderFingerprint !== undefined ||
+              req.expectedProfileGeneration !== undefined
+            ) {
+              const canonicalFp = makeProviderFingerprint(pubTranslationProvider);
+              const publicFp = makePublicProviderFingerprint(pubTranslationProvider);
+              const fpMatches =
+                req.expectedProviderFingerprint === undefined ||
+                req.expectedProviderFingerprint === canonicalFp ||
+                req.expectedProviderFingerprint === publicFp;
+              const genMatches =
+                req.expectedProfileGeneration === undefined ||
+                req.expectedProfileGeneration === pub.profileGeneration;
+              if (!fpMatches || !genMatches) {
+                emitTerminal({
+                  type: 'ERROR',
+                  code: 'PROFILE_MISMATCH',
+                  error: '当前翻译配置已变更，请重试。',
+                });
+                return;
+              }
+            }
+
             const lookup = await getPageScopedCachedTranslations({
               pageUrl,
               provider: { ...pubTranslationProvider, translationStyle: requestedStyle },
@@ -705,7 +813,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               matchesActiveProvider: false,
             }));
 
-            if (signal.aborted || disconnected) return;
+            if (abortEarly()) return;
 
             const finalTranslations: string[] = new Array(req.texts.length).fill('');
             const finalMarkupFormats: Array<TranslationMarkupFormat | undefined> = new Array(
@@ -748,9 +856,17 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               settledUsage = persisted;
             }
 
-            if (signal.aborted || disconnected) return;
+            if (
+              abortEarly(
+                usage !== undefined && usagePersisted !== undefined
+                  ? { usage, usagePersisted }
+                  : undefined,
+              )
+            ) {
+              return;
+            }
 
-            safePost({
+            emitTerminal({
               type: 'DONE',
               payload: {
                 fullProse: '',
@@ -780,10 +896,14 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             expectedProfileGeneration: req.expectedProfileGeneration,
             signal,
           });
-          if (!prepared || signal.aborted || disconnected) return;
+          if (abortEarly()) return;
+          if (!prepared) {
+            emitExternalCancelIfNeeded();
+            return;
+          }
 
           if (prepared.rejectedCode) {
-            safePost({
+            emitTerminal({
               type: 'ERROR',
               code: prepared.rejectedCode,
               error: prepared.rejectedError ?? '当前翻译配置已变更，请重试。',
@@ -848,9 +968,11 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             });
             settledUsage = persisted;
 
-            if (signal.aborted || disconnected) return;
+            if (abortEarly({ usage: persisted.entry, usagePersisted: persisted.persisted })) {
+              return;
+            }
 
-            safePost({
+            emitTerminal({
               type: 'DONE',
               payload: {
                 fullProse: '',
@@ -981,23 +1103,23 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             savedEstimatedTokens: activeSavedEstimatedTokens,
           });
           settledUsage = persisted;
+          const persistedUsageInfo = { usage: persisted.entry, usagePersisted: persisted.persisted };
+          if (abortEarly(persistedUsageInfo)) return;
 
-          if (!signal.aborted && !disconnected) {
-            await commitBatchCache({
-              pageUrl,
-              pageTitle: req.pageTitle,
-              provider: translationProvider,
-              translationStyle,
-              hitKeys,
-              newEntries: newlyTranslated,
-              bypassCache: Boolean(req.bypassCache),
-              epochSnap,
-            });
-          }
+          await commitBatchCache({
+            pageUrl,
+            pageTitle: req.pageTitle,
+            provider: translationProvider,
+            translationStyle,
+            hitKeys,
+            newEntries: newlyTranslated,
+            bypassCache: Boolean(req.bypassCache),
+            epochSnap,
+          });
 
-          if (signal.aborted || disconnected) return;
+          if (abortEarly(persistedUsageInfo)) return;
 
-          safePost({
+          emitTerminal({
             type: 'DONE',
             payload: {
               fullProse: fullRaw,
@@ -1057,9 +1179,11 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           });
           settledUsage = persisted;
 
-          if (disconnected || signal.aborted) return;
+          if (abortEarly({ usage: persisted.entry, usagePersisted: persisted.persisted })) {
+            return;
+          }
 
-          safePost({
+          emitTerminal({
             type: 'DONE',
             payload: {
               fullProse: cleanedProse,
@@ -1108,23 +1232,39 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
 
         if (
           disconnected ||
-          signal.aborted ||
-          (err instanceof LlmError && err.code === 'ABORTED')
+          myRequestState.callerCancelled ||
+          activeRequestState?.token !== myRequestToken
         ) {
           return;
         }
 
-        const code = err instanceof LlmError ? err.code : 'PROVIDER_ERROR';
+        const usageInfo =
+          errorUsage !== undefined && errorUsagePersisted !== undefined
+            ? { usage: errorUsage, usagePersisted: errorUsagePersisted }
+            : undefined;
+
+        if (signal.aborted || (err instanceof LlmError && err.code === 'ABORTED')) {
+          emitExternalCancelIfNeeded(usageInfo);
+          return;
+        }
+
+        const code =
+          err instanceof LlmError
+            ? err.code
+            : err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+              ? (err as { code: string }).code
+              : 'PROVIDER_ERROR';
         const message = err instanceof Error ? err.message : String(err);
-        safePost({
+        emitTerminal({
           type: 'ERROR',
           error: message,
           code,
-          ...(errorUsage !== undefined
-            ? { usage: errorUsage, usagePersisted: errorUsagePersisted }
-            : {}),
+          ...(usageInfo ? usageInfo : {}),
         });
       } finally {
+        if (activeRequestState?.token === myRequestToken) {
+          activeRequestState = null;
+        }
         if (mySlotRelease) {
           const fn = mySlotRelease;
           mySlotRelease = null;

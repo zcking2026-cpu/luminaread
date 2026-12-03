@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MAX_EXPORT_BUNDLE_BYTES } from '../../src/shared/validation/limits';
 import { resetDbForTest } from '../../src/storage/db';
 import { upsertWordSense } from '../../src/storage/word-repo';
 import { upsertSentence } from '../../src/storage/sentence-repo';
@@ -227,6 +228,80 @@ describe('NotebookView', () => {
 
     for (const anchor of Array.from(container.querySelectorAll('a'))) {
       expect(anchor.getAttribute('href')).toMatch(/^https?:\/\//);
+    }
+  });
+
+  it('warns when exported JSON backup exceeds 10 MB restore limit while still allowing download', async () => {
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURLMock = vi.fn(() => 'blob:mock-backup');
+    const revokeObjectURLMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      // First verify normal-sized export shows calm notice
+      const { unmount } = render(<NotebookView onPracticeSentence={vi.fn()} />);
+      await waitFor(() => {
+        expect(screen.getByText('address')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
+      expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      const calmNotice = screen.getByText('已导出完整 JSON 备份。');
+      expect(calmNotice).not.toHaveClass('study-notice--warn');
+      unmount();
+
+      // Now add a sentence with large local followUpHistory exceeding MAX_EXPORT_BUNDLE_BYTES (10 MB)
+      const oversizedPayload = 'a'.repeat(MAX_EXPORT_BUNDLE_BYTES + 2048);
+      await upsertSentence({
+        sentence: 'Large history sentence for export guard check.',
+        translation: '用于检测导出上限的长难句。',
+        surroundingParagraph: 'Large history sentence.',
+        sourceUrl: 'https://example.com/huge',
+        sourceTitle: 'Huge Backup',
+        dissection: { coreTrunk: 'Sentence', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+        followUpHistory: [
+          { role: 'user', content: 'Explain deeply', createdAt: 1 },
+          { role: 'assistant', content: oversizedPayload, createdAt: 2 },
+        ],
+      });
+
+      render(<NotebookView onPracticeSentence={vi.fn()} />);
+      await waitFor(() => {
+        expect(screen.getByText(/长难句本 \(2\)/)).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
+      expect(createObjectURLMock).toHaveBeenCalledTimes(2);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(2);
+      const warnNotice = screen.getByText(/超过 10 MB 恢复上限/);
+      expect(warnNotice).toHaveClass('study-notice--warn');
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', {
+        value: origCreateObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        value: origRevokeObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      anchorClickSpy.mockRestore();
     }
   });
 });

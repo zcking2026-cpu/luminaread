@@ -5,6 +5,7 @@ import {
   DNR_TEMP_ID_BASE,
   DNR_TEMP_ID_MAX,
   acquireEndpointUse,
+  endpointFiltersOverlap,
   ensureDnrReady,
   extractEndpointUrlFilter,
   resetDnrStateForTest,
@@ -308,7 +309,7 @@ describe('Hardened DNR partitioning, initiator scoping, and conflict gate', () =
     dnrMock.updateDynamicRules.mockClear();
 
     // Case 1: Active inference never finishes before drainTimeoutMs -> DNR_CONFLICT_BUSY, zero mutations
-    const releaseBusy = acquireEndpointUse('http://127.0.0.1:3425/v1', true);
+    const releaseBusy = await acquireEndpointUse('http://127.0.0.1:3425/v1', true);
     let busyError: unknown;
     try {
       await withTemporaryOriginStripRule(
@@ -328,7 +329,7 @@ describe('Hardened DNR partitioning, initiator scoping, and conflict gate', () =
     expect(dnrMock.getRules().map((r) => r.id)).toEqual([DNR_COMMITTED_ID_BASE]);
 
     // Case 2: Active inference releases within drainTimeoutMs -> temporarily removes committed rule, runs fn, restores it
-    const releaseSoon = acquireEndpointUse('http://127.0.0.1:3425/v1', true);
+    const releaseSoon = await acquireEndpointUse('http://127.0.0.1:3425/v1', true);
     setTimeout(() => releaseSoon(), 25);
 
     let rulesDuringConflictFn: chrome.declarativeNetRequest.Rule[] = [];
@@ -372,19 +373,21 @@ describe('Hardened DNR partitioning, initiator scoping, and conflict gate', () =
     });
 
     let resolveFetch: ((res: Response) => void) | null = null;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveFetch = resolve;
-          }),
-      ),
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
     );
+    vi.stubGlobal('fetch', fetchMock);
 
     const inFlight = createLlmClient(committedProvider).streamChatWithUsage([
       { role: 'user', content: 'hello' },
     ]);
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
 
     // While inference is in-flight, conflicting diagnostic times out with DNR_CONFLICT_BUSY
     await expect(
@@ -411,6 +414,122 @@ describe('Hardened DNR partitioning, initiator scoping, and conflict gate', () =
     );
     expect(diagnosticResult).toBe('after-drain');
     expect(dnrMock.getRules().map((r) => r.id)).toEqual([DNR_COMMITTED_ID_BASE]);
+  });
+
+  it('rejects inference starting during an active conflicting diagnostic (including overlapping path prefixes) with DNR_CONFLICT_BUSY before fetching (B1-F-003)', async () => {
+    expect(
+      endpointFiltersOverlap('|http://127.0.0.1:3425/v1/*', '|http://127.0.0.1:3425/v1/chat/*'),
+    ).toBe(true);
+    expect(
+      endpointFiltersOverlap('|http://127.0.0.1:3425/*', '|http://127.0.0.1:3425/v1/*'),
+    ).toBe(true);
+    expect(
+      endpointFiltersOverlap('|http://127.0.0.1:3425/v1/*', '|http://127.0.0.1:3425/v10/*'),
+    ).toBe(false);
+    expect(
+      endpointFiltersOverlap('|http://127.0.0.1:3425/v1/*', '|http://127.0.0.1:3425/V1/*'),
+    ).toBe(false);
+    expect(
+      endpointFiltersOverlap('|http://127.0.0.1:3425/v1/*', '|http://127.0.0.1:8080/v1/*'),
+    ).toBe(false);
+
+    const dnrMock = createStatefulDnrMock();
+    vi.stubGlobal('chrome', {
+      runtime: { id: 'ext-bidir-dnr-1' },
+      declarativeNetRequest: {
+        getDynamicRules: dnrMock.getDynamicRules,
+        updateDynamicRules: dnrMock.updateDynamicRules,
+      },
+    });
+
+    const committedProvider = makeProvider({
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      apiKey: '',
+      stripOriginHeader: true,
+    });
+    await syncOriginStripRules({
+      primaryProvider: committedProvider,
+      fastTranslationProvider: null,
+    });
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    let releaseDiag!: () => void;
+    const diagWait = new Promise<void>((resolve) => {
+      releaseDiag = resolve;
+    });
+    let diagEntered!: () => void;
+    const diagStarted = new Promise<void>((resolve) => {
+      diagEntered = resolve;
+    });
+
+    const diagPromise = withTemporaryOriginStripRule(
+      { baseUrl: 'http://127.0.0.1:3425/v1', stripOriginHeader: false },
+      async () => {
+        diagEntered();
+        await diagWait;
+        return 'diag-done';
+      },
+    );
+    await diagStarted;
+
+    // 1. Overlapping path prefix (/v1/chat) with conflicting stripOriginHeader: true MUST throw DNR_CONFLICT_BUSY BEFORE fetch
+    await expect(
+      createLlmClient(
+        makeProvider({
+          baseUrl: 'http://127.0.0.1:3425/v1/chat',
+          apiKey: '',
+          stripOriginHeader: true,
+        }),
+      ).streamChatWithUsage([{ role: 'user', content: 'hi' }]),
+    ).rejects.toMatchObject({ code: 'DNR_CONFLICT_BUSY' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. Concurrent syncOriginStripRules MUST NOT prematurely restore the suppressed committed rule while diagnostic is active
+    await syncOriginStripRules({
+      primaryProvider: committedProvider,
+      fastTranslationProvider: null,
+    });
+    expect(
+      dnrMock.getRules().filter((r) => r.id >= DNR_COMMITTED_ID_BASE && r.id < DNR_COMMITTED_ID_MAX),
+    ).toEqual([]);
+
+    // 3. Non-overlapping sibling (/v10) is NOT blocked
+    fetchMock.mockResolvedValueOnce(
+      new Response('data: {"choices":[{"delta":{"content":"ok-v10"}}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+    const v10Res = await createLlmClient(
+      makeProvider({
+        baseUrl: 'http://127.0.0.1:3425/v10',
+        apiKey: '',
+        stripOriginHeader: true,
+      }),
+    ).streamChatWithUsage([{ role: 'user', content: 'hi' }]);
+    expect(v10Res.text).toBe('ok-v10');
+
+    // Finish diagnostic -> committed rule is restored and inference on /v1/chat succeeds
+    releaseDiag();
+    expect(await diagPromise).toBe('diag-done');
+    expect(dnrMock.getRules().map((r) => r.id)).toEqual([DNR_COMMITTED_ID_BASE]);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response('data: {"choices":[{"delta":{"content":"ok-v1-chat"}}]}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+    const afterDiagRes = await createLlmClient(
+      makeProvider({
+        baseUrl: 'http://127.0.0.1:3425/v1/chat',
+        apiKey: '',
+        stripOriginHeader: true,
+      }),
+    ).streamChatWithUsage([{ role: 'user', content: 'hi' }]);
+    expect(afterDiagRes.text).toBe('ok-v1-chat');
   });
 });
 

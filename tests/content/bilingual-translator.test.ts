@@ -3379,8 +3379,8 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     const translateBatch = vi.fn(
       async (texts: string[], _title: string, _signal: AbortSignal, options?: BatchTranslateOptions) => {
         calls.push({ texts: [...texts], options: { ...(options ?? {}) } });
-        if (options?.cacheOnly && texts[0] === longText) {
-          return ['【旧版整段缓存命中译文】'];
+        if (options?.cacheOnly) {
+          return texts.map((t) => (t === longText ? '【旧版整段缓存命中译文】' : ''));
         }
         return texts.map(() => '不应触发拆分重译');
       },
@@ -3413,7 +3413,8 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
 
     translator.destroy();
 
-    // Verify cacheOnly skips astronomical > 24000 block without sending it or failing the batch
+    // Verify cacheOnly never sends raw > 24000 block, restores p-long from whole-block hit without splitting p-long,
+    // and queries p-huge only via bounded split-chunk cacheOnly sub-batches at 0 live LLM calls
     calls.length = 0;
     const cacheOnlyTranslator = new BilingualTranslator({
       translateBatch,
@@ -3434,11 +3435,25 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
       expect(document.getElementById('p-long')?.nextElementSibling?.textContent).toBe(
         '【旧版整段缓存命中译文】',
       );
+      expect(cacheOnlyTranslator.getRestoreState().uncachedCount).toBe(1);
     });
-    expect(calls).toHaveLength(1);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    expect(calls.every((c) => c.options?.cacheOnly === true)).toBe(true);
+    expect(calls.every((c) => c.options?.expectedPageUrl === 'https://example.com/long-cache')).toBe(
+      true,
+    );
     expect(calls[0].texts).toEqual([longText]);
-    expect(calls[0].texts.every((t) => t.length <= MAX_CACHE_LOOKUP_ITEM_CHARS)).toBe(true);
-    expect(cacheOnlyTranslator.getRestoreState().uncachedCount).toBe(1);
+    expect(
+      calls.every((c) => c.texts.every((t) => t.length <= MAX_CACHE_LOOKUP_ITEM_CHARS)),
+    ).toBe(true);
+    for (const chunkCall of calls.slice(1)) {
+      expect(chunkCall.texts.length).toBeLessThanOrEqual(MAX_BATCH_TEXTS);
+      expect(chunkCall.texts.reduce((sum, t) => sum + t.length, 0)).toBeLessThanOrEqual(
+        MAX_BATCH_TOTAL_CHARS,
+      );
+      expect(chunkCall.texts.every((t) => t.length <= LONG_BLOCK_SPLIT_TARGET)).toBe(true);
+    }
+    expect(document.getElementById('p-huge')?.nextElementSibling).toBeNull();
 
     cacheOnlyTranslator.destroy();
   });
@@ -3555,5 +3570,247 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     expect(calls.length).toBe(totalCallsAfterFirst);
 
     translator.destroy();
+  });
+
+  it('finalizes split long block as retryable error without hiding source in chinese mode or caching when any chunk is empty (F-002)', async () => {
+    const sentences = Array.from(
+      { length: 105 },
+      (_, i) => `Chunk completeness verification sentence ${i + 1} with deterministic splitting coverage.`,
+    );
+    const threeChunkText = sentences.join(' ');
+    const expectedChunks = splitLongBlockText(threeChunkText, LONG_BLOCK_SPLIT_TARGET);
+    expect(expectedChunks).toHaveLength(3);
+
+    document.body.innerHTML = `<article><p id="p-three-chunk">${threeChunkText}</p></article>`;
+
+    let omitMiddleChunk = true;
+    let liveCallCount = 0;
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (index: number, text: string, done: boolean, markupFormat?: 'v1-hl') => void,
+        options?: BatchTranslateOptions,
+      ) => {
+        if (options?.cacheOnly) {
+          return texts.map(() => '');
+        }
+        liveCallCount += 1;
+        const results = texts.map((_, idx) => {
+          if (omitMiddleChunk && idx === 1) {
+            onProgress(idx, '', true, 'v1-hl');
+            return '';
+          }
+          const out = `完整分块译文-${idx}`;
+          onProgress(idx, out, true, 'v1-hl');
+          return out;
+        });
+        return { translations: results, markupFormats: texts.map(() => 'v1-hl' as const) };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => 'https://example.com/partial-split',
+    });
+
+    translator.setMode('chinese');
+    const pEl = document.getElementById('p-three-chunk')!;
+    const obs = observers[observers.length - 1];
+    obs.callback(
+      [{ target: pEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      const block = pEl.nextElementSibling as HTMLElement | null;
+      expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(block?.dataset.lrLoading).toBe('false');
+      expect(block?.dataset.lrStreaming).toBe('false');
+      expect(block?.dataset.lrError).toBe('true');
+    });
+
+    const errBlock = pEl.nextElementSibling as HTMLElement;
+    expect(liveCallCount).toBe(1);
+    expect(errBlock.dataset.lrError).toBe('true');
+    expect(errBlock.dataset.lrMode).toBe('bilingual');
+    // Original source text MUST remain visible in chinese mode
+    expect(pEl.dataset.lrHiddenSource).toBeUndefined();
+    expect(pEl.dataset.lrHiddenNested).toBeUndefined();
+
+    // Must NOT be cached in memory: turning off and re-enabling retries live translation cleanly
+    omitMiddleChunk = false;
+    translator.setMode('off');
+    translator.setMode('chinese');
+    const obs2 = observers[observers.length - 1];
+    obs2.callback(
+      [{ target: pEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      const block = pEl.nextElementSibling as HTMLElement | null;
+      expect(block?.dataset.lrError).toBe('false');
+      expect(block?.dataset.lrMode).toBe('chinese');
+    });
+
+    expect(liveCallCount).toBe(2);
+    expect(pEl.dataset.lrHiddenSource).toBe('true');
+    expect((pEl.nextElementSibling as HTMLElement).textContent).toBe(
+      '完整分块译文-0\n完整分块译文-1\n完整分块译文-2',
+    );
+
+    translator.destroy();
+  });
+
+  it('restores newly live-translated split long blocks via zero-token chunk cacheOnly lookup in a fresh instance and leaves partial chunk misses uncached (F-003)', async () => {
+    const sentences = Array.from(
+      { length: 105 },
+      (_, i) => `Persistent chunk restore sentence ${i + 1} validating zero-token long paragraph reload.`,
+    );
+    const longParagraph = sentences.join(' ');
+    expect(longParagraph.length).toBeGreaterThanOrEqual(8000);
+    const expectedChunks = splitLongBlockText(longParagraph, LONG_BLOCK_SPLIT_TARGET);
+    expect(expectedChunks.length).toBeGreaterThanOrEqual(3);
+
+    document.body.innerHTML = `<article><p id="p-long-restore">${longParagraph}</p></article>`;
+
+    const pageUrl = 'https://example.com/long-chunk-restore';
+    const mockPageCache = new Map<string, string>();
+    let liveLlmCalls = 0;
+    const seenCalls: Array<{ texts: string[]; options?: BatchTranslateOptions }> = [];
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (index: number, text: string, done: boolean, markupFormat?: 'v1-hl') => void,
+        options?: BatchTranslateOptions,
+      ) => {
+        seenCalls.push({ texts: [...texts], options: { ...(options ?? {}) } });
+        if (options?.cacheOnly) {
+          const hits = texts.map((t, idx) => {
+            const hit = mockPageCache.get(t) ?? '';
+            if (hit) {
+              onProgress(idx, hit, true, 'v1-hl');
+            }
+            return hit;
+          });
+          return {
+            translations: hits,
+            markupFormats: hits.map((h) => (h ? ('v1-hl' as const) : undefined)),
+          };
+        }
+
+        liveLlmCalls += 1;
+        const translated = texts.map((chunk, idx) => {
+          const out = `持久分块译文#${expectedChunks.indexOf(chunk)}:${chunk.length}`;
+          mockPageCache.set(chunk, out);
+          onProgress(idx, out, true, 'v1-hl');
+          return out;
+        });
+        return {
+          translations: translated,
+          markupFormats: texts.map(() => 'v1-hl' as const),
+        };
+      },
+    );
+
+    // Phase 1: Live-translate uncached 8,000-char paragraph (persisting split chunk translations only)
+    const liveTranslator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => pageUrl,
+    });
+    liveTranslator.setMode('bilingual');
+    const pEl = document.getElementById('p-long-restore')!;
+    observers[observers.length - 1].callback(
+      [{ target: pEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    const expectedFullTranslation = expectedChunks
+      .map((chunk, i) => `持久分块译文#${i}:${chunk.length}`)
+      .join('\n');
+
+    await vi.waitFor(() => {
+      const block = pEl.nextElementSibling as HTMLElement | null;
+      expect(block?.dataset.lrError).toBe('false');
+      expect(block?.textContent).toBe(expectedFullTranslation);
+    });
+    expect(liveLlmCalls).toBe(1);
+    expect(mockPageCache.has(longParagraph)).toBe(false);
+    expect(mockPageCache.size).toBe(expectedChunks.length);
+    liveTranslator.destroy();
+
+    // Phase 2: Brand-new BilingualTranslator (empty memory cache!) restores completely via chunk cache at 0 live LLM calls
+    liveLlmCalls = 0;
+    seenCalls.length = 0;
+    const restoredTranslator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => pageUrl,
+    });
+    restoredTranslator.restoreCachedMode('bilingual');
+    observers[observers.length - 1].callback(
+      [{ target: pEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      const block = pEl.nextElementSibling as HTMLElement | null;
+      expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(block?.dataset.lrLoading).toBe('false');
+      expect(block?.dataset.lrError).toBe('false');
+      expect(block?.textContent).toBe(expectedFullTranslation);
+    });
+
+    expect(liveLlmCalls).toBe(0);
+    expect(seenCalls.length).toBeGreaterThanOrEqual(2);
+    expect(seenCalls.every((c) => c.options?.cacheOnly === true)).toBe(true);
+    expect(seenCalls.every((c) => c.options?.expectedPageUrl === pageUrl)).toBe(true);
+    // Call 0: legacy whole-block cacheOnly probe (miss); Calls 1..N: bounded chunk cacheOnly lookups
+    expect(seenCalls[0].texts).toEqual([longParagraph]);
+    for (const chunkCall of seenCalls.slice(1)) {
+      expect(chunkCall.texts.length).toBeLessThanOrEqual(MAX_BATCH_TEXTS);
+      expect(chunkCall.texts.reduce((sum, t) => sum + t.length, 0)).toBeLessThanOrEqual(
+        MAX_BATCH_TOTAL_CHARS,
+      );
+      expect(chunkCall.texts.every((t) => t.length <= LONG_BLOCK_SPLIT_TARGET)).toBe(true);
+    }
+    expect(restoredTranslator.getRestoreState()).toEqual({
+      isCacheOnlyRestored: true,
+      uncachedCount: 0,
+    });
+    restoredTranslator.destroy();
+
+    // Phase 3: Partial chunk cache miss leaves the block uncached with 0 live LLM calls
+    mockPageCache.delete(expectedChunks[1]);
+    liveLlmCalls = 0;
+    seenCalls.length = 0;
+    const partialTranslator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => pageUrl,
+    });
+    partialTranslator.restoreCachedMode('bilingual');
+    observers[observers.length - 1].callback(
+      [{ target: pEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(partialTranslator.getRestoreState()).toEqual({
+        isCacheOnlyRestored: true,
+        uncachedCount: 1,
+      });
+    });
+    expect(liveLlmCalls).toBe(0);
+    expect(seenCalls.every((c) => c.options?.cacheOnly === true)).toBe(true);
+    expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+    partialTranslator.destroy();
   });
 });

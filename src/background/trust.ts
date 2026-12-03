@@ -1,3 +1,4 @@
+import type { ContentCommand } from '../shared/types/messages';
 import { normalizePageUrl } from '../shared/utils/url';
 import { sanitizeHttpUrl } from '../shared/validation/url-security';
 
@@ -13,11 +14,24 @@ export interface ActiveDocumentRecord {
   documentId?: string;
   url: string;
   updatedAt: number;
+  supersededDocumentIds?: string[];
+  needsRevalidation?: boolean;
+}
+
+export interface TrackedActiveDocumentEntry {
+  tabId: number;
+  documentId?: string;
+  url: string;
+  origin: string;
 }
 
 export type VerifyContentPageBindingResult =
   | { ok: true; pageUrl: string }
   | { ok: false; code: 'STALE_DOCUMENT' | 'PAGE_MISMATCH'; error: string };
+
+export type VerifyAndEnrollDocumentResult =
+  | { ok: true }
+  | { ok: false; code: 'STALE_DOCUMENT'; error: string };
 
 export interface EncounterTokenParams {
   tabId: number;
@@ -76,12 +90,55 @@ type CapabilityRecord =
       expiresAt: number;
     };
 
+interface PersistedTrustSessionState {
+  activeDocuments: Record<string, ActiveDocumentRecord>;
+  capabilityTokens: Record<string, CapabilityRecord>;
+}
+
+interface SessionStorageAreaLike {
+  get: (
+    keys?: string | string[] | Record<string, unknown> | null,
+  ) => Promise<Record<string, unknown>>;
+  set: (items: Record<string, unknown>) => Promise<void>;
+  remove?: (keys: string | string[]) => Promise<void>;
+  setAccessLevel?: (accessOptions: {
+    accessLevel: 'TRUSTED_CONTEXTS' | 'TRUSTED_AND_UNTRUSTED_CONTEXTS';
+  }) => Promise<void>;
+}
+
+export const TRUST_SESSION_STORAGE_KEY = 'luminaread_trust_session_v1';
 export const MAX_CAPABILITY_TOKENS = 1000;
 export const CAPABILITY_TOKEN_TTL_MS = 30 * 60 * 1000;
 const MAX_TRACKED_ACTIVE_DOCUMENTS = 500;
+const MAX_SUPERSEDED_DOCS_PER_TAB = 20;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const activeDocuments = new Map<number, ActiveDocumentRecord>();
 const capabilityTokens = new Map<string, CapabilityRecord>();
+
+let trustOpQueue: Promise<void> = Promise.resolve();
+let hydrated = false;
+let hydratePromise: Promise<void> | null = null;
+let hydratedStorageRef: SessionStorageAreaLike | null = null;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getChromeSessionStorage(): SessionStorageAreaLike | null {
+  if (typeof chrome === 'undefined' || !chrome.storage) {
+    return null;
+  }
+  const rawSession = (chrome.storage as unknown as { session?: unknown }).session;
+  if (!isPlainRecord(rawSession)) {
+    return null;
+  }
+  const candidate = rawSession as unknown as Partial<SessionStorageAreaLike>;
+  if (typeof candidate.get !== 'function' || typeof candidate.set !== 'function') {
+    return null;
+  }
+  return candidate as SessionStorageAreaLike;
+}
 
 function parseWebOrigin(rawUrl: string | undefined): string | null {
   if (!rawUrl || !rawUrl.trim()) return null;
@@ -121,6 +178,210 @@ function generateCapabilityToken(prefix: string): string {
   return `${prefix}_${hex}`;
 }
 
+function sanitizeSupersededList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string' && item.length > 0 && !seen.has(item)) {
+      seen.add(item);
+      deduped.push(item);
+    }
+  }
+  if (deduped.length === 0) return undefined;
+  return deduped.slice(-MAX_SUPERSEDED_DOCS_PER_TAB);
+}
+
+function sanitizePersistedActiveDocument(raw: unknown): ActiveDocumentRecord | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.url !== 'string') return null;
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now();
+  const documentId =
+    typeof raw.documentId === 'string' && raw.documentId.length > 0 ? raw.documentId : undefined;
+  const supersededDocumentIds = sanitizeSupersededList(raw.supersededDocumentIds);
+  const needsRevalidation = raw.needsRevalidation === true ? true : undefined;
+
+  return {
+    ...(documentId !== undefined ? { documentId } : {}),
+    url: raw.url,
+    updatedAt,
+    ...(supersededDocumentIds !== undefined ? { supersededDocumentIds } : {}),
+    ...(needsRevalidation !== undefined ? { needsRevalidation } : {}),
+  };
+}
+
+function sanitizePersistedCapabilityRecord(raw: unknown): CapabilityRecord | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.tabId !== 'number' || !Number.isInteger(raw.tabId) || raw.tabId < 0) {
+    return null;
+  }
+  if (typeof raw.expiresAt !== 'number' || !Number.isFinite(raw.expiresAt)) {
+    return null;
+  }
+  const documentId =
+    typeof raw.documentId === 'string' && raw.documentId.length > 0 ? raw.documentId : undefined;
+
+  if (raw.kind === 'encounter') {
+    if (typeof raw.wordId !== 'string' || typeof raw.senseId !== 'string') return null;
+    return {
+      kind: 'encounter',
+      tabId: raw.tabId,
+      ...(documentId !== undefined ? { documentId } : {}),
+      wordId: raw.wordId,
+      senseId: raw.senseId,
+      expiresAt: raw.expiresAt,
+    };
+  }
+
+  if (raw.kind === 'undo' || raw.kind === 'followup') {
+    if (raw.targetKind !== 'word' && raw.targetKind !== 'sentence') return null;
+    if (typeof raw.targetId !== 'string') return null;
+    const senseId =
+      typeof raw.senseId === 'string' && raw.senseId.length > 0 ? raw.senseId : undefined;
+    return {
+      kind: raw.kind,
+      tabId: raw.tabId,
+      ...(documentId !== undefined ? { documentId } : {}),
+      targetKind: raw.targetKind,
+      targetId: raw.targetId,
+      ...(senseId !== undefined ? { senseId } : {}),
+      expiresAt: raw.expiresAt,
+    };
+  }
+
+  return null;
+}
+
+async function loadTrustStateFromSession(
+  sessionStorage: SessionStorageAreaLike | null,
+): Promise<void> {
+  if (!sessionStorage) {
+    return;
+  }
+
+  if (typeof sessionStorage.setAccessLevel === 'function') {
+    try {
+      await sessionStorage.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    } catch {
+      // Ignore environments/mocks where setAccessLevel is unsupported
+    }
+  }
+
+  const stored = await sessionStorage.get(TRUST_SESSION_STORAGE_KEY);
+  const rawState = stored?.[TRUST_SESSION_STORAGE_KEY];
+  if (!isPlainRecord(rawState)) {
+    return;
+  }
+
+  activeDocuments.clear();
+  if (isPlainRecord(rawState.activeDocuments)) {
+    const entries: Array<[number, ActiveDocumentRecord]> = [];
+    for (const [key, val] of Object.entries(rawState.activeDocuments)) {
+      if (FORBIDDEN_RECORD_KEYS.has(key)) continue;
+      const tabId = Number(key);
+      if (!Number.isInteger(tabId) || tabId < 0) continue;
+      const sanitized = sanitizePersistedActiveDocument(val);
+      if (sanitized) {
+        entries.push([tabId, sanitized]);
+      }
+    }
+    const bounded = entries.slice(-MAX_TRACKED_ACTIVE_DOCUMENTS);
+    for (const [tabId, rec] of bounded) {
+      activeDocuments.set(tabId, rec);
+    }
+  }
+
+  capabilityTokens.clear();
+  if (isPlainRecord(rawState.capabilityTokens)) {
+    const entries: Array<[string, CapabilityRecord]> = [];
+    for (const [token, val] of Object.entries(rawState.capabilityTokens)) {
+      if (!token || FORBIDDEN_RECORD_KEYS.has(token)) continue;
+      const sanitized = sanitizePersistedCapabilityRecord(val);
+      if (sanitized) {
+        entries.push([token, sanitized]);
+      }
+    }
+    const bounded = entries.slice(-MAX_CAPABILITY_TOKENS);
+    for (const [token, rec] of bounded) {
+      capabilityTokens.set(token, rec);
+    }
+  }
+}
+
+export function ensureTrustStateLoaded(): Promise<void> {
+  const sessionStorage = getChromeSessionStorage();
+  if (hydrated && hydratedStorageRef === sessionStorage) {
+    return Promise.resolve();
+  }
+  if (hydratePromise && hydratedStorageRef === sessionStorage) {
+    return hydratePromise;
+  }
+
+  hydratedStorageRef = sessionStorage;
+  const run = loadTrustStateFromSession(sessionStorage).then(
+    () => {
+      if (hydratePromise === run) {
+        hydrated = true;
+      }
+    },
+    (err) => {
+      if (hydratePromise === run) {
+        hydratePromise = null;
+        hydratedStorageRef = null;
+        hydrated = false;
+      }
+      throw err;
+    },
+  );
+  hydratePromise = run;
+  return run;
+}
+
+async function persistTrustState(): Promise<void> {
+  const sessionStorage = getChromeSessionStorage();
+  if (!sessionStorage) {
+    return;
+  }
+
+  const serializedDocs: Record<string, ActiveDocumentRecord> = {};
+  for (const [tabId, rec] of activeDocuments.entries()) {
+    serializedDocs[String(tabId)] = {
+      ...(rec.documentId !== undefined ? { documentId: rec.documentId } : {}),
+      url: rec.url,
+      updatedAt: rec.updatedAt,
+      ...(rec.supersededDocumentIds && rec.supersededDocumentIds.length > 0
+        ? { supersededDocumentIds: [...rec.supersededDocumentIds] }
+        : {}),
+      ...(rec.needsRevalidation ? { needsRevalidation: true } : {}),
+    };
+  }
+
+  const serializedTokens: Record<string, CapabilityRecord> = {};
+  for (const [token, rec] of capabilityTokens.entries()) {
+    serializedTokens[token] = { ...rec };
+  }
+
+  const payload: PersistedTrustSessionState = {
+    activeDocuments: serializedDocs,
+    capabilityTokens: serializedTokens,
+  };
+  await sessionStorage.set({ [TRUST_SESSION_STORAGE_KEY]: payload });
+}
+
+function runTrustOp<T>(op: () => Promise<T>): Promise<T> {
+  const run = async () => {
+    await ensureTrustStateLoaded();
+    return op();
+  };
+  const next = trustOpQueue.then(run, run);
+  trustOpQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 function pruneCapabilityTokens(now: number): void {
   for (const [token, record] of capabilityTokens.entries()) {
     if (record.expiresAt <= now) {
@@ -131,6 +392,71 @@ function pruneCapabilityTokens(now: number): void {
     const oldestKey = capabilityTokens.keys().next().value;
     if (oldestKey === undefined) break;
     capabilityTokens.delete(oldestKey);
+  }
+}
+
+function isDocumentCurrentForTabSync(tabId: number, documentId?: string): boolean {
+  const tracked = activeDocuments.get(tabId);
+  if (!tracked) return true;
+  if (tracked.needsRevalidation) return false;
+  if (documentId !== undefined && tracked.supersededDocumentIds?.includes(documentId)) {
+    return false;
+  }
+  if (tracked.documentId !== undefined) {
+    return documentId !== undefined && documentId === tracked.documentId;
+  }
+  return true;
+}
+
+function appendSupersededDocumentId(
+  existingList: string[] | undefined,
+  supersededId: string | undefined,
+  removeId?: string,
+): string[] | undefined {
+  const next: string[] = [];
+  const seen = new Set<string>();
+  for (const id of existingList ?? []) {
+    if (!id || id === removeId || seen.has(id)) continue;
+    seen.add(id);
+    next.push(id);
+  }
+  if (supersededId && supersededId !== removeId && !seen.has(supersededId)) {
+    next.push(supersededId);
+  }
+  if (next.length === 0) return undefined;
+  return next.slice(-MAX_SUPERSEDED_DOCS_PER_TAB);
+}
+
+function staleDocumentFailure(): { ok: false; code: 'STALE_DOCUMENT'; error: string } {
+  return {
+    ok: false,
+    code: 'STALE_DOCUMENT',
+    error: '当前页面文档已过期，请刷新页面后重试。',
+  };
+}
+
+async function pingDocumentReady(
+  tabId: number,
+  target: { documentId?: string; expectedUrl?: string },
+): Promise<boolean> {
+  if (typeof chrome === 'undefined' || typeof chrome.tabs?.sendMessage !== 'function') {
+    return false;
+  }
+  const cmd: ContentCommand = {
+    type: 'PING_CONTENT_READY',
+    ...(target.expectedUrl ? { expectedUrl: target.expectedUrl } : {}),
+  };
+  const options: chrome.tabs.MessageSendOptions = {
+    frameId: 0,
+    ...(target.documentId !== undefined ? { documentId: target.documentId } : {}),
+  };
+  try {
+    const res = (await chrome.tabs.sendMessage(tabId, cmd, options)) as
+      | { ok?: boolean; ready?: boolean }
+      | undefined;
+    return Boolean(res && (res.ok === true || res.ready === true));
+  } catch {
+    return false;
   }
 }
 
@@ -264,52 +590,253 @@ export function resolveNotebookSourceUrl(
   return fallbackAuthoritativeUrl || sender?.tab?.url || '';
 }
 
-export function recordActiveDocument(
+function upsertActiveDocumentInMemory(
   tabId: number,
-  info: { documentId?: string; url: string; updatedAt?: number },
+  info: {
+    documentId?: string;
+    url: string;
+    updatedAt?: number;
+    preserveDocumentIdIfMissing?: boolean;
+  },
 ): void {
-  if (!activeDocuments.has(tabId) && activeDocuments.size >= MAX_TRACKED_ACTIVE_DOCUMENTS) {
+  const existing = activeDocuments.get(tabId);
+  if (!existing && activeDocuments.size >= MAX_TRACKED_ACTIVE_DOCUMENTS) {
     const oldestTabId = activeDocuments.keys().next().value;
     if (oldestTabId !== undefined) {
       activeDocuments.delete(oldestTabId);
     }
   }
+
+  const resolvedDocId =
+    info.documentId ??
+    (info.preserveDocumentIdIfMissing && existing && !existing.needsRevalidation
+      ? existing.documentId
+      : undefined);
+
+  const supersededDocumentIds = appendSupersededDocumentId(
+    existing?.supersededDocumentIds,
+    existing?.documentId && resolvedDocId && existing.documentId !== resolvedDocId
+      ? existing.documentId
+      : undefined,
+    resolvedDocId,
+  );
+
   // Delete and re-insert to refresh insertion order
   activeDocuments.delete(tabId);
   activeDocuments.set(tabId, {
-    ...(info.documentId !== undefined ? { documentId: info.documentId } : {}),
+    ...(resolvedDocId !== undefined ? { documentId: resolvedDocId } : {}),
     url: info.url,
     updatedAt: info.updatedAt ?? Date.now(),
+    ...(supersededDocumentIds !== undefined ? { supersededDocumentIds } : {}),
   });
 }
 
-export function isDocumentCurrentForTab(tabId: number, documentId?: string): boolean {
-  const tracked = activeDocuments.get(tabId);
-  if (!tracked) return true;
-  if (
-    documentId !== undefined &&
-    tracked.documentId !== undefined &&
-    documentId !== tracked.documentId
-  ) {
-    return false;
+export function recordActiveDocument(
+  tabId: number,
+  info: {
+    documentId?: string;
+    url: string;
+    updatedAt?: number;
+    preserveDocumentIdIfMissing?: boolean;
+  },
+): Promise<void> {
+  return runTrustOp(async () => {
+    upsertActiveDocumentInMemory(tabId, info);
+    await persistTrustState();
+  });
+}
+
+export function getTrackedActiveDocumentForTab(
+  tabId: number,
+): Promise<ActiveDocumentRecord | undefined> {
+  return runTrustOp(async () => {
+    const rec = activeDocuments.get(tabId);
+    if (!rec) return undefined;
+    return {
+      ...rec,
+      ...(rec.supersededDocumentIds
+        ? { supersededDocumentIds: [...rec.supersededDocumentIds] }
+        : {}),
+    };
+  });
+}
+
+export function getTrackedActiveDocuments(): Promise<TrackedActiveDocumentEntry[]> {
+  return runTrustOp(async () => {
+    const result: TrackedActiveDocumentEntry[] = [];
+    for (const [tabId, rec] of activeDocuments.entries()) {
+      result.push({
+        tabId,
+        ...(rec.documentId !== undefined ? { documentId: rec.documentId } : {}),
+        url: rec.url,
+        origin: parseWebOrigin(rec.url) ?? '',
+      });
+    }
+    return result;
+  });
+}
+
+export function verifyAndEnrollContentDocument(
+  ctx: ContentSenderContext,
+): Promise<VerifyAndEnrollDocumentResult> {
+  const safeCtxUrl = sanitizeHttpUrl(ctx.tabUrl);
+  const normalizedCtxUrl = safeCtxUrl ? normalizePageUrl(safeCtxUrl) : '';
+  if (!normalizedCtxUrl) {
+    return Promise.resolve(staleDocumentFailure());
   }
-  return true;
+
+  return runTrustOp(async () => {
+    if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
+      try {
+        const tab = await chrome.tabs.get(ctx.tabId);
+        if (tab && typeof tab.url === 'string') {
+          const safeCurrentUrl = sanitizeHttpUrl(tab.url);
+          const normalizedCurrentUrl = safeCurrentUrl ? normalizePageUrl(safeCurrentUrl) : '';
+          if (normalizedCurrentUrl !== normalizedCtxUrl) {
+            return staleDocumentFailure();
+          }
+        }
+      } catch {
+        // Tab lookup unavailable in minimal mock or closed concurrently
+      }
+    }
+
+    const tracked = activeDocuments.get(ctx.tabId);
+    const hasSendMessage =
+      typeof chrome !== 'undefined' && typeof chrome.tabs?.sendMessage === 'function';
+
+    if (!tracked) {
+      upsertActiveDocumentInMemory(ctx.tabId, {
+        documentId: ctx.documentId,
+        url: normalizedCtxUrl,
+      });
+      await persistTrustState();
+      return { ok: true };
+    }
+
+    if (ctx.documentId === undefined) {
+      if (tracked.documentId !== undefined) {
+        return staleDocumentFailure();
+      }
+      if (tracked.needsRevalidation) {
+        if (!hasSendMessage) {
+          return staleDocumentFailure();
+        }
+        const alive = await pingDocumentReady(ctx.tabId, { expectedUrl: ctx.tabUrl });
+        if (!alive) {
+          return staleDocumentFailure();
+        }
+      }
+      upsertActiveDocumentInMemory(ctx.tabId, {
+        url: normalizedCtxUrl,
+      });
+      await persistTrustState();
+      return { ok: true };
+    }
+
+    if (tracked.documentId === ctx.documentId && !tracked.needsRevalidation) {
+      upsertActiveDocumentInMemory(ctx.tabId, {
+        documentId: ctx.documentId,
+        url: normalizedCtxUrl,
+      });
+      await persistTrustState();
+      return { ok: true };
+    }
+
+    if (hasSendMessage) {
+      if (tracked.documentId !== undefined && tracked.documentId !== ctx.documentId) {
+        const trackedAlive = await pingDocumentReady(ctx.tabId, {
+          documentId: tracked.documentId,
+        });
+        if (trackedAlive) {
+          return staleDocumentFailure();
+        }
+      }
+
+      const candidateAlive = await pingDocumentReady(ctx.tabId, {
+        documentId: ctx.documentId,
+        expectedUrl: ctx.tabUrl,
+      });
+      if (!candidateAlive) {
+        return staleDocumentFailure();
+      }
+
+      upsertActiveDocumentInMemory(ctx.tabId, {
+        documentId: ctx.documentId,
+        url: normalizedCtxUrl,
+      });
+      await persistTrustState();
+      return { ok: true };
+    }
+
+    // Minimal unit mock fallback without chrome.tabs.sendMessage
+    if (tracked.supersededDocumentIds?.includes(ctx.documentId)) {
+      return staleDocumentFailure();
+    }
+
+    upsertActiveDocumentInMemory(ctx.tabId, {
+      documentId: ctx.documentId,
+      url: normalizedCtxUrl,
+    });
+    await persistTrustState();
+    return { ok: true };
+  });
 }
 
-export function clearActiveDocumentForTab(tabId: number): void {
-  activeDocuments.delete(tabId);
+export function isDocumentCurrentForTab(
+  tabId: number,
+  documentId?: string,
+): Promise<boolean> {
+  return runTrustOp(async () => isDocumentCurrentForTabSync(tabId, documentId));
 }
 
-export function verifyContentPageBinding(
+export function clearActiveDocumentForTab(tabId: number): Promise<void> {
+  return runTrustOp(async () => {
+    if (activeDocuments.delete(tabId)) {
+      await persistTrustState();
+    }
+  });
+}
+
+export function markTabNavigated(tabId: number): Promise<void> {
+  return runTrustOp(async () => {
+    let changed = false;
+
+    for (const [token, record] of capabilityTokens.entries()) {
+      if (record.tabId === tabId) {
+        capabilityTokens.delete(token);
+        changed = true;
+      }
+    }
+
+    const tracked = activeDocuments.get(tabId);
+    if (tracked) {
+      const supersededDocumentIds = appendSupersededDocumentId(
+        tracked.supersededDocumentIds,
+        tracked.documentId,
+      );
+      activeDocuments.set(tabId, {
+        ...tracked,
+        ...(supersededDocumentIds !== undefined ? { supersededDocumentIds } : {}),
+        needsRevalidation: true,
+      });
+      changed = true;
+    }
+
+    if (changed) {
+      await persistTrustState();
+    }
+  });
+}
+
+export const invalidateTabDocument = markTabNavigated;
+
+export async function verifyContentPageBinding(
   ctx: ContentSenderContext,
   expectedPageUrl?: string,
-): VerifyContentPageBindingResult {
-  if (ctx.documentId !== undefined && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
-    return {
-      ok: false,
-      code: 'STALE_DOCUMENT',
-      error: '当前页面文档已过期，请刷新页面后重试。',
-    };
+): Promise<VerifyContentPageBindingResult> {
+  if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
+    return staleDocumentFailure();
   }
 
   const safeTabUrl = sanitizeHttpUrl(ctx.tabUrl);
@@ -338,145 +865,215 @@ export function verifyContentPageBinding(
 export function issueEncounterToken(
   params: EncounterTokenParams,
   now: number = Date.now(),
-): string {
-  pruneCapabilityTokens(now);
-  const token = generateCapabilityToken('enc');
-  capabilityTokens.set(token, {
-    kind: 'encounter',
-    tabId: params.tabId,
-    ...(params.documentId !== undefined ? { documentId: params.documentId } : {}),
-    wordId: params.wordId,
-    senseId: params.senseId,
-    expiresAt: now + CAPABILITY_TOKEN_TTL_MS,
+): Promise<string> {
+  return runTrustOp(async () => {
+    pruneCapabilityTokens(now);
+    const token = generateCapabilityToken('enc');
+    capabilityTokens.set(token, {
+      kind: 'encounter',
+      tabId: params.tabId,
+      ...(params.documentId !== undefined ? { documentId: params.documentId } : {}),
+      wordId: params.wordId,
+      senseId: params.senseId,
+      expiresAt: now + CAPABILITY_TOKEN_TTL_MS,
+    });
+    try {
+      await persistTrustState();
+    } catch (err) {
+      capabilityTokens.delete(token);
+      throw err;
+    }
+    return token;
   });
-  return token;
 }
 
 export function verifyEncounterToken(
   token: string,
   params: EncounterTokenParams,
   now: number = Date.now(),
-): boolean {
-  if (!token) return false;
-  const record = capabilityTokens.get(token);
-  if (!record || record.kind !== 'encounter') return false;
-  if (record.expiresAt <= now) {
-    capabilityTokens.delete(token);
-    return false;
-  }
-  if (
-    record.tabId !== params.tabId ||
-    record.documentId !== params.documentId ||
-    record.wordId !== params.wordId ||
-    record.senseId !== params.senseId
-  ) {
-    return false;
-  }
-  if (record.documentId !== undefined && !isDocumentCurrentForTab(record.tabId, record.documentId)) {
-    return false;
-  }
-  return true;
+): Promise<boolean> {
+  if (!token) return Promise.resolve(false);
+  return runTrustOp(async () => {
+    const record = capabilityTokens.get(token);
+    if (!record || record.kind !== 'encounter') return false;
+    if (record.expiresAt <= now) {
+      capabilityTokens.delete(token);
+      await persistTrustState();
+      return false;
+    }
+    if (
+      record.tabId !== params.tabId ||
+      record.documentId !== params.documentId ||
+      record.wordId !== params.wordId ||
+      record.senseId !== params.senseId
+    ) {
+      return false;
+    }
+    if (!isDocumentCurrentForTabSync(record.tabId, record.documentId)) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function issueUndoToken(
   params: UndoTokenParams,
   now: number = Date.now(),
-): string {
-  pruneCapabilityTokens(now);
-  const token = generateCapabilityToken('undo');
-  capabilityTokens.set(token, {
-    kind: 'undo',
-    tabId: params.tabId,
-    ...(params.documentId !== undefined ? { documentId: params.documentId } : {}),
-    targetKind: params.targetKind,
-    targetId: params.targetId,
-    ...(params.senseId !== undefined ? { senseId: params.senseId } : {}),
-    expiresAt: now + CAPABILITY_TOKEN_TTL_MS,
+): Promise<string> {
+  return runTrustOp(async () => {
+    pruneCapabilityTokens(now);
+    const token = generateCapabilityToken('undo');
+    capabilityTokens.set(token, {
+      kind: 'undo',
+      tabId: params.tabId,
+      ...(params.documentId !== undefined ? { documentId: params.documentId } : {}),
+      targetKind: params.targetKind,
+      targetId: params.targetId,
+      ...(params.senseId !== undefined ? { senseId: params.senseId } : {}),
+      expiresAt: now + CAPABILITY_TOKEN_TTL_MS,
+    });
+    try {
+      await persistTrustState();
+    } catch (err) {
+      capabilityTokens.delete(token);
+      throw err;
+    }
+    return token;
   });
-  return token;
 }
 
 export function consumeUndoToken(
   token: string,
   params: { tabId: number; documentId?: string },
   now: number = Date.now(),
-): ConsumedUndoTarget | null {
-  if (!token) return null;
-  const record = capabilityTokens.get(token);
-  if (!record || record.kind !== 'undo') return null;
-  if (record.expiresAt <= now) {
+): Promise<ConsumedUndoTarget | null> {
+  if (!token) return Promise.resolve(null);
+  return runTrustOp(async () => {
+    const record = capabilityTokens.get(token);
+    if (!record || record.kind !== 'undo') return null;
+    if (record.expiresAt <= now) {
+      capabilityTokens.delete(token);
+      await persistTrustState();
+      return null;
+    }
+    if (record.tabId !== params.tabId || record.documentId !== params.documentId) {
+      return null;
+    }
+    if (!isDocumentCurrentForTabSync(record.tabId, record.documentId)) {
+      capabilityTokens.delete(token);
+      await persistTrustState();
+      return null;
+    }
     capabilityTokens.delete(token);
-    return null;
-  }
-  if (record.tabId !== params.tabId || record.documentId !== params.documentId) {
-    return null;
-  }
-  if (record.documentId !== undefined && !isDocumentCurrentForTab(record.tabId, record.documentId)) {
-    capabilityTokens.delete(token);
-    return null;
-  }
-  capabilityTokens.delete(token);
-  return {
-    targetKind: record.targetKind,
-    targetId: record.targetId,
-    ...(record.senseId !== undefined ? { senseId: record.senseId } : {}),
-  };
+    try {
+      await persistTrustState();
+    } catch (err) {
+      capabilityTokens.set(token, record);
+      throw err;
+    }
+    return {
+      targetKind: record.targetKind,
+      targetId: record.targetId,
+      ...(record.senseId !== undefined ? { senseId: record.senseId } : {}),
+    };
+  });
 }
 
 export function issueFollowUpWriteToken(
   params: FollowUpWriteTokenParams,
   now: number = Date.now(),
-): string {
-  pruneCapabilityTokens(now);
-  const token = generateCapabilityToken('fup');
-  capabilityTokens.set(token, {
-    kind: 'followup',
-    tabId: params.tabId,
-    ...(params.documentId !== undefined ? { documentId: params.documentId } : {}),
-    targetKind: params.targetKind,
-    targetId: params.targetId,
-    ...(params.senseId !== undefined ? { senseId: params.senseId } : {}),
-    expiresAt: now + CAPABILITY_TOKEN_TTL_MS,
+): Promise<string> {
+  return runTrustOp(async () => {
+    pruneCapabilityTokens(now);
+    const token = generateCapabilityToken('fup');
+    capabilityTokens.set(token, {
+      kind: 'followup',
+      tabId: params.tabId,
+      ...(params.documentId !== undefined ? { documentId: params.documentId } : {}),
+      targetKind: params.targetKind,
+      targetId: params.targetId,
+      ...(params.senseId !== undefined ? { senseId: params.senseId } : {}),
+      expiresAt: now + CAPABILITY_TOKEN_TTL_MS,
+    });
+    try {
+      await persistTrustState();
+    } catch (err) {
+      capabilityTokens.delete(token);
+      throw err;
+    }
+    return token;
   });
-  return token;
 }
 
 export function verifyFollowUpWriteToken(
   token: string,
   params: FollowUpWriteTokenParams,
   now: number = Date.now(),
-): boolean {
-  if (!token) return false;
-  const record = capabilityTokens.get(token);
-  if (!record || record.kind !== 'followup') return false;
-  if (record.expiresAt <= now) {
-    capabilityTokens.delete(token);
-    return false;
-  }
-  if (
-    record.tabId !== params.tabId ||
-    record.documentId !== params.documentId ||
-    record.targetKind !== params.targetKind ||
-    record.targetId !== params.targetId ||
-    record.senseId !== params.senseId
-  ) {
-    return false;
-  }
-  if (record.documentId !== undefined && !isDocumentCurrentForTab(record.tabId, record.documentId)) {
-    return false;
-  }
-  return true;
-}
-
-export function revokeTabTokens(tabId: number): void {
-  for (const [token, record] of capabilityTokens.entries()) {
-    if (record.tabId === tabId) {
+): Promise<boolean> {
+  if (!token) return Promise.resolve(false);
+  return runTrustOp(async () => {
+    const record = capabilityTokens.get(token);
+    if (!record || record.kind !== 'followup') return false;
+    if (record.expiresAt <= now) {
       capabilityTokens.delete(token);
+      await persistTrustState();
+      return false;
     }
-  }
+    if (
+      record.tabId !== params.tabId ||
+      record.documentId !== params.documentId ||
+      record.targetKind !== params.targetKind ||
+      record.targetId !== params.targetId ||
+      record.senseId !== params.senseId
+    ) {
+      return false;
+    }
+    if (!isDocumentCurrentForTabSync(record.tabId, record.documentId)) {
+      return false;
+    }
+    return true;
+  });
 }
 
-export function resetTrustStateForTest(): void {
+export function revokeTabTokens(tabId: number): Promise<void> {
+  return runTrustOp(async () => {
+    let changed = false;
+    for (const [token, record] of capabilityTokens.entries()) {
+      if (record.tabId === tabId) {
+        capabilityTokens.delete(token);
+        changed = true;
+      }
+    }
+    if (changed) {
+      await persistTrustState();
+    }
+  });
+}
+
+export function simulateWorkerRestartForTest(): void {
   activeDocuments.clear();
   capabilityTokens.clear();
+  hydrated = false;
+  hydratePromise = null;
+  hydratedStorageRef = null;
+  trustOpQueue = Promise.resolve();
+}
+
+export function resetTrustStateForTest(): Promise<void> {
+  activeDocuments.clear();
+  capabilityTokens.clear();
+  hydrated = false;
+  hydratePromise = null;
+  hydratedStorageRef = null;
+
+  const sessionStorage = getChromeSessionStorage();
+  if (sessionStorage && typeof sessionStorage.remove === 'function') {
+    const cleanup = Promise.resolve(sessionStorage.remove(TRUST_SESSION_STORAGE_KEY)).catch(
+      () => {},
+    );
+    trustOpQueue = cleanup;
+    return cleanup;
+  }
+  trustOpQueue = Promise.resolve();
+  return Promise.resolve();
 }

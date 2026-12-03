@@ -78,6 +78,11 @@ describe('hostname classification', () => {
       'FE80::1',
       'febf:ffff::1',
       'fe80::1%eth0',
+      'fd00:ec2::254',
+      '[fd00:ec2::254]',
+      'FD00:EC2::254',
+      'fd00:0ec2:0:0:0:0:0:254',
+      'fd00:ec2::1',
       '::ffff:169.254.169.254',
       '[::ffff:169.254.169.254]',
       '::ffff:a9fe:a9fe',
@@ -86,6 +91,18 @@ describe('hostname classification', () => {
       '::ffff:0.0.0.0',
       '::ffff:0:0',
       '[::ffff:0:0]',
+      '::ffff:127.0.0.1',
+      '[::ffff:127.0.0.1]',
+      '::ffff:7f00:1',
+      '::ffff:10.0.0.1',
+      '::ffff:0a00:0001',
+      '::ffff:172.16.0.1',
+      '::ffff:ac10:0001',
+      '::ffff:ac1f:ffff',
+      '::ffff:192.168.1.5',
+      '::ffff:c0a8:0105',
+      '::ffff:8.8.8.8',
+      '::ffff:ac20:0001',
     ];
 
     for (const host of blockedHosts) {
@@ -96,7 +113,7 @@ describe('hostname classification', () => {
     }
   });
 
-  it('recognizes loopback, RFC 1918, ULA, .localhost, .local, and mapped IPv6 private hosts', () => {
+  it('recognizes canonical loopback, RFC 1918, non-metadata ULA, .localhost, and .local hosts', () => {
     const localHosts = [
       'localhost',
       'LOCALHOST',
@@ -119,15 +136,6 @@ describe('hostname classification', () => {
       'fd12:3456:789a::1',
       'macbook.local',
       'macbook.local.',
-      '::ffff:127.0.0.1',
-      '::ffff:7f00:1',
-      '::ffff:10.0.0.1',
-      '::ffff:0a00:0001',
-      '::ffff:172.16.0.1',
-      '::ffff:ac10:0001',
-      '::ffff:ac1f:ffff',
-      '::ffff:192.168.1.5',
-      '::ffff:c0a8:0105',
     ];
 
     for (const host of localHosts) {
@@ -150,8 +158,6 @@ describe('hostname classification', () => {
       '169.255.0.1',
       'fec0::1',
       '2001:db8::1',
-      '::ffff:8.8.8.8',
-      '::ffff:ac20:0001',
     ];
 
     for (const host of publicHosts) {
@@ -181,16 +187,17 @@ describe('validateLlmBaseUrl', () => {
     }
   });
 
-  it('accepts local and LAN HTTP/HTTPS URLs', () => {
+  it('accepts canonical local and LAN HTTP/HTTPS URLs', () => {
     const localUrls = [
+      'http://127.0.0.1:3425/v1',
       'http://127.0.0.1:11434/v1',
       'http://localhost:11434/v1',
       'http://ollama.localhost:11434/v1',
-      'http://192.168.1.5:8080/v1',
+      'http://192.168.1.10:8080/v1',
       'http://10.0.0.2:8000/v1',
       'http://172.16.4.2:8000/v1',
-      'http://[::1]:11434/v1',
-      'http://[::ffff:127.0.0.1]:11434/v1',
+      'http://[::1]:8080/v1',
+      'http://[fd12:3456:789a::1]:8080/v1',
       'http://llm-box.local:11434/v1',
       'https://192.168.1.5/v1',
     ];
@@ -256,6 +263,19 @@ describe('validateLlmBaseUrl', () => {
       'http://0/v1',
       'http://[::]:11434/v1',
       'http://[fe80::1]:11434/v1',
+      'http://[fd00:ec2::254]/v1',
+      'https://[fd00:ec2::254]/v1',
+      'http://[fd00:ec2::1]:8080/v1',
+      'http://[::ffff:127.0.0.1]:8080/v1',
+      'http://[::ffff:7f00:1]:8080/v1',
+      'https://[::ffff:8.8.8.8]/v1',
+      'http://127.1:8080/v1',
+      'http://10.1:8080/v1',
+      'http://0177.0.0.1:8080/v1',
+      'http://0x7f.0.0.1:8080/v1',
+      'http://2130706433:8080/v1',
+      'http://127.0.0.1.:8080/v1',
+      'https://134744072/v1',
     ];
 
     for (const url of rejectedUrls) {

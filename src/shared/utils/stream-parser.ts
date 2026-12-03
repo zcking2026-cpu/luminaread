@@ -438,6 +438,7 @@ export function parseSectionedTranslationStream(
   }
 
   const completed: Record<number, string> = {};
+  const seenIndices = new Set<number>();
 
   for (let i = 0; i < matches.length; i++) {
     const match = matches[i];
@@ -447,15 +448,19 @@ export function parseSectionedTranslationStream(
     if (i < matches.length - 1) {
       const nextIndex = matches[i + 1].index ?? cleaned.length;
       if (idx >= 0 && idx < expectedCount) {
-        const body = stripSectionWrappers(cleaned.slice(start, nextIndex));
-        if (body && !completed[idx]) {
-          completed[idx] = body;
+        if (!seenIndices.has(idx)) {
+          seenIndices.add(idx);
+          const body = stripSectionWrappers(cleaned.slice(start, nextIndex));
+          if (body) {
+            completed[idx] = body;
+          }
         }
       }
     } else if (idx >= 0 && idx < expectedCount) {
-      if (completed[idx]) {
+      if (seenIndices.has(idx)) {
         return { completed };
       }
+      seenIndices.add(idx);
       let tail = cleaned
         .slice(start)
         .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
@@ -485,6 +490,7 @@ export function finalizeSectionedTranslationStream(
   const cleaned = stripOuterWrappers(raw).trim();
   const matches = Array.from(cleaned.matchAll(new RegExp(SECTION_MARKER_REGEX.source, 'g')));
   const result: Record<number, string> = {};
+  const seenIndices = new Set<number>();
   let foundValidMarker = false;
 
   for (let i = 0; i < matches.length; i++) {
@@ -492,11 +498,13 @@ export function finalizeSectionedTranslationStream(
     const idx = Number(match[1]) - 1;
     if (idx < 0 || idx >= expectedCount) continue;
     foundValidMarker = true;
+    if (seenIndices.has(idx)) continue;
+    seenIndices.add(idx);
     const start = (match.index ?? 0) + match[0].length;
     const end =
       i + 1 < matches.length ? (matches[i + 1].index ?? cleaned.length) : cleaned.length;
     const body = stripSectionWrappers(cleaned.slice(start, end));
-    if (body && !result[idx]) {
+    if (body) {
       result[idx] = body;
     }
   }

@@ -93,6 +93,16 @@ const MAX_PATTERNS = 20;
 const MAX_EXAMPLES = 20;
 const MAX_USAGE_SUMMARY_LIMIT = 1000;
 
+// Generous safe caps for study stream actions (GENERATE_PUZZLE / IMITATION_FEEDBACK),
+// which only consume core sentence/dissection/pattern prompt fields.
+const MAX_STUDY_SENTENCE_CHARS = 8_000;
+const MAX_STUDY_TRANSLATION_CHARS = 16_000;
+const MAX_STUDY_PARAGRAPH_CHARS = 12_000;
+const MAX_STUDY_GRAMMAR_POINTS = 100;
+const MAX_STUDY_GRAMMAR_POINT_CHARS = 2_000;
+const MAX_STUDY_PATTERNS = 100;
+const MAX_STUDY_PATTERN_TEMPLATE_CHARS = 2_000;
+
 const PROVIDER_TYPES: readonly ProviderType[] = ['openai-compatible', 'gemini', 'anthropic'];
 const THEME_VALUES: readonly ThemePreference[] = ['system', 'light', 'dark'];
 const BILINGUAL_STYLES: readonly BilingualStyle[] = ['subtle', 'bordered'];
@@ -281,13 +291,13 @@ function validateStringArray(
 function validateFollowUpMessages(
   val: unknown,
   field: string,
-  maxTurns: number,
+  opts?: { maxTurns?: number; maxTurnChars?: number },
 ): ValidationResult<FollowUpMessage[]> {
   if (!Array.isArray(val)) {
     return failInvalid(`字段 ${field} 必须是追问记录数组。`);
   }
-  if (val.length > maxTurns) {
-    return failTooLarge(`字段 ${field} 轮次超过上限（${maxTurns}）。`);
+  if (opts?.maxTurns !== undefined && val.length > opts.maxTurns) {
+    return failTooLarge(`字段 ${field} 轮次超过上限（${opts.maxTurns}）。`);
   }
   const out: FollowUpMessage[] = [];
   for (let i = 0; i < val.length; i += 1) {
@@ -299,15 +309,24 @@ function validateFollowUpMessages(
     if (role !== 'user' && role !== 'assistant') {
       return failInvalid(`字段 ${field}[${i}].role 仅允许 'user' 或 'assistant'。`);
     }
-    const content = validateString(rawTurn.content, `${field}[${i}].content`, {
-      maxLen: MAX_FOLLOWUP_TURN_CHARS,
-    });
-    if (!content.ok) return content;
+    let contentValue: string;
+    if (opts?.maxTurnChars !== undefined) {
+      const content = validateString(rawTurn.content, `${field}[${i}].content`, {
+        maxLen: opts.maxTurnChars,
+      });
+      if (!content.ok) return content;
+      contentValue = content.value;
+    } else {
+      if (typeof rawTurn.content !== 'string') {
+        return failInvalid(`字段 ${field}[${i}].content 必须是字符串。`);
+      }
+      contentValue = rawTurn.content;
+    }
     const createdAt = validateFiniteNumber(rawTurn.createdAt, `${field}[${i}].createdAt`);
     if (!createdAt.ok) return createdAt;
     out.push({
       role,
-      content: content.value,
+      content: contentValue,
       createdAt: createdAt.value,
     });
   }
@@ -553,10 +572,10 @@ function validateWordSense(
   });
   if (!sourceTitle.ok) return sourceTitle;
 
+  // Preserve all valid local followUpHistory entries in backups under aggregate 10 MB cap
   const followUpHistory = validateFollowUpMessages(
     raw.followUpHistory,
     `${field}.followUpHistory`,
-    MAX_PERSISTED_FOLLOWUP_TURNS,
   );
   if (!followUpHistory.ok) return followUpHistory;
 
@@ -671,10 +690,16 @@ function validateWordEntry(
     return failTooLarge(`字段 ${field}.senses 项数超过上限（${MAX_WORD_SENSES}）。`);
   }
   const senses: WordSense[] = [];
+  const seenSenseIds = new Set<string>();
   let sanitizedUrlsCount = 0;
   for (let i = 0; i < raw.senses.length; i += 1) {
     const senseRes = validateWordSense(raw.senses[i], `${field}.senses[${i}]`);
     if (!senseRes.ok) return senseRes;
+    const senseId = senseRes.value.sense.senseId;
+    if (seenSenseIds.has(senseId)) {
+      return failInvalid(`字段 ${field}.senses 包含重复的 senseId：${senseId}`);
+    }
+    seenSenseIds.add(senseId);
     senses.push(senseRes.value.sense);
     sanitizedUrlsCount += senseRes.value.sanitizedUrlsCount;
   }
@@ -752,10 +777,10 @@ function validateSentenceEntry(
   const extensions = validateSentenceExtensions(raw.extensions, `${field}.extensions`);
   if (!extensions.ok) return extensions;
 
+  // Preserve all valid local followUpHistory entries in backups under aggregate 10 MB cap
   const followUpHistory = validateFollowUpMessages(
     raw.followUpHistory,
     `${field}.followUpHistory`,
-    MAX_PERSISTED_FOLLOWUP_TURNS,
   );
   if (!followUpHistory.ok) return followUpHistory;
 
@@ -819,6 +844,110 @@ function validateSentenceEntry(
       updatedAt: updatedAt.value,
     },
     sanitizedUrlsCount: sanitized ? 1 : 0,
+  });
+}
+
+function validateStudySentenceForStream(
+  raw: unknown,
+  field: string,
+): ValidationResult<SentenceEntry> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+
+  const id = validateString(raw.id, `${field}.id`, {
+    maxLen: MAX_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+
+  const sentence = validateString(raw.sentence, `${field}.sentence`, {
+    maxLen: MAX_STUDY_SENTENCE_CHARS,
+    nonEmpty: true,
+  });
+  if (!sentence.ok) return sentence;
+
+  const translation = validateString(raw.translation, `${field}.translation`, {
+    maxLen: MAX_STUDY_TRANSLATION_CHARS,
+  });
+  if (!translation.ok) return translation;
+
+  const surroundingParagraph = validateString(
+    raw.surroundingParagraph,
+    `${field}.surroundingParagraph`,
+    { maxLen: MAX_STUDY_PARAGRAPH_CHARS },
+  );
+  if (!surroundingParagraph.ok) return surroundingParagraph;
+
+  if (!isPlainObject(raw.dissection)) {
+    return failInvalid(`字段 ${field}.dissection 必须是对象。`);
+  }
+  const coreTrunk = validateString(raw.dissection.coreTrunk, `${field}.dissection.coreTrunk`, {
+    maxLen: MAX_STUDY_SENTENCE_CHARS,
+  });
+  if (!coreTrunk.ok) return coreTrunk;
+
+  const grammarPoints = validateStringArray(
+    raw.dissection.grammarPoints,
+    `${field}.dissection.grammarPoints`,
+    {
+      maxItems: MAX_STUDY_GRAMMAR_POINTS,
+      maxItemLen: MAX_STUDY_GRAMMAR_POINT_CHARS,
+    },
+  );
+  if (!grammarPoints.ok) return grammarPoints;
+
+  if (!isPlainObject(raw.extensions)) {
+    return failInvalid(`字段 ${field}.extensions 必须是对象。`);
+  }
+  if (!Array.isArray(raw.extensions.patterns)) {
+    return failInvalid(`字段 ${field}.extensions.patterns 必须是数组。`);
+  }
+  if (raw.extensions.patterns.length > MAX_STUDY_PATTERNS) {
+    return failTooLarge(
+      `字段 ${field}.extensions.patterns 项数超过上限（${MAX_STUDY_PATTERNS}）。`,
+    );
+  }
+  const patterns: SentencePattern[] = [];
+  for (let i = 0; i < raw.extensions.patterns.length; i += 1) {
+    const rawPattern = raw.extensions.patterns[i];
+    if (!isPlainObject(rawPattern)) {
+      return failInvalid(`字段 ${field}.extensions.patterns[${i}] 必须是对象。`);
+    }
+    const template = validateString(
+      rawPattern.template,
+      `${field}.extensions.patterns[${i}].template`,
+      { maxLen: MAX_STUDY_PATTERN_TEMPLATE_CHARS },
+    );
+    if (!template.ok) return template;
+    patterns.push({
+      template: template.value,
+      explanation: '',
+    });
+  }
+
+  return ok({
+    id: id.value,
+    sentence: sentence.value,
+    translation: translation.value,
+    surroundingParagraph: surroundingParagraph.value,
+    sourceUrl: '',
+    sourceTitle: '',
+    dissection: {
+      coreTrunk: coreTrunk.value,
+      clauses: [],
+      grammarPoints: grammarPoints.value,
+    },
+    extensions: {
+      patterns,
+      examples: [],
+    },
+    followUpHistory: [],
+    masteryLevel: 0,
+    reviewCount: 0,
+    muted: false,
+    createdAt: 0,
+    updatedAt: 0,
   });
 }
 
@@ -1227,11 +1356,10 @@ function validateUpsertWordSenseInput(raw: unknown): ValidationResult<UpsertWord
 
   let followUpHistory: FollowUpMessage[] | undefined;
   if (raw.followUpHistory !== undefined) {
-    const historyRes = validateFollowUpMessages(
-      raw.followUpHistory,
-      'input.followUpHistory',
-      MAX_PERSISTED_FOLLOWUP_TURNS,
-    );
+    const historyRes = validateFollowUpMessages(raw.followUpHistory, 'input.followUpHistory', {
+      maxTurns: MAX_PERSISTED_FOLLOWUP_TURNS,
+      maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
+    });
     if (!historyRes.ok) return historyRes;
     followUpHistory = historyRes.value;
   }
@@ -1295,11 +1423,10 @@ function validateUpsertSentenceInput(raw: unknown): ValidationResult<UpsertSente
 
   let followUpHistory: FollowUpMessage[] | undefined;
   if (raw.followUpHistory !== undefined) {
-    const historyRes = validateFollowUpMessages(
-      raw.followUpHistory,
-      'input.followUpHistory',
-      MAX_PERSISTED_FOLLOWUP_TURNS,
-    );
+    const historyRes = validateFollowUpMessages(raw.followUpHistory, 'input.followUpHistory', {
+      maxTurns: MAX_PERSISTED_FOLLOWUP_TURNS,
+      maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
+    });
     if (!historyRes.ok) return historyRes;
     followUpHistory = historyRes.value;
   }
@@ -1508,11 +1635,10 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         nonEmpty: true,
       });
       if (!senseId.ok) return senseId;
-      const messages = validateFollowUpMessages(
-        raw.messages,
-        'messages',
-        MAX_PERSISTED_FOLLOWUP_TURNS,
-      );
+      const messages = validateFollowUpMessages(raw.messages, 'messages', {
+        maxTurns: MAX_PERSISTED_FOLLOWUP_TURNS,
+        maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
+      });
       if (!messages.ok) return messages;
       return ok({
         type: 'APPEND_WORD_FOLLOWUP',
@@ -1528,11 +1654,10 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         nonEmpty: true,
       });
       if (!sentenceId.ok) return sentenceId;
-      const messages = validateFollowUpMessages(
-        raw.messages,
-        'messages',
-        MAX_PERSISTED_FOLLOWUP_TURNS,
-      );
+      const messages = validateFollowUpMessages(raw.messages, 'messages', {
+        maxTurns: MAX_PERSISTED_FOLLOWUP_TURNS,
+        maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
+      });
       if (!messages.ok) return messages;
       return ok({
         type: 'APPEND_SENTENCE_FOLLOWUP',
@@ -1978,11 +2103,10 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         maxLen: MAX_URL_CHARS,
       });
       if (!sourceUrl.ok) return sourceUrl;
-      const history = validateFollowUpMessages(
-        raw.history,
-        'history',
-        MAX_FOLLOWUP_HISTORY_TURNS,
-      );
+      const history = validateFollowUpMessages(raw.history, 'history', {
+        maxTurns: MAX_FOLLOWUP_HISTORY_TURNS,
+        maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
+      });
       if (!history.ok) return history;
       const question = validateString(raw.question, 'question', {
         maxLen: MAX_QUESTION_CHARS,
@@ -2027,19 +2151,19 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
     }
 
     case 'GENERATE_PUZZLE': {
-      const sentenceRes = validateSentenceEntry(raw.sentence, 'sentence');
+      const sentenceRes = validateStudySentenceForStream(raw.sentence, 'sentence');
       if (!sentenceRes.ok) return sentenceRes;
       const puzzleType = validateEnum(raw.puzzleType, 'puzzleType', PUZZLE_TYPES);
       if (!puzzleType.ok) return puzzleType;
       return ok({
         kind: 'GENERATE_PUZZLE',
-        sentence: sentenceRes.value.sentence,
+        sentence: sentenceRes.value,
         puzzleType: puzzleType.value,
       });
     }
 
     case 'IMITATION_FEEDBACK': {
-      const sentenceRes = validateSentenceEntry(raw.sentence, 'sentence');
+      const sentenceRes = validateStudySentenceForStream(raw.sentence, 'sentence');
       if (!sentenceRes.ok) return sentenceRes;
       const userImitation = validateString(raw.userImitation, 'userImitation', {
         maxLen: MAX_USER_IMITATION_CHARS,
@@ -2048,7 +2172,7 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
       if (!userImitation.ok) return userImitation;
       return ok({
         kind: 'IMITATION_FEEDBACK',
-        sentence: sentenceRes.value.sentence,
+        sentence: sentenceRes.value,
         userImitation: userImitation.value,
       });
     }
@@ -2188,14 +2312,30 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
   }
 }
 
-export function validateExportBundleObject(
+function validateExportBundleObjectInternal(
   raw: unknown,
+  byteLengthAlreadyChecked: boolean,
 ): ValidationResult<{ bundle: ExportBundle; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) {
     return failInvalid('导入失败：JSON 备份格式不正确，顶层必须是对象。');
   }
   const treeCheck = checkTreeSafety(raw);
   if (!treeCheck.ok) return treeCheck;
+
+  if (!byteLengthAlreadyChecked) {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(raw);
+    } catch {
+      return failInvalid('导入失败：备份对象包含无法序列化的数据。');
+    }
+    if (
+      serialized.length > MAX_EXPORT_BUNDLE_BYTES ||
+      new TextEncoder().encode(serialized).byteLength > MAX_EXPORT_BUNDLE_BYTES
+    ) {
+      return failTooLarge('导入失败：JSON 备份体积超过 10 MB 上限。');
+    }
+  }
 
   if (raw.version !== 1) {
     return failInvalid('导入失败：JSON 备份格式版本不受支持（仅支持 version: 1）。');
@@ -2246,6 +2386,12 @@ export function validateExportBundleObject(
   });
 }
 
+export function validateExportBundleObject(
+  raw: unknown,
+): ValidationResult<{ bundle: ExportBundle; sanitizedUrlsCount: number }> {
+  return validateExportBundleObjectInternal(raw, false);
+}
+
 export function validateExportBundleJson(
   rawJson: string,
 ): ValidationResult<{ bundle: ExportBundle; sanitizedUrlsCount: number }> {
@@ -2266,7 +2412,7 @@ export function validateExportBundleJson(
     return failInvalid('导入失败：文件不是有效的 JSON 格式。');
   }
 
-  return validateExportBundleObject(parsed);
+  return validateExportBundleObjectInternal(parsed, true);
 }
 
 export type { ImportNotebookResult };

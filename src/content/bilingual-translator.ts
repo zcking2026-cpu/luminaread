@@ -2110,17 +2110,18 @@ export class BilingualTranslator {
 
     try {
       const totalBatchChars = texts.reduce((sum, t) => sum + t.length, 0);
+      const splitTarget = Math.min(LONG_BLOCK_SPLIT_TARGET, MAX_BATCH_ITEM_CHARS);
       const hasLongBlock = texts.some(
-        (t) => t.length > LONG_BLOCK_SPLIT_TARGET || t.length > MAX_BATCH_ITEM_CHARS,
+        (t) => t.length > splitTarget || t.length > MAX_BATCH_ITEM_CHARS,
       );
       const hasOversizedCacheBlock = texts.some((t) => t.length > MAX_CACHE_LOOKUP_ITEM_CHARS);
       const exceedsLiveLimits =
         !isCacheOnly &&
         (hasLongBlock || texts.length > MAX_BATCH_TEXTS || totalBatchChars > MAX_BATCH_TOTAL_CHARS);
-      const exceedsCacheLimits =
-        isCacheOnly && (hasOversizedCacheBlock || texts.length > MAX_BATCH_TEXTS);
+      const needsStructuredCacheLookup =
+        isCacheOnly && (hasLongBlock || hasOversizedCacheBlock || texts.length > MAX_BATCH_TEXTS);
 
-      if (!exceedsLiveLimits && !exceedsCacheLimits) {
+      if (!exceedsLiveLimits && !needsStructuredCacheLookup) {
         const { translations, markupFormats: batchMarkupFormats } = await invokeProvider(
           texts,
           (
@@ -2167,26 +2168,22 @@ export class BilingualTranslator {
         if (restoreStateChanged) {
           this.emitRestoreState();
         }
-      } else if (exceedsCacheLimits) {
-        // Bounded cacheOnly lookup: skip astronomical blocks > MAX_CACHE_LOOKUP_ITEM_CHARS without failing batch
-        const eligibleIndices: number[] = [];
-        let restoreStateChanged = false;
+      } else if (needsStructuredCacheLookup) {
+        // Bounded cacheOnly lookup:
+        // 1. Attempt whole-block lookup for blocks <= MAX_CACHE_LOOKUP_ITEM_CHARS (preserving legacy hits).
+        // 2. For missed long blocks (> splitTarget) AND blocks > MAX_CACHE_LOOKUP_ITEM_CHARS,
+        //    deterministically split with splitLongBlockText and query bounded page-bound cacheOnly sub-batches.
+        //    Restore a split block ONLY when EVERY chunk hits cache; otherwise mark uncached with 0 LLM calls.
+        const wholeLookupIndices: number[] = [];
         for (let i = 0; i < batch.length; i += 1) {
-          if (texts[i].length > MAX_CACHE_LOOKUP_ITEM_CHARS) {
-            if (finalizeBlock(i, '', undefined, { treatEmptyAsCacheMiss: true })) {
-              restoreStateChanged = true;
-            }
-          } else {
-            eligibleIndices.push(i);
+          if (texts[i].length <= MAX_CACHE_LOOKUP_ITEM_CHARS) {
+            wholeLookupIndices.push(i);
           }
         }
-        if (restoreStateChanged) {
-          this.emitRestoreState();
-        }
 
-        for (let start = 0; start < eligibleIndices.length; start += MAX_BATCH_TEXTS) {
+        for (let start = 0; start < wholeLookupIndices.length; start += MAX_BATCH_TEXTS) {
           if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
-          const subIndices = eligibleIndices.slice(start, start + MAX_BATCH_TEXTS);
+          const subIndices = wholeLookupIndices.slice(start, start + MAX_BATCH_TEXTS);
           const subTexts = subIndices.map((idx) => texts[idx]);
           const subLegacy = legacyTexts ? subIndices.map((idx) => legacyTexts[idx]) : undefined;
           const hasSubLegacy = Boolean(subLegacy && subLegacy.some((t) => t !== undefined));
@@ -2209,8 +2206,10 @@ export class BilingualTranslator {
               if (origIdx === undefined || !done) return;
               const resolvedFormat: TranslationMarkupFormat | undefined =
                 progressArgs.length >= 4 ? (progressMarkupFormat ?? undefined) : 'v1-hl';
-              if (finalizeBlock(origIdx, text, resolvedFormat, { treatEmptyAsCacheMiss: true })) {
-                this.emitRestoreState();
+              if (text.trim().length > 0 || texts[origIdx].length <= splitTarget) {
+                if (finalizeBlock(origIdx, text, resolvedFormat, { treatEmptyAsCacheMiss: true })) {
+                  this.emitRestoreState();
+                }
               }
             },
             subOptions,
@@ -2221,17 +2220,167 @@ export class BilingualTranslator {
           let subRestoreChanged = false;
           subIndices.forEach((origIdx, subIdx) => {
             if (completedIndices.has(origIdx)) return;
+            const translated = translations[subIdx] ?? '';
             const resolvedFormat: TranslationMarkupFormat | undefined = subMarkupFormats
               ? (subMarkupFormats[subIdx] ?? undefined)
               : 'v1-hl';
-            if (
-              finalizeBlock(origIdx, translations[subIdx] ?? '', resolvedFormat, {
-                treatEmptyAsCacheMiss: true,
-              })
-            ) {
-              subRestoreChanged = true;
+            if (translated.trim().length > 0 || texts[origIdx].length <= splitTarget) {
+              if (
+                finalizeBlock(origIdx, translated, resolvedFormat, {
+                  treatEmptyAsCacheMiss: true,
+                })
+              ) {
+                subRestoreChanged = true;
+              }
             }
           });
+          if (subRestoreChanged) {
+            this.emitRestoreState();
+          }
+        }
+
+        interface CacheSplitBlockState {
+          origIdx: number;
+          chunks: string[];
+          results: string[];
+          done: boolean[];
+          formats: Array<TranslationMarkupFormat | undefined>;
+          doneCount: number;
+        }
+        interface CacheChunkWorkItem {
+          origIdx: number;
+          chunkIdx: number;
+          text: string;
+        }
+
+        const cacheSplitStates = new Map<number, CacheSplitBlockState>();
+        const chunkWorkItems: CacheChunkWorkItem[] = [];
+        let emptySplitRestoreChanged = false;
+
+        for (let origIdx = 0; origIdx < batch.length; origIdx += 1) {
+          if (completedIndices.has(origIdx)) continue;
+          const chunks = splitLongBlockText(texts[origIdx], splitTarget);
+          if (chunks.length === 0) {
+            if (finalizeBlock(origIdx, '', undefined, { treatEmptyAsCacheMiss: true })) {
+              emptySplitRestoreChanged = true;
+            }
+            continue;
+          }
+          cacheSplitStates.set(origIdx, {
+            origIdx,
+            chunks,
+            results: new Array<string>(chunks.length).fill(''),
+            done: new Array<boolean>(chunks.length).fill(false),
+            formats: new Array<TranslationMarkupFormat | undefined>(chunks.length).fill(undefined),
+            doneCount: 0,
+          });
+          chunks.forEach((chunk, chunkIdx) => {
+            chunkWorkItems.push({ origIdx, chunkIdx, text: chunk });
+          });
+        }
+        if (emptySplitRestoreChanged) {
+          this.emitRestoreState();
+        }
+
+        const chunkSubBatches: CacheChunkWorkItem[][] = [];
+        let currentChunkSub: CacheChunkWorkItem[] = [];
+        let currentChunkChars = 0;
+        for (const item of chunkWorkItems) {
+          if (
+            currentChunkSub.length > 0 &&
+            (currentChunkSub.length >= MAX_BATCH_TEXTS ||
+              currentChunkChars + item.text.length > MAX_BATCH_TOTAL_CHARS)
+          ) {
+            chunkSubBatches.push(currentChunkSub);
+            currentChunkSub = [];
+            currentChunkChars = 0;
+          }
+          currentChunkSub.push(item);
+          currentChunkChars += item.text.length;
+        }
+        if (currentChunkSub.length > 0) {
+          chunkSubBatches.push(currentChunkSub);
+        }
+
+        const finalizeCacheSplitState = (state: CacheSplitBlockState): boolean => {
+          if (completedIndices.has(state.origIdx) || state.doneCount < state.chunks.length) {
+            return false;
+          }
+          const allNonEmpty =
+            state.results.length === state.chunks.length &&
+            state.results.every((part) => Boolean(part && part.trim().length > 0));
+          if (!allNonEmpty) {
+            return finalizeBlock(state.origIdx, '', undefined, {
+              cacheable: false,
+              treatEmptyAsCacheMiss: true,
+            });
+          }
+          const assembled = state.results.map((part) => part.trim()).join('\n');
+          const allV1Hl =
+            state.formats.length === state.chunks.length &&
+            state.formats.every((fmt) => fmt === 'v1-hl');
+          return finalizeBlock(state.origIdx, assembled, allV1Hl ? 'v1-hl' : undefined, {
+            cacheable: true,
+            treatEmptyAsCacheMiss: true,
+          });
+        };
+
+        for (let subBatchIdx = 0; subBatchIdx < chunkSubBatches.length; subBatchIdx += 1) {
+          if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+          const subBatch = chunkSubBatches[subBatchIdx];
+          const subTexts = subBatch.map((w) => w.text);
+          const subOptions: BatchTranslateOptions = {
+            cacheOnly: true,
+            pageUrl: capturedPageUrl,
+            ...(resolvedExpectedPageUrl !== undefined
+              ? { expectedPageUrl: resolvedExpectedPageUrl }
+              : {}),
+            translationStyle: effectiveStyle,
+          };
+
+          const { translations, markupFormats: subMarkupFormats } = await invokeProvider(
+            subTexts,
+            (...progressArgs) => {
+              const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+              if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+              const item = subBatch[subIdx];
+              if (!item || !done) return;
+              const state = cacheSplitStates.get(item.origIdx);
+              if (!state || state.done[item.chunkIdx]) return;
+              const resolvedFormat: TranslationMarkupFormat | undefined =
+                progressArgs.length >= 4 ? (progressMarkupFormat ?? undefined) : 'v1-hl';
+              state.results[item.chunkIdx] = text.trim();
+              state.formats[item.chunkIdx] = resolvedFormat;
+              state.done[item.chunkIdx] = true;
+              state.doneCount += 1;
+              if (finalizeCacheSplitState(state)) {
+                this.emitRestoreState();
+              }
+            },
+            subOptions,
+          );
+
+          if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+
+          const touchedStates = new Set<CacheSplitBlockState>();
+          let subRestoreChanged = false;
+          subBatch.forEach((item, subIdx) => {
+            const state = cacheSplitStates.get(item.origIdx);
+            if (!state || state.done[item.chunkIdx]) return;
+            const resolvedFormat: TranslationMarkupFormat | undefined = subMarkupFormats
+              ? (subMarkupFormats[subIdx] ?? undefined)
+              : 'v1-hl';
+            state.results[item.chunkIdx] = (translations[subIdx] ?? '').trim();
+            state.formats[item.chunkIdx] = resolvedFormat;
+            state.done[item.chunkIdx] = true;
+            state.doneCount += 1;
+            touchedStates.add(state);
+          });
+          for (const state of touchedStates) {
+            if (finalizeCacheSplitState(state)) {
+              subRestoreChanged = true;
+            }
+          }
           if (subRestoreChanged) {
             this.emitRestoreState();
           }
@@ -2412,12 +2561,21 @@ export class BilingualTranslator {
             populatedFormats.length > 0 && populatedFormats.every((fmt) => fmt === 'v1-hl');
 
           if (state.doneCount >= state.chunks.length) {
-            const allNonEmpty = state.results.every((part) => part.trim().length > 0);
+            const allNonEmpty =
+              state.results.length === state.chunks.length &&
+              state.results.every((part) => Boolean(part && part.trim().length > 0));
+            if (!allNonEmpty) {
+              hadError = true;
+              return finalizeBlock(state.origIdx, '', undefined, {
+                cacheable: false,
+                treatEmptyAsCacheMiss: false,
+              });
+            }
             const finalFormat: TranslationMarkupFormat | undefined = enableHighlights
               ? 'v1-hl'
               : undefined;
             return finalizeBlock(state.origIdx, assembled, finalFormat, {
-              cacheable: allNonEmpty,
+              cacheable: true,
               treatEmptyAsCacheMiss: false,
             });
           }

@@ -337,4 +337,88 @@ describe('content runtime lifecycle & security (src/content/index.ts)', () => {
     expect(getContentRuntimeState()).toBeUndefined();
     expect(listeners).toHaveLength(0);
   });
+
+  it('prevents pending GET_SCAN_VOCABULARY resolution from recreating .lr-encounter-mark nodes after TEARDOWN_CONTENT_INSTANCE (F-001)', async () => {
+    let resolveScanVocab: ((val: unknown) => void) | null = null;
+    let deferScanVocab = true;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        return Promise.resolve({
+          ok: true,
+          data: {
+            ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+            settingsSyncVersion: 1,
+            activeProviderFingerprint: 'fp:11112222333344445555666677778888',
+          } satisfies ContentPublicSettings,
+        });
+      }
+      if (req.type === 'GET_SCAN_VOCABULARY') {
+        if (deferScanVocab) {
+          return new Promise((resolve) => {
+            resolveScanVocab = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          data: [{ lemma: 'calm', inflections: ['calm'] }],
+        });
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return Promise.resolve({ ok: true, data: null });
+      if (req.type === 'GET_PAGE_USAGE') return Promise.resolve({ ok: true, data: null });
+      return Promise.resolve({ ok: true, data: true });
+    });
+
+    await act(async () => {
+      await bootstrapContentRuntime();
+    });
+
+    await vi.waitFor(() => {
+      expect(resolveScanVocab).not.toBeNull();
+    });
+    expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
+
+    // Tear down the mounted runtime while GET_SCAN_VOCABULARY is still in flight
+    await act(async () => {
+      const teardownEv = emitMessage({
+        type: 'TEARDOWN_CONTENT_INSTANCE',
+        reason: 'permission_revoked',
+      });
+      expect(teardownEv.sendResponse).toHaveBeenCalledWith({ ok: true });
+    });
+
+    expect(getContentRuntimeState()).toBeUndefined();
+    expect(document.getElementById('luminaread-root')).toBeNull();
+
+    // Now resolve the stale in-flight GET_SCAN_VOCABULARY with a word present in document.body ("Calm")
+    await act(async () => {
+      resolveScanVocab!({
+        ok: true,
+        data: [{ lemma: 'calm', inflections: ['calm'] }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // ZERO .lr-encounter-mark nodes may be recreated in document.body after teardown
+    expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
+
+    // Non-vacuous check: the exact same vocabulary DOES mark "Calm" when mounted normally
+    deferScanVocab = false;
+    await act(async () => {
+      await bootstrapContentRuntime();
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(1);
+    });
+    expect(document.querySelector('.lr-encounter-mark')?.textContent).toBe('Calm');
+
+    // Teardown clears those marks cleanly
+    await act(async () => {
+      emitMessage({
+        type: 'TEARDOWN_CONTENT_INSTANCE',
+        reason: 'disabled',
+      });
+    });
+    expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
+  });
 });

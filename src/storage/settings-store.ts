@@ -501,6 +501,28 @@ function buildPublicSettingsFromLegacy(
   };
 }
 
+function buildLegacySecretMigrationEntry(
+  slot: SecretSlot,
+  rawProvider: unknown,
+  migratedMeta: PublicProviderConfig,
+): LegacySecretMigrationEntry {
+  const rawRecord = isPlainRecord(rawProvider) ? rawProvider : {};
+  const legacyApiKey = typeof rawRecord.apiKey === 'string' ? rawRecord.apiKey.trim() : '';
+  const rawBaseUrl = typeof rawRecord.baseUrl === 'string' ? rawRecord.baseUrl : '';
+  const rawValidation = rawBaseUrl ? validateLlmBaseUrl(rawBaseUrl) : null;
+  const rawLegacyOrigin = rawValidation && rawValidation.ok ? rawValidation.origin : '';
+  const migratedOrigin = deriveBoundOrigin(migratedMeta.baseUrl);
+  const originUnchanged =
+    rawLegacyOrigin !== '' && migratedOrigin !== '' && rawLegacyOrigin === migratedOrigin;
+
+  return {
+    slot,
+    // Never bind a legacy key to a migrated/different origin or an empty/invalid legacy URL
+    apiKey: originUnchanged ? legacyApiKey : '',
+    boundOrigin: migratedOrigin,
+  };
+}
+
 async function removeLegacyStorageKey(storage: chrome.storage.LocalStorageArea): Promise<void> {
   if (typeof storage.remove === 'function') {
     await storage.remove(LEGACY_SETTINGS_STORAGE_KEY);
@@ -548,18 +570,9 @@ async function runSettingsInitialization(
       DEFAULT_PUBLIC_SETTINGS.primaryProvider,
       true,
     );
-    const rawLegacyPrimary = isPlainRecord(rawLegacy.primaryProvider)
-      ? rawLegacy.primaryProvider
-      : {};
-    const legacyPrimaryApiKey =
-      typeof rawLegacyPrimary.apiKey === 'string' ? rawLegacyPrimary.apiKey.trim() : '';
 
     const entries: LegacySecretMigrationEntry[] = [
-      {
-        slot: 'primary',
-        apiKey: legacyPrimaryApiKey,
-        boundOrigin: deriveBoundOrigin(migratedPrimaryMeta.baseUrl),
-      },
+      buildLegacySecretMigrationEntry('primary', rawLegacy.primaryProvider, migratedPrimaryMeta),
     ];
 
     const hasLegacyFast = isPlainRecord(rawLegacy.fastTranslationProvider);
@@ -569,14 +582,9 @@ async function runSettingsInitialization(
         DEFAULT_FAST_PUBLIC_PROVIDER,
         false,
       );
-      const rawLegacyFast = rawLegacy.fastTranslationProvider as Record<string, unknown>;
-      const legacyFastApiKey =
-        typeof rawLegacyFast.apiKey === 'string' ? rawLegacyFast.apiKey.trim() : '';
-      entries.push({
-        slot: 'fast',
-        apiKey: legacyFastApiKey,
-        boundOrigin: deriveBoundOrigin(migratedFastMeta.baseUrl),
-      });
+      entries.push(
+        buildLegacySecretMigrationEntry('fast', rawLegacy.fastTranslationProvider, migratedFastMeta),
+      );
     }
 
     let primaryVaultRecord: StoredSecretRevision | null = null;

@@ -249,9 +249,12 @@ export function createLlmClient(config: ProviderConfig) {
     let responseAccepted = false;
     let accumulatedText = '';
     let capturedRawUsage: RawUsage | null = null;
+    const releaseEndpointUse = await acquireEndpointUse(
+      urlCheck.normalizedBaseUrl,
+      Boolean(config.stripOriginHeader),
+    );
     const timeoutMs = options.timeoutMs ?? LLM_STREAM_TIMEOUT_MS;
     const abortScope = createTimedAbortScope(options.signal, timeoutMs);
-    const releaseEndpointUse = acquireEndpointUse(config.baseUrl, config.stripOriginHeader);
 
     try {
       const text = await adapter.streamChat(config, messages, {
@@ -344,8 +347,11 @@ export function createLlmClient(config: ProviderConfig) {
       return [];
     }
 
+    const releaseEndpointUse = await acquireEndpointUse(
+      urlCheck.normalizedBaseUrl,
+      Boolean(config.stripOriginHeader),
+    );
     const abortScope = createTimedAbortScope(signal, LLM_DIAGNOSTIC_TIMEOUT_MS);
-    const releaseEndpointUse = acquireEndpointUse(config.baseUrl, config.stripOriginHeader);
     try {
       return await adapter.listModels(config, abortScope.signal);
     } catch (err) {

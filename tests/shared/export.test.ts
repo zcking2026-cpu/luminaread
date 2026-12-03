@@ -76,4 +76,89 @@ describe('export and import utilities', () => {
     expect(() => parseImportJson('not valid json')).toThrow(/JSON/i);
     expect(() => parseImportJson('{"foo": 1}')).toThrow(/格式/);
   });
+
+  it('escapes adversarial Markdown in word and sentence exports and encodes parentheses/spaces in link destinations', async () => {
+    const adversarialTitle =
+      'Click [evil](javascript:alert(1)) ![track](https://evil.test/x.png) <img src=x>';
+    const trickyUrl = 'https://example.com/articles/doc_(v2) part [1]';
+
+    await upsertWordSense({
+      lemma: 'resilient',
+      displayWord: 'resilient [bad](javascript:alert(2))',
+      wordForm: 'resilient',
+      inflections: ['resilient'],
+      contextMeaning: '有韧性的 ![img](https://evil.test/m.png)',
+      nuanceNote: '语境说明 [link](javascript:alert(3))',
+      otherSenses: ['[sense](javascript:alert(4))'],
+      distractors: [],
+      originalSentence: 'A resilient system resists ![track](https://evil.test/s.png) injection.',
+      surroundingParagraph: 'A resilient system resists injection.',
+      sourceUrl: trickyUrl,
+      sourceTitle: adversarialTitle,
+    });
+
+    await upsertSentence({
+      sentence: 'Even when titles include [evil](javascript:alert(5)), Markdown stays safe.',
+      translation: '即使标题包含 ![track](https://evil.test/t.png) 也不会注入。',
+      surroundingParagraph: 'Context.',
+      sourceUrl: trickyUrl,
+      sourceTitle: adversarialTitle,
+      dissection: {
+        coreTrunk: 'Markdown stays safe [x](javascript:alert(6))',
+        clauses: [
+          {
+            text: 'clause` [evil](javascript:alert(7)) `end',
+            role: '让步状语 [r](javascript:alert(8))',
+            explanation: '解释 ![p](https://evil.test/c.png)',
+          },
+        ],
+        grammarPoints: ['语法点 [g](javascript:alert(9))'],
+      },
+      extensions: {
+        patterns: [
+          {
+            template: 'Even when `X` ![img](https://evil.test/p.png)',
+            explanation: '句型说明 [e](javascript:alert(10))',
+          },
+        ],
+        examples: [
+          {
+            en: 'Example [ex](javascript:alert(11))',
+            zh: '例句 ![ex](https://evil.test/ex.png)',
+          },
+        ],
+      },
+    });
+
+    const words = await listWords();
+    const sentences = await listSentences();
+    const md = exportToMarkdown(words, sentences);
+
+    // Strip valid CommonMark multi-backtick inline code spans (e.g., ``...``) first;
+    // any breakout from a code span would leave stray links/images outside.
+    const mdWithoutCodeSpans = md.replace(/(`+)(?:(?!\1)[^\r\n])*\1/g, '');
+
+    // Verify backtick-bearing clause/pattern payloads stayed safely fenced inside double backticks
+    expect(md).toContain('``clause` [evil](javascript:alert(7)) `end``');
+    expect(md).toContain('``Even when `X` ![img](https://evil.test/p.png)``');
+
+    // Unescaped Markdown link/image regex outside code spans
+    const unescapedInlineLinks = Array.from(
+      mdWithoutCodeSpans.matchAll(/(?<!\\)(!?)(?<!\\)\[((?:\\.|[^\\\]])*)\]\(([^)\r\n]*)\)/g),
+    );
+
+    // Exactly two links should exist: the safe source link for the word and the safe source link for the sentence
+    expect(unescapedInlineLinks).toHaveLength(2);
+    for (const match of unescapedInlineLinks) {
+      const [, bang, , dest] = match;
+      expect(bang).toBe('');
+      expect(dest).toBe('https://example.com/articles/doc_%28v2%29%20part%20%5B1%5D');
+      expect(dest).not.toMatch(/[()\s<>]/);
+    }
+
+    // No unescaped image syntax or javascript: link destination anywhere outside code spans
+    expect(mdWithoutCodeSpans).not.toMatch(/(?<!\\)!\[/);
+    expect(mdWithoutCodeSpans).not.toMatch(/(?<!\\)\]\(javascript:/i);
+    expect(mdWithoutCodeSpans).not.toMatch(/(?<!\\)\]\(https:\/\/evil\.test/i);
+  });
 });

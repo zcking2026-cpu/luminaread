@@ -5,6 +5,7 @@ const MAX_LLM_URL_LENGTH = 2048;
 const CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/;
 const WHITESPACE_REGEX = /\s/;
 const STRICT_DECIMAL_OCTET_REGEX = /^(?:0|[1-9]\d{0,2})$/;
+const CANONICAL_DOTTED_IPV4_REGEX = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
 const HEX_HXTET_REGEX = /^[0-9a-f]{1,4}$/;
 const PERMITTED_ENDPOINT_QUERY = '?alt=sse';
 
@@ -255,10 +256,25 @@ export function isBlockedMetadataOrUnspecifiedHost(hostname: string): boolean {
       return true;
     }
 
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d / ::ffff:xxxx:yyyy)
+    // fd00:ec2::/112 (AWS EC2 IPv6 IMDS endpoint fd00:ec2::254 & metadata prefix)
+    // Checked BEFORE any ULA (fc00::/7) LAN allowance.
+    if (
+      ipv6[0] === 0xfd00 &&
+      ipv6[1] === 0x0ec2 &&
+      ipv6[2] === 0 &&
+      ipv6[3] === 0 &&
+      ipv6[4] === 0 &&
+      ipv6[5] === 0 &&
+      ipv6[6] === 0
+    ) {
+      return true;
+    }
+
+    // Reject ALL IPv4-mapped IPv6 addresses (::ffff:a.b.c.d / ::ffff:xxxx:yyyy),
+    // including loopback/private/public mapped spellings.
     const mappedIpv4 = extractIpv4MappedOctets(ipv6);
     if (mappedIpv4) {
-      return isBlockedIpv4Octets(mappedIpv4);
+      return true;
     }
 
     // Deprecated IPv4-compatible IPv6 targeting link-local/metadata (::169.254.x.x)
@@ -326,15 +342,9 @@ export function isLocalOrPrivateHostname(hostname: string): boolean {
       return true;
     }
 
-    // fc00::/7 (IPv6 unique local addresses: fc00..fdff)
+    // fc00::/7 (IPv6 unique local addresses: fc00..fdff, excluding blocked prefixes above)
     if ((ipv6[0] & 0xfe00) === 0xfc00) {
       return true;
-    }
-
-    // IPv4-mapped IPv6 loopback / RFC 1918 private
-    const mappedIpv4 = extractIpv4MappedOctets(ipv6);
-    if (mappedIpv4) {
-      return isLocalOrPrivateIpv4Octets(mappedIpv4);
     }
   }
 
@@ -378,6 +388,21 @@ function extractRawPath(rawUrl: string): string {
   const afterScheme = rawUrl.slice(schemeEnd + 3);
   const pathStart = afterScheme.indexOf('/');
   return pathStart >= 0 ? afterScheme.slice(pathStart) : '';
+}
+
+function extractRawAuthorityHost(rawUrl: string): string {
+  const schemeEnd = rawUrl.indexOf('://');
+  if (schemeEnd < 0) return '';
+  const afterScheme = rawUrl.slice(schemeEnd + 3);
+  const pathStart = afterScheme.search(/[/?#]/);
+  const authority = pathStart >= 0 ? afterScheme.slice(0, pathStart) : afterScheme;
+  if (!authority) return '';
+  if (authority.startsWith('[')) {
+    const closingBracket = authority.indexOf(']');
+    return closingBracket >= 0 ? authority.slice(0, closingBracket + 1) : authority;
+  }
+  const colonIndex = authority.indexOf(':');
+  return colonIndex >= 0 ? authority.slice(0, colonIndex) : authority;
 }
 
 function hasAuthorityAtSign(rawUrl: string): boolean {
@@ -436,6 +461,8 @@ export function validateLlmBaseUrl(rawUrl: string): ValidateLlmBaseUrlResult {
     return invalidUrl('API Base URL 包含非法路径编码或路径穿越。');
   }
 
+  const rawAuthorityHost = extractRawAuthorityHost(trimmed);
+
   let url: URL;
   try {
     url = new URL(trimmed);
@@ -451,6 +478,13 @@ export function validateLlmBaseUrl(rawUrl: string): ValidateLlmBaseUrlResult {
     return invalidUrl('API Base URL 缺少有效主机名。');
   }
 
+  if (
+    parseStrictDottedIpv4(url.hostname) !== null &&
+    (!CANONICAL_DOTTED_IPV4_REGEX.test(rawAuthorityHost) || rawAuthorityHost !== url.hostname)
+  ) {
+    return invalidUrl('IPv4 地址必须使用标准十进制点分四段格式（如 127.0.0.1）。');
+  }
+
   if (url.username !== '' || url.password !== '') {
     return invalidUrl('API Base URL 不能包含内嵌认证信息（user:pass@）。');
   }
@@ -464,7 +498,9 @@ export function validateLlmBaseUrl(rawUrl: string): ValidateLlmBaseUrlResult {
   }
 
   if (isBlockedMetadataOrUnspecifiedHost(url.hostname)) {
-    return invalidUrl('禁止访问云元数据、链路本地或未指定地址（如 169.254.x.x、0.0.0.0、::）。');
+    return invalidUrl(
+      '禁止访问云元数据、链路本地、未指定或 IPv4 映射 IPv6 地址（如 169.254.x.x、fd00:ec2::254、0.0.0.0、::、::ffff:...）。',
+    );
   }
 
   const isLocalOrLan = isLocalOrPrivateHostname(url.hostname);

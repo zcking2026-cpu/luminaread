@@ -1820,4 +1820,102 @@ describe('ContentApp controller', () => {
     expect(refreshRes).toHaveBeenCalledWith({ ok: true });
     expect(scanFn).toHaveBeenCalledWith([{ lemma: 'calm', inflections: ['calmly'] }]);
   });
+
+  it('invalidates in-flight GET_SCAN_VOCABULARY when DND/mute toggles or component unmounts, and accepts minimal projected page state view (F-001)', async () => {
+    let resolveVocab: ((val: unknown) => void) | null = null;
+    const scanFn = vi.fn().mockReturnValue(1);
+    const clearFn = vi.fn();
+    const onRestoreCachedMode = vi.fn();
+
+    sendMessageMock.mockImplementation((req: { type: string; pageUrl?: string }) => {
+      if (req.type === 'GET_SCAN_VOCABULARY') {
+        return new Promise((resolve) => {
+          resolveVocab = resolve;
+        });
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+        // Minimal projected ContentPageTranslationStateView (no providerFingerprint or cachedKeys)
+        return Promise.resolve({
+          ok: true,
+          data: {
+            mode: 'chinese',
+            hasLiveCache: true,
+            liveCacheCount: 3,
+            matchesActiveProvider: true,
+            updatedAt: 123456,
+          },
+        });
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
+      }
+      return Promise.resolve({ ok: true, data: true });
+    });
+
+    const { unmount } = await act(async () =>
+      render(
+        <ContentApp
+          initialSettings={BASE_CONTENT_SETTINGS}
+          onRestoreCachedMode={onRestoreCachedMode}
+          onRunWordScan={scanFn}
+          onClearWordScan={clearFn}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      ),
+    );
+
+    // Minimal projected page state view auto-restores smoothly
+    expect(onRestoreCachedMode).toHaveBeenCalledWith('chinese');
+    expect(resolveVocab).not.toBeNull();
+
+    // Enable DND while GET_SCAN_VOCABULARY is still in flight -> invalidates stale scan sequence
+    await act(async () => {
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 2,
+          globalDoNotDisturb: true,
+        },
+      });
+    });
+    expect(clearFn).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveVocab!({
+        ok: true,
+        data: [{ lemma: 'calm', inflections: ['calm'] }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(scanFn).not.toHaveBeenCalled();
+
+    // Re-enable scanning, defer again, then unmount before resolution -> must NOT scan after unmount
+    resolveVocab = null;
+    await act(async () => {
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 3,
+          globalDoNotDisturb: false,
+        },
+      });
+    });
+    expect(resolveVocab).not.toBeNull();
+
+    unmount();
+
+    await act(async () => {
+      resolveVocab!({
+        ok: true,
+        data: [{ lemma: 'calm', inflections: ['calm'] }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(scanFn).not.toHaveBeenCalled();
+  });
 });

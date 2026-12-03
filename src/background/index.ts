@@ -10,7 +10,12 @@ import {
 } from './permissions';
 import { clearRouterTabState, handleRuntimeMessage } from './router';
 import { attachStreamPort, STREAM_PORT_NAME } from './stream-handler';
-import { clearActiveDocumentForTab, revokeTabTokens } from './trust';
+import {
+  clearActiveDocumentForTab,
+  ensureTrustStateLoaded,
+  markTabNavigated,
+  revokeTabTokens,
+} from './trust';
 
 async function sendCommandToActiveTab(cmd: ContentCommand): Promise<void> {
   try {
@@ -45,6 +50,7 @@ async function reloadOpenStudyTabs(): Promise<void> {
 }
 
 function reconcileStartupState(): void {
+  void ensureTrustStateLoaded().catch(() => {});
   void ensureSettingsInitialized()
     .then(async () => {
       await ensureDnrReady(loadPublicSettings);
@@ -89,10 +95,17 @@ chrome.permissions?.onRemoved?.addListener((perms) => {
     .catch(() => {});
 });
 
+chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === 'loading') {
+    cancelTabTasks(tabId);
+    void markTabNavigated(tabId).catch(() => {});
+  }
+});
+
 chrome.tabs?.onRemoved?.addListener((tabId) => {
   cancelTabTasks(tabId);
-  revokeTabTokens(tabId);
-  clearActiveDocumentForTab(tabId);
+  void revokeTabTokens(tabId).catch(() => {});
+  void clearActiveDocumentForTab(tabId).catch(() => {});
   clearRouterTabState(tabId);
 });
 

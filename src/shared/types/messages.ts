@@ -224,6 +224,14 @@ export type RuntimeResponse<T = unknown> =
 
 export type PageTranslationMode = 'off' | 'bilingual' | 'chinese';
 
+export interface ContentPageTranslationStateView {
+  mode: PageTranslationMode;
+  hasLiveCache: boolean;
+  liveCacheCount: number;
+  matchesActiveProvider: boolean;
+  updatedAt: number;
+}
+
 export type ContentCommand =
   | { type: 'OPEN_DIALOG_BUBBLE'; expectedUrl?: string; documentToken?: string }
   | { type: 'TOGGLE_BILINGUAL'; expectedUrl?: string; documentToken?: string }

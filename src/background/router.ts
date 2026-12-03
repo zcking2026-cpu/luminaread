@@ -2,6 +2,7 @@ import { createLlmClient } from '../llm/client';
 import { buildSectionedBatchMessages } from '../llm/prompts';
 import { LlmError, type TokenUsage } from '../llm/types';
 import type {
+  ContentPageTranslationStateView,
   PermissionStateSnapshot,
   RuntimeResponse,
   ScanVocabularyEntry,
@@ -91,10 +92,10 @@ import {
   issueFollowUpWriteToken,
   issueUndoToken,
   isTrustedExtensionSurface,
-  recordActiveDocument,
   resolveAuthoritativePageUrl,
   resolveNotebookSourceUrl,
   type SenderContext,
+  verifyAndEnrollContentDocument,
   verifyContentPageBinding,
   verifyEncounterToken,
 } from './trust';
@@ -162,7 +163,7 @@ async function resolveScopedReadPageUrl(
   | { ok: false; code: 'STALE_DOCUMENT' | 'PAGE_MISMATCH'; error: string }
 > {
   if (ctx.kind === 'content') {
-    if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+    if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
       return {
         ok: false,
         code: 'STALE_DOCUMENT',
@@ -242,14 +243,15 @@ export async function handleRuntimeMessage(
 
     switch (message.type) {
       case 'GET_PUBLIC_SETTINGS': {
-        const pub = await loadPublicSettings();
         if (ctx.kind === 'content') {
-          recordActiveDocument(ctx.tabId, {
-            documentId: ctx.documentId,
-            url: ctx.tabUrl,
-          });
+          const enrolled = await verifyAndEnrollContentDocument(ctx);
+          if (!enrolled.ok) {
+            return { ok: false, error: enrolled.error, code: enrolled.code };
+          }
+          const pub = await loadPublicSettings();
           return { ok: true, data: projectContentSettings(pub, ctx.tabUrl) };
         }
+        const pub = await loadPublicSettings();
         return { ok: true, data: projectContentSettings(pub) };
       }
 
@@ -262,10 +264,10 @@ export async function handleRuntimeMessage(
 
       case 'GET_SETTINGS': {
         if (ctx.kind === 'content') {
-          recordActiveDocument(ctx.tabId, {
-            documentId: ctx.documentId,
-            url: ctx.tabUrl,
-          });
+          const enrolled = await verifyAndEnrollContentDocument(ctx);
+          if (!enrolled.ok) {
+            return { ok: false, error: enrolled.error, code: enrolled.code };
+          }
           const pub = await loadPublicSettings();
           return { ok: true, data: projectContentSettings(pub, ctx.tabUrl) };
         }
@@ -471,7 +473,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'GET_SCAN_VOCABULARY': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const dueWords = await getDueWords();
@@ -483,7 +485,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'GET_WORD_FOR_TAB': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const word = await getWordByLemma(message.lemma);
@@ -510,7 +512,7 @@ export async function handleRuntimeMessage(
 
         const encounterToken =
           ctx.kind === 'content'
-            ? issueEncounterToken({
+            ? await issueEncounterToken({
                 tabId: ctx.tabId,
                 documentId: ctx.documentId,
                 wordId: word.id,
@@ -538,7 +540,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'UPSERT_WORD_SENSE': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const safeSourceUrl =
@@ -546,7 +548,7 @@ export async function handleRuntimeMessage(
         const res = await upsertWordSense({ ...message.input, sourceUrl: safeSourceUrl });
         if (ctx.kind === 'content') {
           const undoToken = !res.deduplicated
-            ? issueUndoToken({
+            ? await issueUndoToken({
                 tabId: ctx.tabId,
                 documentId: ctx.documentId,
                 targetKind: 'word',
@@ -554,7 +556,7 @@ export async function handleRuntimeMessage(
                 senseId: res.sense.senseId,
               })
             : undefined;
-          const followUpWriteToken = issueFollowUpWriteToken({
+          const followUpWriteToken = await issueFollowUpWriteToken({
             tabId: ctx.tabId,
             documentId: ctx.documentId,
             targetKind: 'word',
@@ -585,7 +587,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'UPSERT_SENTENCE': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const safeSourceUrl =
@@ -593,14 +595,14 @@ export async function handleRuntimeMessage(
         const res = await upsertSentence({ ...message.input, sourceUrl: safeSourceUrl });
         if (ctx.kind === 'content') {
           const undoToken = !res.deduplicated
-            ? issueUndoToken({
+            ? await issueUndoToken({
                 tabId: ctx.tabId,
                 documentId: ctx.documentId,
                 targetKind: 'sentence',
                 targetId: res.entry.id,
               })
             : undefined;
-          const followUpWriteToken = issueFollowUpWriteToken({
+          const followUpWriteToken = await issueFollowUpWriteToken({
             tabId: ctx.tabId,
             documentId: ctx.documentId,
             targetKind: 'sentence',
@@ -629,7 +631,10 @@ export async function handleRuntimeMessage(
         if (ctx.kind !== 'content') {
           return FORBIDDEN_RESPONSE;
         }
-        const target = consumeUndoToken(message.undoToken, {
+        if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
+        const target = await consumeUndoToken(message.undoToken, {
           tabId: ctx.tabId,
           documentId: ctx.documentId,
         });
@@ -662,14 +667,17 @@ export async function handleRuntimeMessage(
 
       case 'RECORD_WORD_ENCOUNTER': {
         if (ctx.kind === 'content') {
+          if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
+            return STALE_DOCUMENT_RESPONSE;
+          }
           if (
             !message.encounterToken ||
-            !verifyEncounterToken(message.encounterToken, {
+            !(await verifyEncounterToken(message.encounterToken, {
               tabId: ctx.tabId,
               documentId: ctx.documentId,
               wordId: message.wordId,
               senseId: message.senseId,
-            })
+            }))
           ) {
             return {
               ok: false,
@@ -771,6 +779,7 @@ export async function handleRuntimeMessage(
         const controller = new AbortController();
         const slot = acquireLlmSlot({
           kind: 'diagnostic',
+          tabId: ctx.kind === 'study' ? ctx.tabId : undefined,
           origin: providerOrigin,
           controller,
         });
@@ -847,6 +856,7 @@ export async function handleRuntimeMessage(
         const controller = new AbortController();
         const slot = acquireLlmSlot({
           kind: 'diagnostic',
+          tabId: ctx.kind === 'study' ? ctx.tabId : undefined,
           origin: providerOrigin,
           controller,
         });
@@ -868,7 +878,10 @@ export async function handleRuntimeMessage(
       case 'TRANSLATE_BATCH': {
         let pageUrl: string;
         if (ctx.kind === 'content') {
-          const binding = verifyContentPageBinding(ctx, message.expectedPageUrl ?? message.pageUrl);
+          const binding = await verifyContentPageBinding(
+            ctx,
+            message.expectedPageUrl ?? message.pageUrl,
+          );
           if (!binding.ok) {
             return { ok: false, error: binding.error, code: binding.code };
           }
@@ -945,7 +958,7 @@ export async function handleRuntimeMessage(
         const controller = new AbortController();
         const slot = acquireLlmSlot({
           kind: 'batch',
-          tabId: ctx.kind === 'content' ? ctx.tabId : undefined,
+          tabId: ctx.kind === 'content' || ctx.kind === 'study' ? ctx.tabId : undefined,
           origin: providerOrigin,
           controller,
         });
@@ -1044,7 +1057,7 @@ export async function handleRuntimeMessage(
 
       case 'OPEN_STUDY_TAB': {
         if (ctx.kind === 'content') {
-          if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
             return STALE_DOCUMENT_RESPONSE;
           }
           const now = Date.now();
@@ -1080,6 +1093,18 @@ export async function handleRuntimeMessage(
         const state = resolvedUrl.pageUrl
           ? await getPageTranslationState(resolvedUrl.pageUrl, { ...provider, translationStyle })
           : null;
+        if (ctx.kind === 'content') {
+          const projected: ContentPageTranslationStateView | null = state
+            ? {
+                mode: state.mode,
+                hasLiveCache: state.hasLiveCache,
+                liveCacheCount: state.liveCacheCount,
+                matchesActiveProvider: state.matchesActiveProvider,
+                updatedAt: state.updatedAt,
+              }
+            : null;
+          return { ok: true, data: projected };
+        }
         return { ok: true, data: state };
       }
 
@@ -1131,6 +1156,12 @@ export async function handleRuntimeMessage(
             expectedProfileGeneration: reconciled.activeProfileGeneration,
             expectedProfileFingerprint: reconciled.activeProfileFp,
           });
+          if (ctx.kind === 'content') {
+            return {
+              ok: true,
+              data: { mode: saved.mode, updatedAt: saved.updatedAt },
+            };
+          }
           return { ok: true, data: saved };
         });
       }
@@ -1239,7 +1270,7 @@ export async function handleRuntimeMessage(
       case 'SET_DOCK_DOMAIN_HIDDEN': {
         let targetDomain = message.domain;
         if (ctx.kind === 'content') {
-          if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
             return STALE_DOCUMENT_RESPONSE;
           }
           const senderHost = new URL(ctx.origin).hostname.toLowerCase();
@@ -1275,7 +1306,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'SET_FLOATING_DOCK_TOP_RATIO': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const updated = await setFloatingDockTopRatio(message.ratio);
@@ -1287,7 +1318,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'SET_TRANSLATION_STYLE': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const updated = await setTranslationStyle(message.style);
@@ -1299,7 +1330,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'SET_HIGHLIGHT_KEY_POINTS': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const updated = await setHighlightKeyPoints(message.enabled);
@@ -1311,7 +1342,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'SET_PREFERRED_TRANSLATION_MODE': {
-        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+        if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
           return STALE_DOCUMENT_RESPONSE;
         }
         const updated = await setPreferredTranslationMode(message.mode);

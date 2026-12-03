@@ -7,7 +7,10 @@ import type {
   TabWordSaveReceipt,
   TabWordView,
 } from '../../src/shared/types/messages';
-import { MAX_FOLLOWUP_HISTORY_TURNS } from '../../src/shared/validation/limits';
+import {
+  MAX_FOLLOWUP_HISTORY_TURNS,
+  MAX_FOLLOWUP_TURN_CHARS,
+} from '../../src/shared/validation/limits';
 import type { SelectionSnapshot } from '../../src/content/selection';
 
 const sampleSnapshot: SelectionSnapshot = {
@@ -489,5 +492,106 @@ describe('DialogBubble', () => {
         delete (navigator as { clipboard?: unknown }).clipboard;
       }
     }
+  });
+
+  it('bounds outbound FOLLOW_UP.history turns to MAX_FOLLOWUP_TURN_CHARS while preserving the full 4,500-char assistant reply in UI state (F-004)', async () => {
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onSaveWordSense = vi.fn().mockResolvedValue({
+      wordId: 'w_long',
+      senseId: 's_long',
+      displayWord: 'address',
+      contextMeaning: '处理；解决',
+      masteryLevel: 0,
+      deduplicated: false,
+      undoToken: 'undo_long_1',
+    } satisfies TabWordSaveReceipt);
+
+    render(
+      <DialogBubble
+        snapshot={sampleSnapshot}
+        initialMode="word"
+        autoSave={false}
+        existingWord={null}
+        onClose={vi.fn()}
+        onOpenSettings={vi.fn()}
+        openStream={openStream}
+        onUndoTabSave={vi.fn()}
+        onSaveWordSense={onSaveWordSense}
+        onSaveSentence={vi.fn()}
+      />,
+    );
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '初始讲解完成。',
+        structuredWord: {
+          lemma: 'address',
+          displayWord: 'address',
+          inflections: ['addressed'],
+          contextMeaning: '处理；解决',
+          nuanceNote: '正式书面语',
+          otherSenses: [],
+          distractors: [],
+        },
+      });
+    });
+
+    const input = screen.getByPlaceholderText(/继续追问/);
+    fireEvent.change(input, { target: { value: '请详细展开各个语境下的用法差异。' } });
+    fireEvent.submit(input.closest('form')!);
+
+    const longAssistantReply = `PREFIX:${'详'.repeat(4486)}:SUFFIX`;
+    expect(longAssistantReply.length).toBe(4500);
+    expect(longAssistantReply.length).toBeGreaterThan(MAX_FOLLOWUP_TURN_CHARS);
+
+    act(() => {
+      activeHandlers!.onDone({ fullProse: longAssistantReply });
+    });
+
+    // Full untruncated 4,500-char assistant reply is visible in local React state
+    expect(screen.getByText(longAssistantReply)).toBeInTheDocument();
+
+    // Ask another follow-up question
+    fireEvent.change(input, { target: { value: '那在口语中怎么替换更自然？' } });
+    fireEvent.submit(input.closest('form')!);
+
+    // Full 4,500-char reply STILL remains visible in the UI
+    expect(screen.getByText(longAssistantReply)).toBeInTheDocument();
+
+    const lastCallReq = openStream.mock.calls[openStream.mock.calls.length - 1][0];
+    expect(lastCallReq.kind).toBe('FOLLOW_UP');
+    if (lastCallReq.kind === 'FOLLOW_UP') {
+      expect(lastCallReq.history).toHaveLength(2);
+      const assistantHistoryTurn = lastCallReq.history[1];
+      expect(assistantHistoryTurn.role).toBe('assistant');
+      expect(assistantHistoryTurn.content.length).toBeLessThanOrEqual(MAX_FOLLOWUP_TURN_CHARS);
+      expect(assistantHistoryTurn.content.length).toBe(MAX_FOLLOWUP_TURN_CHARS);
+      expect(assistantHistoryTurn.content).toBe(
+        longAssistantReply.slice(0, MAX_FOLLOWUP_TURN_CHARS),
+      );
+    }
+
+    // Complete second follow-up and verify manual save also bounds persisted followUpHistory turns
+    act(() => {
+      activeHandlers!.onDone({ fullProse: '口语里常用 handle 或 deal with。' });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '+ 收录' }));
+    });
+    expect(onSaveWordSense).toHaveBeenCalledTimes(1);
+    const savedHistory = onSaveWordSense.mock.calls[0][0].followUpHistory as Array<{
+      role: string;
+      content: string;
+    }>;
+    expect(savedHistory.every((turn) => turn.content.length <= MAX_FOLLOWUP_TURN_CHARS)).toBe(true);
+    expect(savedHistory[1].content.length).toBe(MAX_FOLLOWUP_TURN_CHARS);
   });
 });

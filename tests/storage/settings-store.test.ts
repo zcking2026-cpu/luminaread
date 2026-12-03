@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { PUBLIC_SETTINGS_STORAGE_KEY } from '../../src/shared/types/settings';
 import {
+  loadPublicSettings,
   loadSettings,
   resetSettingsStoreForTest,
+  resolveRuntimeProviderConfig,
   saveSettings,
   setDockDomainHidden,
   setFloatingDockTopRatio,
@@ -64,6 +66,104 @@ describe('settings-store defaults, Magpie migration, sanitization, and serialize
     const settings = await loadSettings();
     expect(settings.primaryProvider.baseUrl).toBe('http://127.0.0.1:3425/v1');
     expect(settings.primaryProvider.model).toBe('codex/gpt-6.2-sol');
+  });
+
+  it('clears legacy API key during Magpie port-8000 -> 3425 migration and never binds keys from invalid/missing legacy URLs', async () => {
+    const store: Record<string, unknown> = {
+      luminaread_settings_v1: {
+        primaryProvider: {
+          id: 'local-magpie',
+          name: '本地映射模型（Magpie）',
+          type: 'openai-compatible',
+          baseUrl: 'http://127.0.0.1:8000/v1',
+          apiKey: 'sk-old-port-8000',
+          model: 'sol6.2',
+          stripOriginHeader: true,
+        },
+        fastTranslationProvider: {
+          id: 'fast-bad-url',
+          name: 'Cleartext Legacy Fast',
+          type: 'openai-compatible',
+          baseUrl: 'http://api.openai.com/v1',
+          apiKey: 'sk-cleartext-fast-secret',
+          model: 'gpt-4o-mini',
+          stripOriginHeader: false,
+        },
+      },
+    };
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: store[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(store, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete store[key];
+          }),
+        },
+      },
+    });
+
+    const pub = await loadPublicSettings();
+    expect(pub.primaryProvider.baseUrl).toBe('http://127.0.0.1:3425/v1');
+    expect(pub.primaryProvider.model).toBe('codex/gpt-6.2-sol');
+    expect(pub.primaryProvider.hasApiKey).toBe(false);
+    expect(pub.primaryProvider.apiKeyHint).toBe('');
+
+    const resolvedPrimary = await resolveRuntimeProviderConfig('primary');
+    expect(resolvedPrimary.ok).toBe(true);
+    if (resolvedPrimary.ok) {
+      expect(resolvedPrimary.provider?.baseUrl).toBe('http://127.0.0.1:3425/v1');
+      expect(resolvedPrimary.provider?.apiKey).toBe('');
+    }
+
+    // Legacy fast provider with invalid cleartext public HTTP URL also has its key cleared
+    expect(pub.fastTranslationProvider?.hasApiKey).toBe(false);
+    expect(pub.fastTranslationProvider?.apiKeyHint).toBe('');
+    expect(JSON.stringify(store)).not.toContain('sk-old-port-8000');
+    expect(JSON.stringify(store)).not.toContain('sk-cleartext-fast-secret');
+  });
+
+  it('preserves valid legacy API keys when legacy URL is valid and origin does not change', async () => {
+    const store: Record<string, unknown> = {
+      luminaread_settings_v1: {
+        primaryProvider: {
+          id: 'openai',
+          name: 'OpenAI',
+          type: 'openai-compatible',
+          baseUrl: 'https://api.openai.com/v1',
+          apiKey: 'sk-valid-legacy-9999',
+          model: 'gpt-4o-mini',
+          stripOriginHeader: false,
+        },
+      },
+    };
+
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: store[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(store, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete store[key];
+          }),
+        },
+      },
+    });
+
+    const pub = await loadPublicSettings();
+    expect(pub.primaryProvider.hasApiKey).toBe(true);
+    expect(pub.primaryProvider.apiKeyHint).toBe('••••9999');
+
+    const resolvedPrimary = await resolveRuntimeProviderConfig('primary');
+    expect(resolvedPrimary.ok).toBe(true);
+    if (resolvedPrimary.ok) {
+      expect(resolvedPrimary.provider?.apiKey).toBe('sk-valid-legacy-9999');
+    }
   });
 
   it('serializes concurrent saves without race clobbering, clamps top ratio [0.08, 0.9], and strips invalid custom prices', async () => {

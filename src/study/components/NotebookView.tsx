@@ -4,6 +4,7 @@ import type { ImportNotebookResult } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
 import { exportToJson, exportToMarkdown } from '../../shared/utils/export';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
+import { MAX_EXPORT_BUNDLE_BYTES } from '../../shared/validation/limits';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 import {
   deleteSentence,
@@ -59,7 +60,11 @@ function triggerDownload(content: string, filename: string, mime: string) {
   a.href = url;
   a.download = filename;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  }, 1000);
 }
 
 function MasteryDots({ level }: { level: number }) {
@@ -243,12 +248,21 @@ function readFileAsText(file: File): Promise<string> {
 
   const handleExportJson = () => {
     const json = exportToJson({ version: 1, exportedAt: Date.now(), words, sentences });
+    const byteLength = new TextEncoder().encode(json).byteLength;
     triggerDownload(
       json,
       `luminaread-backup-${new Date().toISOString().slice(0, 10)}.json`,
       'application/json;charset=utf-8',
     );
-    setStatusMsg({ kind: 'calm', text: '已导出完整 JSON 备份。' });
+    if (byteLength > MAX_EXPORT_BUNDLE_BYTES) {
+      const sizeMb = (byteLength / (1024 * 1024)).toFixed(1);
+      setStatusMsg({
+        kind: 'warn',
+        text: `已导出 JSON 备份（约 ${sizeMb} MB），但文件体积超过 10 MB 恢复上限，无法直接导入恢复；如需后续恢复，请先精简记录或拆分备份。`,
+      });
+    } else {
+      setStatusMsg({ kind: 'calm', text: '已导出完整 JSON 备份。' });
+    }
   };
 
   const saveNote = async (target: { kind: 'sense'; wordId: string; senseId: string } | { kind: 'sentence'; id: string }) => {

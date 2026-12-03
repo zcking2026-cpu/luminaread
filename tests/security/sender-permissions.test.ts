@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  acquireLlmSlot,
+  cancelOriginTasks,
   getConcurrencySnapshot,
   resetConcurrencyForTest,
 } from '../../src/background/concurrency';
@@ -12,10 +14,21 @@ import {
   DNR_TEMP_ID_MAX,
   resetDnrStateForTest,
 } from '../../src/background/dnr';
-import { SITE_CONTENT_SCRIPT_ID } from '../../src/background/permissions';
+import {
+  ensureAndDispatchTabCommand,
+  reconcilePermissionsChange,
+  SITE_CONTENT_SCRIPT_ID,
+} from '../../src/background/permissions';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
 import { attachStreamPort, STREAM_PORT_NAME } from '../../src/background/stream-handler';
-import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
+import {
+  isDocumentCurrentForTab,
+  issueEncounterToken,
+  recordActiveDocument,
+  resetTrustStateForTest,
+  simulateWorkerRestartForTest,
+  verifyEncounterToken,
+} from '../../src/background/trust';
 import type {
   PermissionStateSnapshot,
   ScanVocabularyEntry,
@@ -155,6 +168,7 @@ function makeSseStream(chunks: string[], usage?: { prompt_tokens: number; comple
 
 describe('background sender boundaries, capability tokens, DNR isolation, concurrency, and Option A manifest', () => {
   let storageMap: Record<string, unknown>;
+  let sessionStorageMap: Record<string, unknown>;
   let dynamicRules: chrome.declarativeNetRequest.Rule[];
   let grantedOrigins: string[];
   let registeredScripts: chrome.scripting.RegisteredContentScript[];
@@ -167,12 +181,13 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
   beforeEach(async () => {
     await resetDbForTest();
     await resetSettingsStoreForTest();
-    resetTrustStateForTest();
+    await resetTrustStateForTest();
     resetConcurrencyForTest();
     resetRouterStateForTest();
     resetDnrStateForTest();
 
     storageMap = {};
+    sessionStorageMap = {};
     dynamicRules = [];
     grantedOrigins = ['http://127.0.0.1:3425/*', 'http://127.0.0.1:11434/*'];
     registeredScripts = [];
@@ -210,6 +225,18 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
           }),
           remove: vi.fn(async (key: string) => {
             delete storageMap[key];
+          }),
+          setAccessLevel: vi.fn().mockResolvedValue(undefined),
+        },
+        session: {
+          get: vi.fn(async (key?: string) =>
+            key ? { [key]: sessionStorageMap[key] } : { ...sessionStorageMap },
+          ),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(sessionStorageMap, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete sessionStorageMap[key];
           }),
           setAccessLevel: vi.fn().mockResolvedValue(undefined),
         },
@@ -272,7 +299,7 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
   afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
-    resetTrustStateForTest();
+    await resetTrustStateForTest();
     resetConcurrencyForTest();
     resetRouterStateForTest();
     resetDnrStateForTest();
@@ -624,7 +651,10 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
     }
 
     // Rejects after tab navigates to a newer document (stale document)
-    recordActiveDocument(10, { documentId: 'doc-tab10-newer', url: 'https://public-blog.example.com/post-2' });
+    await recordActiveDocument(10, {
+      documentId: 'doc-tab10-newer',
+      url: 'https://public-blog.example.com/post-2',
+    });
     expect(
       await handleRuntimeMessage(
         {
@@ -636,7 +666,7 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
         },
         tab10,
       ),
-    ).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+    ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
   });
 
   it('4. returns scoped save receipts from content UPSERT + stream autosave, issues undoToken ONLY on non-deduplicated saves, and enforces one-time tab-bound UNDO_TAB_SAVE', async () => {
@@ -987,6 +1017,7 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
   it('8. enforces STALE_DOCUMENT and PAGE_MISMATCH across page-scoped RPCs & TRANSLATE_BATCH streams and accepts opaque activeProviderFingerprint', async () => {
     const urlA = 'https://docs.example.com/a';
     const urlB = 'https://docs.example.com/b';
+    openTabs = [makeTab(urlA, 10)];
 
     const staleSender = makeContentSender(urlA, 10, 'doc-old');
     const currentSender = makeContentSender(urlA, 10, 'doc-new');
@@ -1416,6 +1447,404 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
     );
   });
 
+  it('13. B2-F-001: projects GET_PAGE_TRANSLATION_STATE and SAVE_PAGE_TRANSLATION_STATE for content without leaking providerFingerprint, baseUrl, cachedKeys, or styleBuckets', async () => {
+    const internalBaseUrl = 'https://secret-llm.corp.internal/v1';
+    await handleRuntimeMessage(
+      {
+        type: 'SAVE_SETTINGS',
+        patch: {
+          primaryProvider: {
+            id: 'corp',
+            name: 'Corp Gateway',
+            type: 'openai-compatible',
+            baseUrl: internalBaseUrl,
+            model: 'corp-model',
+            stripOriginHeader: false,
+          },
+          primaryApiKeyAction: { mode: 'replace', apiKey: 'sk-corp-secret-000' },
+        },
+      },
+      studySender,
+    );
+
+    const pageUrl = 'https://reader.example.com/article';
+    openTabs = [makeTab(pageUrl, 10)];
+    const content = makeContentSender(pageUrl, 10, 'doc-b2-f001');
+
+    const pubSettingsRes = await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, content);
+    expect(pubSettingsRes.ok).toBe(true);
+    const activePub = await handleRuntimeMessage({ type: 'GET_ADMIN_SETTINGS' }, studySender);
+    expect(activePub.ok).toBe(true);
+
+    const saveFromContent = await handleRuntimeMessage(
+      {
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        pageUrl,
+        expectedPageUrl: pageUrl,
+        pageTitle: 'Article',
+        mode: 'bilingual',
+      },
+      content,
+    );
+    expect(saveFromContent.ok).toBe(true);
+    const saveContentJson = JSON.stringify(saveFromContent);
+    expect(saveContentJson).not.toContain('secret-llm.corp.internal');
+    expect(saveContentJson).not.toContain('providerFingerprint');
+    expect(saveContentJson).not.toContain('cachedKeys');
+    expect(saveContentJson).not.toContain('pageOverrides');
+    expect(saveContentJson).not.toContain('styleBuckets');
+    if (saveFromContent.ok) {
+      expect(Object.keys(saveFromContent.data as Record<string, unknown>).sort()).toEqual([
+        'mode',
+        'updatedAt',
+      ]);
+    }
+
+    // Seed a cached translation entry on this page
+    const snap = await getCacheEpochSnapshot(pageUrl, 'standard');
+    await commitBatchTranslationsAtomic({
+      pageUrl,
+      pageTitle: 'Article',
+      provider: {
+        type: 'openai-compatible',
+        baseUrl: internalBaseUrl,
+        model: 'corp-model',
+      },
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Secret source', translation: '译文' }],
+      bypassCache: false,
+      startGlobalClearVersion: snap.startGlobalClearVersion,
+      startNextEpoch: snap.startNextEpoch,
+      startPageEpoch: snap.startPageEpoch,
+      startStyleEpoch: snap.startStyleEpoch,
+      startProfileGeneration: snap.startProfileGeneration,
+      startProviderFingerprint: snap.existingProviderFingerprint,
+    });
+
+    const getFromContent = await handleRuntimeMessage(
+      { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl },
+      content,
+    );
+    expect(getFromContent.ok).toBe(true);
+    const getContentJson = JSON.stringify(getFromContent);
+    expect(getContentJson).not.toContain('secret-llm.corp.internal');
+    expect(getContentJson).not.toContain('providerFingerprint');
+    expect(getContentJson).not.toContain('cachedKeys');
+    expect(getContentJson).not.toContain('pageOverrides');
+    expect(getContentJson).not.toContain('styleBuckets');
+    if (getFromContent.ok) {
+      expect(getFromContent.data).toMatchObject({
+        mode: 'bilingual',
+        hasLiveCache: true,
+        liveCacheCount: 1,
+        matchesActiveProvider: true,
+      });
+      expect(Object.keys(getFromContent.data as Record<string, unknown>).sort()).toEqual([
+        'hasLiveCache',
+        'liveCacheCount',
+        'matchesActiveProvider',
+        'mode',
+        'updatedAt',
+      ]);
+    }
+
+    // Trusted popup/study surface still receives the full snapshot
+    const getFromPopup = await handleRuntimeMessage(
+      { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl },
+      popupSender,
+    );
+    expect(getFromPopup.ok).toBe(true);
+    if (getFromPopup.ok) {
+      expect(getFromPopup.data).toMatchObject({
+        pageUrl,
+        mode: 'bilingual',
+        hasLiveCache: true,
+        liveCacheCount: 1,
+      });
+      expect((getFromPopup.data as { providerFingerprint?: string }).providerFingerprint).toContain(
+        'secret-llm.corp.internal',
+      );
+    }
+  });
+
+  it('14. B2-F-002: prevents delayed GET_PUBLIC_SETTINGS/GET_SETTINGS from stale docA overwriting live docB and preserves tracked documentId on PING_CONTENT_READY', async () => {
+    const urlB = 'https://reader.example.com/page-b';
+    const urlA = 'https://reader.example.com/page-a';
+    openTabs = [makeTab(urlB, 10)];
+
+    let liveDocId = 'docB';
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY') {
+          if (opts?.documentId === undefined || opts.documentId === liveDocId) {
+            return { ok: true, ready: true };
+          }
+          throw new Error('Receiving end does not exist');
+        }
+        return { ok: true };
+      },
+    );
+
+    const senderB = makeContentSender(urlB, 10, 'docB');
+    const senderA = makeContentSender(urlB, 10, 'docA');
+    const senderAOldUrl = makeContentSender(urlA, 10, 'docA');
+
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderB)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docB')).toBe(true);
+
+    // Delayed GET_PUBLIC_SETTINGS & GET_SETTINGS from stale docA (same or old URL) MUST fail STALE_DOCUMENT
+    expect(await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderA)).toMatchObject({
+      ok: false,
+      code: 'STALE_DOCUMENT',
+    });
+    expect(await handleRuntimeMessage({ type: 'GET_SETTINGS' }, senderAOldUrl)).toMatchObject({
+      ok: false,
+      code: 'STALE_DOCUMENT',
+    });
+    expect(await isDocumentCurrentForTab(10, 'docB')).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(false);
+
+    // Legitimate navigation to docC (docB stops responding, docC responds ok: true) succeeds and supersedes docB
+    liveDocId = 'docC';
+    const urlC = 'https://reader.example.com/page-c';
+    openTabs = [makeTab(urlC, 10)];
+    const senderC = makeContentSender(urlC, 10, 'docC');
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderC)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docC')).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docB')).toBe(false);
+
+    // ensureAndDispatchTabCommand preserves tracked documentId when PING_CONTENT_READY omits documentId
+    const dispatchRes = await ensureAndDispatchTabCommand(10, { type: 'TOGGLE_BILINGUAL' });
+    expect(dispatchRes).toEqual({ delivered: true, injected: false });
+    expect(tabsSendMessage).toHaveBeenLastCalledWith(
+      10,
+      { type: 'TOGGLE_BILINGUAL', expectedUrl: urlC },
+      { frameId: 0, documentId: 'docC' },
+    );
+    expect(await isDocumentCurrentForTab(10, 'docC')).toBe(true);
+  });
+
+  it('15. B2-F-003 & B3-F-007: reconciles permission revocation via hydrated session tracked docs even when tab.url is redacted to undefined and scripting fails', async () => {
+    const revokedUrl = 'https://revoked-host.example.com/doc';
+    await recordActiveDocument(77, { documentId: 'doc-revoked-77', url: revokedUrl });
+    const encToken = await issueEncounterToken({
+      tabId: 77,
+      documentId: 'doc-revoked-77',
+      wordId: 'w1',
+      senseId: 's1',
+    });
+    const controller = new AbortController();
+    acquireLlmSlot({
+      kind: 'stream',
+      tabId: 77,
+      origin: 'http://127.0.0.1:3425',
+      controller,
+    });
+
+    // Simulate MV3 SW restart before permissions.onRemoved fires
+    simulateWorkerRestartForTest();
+
+    // Chrome redacts tab.url to undefined after permission removal, and scripting throws transiently
+    openTabs = [{ ...makeTab(revokedUrl, 77), url: undefined }];
+    const unregisterMock = chrome.scripting.unregisterContentScripts as ReturnType<typeof vi.fn>;
+    unregisterMock.mockRejectedValueOnce(new Error('scripting service unavailable'));
+    (chrome.scripting.getRegisteredContentScripts as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      [{ id: SITE_CONTENT_SCRIPT_ID }],
+    );
+
+    const res = await reconcilePermissionsChange({
+      pubSettings: {
+        ...DEFAULT_PUBLIC_SETTINGS,
+        siteAutoAttach: { allSites: false, origins: ['https://revoked-host.example.com/*'] },
+      },
+      removedOrigins: ['https://revoked-host.example.com/*'],
+    });
+
+    expect(res.torndownTabs).toBe(1);
+    expect(controller.signal.aborted).toBe(true);
+    expect(
+      await verifyEncounterToken(encToken, {
+        tabId: 77,
+        documentId: 'doc-revoked-77',
+        wordId: 'w1',
+        senseId: 's1',
+      }),
+    ).toBe(false);
+    expect(tabsSendMessage).toHaveBeenCalledWith(
+      77,
+      { type: 'TEARDOWN_CONTENT_INSTANCE', reason: 'permission_revoked' },
+      { frameId: 0, documentId: 'doc-revoked-77' },
+    );
+  });
+
+  it('16. B2-F-004: emits terminal TASK_CANCELLED when stream is aborted externally while keeping disconnect and caller-replaced streams silent', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          });
+        });
+      }),
+    );
+
+    const content = makeContentSender('https://reader.example.com/article', 10, 'doc-cancel-1');
+    const port1 = createMockPort(content);
+    attachStreamPort(port1.port);
+    port1.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'resilience',
+      paragraph: 'System resilience matters.',
+      sourceTitle: 'Article',
+      sourceUrl: 'https://reader.example.com/article',
+    });
+
+    await vi.waitFor(() => {
+      expect(getConcurrencySnapshot().globalActive).toBe(1);
+    });
+
+    // External cancellation (e.g. origin permission revoked) -> MUST emit terminal TASK_CANCELLED and release slot
+    expect(cancelOriginTasks('http://127.0.0.1:3425')).toBe(1);
+    await vi.waitFor(() => {
+      expect(port1.posted.some((e) => e.type === 'ERROR')).toBe(true);
+    });
+    expect(port1.posted.filter((e) => e.type === 'ERROR')).toHaveLength(1);
+    expect(port1.posted.find((e) => e.type === 'ERROR')).toMatchObject({
+      type: 'ERROR',
+      code: 'TASK_CANCELLED',
+    });
+    expect(getConcurrencySnapshot().globalActive).toBe(0);
+
+    // Caller-replaced message on same port keeps aborted prior request silent
+    const port2 = createMockPort(content);
+    attachStreamPort(port2.port);
+    port2.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'first',
+      paragraph: 'First paragraph.',
+      sourceTitle: 'Article',
+      sourceUrl: 'https://reader.example.com/article',
+    });
+    await vi.waitFor(() => {
+      expect(getConcurrencySnapshot().globalActive).toBe(1);
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(makeSseStream(['第二段译文']), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      ),
+    );
+    port2.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'second',
+      paragraph: 'Second paragraph.',
+      sourceTitle: 'Article',
+      sourceUrl: 'https://reader.example.com/article',
+    });
+    await vi.waitFor(() => {
+      expect(port2.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+    expect(port2.posted.some((e) => e.type === 'ERROR')).toBe(false);
+    expect(getConcurrencySnapshot().globalActive).toBe(0);
+  });
+
+  it('17. B2-F-005 & B2-F-006: counts diagnostic slots toward per-tab cap and enforces PROFILE_MISMATCH on cacheOnly without touching vault or network', async () => {
+    // 1. B2-F-005: 1 diagnostic + 2 batches on study tab 90 = 3 -> 4th slot rejected
+    const d1 = acquireLlmSlot({ kind: 'diagnostic', tabId: 90, origin: 'http://127.0.0.1:3425' });
+    const b1 = acquireLlmSlot({ kind: 'batch', tabId: 90, origin: 'http://127.0.0.1:3425' });
+    const b2 = acquireLlmSlot({ kind: 'batch', tabId: 90, origin: 'http://127.0.0.1:3425' });
+    expect(d1.ok && b1.ok && b2.ok).toBe(true);
+    expect(getConcurrencySnapshot().byTab[90]).toBe(3);
+    expect(acquireLlmSlot({ kind: 'stream', tabId: 90 })).toMatchObject({
+      ok: false,
+      code: 'CONCURRENCY_LIMIT',
+    });
+    if (d1.ok) d1.release();
+    if (b1.ok) b1.release();
+    if (b2.ok) b2.release();
+
+    // 2. B2-F-006: cacheOnly profile expectation check independent of vault and network permission
+    const pageUrl = 'https://reader.example.com/article';
+    const content = makeContentSender(pageUrl, 10, 'doc-cache-only-f006');
+    const styleRes = await handleRuntimeMessage(
+      { type: 'SET_TRANSLATION_STYLE', style: 'concise' },
+      studySender,
+    );
+    expect(styleRes.ok).toBe(true);
+
+    const pubRes = await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, content);
+    expect(pubRes.ok).toBe(true);
+    const currentPub = (pubRes as { ok: true; data: ContentPublicSettings }).data;
+    expect(currentPub.profileGeneration).toBe(1);
+
+    // Revoke ALL network permissions and ensure fetch is never called
+    grantedOrigins = [];
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const permContainsSpy = chrome.permissions.contains as ReturnType<typeof vi.fn>;
+    permContainsSpy.mockClear();
+
+    // Stale expectedProfileGeneration -> PROFILE_MISMATCH
+    const portStaleGen = createMockPort(content);
+    attachStreamPort(portStaleGen.port);
+    portStaleGen.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Cached paragraph'],
+      pageTitle: 'Article',
+      pageUrl,
+      expectedPageUrl: pageUrl,
+      cacheOnly: true,
+      expectedProviderFingerprint: currentPub.activeProviderFingerprint,
+      expectedProfileGeneration: 0,
+    });
+    await vi.waitFor(() => {
+      expect(portStaleGen.posted.some((e) => e.type === 'ERROR')).toBe(true);
+    });
+    expect(portStaleGen.posted[0]).toMatchObject({ type: 'ERROR', code: 'PROFILE_MISMATCH' });
+
+    // Stale expectedProviderFingerprint -> PROFILE_MISMATCH
+    const portStaleFp = createMockPort(content);
+    attachStreamPort(portStaleFp.port);
+    portStaleFp.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Cached paragraph'],
+      pageTitle: 'Article',
+      pageUrl,
+      expectedPageUrl: pageUrl,
+      cacheOnly: true,
+      expectedProviderFingerprint: 'fp:00000000000000000000000000000000',
+      expectedProfileGeneration: 1,
+    });
+    await vi.waitFor(() => {
+      expect(portStaleFp.posted.some((e) => e.type === 'ERROR')).toBe(true);
+    });
+    expect(portStaleFp.posted[0]).toMatchObject({ type: 'ERROR', code: 'PROFILE_MISMATCH' });
+
+    // Matching opaque activeProviderFingerprint + profileGeneration succeeds even with ZERO network permissions
+    const portMatch = createMockPort(content);
+    attachStreamPort(portMatch.port);
+    portMatch.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Cached paragraph'],
+      pageTitle: 'Article',
+      pageUrl,
+      expectedPageUrl: pageUrl,
+      cacheOnly: true,
+      expectedProviderFingerprint: currentPub.activeProviderFingerprint,
+      expectedProfileGeneration: 1,
+    });
+    await vi.waitFor(() => {
+      expect(portMatch.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(permContainsSpy).not.toHaveBeenCalled();
+  });
+
   it('12. wires background/index.ts lifecycle listeners (permissions onAdded/onRemoved, tabs.onRemoved cleanup, unknown port disconnect, and on-demand commands)', async () => {
     vi.resetModules();
 
@@ -1524,6 +1953,191 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
         { type: 'OPEN_DIALOG_BUBBLE', expectedUrl: 'https://reader.example.com/article' },
         { frameId: 0, documentId: 'doc-cmd-1' },
       );
+    });
+  });
+
+  it('18. B2-F-005 & B2-F-002: background/index.ts cancels study-tab diagnostics on tabs.onRemoved and distinguishes reload vs SPA navigation on tabs.onUpdated', async () => {
+    vi.resetModules();
+
+    const onRemovedTabListeners: Array<(tabId: number) => void> = [];
+    const onUpdatedTabListeners: Array<
+      (tabId: number, changeInfo: chrome.tabs.TabChangeInfo) => void
+    > = [];
+    const onMessageListeners: Array<
+      (
+        msg: unknown,
+        sender: chrome.runtime.MessageSender,
+        sendResponse: (res: unknown) => void,
+      ) => boolean
+    > = [];
+
+    let abortDiagnosticFetch!: () => void;
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((resolve, reject) => {
+        abortDiagnosticFetch = () => {
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        };
+        init?.signal?.addEventListener('abort', abortDiagnosticFetch);
+        // Second call resolves immediately
+        if (fetchMock.mock.calls.length > 1) {
+          resolve(
+            new Response(
+              JSON.stringify({
+                choices: [{ message: { content: 'OK' } }],
+                usage: { prompt_tokens: 4, completion_tokens: 1, total_tokens: 5 },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pageUrl = 'https://reader.example.com/article';
+    openTabs = [makeTab(pageUrl, 10), makeTab(`chrome-extension://${EXT_ID}/study.html#settings`, 90)];
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+        onInstalled: { addListener: vi.fn() },
+        onStartup: { addListener: vi.fn() },
+        onMessage: {
+          addListener: (
+            fn: (
+              msg: unknown,
+              sender: chrome.runtime.MessageSender,
+              sendResponse: (res: unknown) => void,
+            ) => boolean,
+          ) => onMessageListeners.push(fn),
+        },
+        onConnect: { addListener: vi.fn() },
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (key?: string) =>
+            key ? { [key]: storageMap[key] } : { ...storageMap },
+          ),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageMap, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete storageMap[key];
+          }),
+          setAccessLevel: vi.fn().mockResolvedValue(undefined),
+        },
+        session: {
+          get: vi.fn(async (key?: string) =>
+            key ? { [key]: sessionStorageMap[key] } : { ...sessionStorageMap },
+          ),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(sessionStorageMap, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete sessionStorageMap[key];
+          }),
+          setAccessLevel: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+      permissions: {
+        getAll: vi.fn(async () => ({ origins: [...grantedOrigins] })),
+        contains: vi.fn(async () => true),
+      },
+      scripting: {
+        getRegisteredContentScripts: vi.fn(async () => []),
+        registerContentScripts: vi.fn(async () => undefined),
+        unregisterContentScripts: vi.fn(async () => undefined),
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn(async () => [...dynamicRules]),
+        updateDynamicRules: updateDynamicRulesSpy,
+      },
+      tabs: {
+        get: vi.fn(async (tabId: number) => {
+          const found = openTabs.find((t) => t.id === tabId);
+          if (!found) throw new Error('Tab not found');
+          return found;
+        }),
+        query: vi.fn(async () => openTabs),
+        sendMessage: vi.fn().mockResolvedValue({ ok: true, ready: true }),
+        onRemoved: {
+          addListener: (fn: (tabId: number) => void) => onRemovedTabListeners.push(fn),
+        },
+        onUpdated: {
+          addListener: (fn: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo) => void) =>
+            onUpdatedTabListeners.push(fn),
+        },
+      },
+      commands: { onCommand: { addListener: vi.fn() } },
+    });
+
+    await import('../../src/background/index');
+    expect(onRemovedTabListeners).toHaveLength(1);
+    expect(onUpdatedTabListeners).toHaveLength(1);
+    expect(onMessageListeners).toHaveLength(1);
+
+    const dispatchViaIndex = (msg: unknown, sender: chrome.runtime.MessageSender) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        onMessageListeners[0](msg, sender, (res) => resolve(res as Record<string, unknown>));
+      });
+
+    // 1. Start TEST_CONNECTION on study tab 90
+    const diagPromise = dispatchViaIndex(
+      {
+        type: 'TEST_CONNECTION',
+        provider: {
+          id: 'local-magpie',
+          name: 'Magpie',
+          type: 'openai-compatible',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          model: 'codex/gpt-6.2-sol',
+          stripOriginHeader: true,
+        },
+      },
+      studySender,
+    );
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    // Close study tab 90 -> cancels in-flight diagnostic & frees diagnostic slot immediately
+    onRemovedTabListeners[0](90);
+    const cancelledDiag = await diagPromise;
+    expect(cancelledDiag).toMatchObject({ ok: false, code: 'ABORTED' });
+
+    const studySender2: chrome.runtime.MessageSender = {
+      ...studySender,
+      tab: makeTab(`chrome-extension://${EXT_ID}/study.html#settings`, 91),
+    };
+    const nextDiag = await dispatchViaIndex(
+      {
+        type: 'TEST_CONNECTION',
+        provider: {
+          id: 'local-magpie',
+          name: 'Magpie',
+          type: 'openai-compatible',
+          baseUrl: 'http://127.0.0.1:3425/v1',
+          model: 'codex/gpt-6.2-sol',
+          stripOriginHeader: true,
+        },
+      },
+      studySender2,
+    );
+    expect(nextDiag).toMatchObject({ ok: true });
+
+    // 2. Enroll doc-10 on tab 10, issue token, then fire SPA pushState (status undefined) -> still valid!
+    const tab10Sender = makeContentSender(pageUrl, 10, 'doc-10-spa');
+    expect((await dispatchViaIndex({ type: 'GET_PUBLIC_SETTINGS' }, tab10Sender)).ok).toBe(true);
+
+    onUpdatedTabListeners[0](10, { url: `${pageUrl}#section-2` });
+    expect((await dispatchViaIndex({ type: 'GET_SCAN_VOCABULARY' }, tab10Sender)).ok).toBe(true);
+
+    // 3. Fire full document load (status === 'loading') -> marks doc-10-spa stale immediately!
+    onUpdatedTabListeners[0](10, { status: 'loading' });
+    await vi.waitFor(async () => {
+      const scanAfterReload = await dispatchViaIndex({ type: 'GET_SCAN_VOCABULARY' }, tab10Sender);
+      expect(scanAfterReload).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
     });
   });
 });
