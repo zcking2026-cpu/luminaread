@@ -457,6 +457,7 @@ export function checkArchitecture({
         }
       }
 
+      const surfaceEntryAssets = new Map();
       for (const surface of [
         { name: 'Popup', htmlFile: 'popup.html' },
         { name: 'Study', htmlFile: 'study.html' },
@@ -470,6 +471,7 @@ export function checkArchitecture({
         const htmlContent = fs.readFileSync(htmlPath, 'utf8');
         const scriptRefs = extractHtmlLocalScriptRefs(htmlContent);
         const assetScriptRefs = scriptRefs.filter((ref) => ref.startsWith('assets/'));
+        const resolvedEntryAssets = new Set();
 
         if (assetScriptRefs.length === 0) {
           distViolations.push(
@@ -496,8 +498,24 @@ export function checkArchitecture({
               `dist/${surface.htmlFile} references missing ${surface.name} entry JS asset 'dist/${ref}'`,
             );
           } else {
+            if (isAssetRef) {
+              resolvedEntryAssets.add(relFromDist);
+            }
             checkFile(absRef, `dist/${relFromDist}`);
           }
+        }
+        surfaceEntryAssets.set(surface.name, resolvedEntryAssets);
+      }
+
+      const popupEntries = surfaceEntryAssets.get('Popup');
+      const studyEntries = surfaceEntryAssets.get('Study');
+      if (popupEntries && studyEntries && popupEntries.size > 0 && studyEntries.size > 0) {
+        const popupHasDistinct = Array.from(popupEntries).some((a) => !studyEntries.has(a));
+        const studyHasDistinct = Array.from(studyEntries).some((a) => !popupEntries.has(a));
+        if (!popupHasDistinct || !studyHasDistinct) {
+          distViolations.push(
+            'dist/popup.html and dist/study.html must reference distinct entry JS assets in dist/assets/',
+          );
         }
       }
     }

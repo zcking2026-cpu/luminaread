@@ -3,20 +3,10 @@ import { openBgStream, sendBgMessage, type OpenStreamFn } from '../../shared/mes
 import type { SentenceEntry } from '../../shared/types/models';
 import type { PuzzleType, SentencePuzzle } from '../../shared/types/puzzle';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
-
-interface PendingReviewAttempt {
-  optionId: string;
-  sentenceId: string;
-  solved: boolean;
-  puzzleType: PuzzleType;
-  hintsUsed: number;
-  clientOpId: string;
-}
-
-interface FailedReviewItem {
-  attempt: PendingReviewAttempt;
-  error: string;
-}
+import {
+  useSentenceReviewQueue,
+  type PendingReviewAttempt,
+} from './useSentenceReviewQueue';
 
 function makeReviewOpId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -37,6 +27,7 @@ export interface PuzzleStudioProps {
     puzzleType: PuzzleType,
     hintsUsed: number,
   ) => Promise<void>;
+  onSubmitReview?: (attempt: PendingReviewAttempt) => Promise<void>;
   sessionCache?: Map<string, SentencePuzzle>;
 }
 
@@ -54,6 +45,7 @@ export function PuzzleStudio({
   onDataChanged,
   openStream = openBgStream,
   onRecordReview,
+  onSubmitReview,
   sessionCache,
 }: PuzzleStudioProps) {
   const localCacheRef = useRef<Map<string, SentencePuzzle>>(new Map());
@@ -68,22 +60,13 @@ export function PuzzleStudio({
 
   const [revealedHints, setRevealedHints] = useState(0);
   const [chosenOptionId, setChosenOptionId] = useState<string | null>(null);
-  const [failedReviews, setFailedReviews] = useState<FailedReviewItem[]>([]);
-  const [savingOpIds, setSavingOpIds] = useState<string[]>([]);
   const [imitationDraft, setImitationDraft] = useState('');
   const [imitationStreaming, setImitationStreaming] = useState(false);
   const [imitationFeedback, setImitationFeedback] = useState('');
 
   const activeStreamRef = useRef<{ abort: () => void } | null>(null);
-  const mountedRef = useRef(true);
-  const inFlightReviewOpsRef = useRef<Set<string>>(new Set());
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const localReviewQueue = useSentenceReviewQueue({ onDataChanged, onRecordReview });
+  const isExternallyManagedReview = onSubmitReview !== undefined && onRecordReview === undefined;
 
   const loadCandidates = useCallback(async () => {
     const [due, all] = await Promise.all([
@@ -172,62 +155,6 @@ export function PuzzleStudio({
     };
   }, [activeSentence, puzzleType, generatePuzzle]);
 
-  const submitReview = useCallback(
-    async (attempt: PendingReviewAttempt) => {
-      const opId = attempt.clientOpId;
-      if (inFlightReviewOpsRef.current.has(opId)) return;
-      inFlightReviewOpsRef.current.add(opId);
-      setSavingOpIds((prev) => (prev.includes(opId) ? prev : [...prev, opId]));
-      try {
-        if (onRecordReview) {
-          await onRecordReview(
-            attempt.sentenceId,
-            attempt.solved,
-            attempt.puzzleType,
-            attempt.hintsUsed,
-          );
-        } else {
-          await sendBgMessage({
-            type: 'RECORD_SENTENCE_REVIEW',
-            sentenceId: attempt.sentenceId,
-            solved: attempt.solved,
-            puzzleType: attempt.puzzleType,
-            hintsUsed: attempt.hintsUsed,
-            clientOpId: opId,
-          });
-          if (mountedRef.current) {
-            onDataChanged?.();
-          }
-        }
-        if (!mountedRef.current) return;
-        setFailedReviews((prev) => prev.filter((item) => item.attempt.clientOpId !== opId));
-      } catch (err) {
-        if (!mountedRef.current) return;
-        const message =
-          err instanceof Error && err.message ? err.message : '复习记录保存失败，请点击重试。';
-        setFailedReviews((prev) => {
-          const exists = prev.some((item) => item.attempt.clientOpId === opId);
-          if (exists) {
-            return prev.map((item) =>
-              item.attempt.clientOpId === opId ? { attempt, error: message } : item,
-            );
-          }
-          return [...prev, { attempt, error: message }];
-        });
-      } finally {
-        inFlightReviewOpsRef.current.delete(opId);
-        if (mountedRef.current) {
-          setSavingOpIds((prev) => prev.filter((id) => id !== opId));
-        }
-      }
-    },
-    [onDataChanged, onRecordReview],
-  );
-
-  const dismissFailedReview = (clientOpId: string) => {
-    setFailedReviews((prev) => prev.filter((item) => item.attempt.clientOpId !== clientOpId));
-  };
-
   const handleChooseOption = async (optionId: string) => {
     if (!puzzle || !activeSentence || chosenOptionId !== null) {
       return;
@@ -241,7 +168,11 @@ export function PuzzleStudio({
       clientOpId: makeReviewOpId(),
     };
     setChosenOptionId(optionId);
-    await submitReview(attempt);
+    if (isExternallyManagedReview && onSubmitReview) {
+      await onSubmitReview(attempt);
+    } else {
+      await localReviewQueue.submitReview(attempt);
+    }
   };
 
   const handleNextSentence = () => {
@@ -339,36 +270,37 @@ export function PuzzleStudio({
         </div>
       </section>
 
-      {failedReviews.map((item) => {
-        const isRetrying = savingOpIds.includes(item.attempt.clientOpId);
-        return (
-          <div
-            key={item.attempt.clientOpId}
-            className="study-notice study-notice--warn"
-            role="alert"
-          >
-            <div>{item.error}</div>
-            <div className="study-row" style={{ marginTop: 10 }}>
-              <button
-                type="button"
-                className="study-btn study-btn--primary"
-                disabled={isRetrying}
-                onClick={() => void submitReview(item.attempt)}
-              >
-                重试保存复习记录
-              </button>
-              <button
-                type="button"
-                className="study-btn"
-                disabled={isRetrying}
-                onClick={() => dismissFailedReview(item.attempt.clientOpId)}
-              >
-                忽略此条
-              </button>
+      {!isExternallyManagedReview &&
+        localReviewQueue.failedReviews.map((item) => {
+          const isRetrying = localReviewQueue.savingOpIds.includes(item.attempt.clientOpId);
+          return (
+            <div
+              key={item.attempt.clientOpId}
+              className="study-notice study-notice--warn"
+              role="alert"
+            >
+              <div>{item.error}</div>
+              <div className="study-row" style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="study-btn study-btn--primary"
+                  disabled={isRetrying}
+                  onClick={() => void localReviewQueue.submitReview(item.attempt)}
+                >
+                  重试保存复习记录
+                </button>
+                <button
+                  type="button"
+                  className="study-btn"
+                  disabled={isRetrying}
+                  onClick={() => localReviewQueue.dismissFailedReview(item.attempt.clientOpId)}
+                >
+                  忽略此条
+                </button>
+              </div>
             </div>
-          </div>
-        );
-      })}
+          );
+        })}
 
       <section className="study-card">
         {loading && <div className="study-muted">正在结合这条长难句构思一道冷静思考题…</div>}

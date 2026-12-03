@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { sendBgMessage } from '../../shared/messaging';
+import { openBgStream, sendBgMessage, type OpenStreamFn } from '../../shared/messaging';
 import type { SentenceEntry } from '../../shared/types/models';
 import type { SentencePuzzle } from '../../shared/types/puzzle';
 import {
@@ -11,6 +11,11 @@ import { NotebookView } from './NotebookView';
 import { PuzzleStudio } from './PuzzleStudio';
 import { SettingsView } from './SettingsView';
 import { StudyNav, type StudyTabId } from './StudyNav';
+import { useSentenceReviewQueue } from './useSentenceReviewQueue';
+
+export interface StudyAppProps {
+  openStream?: OpenStreamFn;
+}
 
 function readTabFromHash(): StudyTabId {
   const hash = window.location.hash.replace(/^#/, '');
@@ -20,7 +25,7 @@ function readTabFromHash(): StudyTabId {
   return 'puzzle';
 }
 
-export function StudyApp() {
+export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
   const [activeTab, setActiveTab] = useState<StudyTabId>(readTabFromHash);
   const [dueSentenceCount, setDueSentenceCount] = useState(0);
   const [focusedSentenceId, setFocusedSentenceId] = useState<string | null>(null);
@@ -38,6 +43,10 @@ export function StudyApp() {
       // ignore
     }
   }, []);
+
+  const reviewQueue = useSentenceReviewQueue({
+    onDataChanged: refreshDueCount,
+  });
 
   useEffect(() => {
     void refreshDueCount();
@@ -65,6 +74,41 @@ export function StudyApp() {
         dueSentenceCount={dueSentenceCount}
       />
 
+      {reviewQueue.failedReviews.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
+          {reviewQueue.failedReviews.map((item) => {
+            const isRetrying = reviewQueue.savingOpIds.includes(item.attempt.clientOpId);
+            return (
+              <div
+                key={item.attempt.clientOpId}
+                className="study-notice study-notice--warn"
+                role="alert"
+              >
+                <div>{item.error}</div>
+                <div className="study-row" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="study-btn study-btn--primary"
+                    disabled={isRetrying}
+                    onClick={() => void reviewQueue.submitReview(item.attempt)}
+                  >
+                    重试保存复习记录
+                  </button>
+                  <button
+                    type="button"
+                    className="study-btn"
+                    disabled={isRetrying}
+                    onClick={() => reviewQueue.dismissFailedReview(item.attempt.clientOpId)}
+                  >
+                    忽略此条
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       <main>
         {activeTab === 'puzzle' && (
           <PuzzleStudio
@@ -72,6 +116,8 @@ export function StudyApp() {
             onClearFocus={() => setFocusedSentenceId(null)}
             onOpenSettings={() => selectTab('settings')}
             onDataChanged={() => void refreshDueCount()}
+            onSubmitReview={reviewQueue.submitReview}
+            openStream={openStream}
             sessionCache={puzzleSessionCacheRef.current}
           />
         )}

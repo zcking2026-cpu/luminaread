@@ -284,5 +284,29 @@ describe('architecture DAG & boundary checker', () => {
     } finally {
       fs.rmSync(validDistRoot, { recursive: true, force: true });
     }
+
+    // (d) Popup and Study pointing to the same single entry JS asset -> fails
+    const sharedEntryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-dist-d-'));
+    try {
+      writeFixtureFiles(sharedEntryRoot, {
+        'src/shared/ok.ts': `export const ok = true;\n`,
+        'dist/content.js': `console.log('content clean');\n`,
+        'dist/popup.html': `<!doctype html><html><head><script type="module" src="/assets/shared-entry.js"></script></head></html>`,
+        'dist/study.html': `<!doctype html><html><head><script type="module" src="/assets/shared-entry.js"></script></head></html>`,
+        'dist/assets/shared-entry.js': `console.log('same bundle');\n`,
+      });
+
+      const sharedRes = checkArchitecture({
+        rootDir: sharedEntryRoot,
+        checkDist: true,
+        enforceLineLimits: false,
+      });
+      expect(sharedRes.ok).toBe(false);
+      expect(
+        sharedRes.distViolations.some((v: string) => v.includes('distinct entry JS assets')),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(sharedEntryRoot, { recursive: true, force: true });
+    }
   });
 });
