@@ -2581,6 +2581,7 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
     expect(listedSentences.ok).toBe(true);
     if (listedSentences.ok) {
       const sentences = listedSentences.data as Array<{
+        id: string;
         sentence: string;
         followUpHistory: Array<{ role: string; content: string; createdAt: number }>;
       }>;
@@ -2591,6 +2592,103 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
         { role: 'user', content: '长难句新问', createdAt: 4000 },
         { role: 'assistant', content: newReply, createdAt: 4001 },
       ]);
+
+      // 5) Overlapping concurrent saves + follow-up appends preserve EVERY turn atomically (F-001)
+      const wordRes = await handleRuntimeMessage({ type: 'LIST_WORDS' }, studySender);
+      const savedWord = (wordRes.ok
+        ? (wordRes.data as Array<{ id: string; lemma: string; senses: Array<{ senseId: string }> }>).find(
+            (w) => w.lemma === 'tenacious',
+          )
+        : undefined)!;
+
+      const concurrentWordResults = await Promise.all([
+        handleRuntimeMessage(
+          {
+            type: 'UPSERT_WORD_SENSE',
+            input: {
+              ...wordInputBase,
+              followUpHistory: [{ role: 'user', content: '并发词追问 A', createdAt: 5001 }],
+            },
+          },
+          contentSender,
+        ),
+        handleRuntimeMessage(
+          {
+            type: 'UPSERT_WORD_SENSE',
+            input: {
+              ...wordInputBase,
+              followUpHistory: [{ role: 'user', content: '并发词追问 B', createdAt: 5002 }],
+            },
+          },
+          contentSender,
+        ),
+        handleRuntimeMessage(
+          {
+            type: 'APPEND_WORD_FOLLOWUP',
+            wordId: savedWord.id,
+            senseId: savedWord.senses[0].senseId,
+            messages: [{ role: 'assistant', content: '并发词追加 C', createdAt: 5003 }],
+          },
+          studySender,
+        ),
+      ]);
+      expect(concurrentWordResults.every((r) => r.ok)).toBe(true);
+
+      const concurrentSentResults = await Promise.all([
+        handleRuntimeMessage(
+          {
+            type: 'UPSERT_SENTENCE',
+            input: {
+              ...sentInputBase,
+              followUpHistory: [{ role: 'user', content: '并发句追问 A', createdAt: 6001 }],
+            },
+          },
+          contentSender,
+        ),
+        handleRuntimeMessage(
+          {
+            type: 'UPSERT_SENTENCE',
+            input: {
+              ...sentInputBase,
+              followUpHistory: [{ role: 'user', content: '并发句追问 B', createdAt: 6002 }],
+            },
+          },
+          contentSender,
+        ),
+        handleRuntimeMessage(
+          {
+            type: 'APPEND_SENTENCE_FOLLOWUP',
+            sentenceId: sentences[0].id,
+            messages: [{ role: 'assistant', content: '并发句追加 C', createdAt: 6003 }],
+          },
+          studySender,
+        ),
+      ]);
+      expect(concurrentSentResults.every((r) => r.ok)).toBe(true);
+
+      const finalWords = await handleRuntimeMessage({ type: 'LIST_WORDS' }, studySender);
+      expect(finalWords.ok).toBe(true);
+      if (finalWords.ok) {
+        const w = (finalWords.data as Array<{ lemma: string; senses: Array<{ followUpHistory: Array<{ content: string }> }> }>).find(
+          (item) => item.lemma === 'tenacious',
+        );
+        const contents = w?.senses[0].followUpHistory.map((m) => m.content) ?? [];
+        expect(contents).toContain('并发词追问 A');
+        expect(contents).toContain('并发词追问 B');
+        expect(contents).toContain('并发词追加 C');
+        expect(contents).toHaveLength(7);
+      }
+
+      const finalSents = await handleRuntimeMessage({ type: 'LIST_SENTENCES' }, studySender);
+      expect(finalSents.ok).toBe(true);
+      if (finalSents.ok) {
+        const s = (finalSents.data as Array<{ followUpHistory: Array<{ content: string }> }>)[0];
+        const contents = s.followUpHistory.map((m) => m.content);
+        expect(contents).toContain('并发句追问 A');
+        expect(contents).toContain('并发句追问 B');
+        expect(contents).toContain('并发句追加 C');
+        expect(contents).toHaveLength(7);
+      }
     }
   });
 });

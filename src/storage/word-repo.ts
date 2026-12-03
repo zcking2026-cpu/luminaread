@@ -72,8 +72,10 @@ export async function upsertWordSense(
 ): Promise<{ word: WordEntry; sense: WordSense; deduplicated: boolean }> {
   const db = await getDb();
   const lemma = normalizeLemma(input.lemma || input.displayWord || input.wordForm);
-  const existing = await db.getFromIndex('words', 'by-lemma', lemma);
   const trimmedOriginal = input.originalSentence.trim();
+  const tx = db.transaction('words', 'readwrite');
+  const store = tx.objectStore('words');
+  const existing = await store.index('by-lemma').get(lemma);
 
   if (existing) {
     const matchIdx = existing.senses.findIndex(
@@ -100,7 +102,8 @@ export async function upsertWordSense(
         updatedAt: now,
       };
       existing.senses[matchIdx] = updatedSense;
-      await db.put('words', existing);
+      await store.put(existing);
+      await tx.done;
       return { word: existing, sense: updatedSense, deduplicated: true };
     }
 
@@ -128,7 +131,8 @@ export async function upsertWordSense(
 
     existing.senses.push(newSense);
     existing.muted = false;
-    await db.put('words', existing);
+    await store.put(existing);
+    await tx.done;
     return { word: existing, sense: newSense, deduplicated: false };
   }
 
@@ -165,7 +169,8 @@ export async function upsertWordSense(
     updatedAt: now,
   };
 
-  await db.put('words', word);
+  await store.put(word);
+  await tx.done;
   return { word, sense: firstSense, deduplicated: false };
 }
 
@@ -194,14 +199,23 @@ export async function appendWordFollowUp(
   messages: FollowUpMessage[],
 ): Promise<WordEntry> {
   const db = await getDb();
-  const word = await db.get('words', wordId);
-  if (!word) throw new Error(`WordEntry not found: ${wordId}`);
+  const tx = db.transaction('words', 'readwrite');
+  const store = tx.objectStore('words');
+  const word = await store.get(wordId);
+  if (!word) {
+    await tx.done;
+    throw new Error(`WordEntry not found: ${wordId}`);
+  }
   const sense = word.senses.find((s) => s.senseId === senseId);
-  if (!sense) throw new Error(`WordSense not found: ${senseId}`);
-  sense.followUpHistory = [...sense.followUpHistory, ...messages];
+  if (!sense) {
+    await tx.done;
+    throw new Error(`WordSense not found: ${senseId}`);
+  }
+  sense.followUpHistory = mergeFollowUpHistory(sense.followUpHistory, messages);
   sense.updatedAt = Date.now();
   word.updatedAt = sense.updatedAt;
-  await db.put('words', word);
+  await store.put(word);
+  await tx.done;
   return word;
 }
 

@@ -58,7 +58,9 @@ export async function upsertSentence(
 ): Promise<{ entry: SentenceEntry; deduplicated: boolean }> {
   const db = await getDb();
   const trimmed = input.sentence.trim();
-  const all = await db.getAll('sentences');
+  const tx = db.transaction('sentences', 'readwrite');
+  const store = tx.objectStore('sentences');
+  const all = await store.getAll();
   const existing = all.find(
     (s) => s.sourceUrl === input.sourceUrl && s.sentence.trim() === trimmed,
   );
@@ -77,7 +79,8 @@ export async function upsertSentence(
       followUpHistory: mergeFollowUpHistory(existing.followUpHistory, input.followUpHistory),
       updatedAt: now,
     };
-    await db.put('sentences', updated);
+    await store.put(updated);
+    await tx.done;
     return { entry: updated, deduplicated: true };
   }
 
@@ -98,7 +101,8 @@ export async function upsertSentence(
     createdAt: now,
     updatedAt: now,
   };
-  await db.put('sentences', entry);
+  await store.put(entry);
+  await tx.done;
   return { entry, deduplicated: false };
 }
 
@@ -112,11 +116,17 @@ export async function appendSentenceFollowUp(
   messages: FollowUpMessage[],
 ): Promise<SentenceEntry> {
   const db = await getDb();
-  const entry = await db.get('sentences', id);
-  if (!entry) throw new Error(`SentenceEntry not found: ${id}`);
-  entry.followUpHistory = [...entry.followUpHistory, ...messages];
+  const tx = db.transaction('sentences', 'readwrite');
+  const store = tx.objectStore('sentences');
+  const entry = await store.get(id);
+  if (!entry) {
+    await tx.done;
+    throw new Error(`SentenceEntry not found: ${id}`);
+  }
+  entry.followUpHistory = mergeFollowUpHistory(entry.followUpHistory, messages);
   entry.updatedAt = Date.now();
-  await db.put('sentences', entry);
+  await store.put(entry);
+  await tx.done;
   return entry;
 }
 
