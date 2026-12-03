@@ -148,7 +148,13 @@ describe('LLM adapters', () => {
       {},
     );
     expect(full).toBe('Calm reading');
-    expect(fetchMock.mock.calls[0][0]).toContain('gemini-2.5-flash:streamGenerateContent?alt=sse');
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
+    );
+    expect(url).not.toContain('key=');
+    expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe('g-key');
+    expect(init.redirect).toBe('error');
   });
 
   it('Anthropic adapter parses content_block_delta SSE events', async () => {

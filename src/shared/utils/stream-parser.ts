@@ -448,11 +448,14 @@ export function parseSectionedTranslationStream(
       const nextIndex = matches[i + 1].index ?? cleaned.length;
       if (idx >= 0 && idx < expectedCount) {
         const body = stripSectionWrappers(cleaned.slice(start, nextIndex));
-        if (body) {
+        if (body && !completed[idx]) {
           completed[idx] = body;
         }
       }
     } else if (idx >= 0 && idx < expectedCount) {
+      if (completed[idx]) {
+        return { completed };
+      }
       let tail = cleaned
         .slice(start)
         .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
@@ -493,7 +496,7 @@ export function finalizeSectionedTranslationStream(
     const end =
       i + 1 < matches.length ? (matches[i + 1].index ?? cleaned.length) : cleaned.length;
     const body = stripSectionWrappers(cleaned.slice(start, end));
-    if (body) {
+    if (body && !result[idx]) {
       result[idx] = body;
     }
   }

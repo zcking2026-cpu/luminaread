@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { syncOriginStripRules, DNR_RULE_ID_BASE, extractHostFilter } from '../../src/background/dnr';
+import {
+  syncOriginStripRules,
+  DNR_RULE_ID_BASE,
+  extractHostFilter,
+  resetDnrStateForTest,
+} from '../../src/background/dnr';
 import { DEFAULT_SETTINGS, type Settings } from '../../src/shared/types/settings';
 
 describe('DNR Origin-strip rules for local gateways', () => {
@@ -7,12 +12,16 @@ describe('DNR Origin-strip rules for local gateways', () => {
   let getDynamicRules: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    resetDnrStateForTest();
     updateDynamicRules = vi.fn().mockResolvedValue(undefined);
     getDynamicRules = vi.fn().mockResolvedValue([
       { id: DNR_RULE_ID_BASE },
       { id: 42 }, // unrelated rule must NOT be removed
     ]);
     vi.stubGlobal('chrome', {
+      runtime: {
+        id: 'test-extension-id',
+      },
       declarativeNetRequest: {
         updateDynamicRules,
         getDynamicRules,
@@ -23,13 +32,14 @@ describe('DNR Origin-strip rules for local gateways', () => {
     });
   });
 
-  it('extracts host urlFilter cleanly from local and custom URLs', () => {
-    expect(extractHostFilter('http://127.0.0.1:8000/v1')).toBe('http://127.0.0.1:8000/*');
-    expect(extractHostFilter('http://localhost:11434/v1/')).toBe('http://localhost:11434/*');
+  it('extracts anchored endpoint urlFilter cleanly from local and custom URLs', () => {
+    expect(extractHostFilter('http://127.0.0.1:8000/v1')).toBe('|http://127.0.0.1:8000/v1/*');
+    expect(extractHostFilter('http://localhost:11434/v1/')).toBe('|http://localhost:11434/v1/*');
+    expect(extractHostFilter('http://127.0.0.1:8000')).toBe('|http://127.0.0.1:8000/*');
     expect(extractHostFilter('not-a-url')).toBeNull();
   });
 
-  it('registers Origin-stripping dynamic rule for local Magpie host and removes only managed rule IDs', async () => {
+  it('registers Origin-stripping dynamic rule for local Magpie host with initiatorDomains and removes only managed rule IDs', async () => {
     const settings: Settings = {
       ...DEFAULT_SETTINGS,
       primaryProvider: {
@@ -53,7 +63,8 @@ describe('DNR Origin-strip rules for local gateways', () => {
         requestHeaders: [{ header: 'Origin', operation: 'remove' }],
       },
       condition: {
-        urlFilter: 'http://127.0.0.1:8000/*',
+        urlFilter: '|http://127.0.0.1:8000/v1/*',
+        initiatorDomains: ['test-extension-id'],
       },
     });
   });

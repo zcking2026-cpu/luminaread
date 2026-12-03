@@ -1,6 +1,21 @@
 import type { ProviderConfig } from '../../shared/types/settings';
 import { normalizeBaseUrl } from '../../shared/utils/url';
-import type { LlmAdapter, LlmMessage, ModelInfo, RawUsage, StreamOptions } from '../types';
+import { resolveAndValidateLlmEndpoint } from '../../shared/validation/url-security';
+import {
+  assertSafeStreamBytes,
+  MAX_JSON_RESPONSE_BYTES,
+  MAX_STREAM_RESPONSE_BYTES,
+  readBoundedErrorBody,
+  readBoundedText,
+} from '../http-safety';
+import {
+  LlmError,
+  type LlmAdapter,
+  type LlmMessage,
+  type ModelInfo,
+  type RawUsage,
+  type StreamOptions,
+} from '../types';
 
 const endpointsWithoutStreamOptions = new Set<string>();
 
@@ -38,16 +53,12 @@ function emitOpenAiUsage(
   }
 }
 
-function trimTrailingSlash(url: string): string {
-  return url.trim().replace(/\/+$/, '');
-}
-
 async function consumeSseLines(
   response: Response,
   onData: (data: string) => void,
 ): Promise<void> {
   if (!response.body) {
-    const text = await response.text();
+    const text = await readBoundedText(response, MAX_STREAM_RESPONSE_BYTES);
     for (const line of text.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed.startsWith('data:')) {
@@ -60,27 +71,41 @@ async function consumeSseLines(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let totalBytes = 0;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
-    for (const line of lines) {
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        try {
+          assertSafeStreamBytes(totalBytes);
+        } catch (err) {
+          await reader.cancel().catch(() => {});
+          throw err;
+        }
+        buffer += decoder.decode(value, { stream: true });
+      }
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('data:')) {
+          onData(trimmed.slice(5).trim());
+        }
+      }
+    }
+
+    buffer += decoder.decode();
+    for (const line of buffer.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed.startsWith('data:')) {
         onData(trimmed.slice(5).trim());
       }
     }
-  }
-
-  buffer += decoder.decode();
-  for (const line of buffer.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('data:')) {
-      onData(trimmed.slice(5).trim());
-    }
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -90,7 +115,11 @@ export const openAiCompatibleAdapter = {
     messages: LlmMessage[],
     options: StreamOptions,
   ): Promise<string> {
-    const endpoint = `${trimTrailingSlash(config.baseUrl)}/chat/completions`;
+    const resolved = resolveAndValidateLlmEndpoint(config.baseUrl, '/chat/completions');
+    if (!resolved.ok) {
+      throw new LlmError('INVALID_URL', resolved.error);
+    }
+    const endpoint = resolved.endpointUrl;
     const normBase = normalizeBaseUrl(config.baseUrl);
     const includeStreamOptions = !normBase || !endpointsWithoutStreamOptions.has(normBase);
     const headers: Record<string, string> = {
@@ -114,14 +143,17 @@ export const openAiCompatibleAdapter = {
       method: 'POST',
       headers,
       signal: options.signal,
+      redirect: 'error',
       body: buildBody(includeStreamOptions),
     });
 
     if (includeStreamOptions && res.status === 400) {
+      await res.body?.cancel().catch(() => {});
       res = await fetch(endpoint, {
         method: 'POST',
         headers,
         signal: options.signal,
+        redirect: 'error',
         body: buildBody(false),
       });
       if (res.ok && normBase) {
@@ -130,7 +162,7 @@ export const openAiCompatibleAdapter = {
     }
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
+      const errBody = await readBoundedErrorBody(res);
       const err = new Error(errBody || `HTTP ${res.status}`);
       (err as Error & { status?: number }).status = res.status;
       throw err;
@@ -141,7 +173,8 @@ export const openAiCompatibleAdapter = {
     const contentType = res.headers.get('content-type') ?? '';
     // Graceful fallback if local gateway ignores stream=true and returns plain JSON
     if (contentType.includes('application/json')) {
-      const data = (await res.json()) as {
+      const jsonText = await readBoundedText(res, MAX_JSON_RESPONSE_BYTES);
+      const data = JSON.parse(jsonText) as {
         choices?: Array<{ message?: { content?: string } }>;
         usage?: OpenAiUsagePayload | null;
       };
@@ -175,20 +208,25 @@ export const openAiCompatibleAdapter = {
   },
 
   async listModels(config: ProviderConfig, signal?: AbortSignal): Promise<ModelInfo[]> {
-    const endpoint = `${trimTrailingSlash(config.baseUrl)}/models`;
+    const resolved = resolveAndValidateLlmEndpoint(config.baseUrl, '/models');
+    if (!resolved.ok) {
+      throw new LlmError('INVALID_URL', resolved.error);
+    }
+    const endpoint = resolved.endpointUrl;
     const headers: Record<string, string> = {};
     const apiKey = config.apiKey?.trim();
     if (apiKey) {
       headers['Authorization'] = `Bearer ${apiKey}`;
     }
-    const res = await fetch(endpoint, { method: 'GET', headers, signal });
+    const res = await fetch(endpoint, { method: 'GET', headers, signal, redirect: 'error' });
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
+      const errBody = await readBoundedErrorBody(res);
       const err = new Error(errBody || `HTTP ${res.status}`);
       (err as Error & { status?: number }).status = res.status;
       throw err;
     }
-    const json = (await res.json()) as { data?: Array<{ id?: string }> };
+    const jsonText = await readBoundedText(res, MAX_JSON_RESPONSE_BYTES);
+    const json = JSON.parse(jsonText) as { data?: Array<{ id?: string }> };
     if (!Array.isArray(json.data)) return [];
     return json.data
       .filter((m): m is { id: string } => typeof m?.id === 'string' && m.id.length > 0)

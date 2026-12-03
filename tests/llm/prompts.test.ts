@@ -21,7 +21,8 @@ describe('LLM prompts role alternation', () => {
     });
 
     expect(firstTurn[0].role).toBe('system');
-    expect(firstTurn[0].content).toContain('restraint');
+    expect(firstTurn[0].content).not.toContain('restraint');
+    expect(firstTurn[1].content).toContain('restraint');
     expect(firstTurn.slice(1).map((m) => m.role)).toEqual(['user']);
 
     const multiTurn = buildFollowUpMessages({

@@ -1,5 +1,13 @@
 import type { ProviderConfig } from '../../shared/types/settings';
-import type { LlmAdapter, LlmMessage, RawUsage, StreamOptions } from '../types';
+import { resolveAndValidateLlmEndpoint } from '../../shared/validation/url-security';
+import { assertSafeStreamBytes, readBoundedErrorBody } from '../http-safety';
+import {
+  LlmError,
+  type LlmAdapter,
+  type LlmMessage,
+  type RawUsage,
+  type StreamOptions,
+} from '../types';
 
 interface AnthropicUsagePayload {
   input_tokens?: number;
@@ -33,17 +41,18 @@ function mergeAnthropicUsage(
   return updated;
 }
 
-function trimTrailingSlash(url: string): string {
-  return url.trim().replace(/\/+$/, '');
-}
-
 export const anthropicAdapter: LlmAdapter = {
   async streamChat(
     config: ProviderConfig,
     messages: LlmMessage[],
     options: StreamOptions,
   ): Promise<string> {
-    const endpoint = `${trimTrailingSlash(config.baseUrl)}/messages`;
+    const resolved = resolveAndValidateLlmEndpoint(config.baseUrl, '/messages');
+    if (!resolved.ok) {
+      throw new LlmError('INVALID_URL', resolved.error);
+    }
+    const endpoint = resolved.endpointUrl;
+
     const systemMsg = messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
@@ -67,6 +76,7 @@ export const anthropicAdapter: LlmAdapter = {
       method: 'POST',
       headers,
       signal: options.signal,
+      redirect: 'error',
       body: JSON.stringify({
         model: config.model.trim(),
         max_tokens: 4096,
@@ -78,7 +88,7 @@ export const anthropicAdapter: LlmAdapter = {
     });
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
+      const errBody = await readBoundedErrorBody(res);
       const err = new Error(errBody || `HTTP ${res.status}`);
       (err as Error & { status?: number }).status = res.status;
       throw err;
@@ -92,6 +102,7 @@ export const anthropicAdapter: LlmAdapter = {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let totalBytes = 0;
     const runningUsage: RawUsage = {};
     let streamError: Error | null = null;
 
@@ -139,28 +150,41 @@ export const anthropicAdapter: LlmAdapter = {
       }
     };
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? '';
-      for (const line of lines) {
-        handleLine(line);
-        if (streamError) {
-          await reader.cancel().catch(() => {});
-          throw streamError;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          try {
+            assertSafeStreamBytes(totalBytes);
+          } catch (err) {
+            await reader.cancel().catch(() => {});
+            throw err;
+          }
+          buffer += decoder.decode(value, { stream: true });
+        }
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          handleLine(line);
+          if (streamError) {
+            await reader.cancel().catch(() => {});
+            throw streamError;
+          }
         }
       }
-    }
-    buffer += decoder.decode();
-    if (buffer) {
-      for (const line of buffer.split(/\r?\n/)) {
-        handleLine(line);
-        if (streamError) {
-          throw streamError;
+      buffer += decoder.decode();
+      if (buffer) {
+        for (const line of buffer.split(/\r?\n/)) {
+          handleLine(line);
+          if (streamError) {
+            throw streamError;
+          }
         }
       }
+    } finally {
+      reader.releaseLock();
     }
 
     return full;

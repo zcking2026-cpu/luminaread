@@ -1,9 +1,15 @@
+import { acquireEndpointUse } from '../background/dnr';
 import type { ProviderConfig } from '../shared/types/settings';
 import {
   estimateMessagesTokens,
   estimateTextTokens,
   isLocalOrLanBaseUrl,
 } from '../shared/utils/pricing';
+import {
+  LLM_DIAGNOSTIC_TIMEOUT_MS,
+  LLM_STREAM_TIMEOUT_MS,
+} from '../shared/validation/limits';
+import { validateLlmBaseUrl } from '../shared/validation/url-security';
 import { openAiCompatibleAdapter } from './adapters/openai-compatible';
 import { geminiAdapter } from './adapters/gemini';
 import { anthropicAdapter } from './adapters/anthropic';
@@ -96,20 +102,94 @@ function getAdapter(config: ProviderConfig): LlmAdapter {
   }
 }
 
-function validateConfig(config: ProviderConfig): void {
+function validateConfig(config: ProviderConfig) {
   if (!config.baseUrl?.trim() || !config.model?.trim()) {
     throw new LlmError(
       'MISSING_CONFIG',
       '请先在“安静书房 → 模型设置”中填写完整的接口地址（Base URL）和模型名称。',
     );
   }
+  const urlCheck = validateLlmBaseUrl(config.baseUrl);
+  if (!urlCheck.ok) {
+    throw new LlmError('INVALID_URL', urlCheck.error);
+  }
   if (config.type !== 'openai-compatible' && !config.apiKey?.trim()) {
     throw new LlmError('MISSING_CONFIG', '该原生接口需要填写 API Key 后才能调用。');
   }
+  return urlCheck;
 }
 
-function classifyError(err: unknown, config: ProviderConfig): LlmError {
+async function assertHostPermission(originPattern: string): Promise<void> {
+  if (typeof chrome === 'undefined' || typeof chrome.permissions?.contains !== 'function') {
+    return;
+  }
+  let granted = false;
+  try {
+    granted = await chrome.permissions.contains({ origins: [originPattern] });
+  } catch {
+    granted = false;
+  }
+  if (!granted) {
+    throw new LlmError(
+      'PERMISSION_DENIED',
+      '尚未授予该模型 API 域名的网络访问权限，请在设置页点击授权后重试。',
+    );
+  }
+}
+
+interface TimedAbortScope {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+}
+
+function createTimedAbortScope(
+  externalSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): TimedAbortScope {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer =
+    !controller.signal.aborted && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort(new LlmError('TIMEOUT', '模型请求超时，请检查网络或稍后重试。'));
+        }, timeoutMs)
+      : null;
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+function classifyError(err: unknown, config: ProviderConfig, didTimeout = false): LlmError {
   if (err instanceof LlmError) return err;
+
+  if (didTimeout) {
+    return new LlmError('TIMEOUT', '模型请求超时，请检查网络或稍后重试。');
+  }
 
   if (
     typeof err === 'object' &&
@@ -139,7 +219,11 @@ function classifyError(err: unknown, config: ProviderConfig): LlmError {
     return new LlmError('RATE_LIMIT', '请求频率受限（429），稍等片刻再试。', 429);
   }
   if (status && status >= 400) {
-    return new LlmError('PROVIDER_ERROR', `模型服务返回错误（HTTP ${status}）：${rawMessage.slice(0, 180)}`, status);
+    return new LlmError(
+      'PROVIDER_ERROR',
+      `模型服务返回错误（HTTP ${status}）：${rawMessage.slice(0, 180)}`,
+      status,
+    );
   }
 
   if (err instanceof TypeError || /fetch|network|ECONNREFUSED/i.test(rawMessage)) {
@@ -159,14 +243,20 @@ export function createLlmClient(config: ProviderConfig) {
     messages: LlmMessage[],
     options: StreamOptions = {},
   ): Promise<{ text: string; usage: TokenUsage }> {
-    validateConfig(config);
+    const urlCheck = validateConfig(config);
+    await assertHostPermission(urlCheck.originPattern);
+
     let responseAccepted = false;
     let accumulatedText = '';
     let capturedRawUsage: RawUsage | null = null;
+    const timeoutMs = options.timeoutMs ?? LLM_STREAM_TIMEOUT_MS;
+    const abortScope = createTimedAbortScope(options.signal, timeoutMs);
+    const releaseEndpointUse = acquireEndpointUse(config.baseUrl, config.stripOriginHeader);
 
     try {
       const text = await adapter.streamChat(config, messages, {
         ...options,
+        signal: abortScope.signal,
         onResponseAccepted: () => {
           responseAccepted = true;
           options.onResponseAccepted?.();
@@ -185,7 +275,7 @@ export function createLlmClient(config: ProviderConfig) {
         usage: normalizeUsage(capturedRawUsage, messages, text || accumulatedText),
       };
     } catch (err) {
-      const classified = classifyError(err, config);
+      const classified = classifyError(err, config, abortScope.didTimeout());
       if (responseAccepted) {
         let partialUsage: TokenUsage;
         if (accumulatedText.length > 0 || capturedRawUsage !== null) {
@@ -203,6 +293,9 @@ export function createLlmClient(config: ProviderConfig) {
         throw new LlmError(classified.code, classified.message, classified.status, partialUsage);
       }
       throw classified;
+    } finally {
+      releaseEndpointUse();
+      abortScope.cleanup();
     }
   }
 
@@ -218,7 +311,10 @@ export function createLlmClient(config: ProviderConfig) {
     return text;
   }
 
-  async function chat(messages: LlmMessage[], options: Omit<StreamOptions, 'onDelta'> = {}): Promise<string> {
+  async function chat(
+    messages: LlmMessage[],
+    options: Omit<StreamOptions, 'onDelta'> = {},
+  ): Promise<string> {
     return streamChat(messages, options);
   }
 
@@ -230,6 +326,7 @@ export function createLlmClient(config: ProviderConfig) {
     const { usage } = await streamChatWithUsage([{ role: 'user', content: 'Reply with OK.' }], {
       signal,
       temperature: 0,
+      timeoutMs: LLM_DIAGNOSTIC_TIMEOUT_MS,
     });
     return { ok: true, latencyMs: Date.now() - start, usage };
   }
@@ -238,13 +335,24 @@ export function createLlmClient(config: ProviderConfig) {
     if (!config.baseUrl?.trim()) {
       throw new LlmError('MISSING_CONFIG', '请先填写接口地址（Base URL）。');
     }
+    const urlCheck = validateLlmBaseUrl(config.baseUrl);
+    if (!urlCheck.ok) {
+      throw new LlmError('INVALID_URL', urlCheck.error);
+    }
+    await assertHostPermission(urlCheck.originPattern);
     if (!adapter.listModels) {
       return [];
     }
+
+    const abortScope = createTimedAbortScope(signal, LLM_DIAGNOSTIC_TIMEOUT_MS);
+    const releaseEndpointUse = acquireEndpointUse(config.baseUrl, config.stripOriginHeader);
     try {
-      return await adapter.listModels(config, signal);
+      return await adapter.listModels(config, abortScope.signal);
     } catch (err) {
-      throw classifyError(err, config);
+      throw classifyError(err, config, abortScope.didTimeout());
+    } finally {
+      releaseEndpointUse();
+      abortScope.cleanup();
     }
   }
 

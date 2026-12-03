@@ -24,6 +24,9 @@ export interface TokenUsage {
 
 export type LlmErrorCode =
   | 'MISSING_CONFIG'
+  | 'INVALID_URL'
+  | 'PERMISSION_DENIED'
+  | 'RESPONSE_TOO_LARGE'
   | 'AUTH_ERROR'
   | 'FORBIDDEN_ORIGIN'
   | 'RATE_LIMIT'
@@ -54,6 +57,7 @@ export class LlmError extends Error {
 export interface StreamOptions {
   signal?: AbortSignal;
   temperature?: number;
+  timeoutMs?: number;
   onDelta?: (delta: string) => void;
   onUsage?: (usage: RawUsage) => void;
   onResponseAccepted?: () => void;
