@@ -201,27 +201,13 @@ export function isTrustedExtensionSurfaceStrict(
 }
 
 /**
- * Legacy compatibility helper retained until Task 1.4b switches router.ts and tests in lockstep.
+ * Strictly fail-closed trusted extension surface check (popup.html or study.html only).
+ * Undefined, foreign, subframe, and content-script senders always return false.
  */
 export function isTrustedExtensionSurface(
   sender?: chrome.runtime.MessageSender,
 ): boolean {
-  if (sender === undefined) {
-    return true;
-  }
-  if (
-    typeof chrome === 'undefined' ||
-    !chrome.runtime?.id ||
-    !chrome.runtime?.getURL
-  ) {
-    return false;
-  }
-  const extensionBaseUrl = chrome.runtime.getURL('');
-  return (
-    sender.id === chrome.runtime.id &&
-    typeof sender.url === 'string' &&
-    sender.url.startsWith(extensionBaseUrl)
-  );
+  return isTrustedExtensionSurfaceStrict(sender);
 }
 
 /**
@@ -233,11 +219,11 @@ export function resolveAuthoritativePageUrl(
   sender?: chrome.runtime.MessageSender,
   strictTabBinding = false,
 ): string {
-  if (sender === undefined || isTrustedExtensionSurface(sender)) {
+  if (isTrustedExtensionSurfaceStrict(sender)) {
     return payloadUrl ? normalizePageUrl(payloadUrl) : '';
   }
 
-  const tabUrl = sender.tab?.url;
+  const tabUrl = sender?.tab?.url;
   if (!tabUrl) {
     return '';
   }
@@ -267,15 +253,15 @@ export function resolveNotebookSourceUrl(
   sender?: chrome.runtime.MessageSender,
   fallbackAuthoritativeUrl?: string,
 ): string {
-  if (sender === undefined || isTrustedExtensionSurface(sender)) {
+  if (isTrustedExtensionSurfaceStrict(sender)) {
     return rawSourceUrl;
   }
-  const tabOrigin = parseWebOrigin(sender.tab?.url);
+  const tabOrigin = parseWebOrigin(sender?.tab?.url);
   const sourceOrigin = parseWebOrigin(rawSourceUrl);
   if (tabOrigin && sourceOrigin && tabOrigin === sourceOrigin) {
     return rawSourceUrl;
   }
-  return fallbackAuthoritativeUrl || sender.tab?.url || '';
+  return fallbackAuthoritativeUrl || sender?.tab?.url || '';
 }
 
 export function recordActiveDocument(

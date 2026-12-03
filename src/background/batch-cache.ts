@@ -9,7 +9,7 @@ import {
   normalizePageUrl,
 } from '../shared/utils/url';
 import { getDb } from '../storage/db';
-import { runSerializedProfileOp } from '../storage/settings-store';
+import { makePublicProviderFingerprint, runSerializedProfileOp } from '../storage/settings-store';
 import {
   type CacheEpochSnapshot,
   type ProviderKeyInfo,
@@ -203,9 +203,11 @@ export async function prepareBatchTranslation(params: {
       const styleMatches =
         params.translationStyle === undefined ||
         params.translationStyle === reconciled.activeStyle;
+      const publicFp = makePublicProviderFingerprint(reconciled.provider);
       const providerMatches =
         params.expectedProviderFingerprint === undefined ||
-        params.expectedProviderFingerprint === reconciled.activeBaseFp;
+        params.expectedProviderFingerprint === reconciled.activeBaseFp ||
+        params.expectedProviderFingerprint === publicFp;
       const genMatches =
         params.expectedProfileGeneration === undefined ||
         params.expectedProfileGeneration === reconciled.settings.profileGeneration;

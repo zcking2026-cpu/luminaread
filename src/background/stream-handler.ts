@@ -9,7 +9,11 @@ import {
   buildWordContextMessages,
 } from '../llm/prompts';
 import { LlmError } from '../llm/types';
-import type { StreamEvent, StreamRequest } from '../shared/types/messages';
+import type {
+  StreamEvent,
+  TabSentenceSaveReceipt,
+  TabWordSaveReceipt,
+} from '../shared/types/messages';
 import type {
   ProviderConfig,
   Settings,
@@ -25,16 +29,26 @@ import {
   splitStreamOutput,
   stripQuickTranslateWrappers,
 } from '../shared/utils/stream-parser';
+import { validateStreamRequest } from '../shared/validation/runtime-schemas';
+import { sanitizeHttpUrl } from '../shared/validation/url-security';
 import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
 import { getPageScopedCachedTranslations } from '../storage/page-state-repo';
 import { appendSentenceFollowUp, upsertSentence } from '../storage/sentence-repo';
-import { loadSettings } from '../storage/settings-store';
+import { loadPublicSettings, resolveRuntimeProviderConfig } from '../storage/settings-store';
 import { appendWordFollowUp, upsertWordSense } from '../storage/word-repo';
 import { commitBatchCache, prepareBatchTranslation } from './batch-cache';
 import { buildEffectiveBatchContext } from './batch-context';
+import { acquireLlmSlot } from './concurrency';
+import { ensureDnrReady } from './dnr';
 import {
+  classifySender,
+  isDocumentCurrentForTab,
+  issueFollowUpWriteToken,
+  issueUndoToken,
   resolveAuthoritativePageUrl,
   resolveNotebookSourceUrl,
+  verifyContentPageBinding,
+  verifyFollowUpWriteToken,
 } from './trust';
 import {
   computeSavedEstimatedTokens,
@@ -45,9 +59,40 @@ import {
 export const STREAM_PORT_NAME = 'luminaread-stream';
 
 export function attachStreamPort(port: chrome.runtime.Port): void {
-  let controller: AbortController | null = null;
-  let disconnected = false;
   const sender = port.sender;
+  const ctx = classifySender(sender);
+  if (ctx.kind === 'untrusted') {
+    try {
+      port.postMessage({
+        type: 'ERROR',
+        code: 'FORBIDDEN',
+        error: '无权连接流式通道。',
+      } satisfies StreamEvent);
+    } catch {
+      // Ignore post failure on already-closed port
+    }
+    try {
+      port.disconnect();
+    } catch {
+      // Ignore disconnect failure
+    }
+    return;
+  }
+
+  const isTrusted = ctx.kind === 'popup' || ctx.kind === 'study';
+  const senderTabId = ctx.kind === 'popup' ? undefined : ctx.tabId;
+
+  let controller: AbortController | null = null;
+  let slotRelease: (() => void) | null = null;
+  let disconnected = false;
+
+  const releaseActiveSlot = () => {
+    if (slotRelease) {
+      const fn = slotRelease;
+      slotRelease = null;
+      fn();
+    }
+  };
 
   const resolveStreamPageUrl = (payloadUrl?: string): string =>
     resolveAuthoritativePageUrl(payloadUrl, sender, false);
@@ -64,26 +109,156 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
   port.onDisconnect.addListener(() => {
     disconnected = true;
     controller?.abort();
+    releaseActiveSlot();
   });
 
   port.onMessage.addListener((rawMsg: unknown) => {
-    const req = rawMsg as StreamRequest;
     controller?.abort();
-    controller = new AbortController();
-    const signal = controller.signal;
+    releaseActiveSlot();
+
+    let validated: ReturnType<typeof validateStreamRequest>;
+    try {
+      validated = validateStreamRequest(rawMsg);
+    } catch {
+      safePost({
+        type: 'ERROR',
+        code: 'INVALID_PAYLOAD',
+        error: '流式请求格式无效。',
+      });
+      return;
+    }
+
+    if (!validated.ok) {
+      safePost({
+        type: 'ERROR',
+        code: validated.code,
+        error: validated.error,
+      });
+      return;
+    }
+
+    const req = validated.value;
+    const currentController = new AbortController();
+    controller = currentController;
+    const signal = currentController.signal;
 
     void (async () => {
       let activeKind: UsageRequestKind = req.kind;
-      let activeProvider: ProviderConfig | null = null;
+      let activeProvider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'> | null = null;
       let activeCustomPricing: Settings['customModelPricing'] = {};
       let activePageUrl = '';
       let activePageTitle = '';
       let activeCacheHitCount = 0;
       let activeSavedEstimatedTokens = 0;
       let settledUsage: { entry: UsageLogEntry; persisted: boolean } | null = null;
+      let mySlotRelease: (() => void) | null = null;
+
+      const acquireStreamSlot = (provider: ProviderConfig): boolean => {
+        if (signal.aborted || disconnected) return false;
+        const providerOrigin = new URL(provider.baseUrl).origin;
+        const slot = acquireLlmSlot({
+          kind: 'stream',
+          tabId: senderTabId,
+          origin: providerOrigin,
+          controller: currentController,
+        });
+        if (!slot.ok) {
+          safePost({
+            type: 'ERROR',
+            code: slot.code,
+            error: slot.error,
+          });
+          return false;
+        }
+        mySlotRelease = slot.release;
+        if (controller === currentController) {
+          slotRelease = slot.release;
+        }
+        return true;
+      };
+
+      const resolveLiveProvider = async (
+        slotName: 'primary' | 'fast',
+      ): Promise<ProviderConfig | null> => {
+        const resolved = await resolveRuntimeProviderConfig(slotName);
+        if (signal.aborted || disconnected) return null;
+        if (!resolved.ok) {
+          safePost({
+            type: 'ERROR',
+            code: resolved.code,
+            error: resolved.error,
+          });
+          return null;
+        }
+        if (!resolved.provider) {
+          safePost({
+            type: 'ERROR',
+            code: 'MISSING_CONFIG',
+            error: '请先在“安静书房 → 模型设置”中配置模型接口。',
+          });
+          return null;
+        }
+        return resolved.provider;
+      };
 
       try {
-        // Immediate short-circuit for empty TRANSLATE_BATCH before loading settings or creating any LLM client
+        // 1. Surface permission checks
+        if (
+          (req.kind === 'GENERATE_PUZZLE' || req.kind === 'IMITATION_FEEDBACK') &&
+          !isTrusted
+        ) {
+          safePost({
+            type: 'ERROR',
+            code: 'FORBIDDEN',
+            error: '无权从网页上下文调用书房出题或仿写接口。',
+          });
+          return;
+        }
+
+        // 2. Content-script document/page/capability-token guards BEFORE any branch or LLM work
+        let contentBoundBatchUrl = '';
+        if (ctx.kind === 'content') {
+          if (req.kind === 'TRANSLATE_BATCH') {
+            const binding = verifyContentPageBinding(ctx, req.expectedPageUrl ?? req.pageUrl);
+            if (!binding.ok) {
+              safePost({
+                type: 'ERROR',
+                code: binding.code,
+                error: binding.error,
+              });
+              return;
+            }
+            contentBoundBatchUrl = binding.pageUrl;
+          } else {
+            if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+              safePost({
+                type: 'ERROR',
+                code: 'STALE_DOCUMENT',
+                error: '当前页面文档已过期，请刷新页面后重试。',
+              });
+              return;
+            }
+            if (req.kind === 'FOLLOW_UP' && (req.savedWordId || req.savedSentenceId)) {
+              const tokenValid = verifyFollowUpWriteToken(req.followUpWriteToken ?? '', {
+                tabId: ctx.tabId,
+                documentId: ctx.documentId,
+                targetKind: req.savedWordId ? 'word' : 'sentence',
+                targetId: (req.savedWordId ?? req.savedSentenceId)!,
+                ...(req.savedWordId ? { senseId: req.savedSenseId } : {}),
+              });
+              if (!tokenValid) {
+                safePost({
+                  type: 'ERROR',
+                  code: 'FORBIDDEN',
+                  error: '缺少有效的追问写入凭证。',
+                });
+                return;
+              }
+            }
+          }
+        }
+
+        // 3. Immediate short-circuit for empty TRANSLATE_BATCH before loading settings or creating any LLM client
         if (req.kind === 'TRANSLATE_BATCH' && req.texts.length === 0) {
           safePost({
             type: 'DONE',
@@ -92,19 +267,9 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           return;
         }
 
-        const settings = await loadSettings();
+        const pub = await loadPublicSettings();
         if (signal.aborted || disconnected) return;
-
-        activeCustomPricing = settings.customModelPricing;
-        activeProvider = settings.primaryProvider;
-
-        let primaryClient: ReturnType<typeof createLlmClient> | null = null;
-        const getPrimaryClient = () => {
-          if (!primaryClient) {
-            primaryClient = createLlmClient(settings.primaryProvider);
-          }
-          return primaryClient;
-        };
+        activeCustomPricing = pub.customModelPricing;
 
         let rawAccumulated = '';
         let lastEmittedProse = '';
@@ -123,26 +288,31 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           activePageUrl = resolveStreamPageUrl(req.sourceUrl);
           activePageTitle = req.sourceTitle;
 
+          const primaryProvider = await resolveLiveProvider('primary');
+          if (!primaryProvider) return;
+          activeProvider = primaryProvider;
+
+          await ensureDnrReady(loadPublicSettings);
+          if (!acquireStreamSlot(primaryProvider)) return;
+
+          const primaryClient = createLlmClient(primaryProvider);
           const messages = buildWordContextMessages({
             word: req.word,
             sentence: req.sentence,
             paragraph: req.paragraph,
             sourceTitle: req.sourceTitle,
           });
-          const { text: fullRaw, usage } = await getPrimaryClient().streamChatWithUsage(
-            messages,
-            {
-              signal,
-              temperature: 0.3,
-              onDelta: emitProseDelta,
-            },
-          );
+          const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
+            signal,
+            temperature: 0.3,
+            onDelta: emitProseDelta,
+          });
 
           // Persist completed inference before notebook autosave so autosave errors never drop spent usage
           const persisted = await persistUsage({
             pageUrl: activePageUrl,
             pageTitle: activePageTitle,
-            provider: activeProvider,
+            provider: primaryProvider,
             customPricing: activeCustomPricing,
             kind: 'WORD_LOOKUP',
             usage,
@@ -150,13 +320,17 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           settledUsage = persisted;
 
           const { prose, structured } = parseWordAnalysis(fullRaw, req.word);
-          const shouldAutoSave = req.autoSave ?? settings.autoSaveLookups;
+          const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
 
           let savedWord;
           let savedSense;
+          let tabWordReceipt: TabWordSaveReceipt | undefined;
+          let followUpWriteToken: string | undefined;
           let deduplicated = false;
 
           if (shouldAutoSave && structured) {
+            const safeSourceUrl =
+              sanitizeHttpUrl(resolveNotebookSourceUrl(req.sourceUrl, sender, activePageUrl)) ?? '';
             const res = await upsertWordSense({
               lemma: structured.lemma,
               displayWord: structured.displayWord,
@@ -170,12 +344,41 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               distractors: structured.distractors,
               originalSentence: req.sentence,
               surroundingParagraph: req.paragraph,
-              sourceUrl: resolveNotebookSourceUrl(req.sourceUrl, sender, activePageUrl),
+              sourceUrl: safeSourceUrl,
               sourceTitle: req.sourceTitle,
             });
-            savedWord = res.word;
-            savedSense = res.sense;
             deduplicated = res.deduplicated;
+            if (ctx.kind === 'content') {
+              const undoToken = !res.deduplicated
+                ? issueUndoToken({
+                    tabId: ctx.tabId,
+                    documentId: ctx.documentId,
+                    targetKind: 'word',
+                    targetId: res.word.id,
+                    senseId: res.sense.senseId,
+                  })
+                : undefined;
+              followUpWriteToken = issueFollowUpWriteToken({
+                tabId: ctx.tabId,
+                documentId: ctx.documentId,
+                targetKind: 'word',
+                targetId: res.word.id,
+                senseId: res.sense.senseId,
+              });
+              tabWordReceipt = {
+                wordId: res.word.id,
+                senseId: res.sense.senseId,
+                displayWord: res.word.displayWord,
+                contextMeaning: res.sense.contextMeaning,
+                masteryLevel: res.sense.masteryLevel,
+                deduplicated: res.deduplicated,
+                ...(undoToken !== undefined ? { undoToken } : {}),
+                followUpWriteToken,
+              };
+            } else {
+              savedWord = res.word;
+              savedSense = res.sense;
+            }
           }
 
           if (disconnected || signal.aborted) return;
@@ -185,8 +388,9 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             payload: {
               fullProse: prose,
               structuredWord: structured,
-              savedWord,
-              savedSense,
+              ...(isTrusted ? { savedWord, savedSense } : {}),
+              ...(tabWordReceipt !== undefined ? { tabWordReceipt } : {}),
+              ...(followUpWriteToken !== undefined ? { followUpWriteToken } : {}),
               deduplicated,
               usage: persisted.entry,
               usagePersisted: persisted.persisted,
@@ -200,24 +404,29 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           activePageUrl = resolveStreamPageUrl(req.sourceUrl);
           activePageTitle = req.sourceTitle;
 
+          const primaryProvider = await resolveLiveProvider('primary');
+          if (!primaryProvider) return;
+          activeProvider = primaryProvider;
+
+          await ensureDnrReady(loadPublicSettings);
+          if (!acquireStreamSlot(primaryProvider)) return;
+
+          const primaryClient = createLlmClient(primaryProvider);
           const messages = buildSentenceDissectionMessages({
             sentence: req.sentence,
             paragraph: req.paragraph,
             sourceTitle: req.sourceTitle,
           });
-          const { text: fullRaw, usage } = await getPrimaryClient().streamChatWithUsage(
-            messages,
-            {
-              signal,
-              temperature: 0.3,
-              onDelta: emitProseDelta,
-            },
-          );
+          const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
+            signal,
+            temperature: 0.3,
+            onDelta: emitProseDelta,
+          });
 
           const persisted = await persistUsage({
             pageUrl: activePageUrl,
             pageTitle: activePageTitle,
-            provider: activeProvider,
+            provider: primaryProvider,
             customPricing: activeCustomPricing,
             kind: 'SENTENCE_DISSECT',
             usage,
@@ -225,22 +434,50 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           settledUsage = persisted;
 
           const { prose, structured } = parseSentenceAnalysis(fullRaw);
-          const shouldAutoSave = req.autoSave ?? settings.autoSaveLookups;
+          const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
 
           let savedSentence;
+          let tabSentenceReceipt: TabSentenceSaveReceipt | undefined;
+          let followUpWriteToken: string | undefined;
           let deduplicated = false;
+
           if (shouldAutoSave && structured) {
+            const safeSourceUrl =
+              sanitizeHttpUrl(resolveNotebookSourceUrl(req.sourceUrl, sender, activePageUrl)) ?? '';
             const res = await upsertSentence({
               sentence: req.sentence,
               translation: structured.translation,
               surroundingParagraph: req.paragraph,
-              sourceUrl: resolveNotebookSourceUrl(req.sourceUrl, sender, activePageUrl),
+              sourceUrl: safeSourceUrl,
               sourceTitle: req.sourceTitle,
               dissection: structured.dissection,
               extensions: structured.extensions,
             });
-            savedSentence = res.entry;
             deduplicated = res.deduplicated;
+            if (ctx.kind === 'content') {
+              const undoToken = !res.deduplicated
+                ? issueUndoToken({
+                    tabId: ctx.tabId,
+                    documentId: ctx.documentId,
+                    targetKind: 'sentence',
+                    targetId: res.entry.id,
+                  })
+                : undefined;
+              followUpWriteToken = issueFollowUpWriteToken({
+                tabId: ctx.tabId,
+                documentId: ctx.documentId,
+                targetKind: 'sentence',
+                targetId: res.entry.id,
+              });
+              tabSentenceReceipt = {
+                sentenceId: res.entry.id,
+                deduplicated: res.deduplicated,
+                ...(undoToken !== undefined ? { undoToken } : {}),
+                followUpWriteToken,
+              };
+            } else {
+              savedSentence = res.entry;
+            }
           }
 
           if (disconnected || signal.aborted) return;
@@ -250,7 +487,9 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             payload: {
               fullProse: prose,
               structuredSentence: structured,
-              savedSentence,
+              ...(isTrusted ? { savedSentence } : {}),
+              ...(tabSentenceReceipt !== undefined ? { tabSentenceReceipt } : {}),
+              ...(followUpWriteToken !== undefined ? { followUpWriteToken } : {}),
               deduplicated,
               usage: persisted.entry,
               usagePersisted: persisted.persisted,
@@ -264,6 +503,14 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           activePageUrl = resolveStreamPageUrl(req.sourceUrl);
           activePageTitle = req.sourceTitle;
 
+          const primaryProvider = await resolveLiveProvider('primary');
+          if (!primaryProvider) return;
+          activeProvider = primaryProvider;
+
+          await ensureDnrReady(loadPublicSettings);
+          if (!acquireStreamSlot(primaryProvider)) return;
+
+          const primaryClient = createLlmClient(primaryProvider);
           const messages = buildFollowUpMessages({
             mode: req.mode,
             targetText: req.targetText,
@@ -273,7 +520,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             question: req.question,
           });
           let full = '';
-          const { usage } = await getPrimaryClient().streamChatWithUsage(messages, {
+          const { usage } = await primaryClient.streamChatWithUsage(messages, {
             signal,
             temperature: 0.4,
             onDelta: (delta) => {
@@ -285,7 +532,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           const persisted = await persistUsage({
             pageUrl: activePageUrl,
             pageTitle: activePageTitle,
-            provider: activeProvider,
+            provider: primaryProvider,
             customPricing: activeCustomPricing,
             kind: 'FOLLOW_UP',
             usage,
@@ -299,7 +546,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           ];
           if (req.savedWordId && req.savedSenseId) {
             await appendWordFollowUp(req.savedWordId, req.savedSenseId, pair).catch(() => {});
-          } else if (req.savedSentenceId) {
+          } else if (!req.savedWordId && req.savedSentenceId) {
             await appendSentenceFollowUp(req.savedSentenceId, pair).catch(() => {});
           }
 
@@ -321,8 +568,16 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           activePageUrl = '';
           activePageTitle = '安静书房';
 
+          const primaryProvider = await resolveLiveProvider('primary');
+          if (!primaryProvider) return;
+          activeProvider = primaryProvider;
+
+          await ensureDnrReady(loadPublicSettings);
+          if (!acquireStreamSlot(primaryProvider)) return;
+
+          const primaryClient = createLlmClient(primaryProvider);
           const messages = buildSentencePuzzleMessages(req.sentence, req.puzzleType);
-          const { text: raw, usage } = await getPrimaryClient().streamChatWithUsage(messages, {
+          const { text: raw, usage } = await primaryClient.streamChatWithUsage(messages, {
             signal,
             temperature: 0.45,
           });
@@ -331,7 +586,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             const persisted = await persistUsage({
               pageUrl: activePageUrl,
               pageTitle: activePageTitle,
-              provider: activeProvider,
+              provider: primaryProvider,
               customPricing: activeCustomPricing,
               kind: 'GENERATE_PUZZLE',
               usage,
@@ -352,7 +607,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           const persisted = await persistUsage({
             pageUrl: activePageUrl,
             pageTitle: activePageTitle,
-            provider: activeProvider,
+            provider: primaryProvider,
             customPricing: activeCustomPricing,
             kind: 'GENERATE_PUZZLE',
             usage,
@@ -378,9 +633,17 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           activePageUrl = '';
           activePageTitle = '安静书房';
 
+          const primaryProvider = await resolveLiveProvider('primary');
+          if (!primaryProvider) return;
+          activeProvider = primaryProvider;
+
+          await ensureDnrReady(loadPublicSettings);
+          if (!acquireStreamSlot(primaryProvider)) return;
+
+          const primaryClient = createLlmClient(primaryProvider);
           const messages = buildImitationFeedbackMessages(req.sentence, req.userImitation);
           let full = '';
-          const { usage } = await getPrimaryClient().streamChatWithUsage(messages, {
+          const { usage } = await primaryClient.streamChatWithUsage(messages, {
             signal,
             temperature: 0.4,
             onDelta: (delta) => {
@@ -392,7 +655,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           const persisted = await persistUsage({
             pageUrl: activePageUrl,
             pageTitle: activePageTitle,
-            provider: activeProvider,
+            provider: primaryProvider,
             customPricing: activeCustomPricing,
             kind: 'IMITATION_FEEDBACK',
             usage,
@@ -413,22 +676,24 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         }
 
         if (req.kind === 'TRANSLATE_BATCH') {
-          const translationProvider =
-            settings.fastTranslationProvider ?? settings.primaryProvider;
-          const requestedStyle: TranslationStyle =
-            req.translationStyle ?? settings.translationStyle;
+          const requestedStyle: TranslationStyle = req.translationStyle ?? pub.translationStyle;
           activeKind = 'TRANSLATE_BATCH';
-          activeProvider = translationProvider;
           const strictPageBinding = req.expectedPageUrl !== undefined;
-          activePageUrl = resolveAuthoritativePageUrl(req.pageUrl, sender, strictPageBinding);
+          activePageUrl =
+            ctx.kind === 'content'
+              ? contentBoundBatchUrl
+              : resolveAuthoritativePageUrl(req.pageUrl, sender, strictPageBinding);
           activePageTitle = req.pageTitle;
           const pageUrl = activePageUrl;
 
-          // Branch A: Worker-enforced 0-call auto-restore (constructs zero LLM clients)
+          // Branch A: Worker-enforced 0-call auto-restore (no secret vault read, no LLM slot, no LLM client)
           if (req.cacheOnly) {
+            const pubTranslationProvider = pub.fastTranslationProvider ?? pub.primaryProvider;
+            activeProvider = pubTranslationProvider;
+
             const lookup = await getPageScopedCachedTranslations({
               pageUrl,
-              provider: { ...translationProvider, translationStyle: requestedStyle },
+              provider: { ...pubTranslationProvider, translationStyle: requestedStyle },
               texts: req.texts,
               legacyTexts: req.legacyTexts,
               restrictToPageKeys: true,
@@ -468,7 +733,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               const persisted = await persistUsage({
                 pageUrl,
                 pageTitle: req.pageTitle,
-                provider: translationProvider,
+                provider: pubTranslationProvider,
                 customPricing: activeCustomPricing,
                 kind: 'TRANSLATE_BATCH',
                 usage: ZERO_API_USAGE,
@@ -498,6 +763,11 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           }
 
           // Branch B: Live / forced retranslate
+          const slotName = pub.fastTranslationProvider ? 'fast' : 'primary';
+          const translationProvider = await resolveLiveProvider(slotName);
+          if (!translationProvider) return;
+          activeProvider = translationProvider;
+
           const prepared = await prepareBatchTranslation({
             texts: req.texts,
             legacyTexts: req.legacyTexts,
@@ -539,20 +809,20 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           activeCacheHitCount = hitCount;
           activeSavedEstimatedTokens = savedEstimatedTokens;
 
-          for (let i = 0; i < req.texts.length; i++) {
-            const cached = cachedMap[i];
-            if (cached) {
-              safePost({
-                type: 'BATCH_PROGRESS',
-                index: i,
-                text: cached,
-                done: true,
-                markupFormat: markupFormats[i],
-              });
-            }
-          }
-
           if (missingTexts.length === 0) {
+            for (let i = 0; i < req.texts.length; i++) {
+              const cached = cachedMap[i];
+              if (cached) {
+                safePost({
+                  type: 'BATCH_PROGRESS',
+                  index: i,
+                  text: cached,
+                  done: true,
+                  markupFormat: markupFormats[i],
+                });
+              }
+            }
+
             if (hitKeys.length > 0) {
               await commitBatchCache({
                 pageUrl,
@@ -591,6 +861,22 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               },
             });
             return;
+          }
+
+          await ensureDnrReady(loadPublicSettings);
+          if (!acquireStreamSlot(translationProvider)) return;
+
+          for (let i = 0; i < req.texts.length; i++) {
+            const cached = cachedMap[i];
+            if (cached) {
+              safePost({
+                type: 'BATCH_PROGRESS',
+                index: i,
+                text: cached,
+                done: true,
+                markupFormat: markupFormats[i],
+              });
+            }
           }
 
           const translationClient = createLlmClient(translationProvider);
@@ -725,14 +1011,18 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         }
 
         if (req.kind === 'QUICK_TRANSLATE') {
-          const translationProvider =
-            settings.fastTranslationProvider ?? settings.primaryProvider;
-          const translationStyle: TranslationStyle =
-            req.translationStyle ?? settings.translationStyle;
+          const translationStyle: TranslationStyle = req.translationStyle ?? pub.translationStyle;
           activeKind = 'QUICK_TRANSLATE';
-          activeProvider = translationProvider;
           activePageUrl = resolveStreamPageUrl(req.sourceUrl);
           activePageTitle = req.sourceTitle;
+
+          const slotName = pub.fastTranslationProvider ? 'fast' : 'primary';
+          const translationProvider = await resolveLiveProvider(slotName);
+          if (!translationProvider) return;
+          activeProvider = translationProvider;
+
+          await ensureDnrReady(loadPublicSettings);
+          if (!acquireStreamSlot(translationProvider)) return;
 
           const translationClient = createLlmClient(translationProvider);
           const messages = buildQuickTranslateMessages({
@@ -834,6 +1124,15 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             ? { usage: errorUsage, usagePersisted: errorUsagePersisted }
             : {}),
         });
+      } finally {
+        if (mySlotRelease) {
+          const fn = mySlotRelease;
+          mySlotRelease = null;
+          if (slotRelease === fn) {
+            slotRelease = null;
+          }
+          fn();
+        }
       }
     })();
   });

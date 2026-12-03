@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
+import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { attachStreamPort } from '../../src/background/stream-handler';
-import { handleRuntimeMessage } from '../../src/background/router';
+import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
+import { resetTrustStateForTest } from '../../src/background/trust';
+import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { resetDnrStateForTest } from '../../src/background/dnr';
 import * as llmClientModule from '../../src/llm/client';
 import { META_DELIMITER } from '../../src/shared/utils/stream-parser';
 import { listSentences } from '../../src/storage/sentence-repo';
@@ -21,7 +25,47 @@ import { makeProviderFingerprint } from '../../src/shared/utils/url';
 import { makeCacheKey, makeLegacyCacheKey } from '../../src/storage/translation-cache-repo';
 import type { StreamEvent } from '../../src/shared/types/messages';
 
-function createMockPort(sender?: chrome.runtime.MessageSender) {
+const EXT_ID = 'test-id';
+
+const defaultStudySender: chrome.runtime.MessageSender = {
+  id: EXT_ID,
+  frameId: 0,
+  url: `chrome-extension://${EXT_ID}/study.html`,
+  tab: {
+    id: 100,
+    url: `chrome-extension://${EXT_ID}/study.html`,
+  } as chrome.tabs.Tab,
+};
+
+function makeContentSender(
+  url: string,
+  tabId = 1,
+  documentId = 'doc-stream-1',
+): chrome.runtime.MessageSender {
+  return {
+    id: EXT_ID,
+    frameId: 0,
+    documentId,
+    url,
+    tab: {
+      id: tabId,
+      index: 0,
+      pinned: false,
+      highlighted: true,
+      windowId: 1,
+      active: true,
+      incognito: false,
+      selected: true,
+      discarded: false,
+      autoDiscardable: true,
+      frozen: false,
+      groupId: -1,
+      url,
+    },
+  };
+}
+
+function createMockPort(sender: chrome.runtime.MessageSender | undefined = defaultStudySender) {
   const messageListeners: Array<(msg: unknown) => void> = [];
   const disconnectListeners: Array<() => void> = [];
   const posted: StreamEvent[] = [];
@@ -49,7 +93,16 @@ function createMockPort(sender?: chrome.runtime.MessageSender) {
 describe('background stream-handler', () => {
   beforeEach(async () => {
     await resetDbForTest();
+    await resetSettingsStoreForTest();
+    resetTrustStateForTest();
+    resetConcurrencyForTest();
+    resetRouterStateForTest();
+    resetDnrStateForTest();
     vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
       storage: {
         local: {
           get: vi.fn().mockResolvedValue({}),
@@ -170,6 +223,10 @@ describe('background stream-handler', () => {
 
   it('streams QUICK_TRANSLATE via fastTranslationProvider without saving to words or sentences even when autoSaveLookups is true', async () => {
     vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
       storage: {
         local: {
           get: vi.fn().mockResolvedValue({
@@ -617,6 +674,10 @@ describe('background stream-handler', () => {
 
       // Same model ID on different baseUrl -> providerFingerprint mismatch -> returns empty with 0 client/fetch calls
       vi.stubGlobal('chrome', {
+        runtime: {
+          id: EXT_ID,
+          getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+        },
         storage: {
           local: {
             get: vi.fn().mockResolvedValue({
@@ -821,10 +882,13 @@ describe('background stream-handler', () => {
         mock.posted.push(ev);
         if (ev.type === 'DONE') {
           seenPersistedInDoneCallback = recordResolvedBeforeDone;
-          usageReadInsideDonePromise = handleRuntimeMessage({
-            type: 'GET_PAGE_USAGE',
-            pageUrl: 'https://example.com/sync-check',
-          });
+          usageReadInsideDonePromise = handleRuntimeMessage(
+            {
+              type: 'GET_PAGE_USAGE',
+              pageUrl: 'https://example.com/sync-check',
+            },
+            defaultStudySender,
+          );
         }
       });
 
@@ -1089,25 +1153,7 @@ describe('background stream-handler', () => {
       ),
     );
 
-    const mock = createMockPort({
-      id: 'test-id',
-      url: 'https://tryhackme.com/room/1',
-      tab: {
-        id: 1,
-        index: 0,
-        pinned: false,
-        highlighted: true,
-        windowId: 1,
-        active: true,
-        incognito: false,
-        selected: true,
-        discarded: false,
-        autoDiscardable: true,
-        frozen: false,
-        groupId: -1,
-        url: 'https://tryhackme.com/room/1',
-      },
-    });
+    const mock = createMockPort(makeContentSender('https://tryhackme.com/room/1', 1, 'doc-clamp'));
     attachStreamPort(mock.port);
 
     mock.emitMessage({
@@ -1397,6 +1443,10 @@ describe('background stream-handler', () => {
 
     const storageBacking: Record<string, unknown> = {};
     vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
       storage: {
         local: {
           get: vi.fn(async (key?: string) =>
@@ -1423,7 +1473,7 @@ describe('background stream-handler', () => {
 
     try {
       // Delayed bypassCache batch still carrying gen 0 must fail PROFILE_MISMATCH before any LLM call
-      const mockDelayed = createMockPort({ tab: { url: pageUrl } } as chrome.runtime.MessageSender);
+      const mockDelayed = createMockPort(makeContentSender(pageUrl, 50, 'doc-adm'));
       attachStreamPort(mockDelayed.port);
       mockDelayed.emitMessage({
         kind: 'TRANSLATE_BATCH',

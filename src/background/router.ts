@@ -1,10 +1,29 @@
 import { createLlmClient } from '../llm/client';
 import { buildSectionedBatchMessages } from '../llm/prompts';
 import { LlmError, type TokenUsage } from '../llm/types';
-import type { RuntimeRequest, RuntimeResponse } from '../shared/types/messages';
-import type { ProviderConfig, PublicProviderPatch } from '../shared/types/settings';
+import type {
+  PermissionStateSnapshot,
+  RuntimeResponse,
+  ScanVocabularyEntry,
+  TabSentenceSaveReceipt,
+  TabWordSaveReceipt,
+  TabWordView,
+} from '../shared/types/messages';
+import type { ProviderConfig, PublicSettingsPatch } from '../shared/types/settings';
+import { importBundleFromJson } from '../shared/utils/export';
+import { isSenseDue, selectDueSense } from '../shared/utils/mastery';
 import { finalizeSectionedTranslationStream } from '../shared/utils/stream-parser';
 import { normalizePageUrl } from '../shared/utils/url';
+import {
+  validateExportBundleJson,
+  validateRuntimeRequest,
+} from '../shared/validation/runtime-schemas';
+import {
+  normalizeOriginPattern,
+  sanitizeHttpUrl,
+  validateLlmBaseUrl,
+} from '../shared/validation/url-security';
+import { getDb } from '../storage/db';
 import {
   clearAllTranslationCache,
   clearPageTranslationCache,
@@ -23,13 +42,20 @@ import {
   upsertSentence,
 } from '../storage/sentence-repo';
 import {
-  loadSettings,
+  loadAdminSettings,
+  loadPublicSettings,
+  makePublicProviderFingerprint,
+  projectContentSettings,
+  resolveDiagnosticProviderConfig,
+  resolveRuntimeProviderConfig,
   runSerializedProfileOp,
-  saveSettings,
+  savePublicSettings,
   setDockDomainHidden,
   setFloatingDockTopRatio,
   setHighlightKeyPoints,
+  setPreferredTranslationMode,
   setShowFloatingDock,
+  setSiteAutoAttach,
   setTranslationStyle,
 } from '../storage/settings-store';
 import {
@@ -48,14 +74,39 @@ import {
 } from '../storage/word-repo';
 import { commitBatchCache, prepareBatchTranslation } from './batch-cache';
 import { buildEffectiveBatchContext } from './batch-context';
-import { syncOriginStripRules } from './dnr';
+import { acquireLlmSlot } from './concurrency';
+import { ensureDnrReady, syncOriginStripRules, withTemporaryOriginStripRule } from './dnr';
 import {
+  broadcastPublicSettingsToTabs,
+  getGrantedOrigins,
+  hasHostPermission,
+  reconcilePermissionsChange,
+  syncRegisteredContentScripts,
+} from './permissions';
+import {
+  classifySender,
+  consumeUndoToken,
+  isDocumentCurrentForTab,
+  issueEncounterToken,
+  issueFollowUpWriteToken,
+  issueUndoToken,
   isTrustedExtensionSurface,
+  recordActiveDocument,
   resolveAuthoritativePageUrl,
+  resolveNotebookSourceUrl,
+  type SenderContext,
+  verifyContentPageBinding,
+  verifyEncounterToken,
 } from './trust';
 import { persistUsage, ZERO_API_USAGE } from './usage-accounting';
 
 export { isTrustedExtensionSurface, resolveAuthoritativePageUrl };
+
+const FORBIDDEN_RESPONSE: RuntimeResponse = {
+  ok: false,
+  error: '无权访问后台接口。',
+  code: 'FORBIDDEN',
+};
 
 const FORBIDDEN_GLOBAL_RESPONSE: RuntimeResponse = {
   ok: false,
@@ -63,19 +114,98 @@ const FORBIDDEN_GLOBAL_RESPONSE: RuntimeResponse = {
   code: 'FORBIDDEN',
 };
 
-function coerceLegacyProviderConfig(
-  provider: ProviderConfig | PublicProviderPatch,
-  fallback: ProviderConfig,
-): ProviderConfig {
-  return {
-    id: provider.id ?? fallback.id,
-    name: provider.name ?? fallback.name,
-    type: provider.type ?? fallback.type,
-    baseUrl: provider.baseUrl ?? fallback.baseUrl,
-    apiKey: provider.apiKey ?? fallback.apiKey,
-    model: provider.model ?? fallback.model,
-    stripOriginHeader: provider.stripOriginHeader ?? fallback.stripOriginHeader,
-  };
+const STALE_DOCUMENT_RESPONSE: RuntimeResponse = {
+  ok: false,
+  error: '当前页面文档已过期，请刷新页面后重试。',
+  code: 'STALE_DOCUMENT',
+};
+
+const OPEN_STUDY_TAB_THROTTLE_MS = 1000;
+const openStudyTabLastAtByTab = new Map<number, number>();
+
+export function clearRouterTabState(tabId: number): void {
+  openStudyTabLastAtByTab.delete(tabId);
+}
+
+export function resetRouterStateForTest(): void {
+  openStudyTabLastAtByTab.clear();
+}
+
+async function resolveTrustedTargetPageUrl(
+  payloadUrl: string | undefined,
+  targetTabId?: number,
+): Promise<string> {
+  if (
+    targetTabId !== undefined &&
+    typeof chrome !== 'undefined' &&
+    typeof chrome.tabs?.get === 'function'
+  ) {
+    try {
+      const tab = await chrome.tabs.get(targetTabId);
+      const safeTabUrl = sanitizeHttpUrl(tab?.url);
+      if (safeTabUrl) {
+        return normalizePageUrl(safeTabUrl);
+      }
+    } catch {
+      // Fall back to payloadUrl below
+    }
+  }
+  return payloadUrl ? normalizePageUrl(payloadUrl) : '';
+}
+
+async function resolveScopedReadPageUrl(
+  ctx: Exclude<SenderContext, { kind: 'untrusted' }>,
+  payloadUrl: string,
+  targetTabId?: number,
+): Promise<
+  | { ok: true; pageUrl: string }
+  | { ok: false; code: 'STALE_DOCUMENT' | 'PAGE_MISMATCH'; error: string }
+> {
+  if (ctx.kind === 'content') {
+    if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+      return {
+        ok: false,
+        code: 'STALE_DOCUMENT',
+        error: '当前页面文档已过期，请刷新页面后重试。',
+      };
+    }
+    if (payloadUrl.trim() !== '') {
+      return verifyContentPageBinding(ctx, payloadUrl);
+    }
+    const safeTabUrl = sanitizeHttpUrl(ctx.tabUrl);
+    return { ok: true, pageUrl: safeTabUrl ? normalizePageUrl(safeTabUrl) : '' };
+  }
+  const pageUrl = await resolveTrustedTargetPageUrl(payloadUrl, targetTabId);
+  return { ok: true, pageUrl };
+}
+
+async function resolveScopedWritePageUrl(
+  ctx: Exclude<SenderContext, { kind: 'untrusted' }>,
+  payloadUrl: string,
+  expectedPageUrl?: string,
+  targetTabId?: number,
+): Promise<
+  | { ok: true; pageUrl: string }
+  | {
+      ok: false;
+      code: 'STALE_DOCUMENT' | 'PAGE_MISMATCH' | 'INVALID_PAGE_URL';
+      error: string;
+    }
+> {
+  if (ctx.kind === 'content') {
+    return verifyContentPageBinding(ctx, expectedPageUrl ?? payloadUrl);
+  }
+  const pageUrl = await resolveTrustedTargetPageUrl(payloadUrl, targetTabId);
+  if (!pageUrl) {
+    return { ok: false, code: 'INVALID_PAGE_URL', error: '无效的页面地址。' };
+  }
+  if (expectedPageUrl !== undefined) {
+    const expectedNorm = normalizePageUrl(expectedPageUrl);
+    if (!expectedNorm || expectedNorm !== pageUrl) {
+      return { ok: false, code: 'PAGE_MISMATCH', error: '当前页面已切换，请重试。' };
+    }
+  }
+  return { ok: true, pageUrl };
 }
 
 async function openOrFocusStudyTab(hash?: 'puzzle' | 'notebook' | 'settings'): Promise<void> {
@@ -93,42 +223,236 @@ async function openOrFocusStudyTab(hash?: 'puzzle' | 'notebook' | 'settings'): P
 }
 
 export async function handleRuntimeMessage(
-  message: RuntimeRequest,
+  rawMessage: unknown,
   sender?: chrome.runtime.MessageSender,
 ): Promise<RuntimeResponse> {
   try {
+    const validated = validateRuntimeRequest(rawMessage);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error, code: validated.code };
+    }
+
+    const ctx = classifySender(sender);
+    if (ctx.kind === 'untrusted') {
+      return FORBIDDEN_RESPONSE;
+    }
+
+    const message = validated.value;
+    const isTrusted = ctx.kind === 'popup' || ctx.kind === 'study';
+
     switch (message.type) {
+      case 'GET_PUBLIC_SETTINGS': {
+        const pub = await loadPublicSettings();
+        if (ctx.kind === 'content') {
+          recordActiveDocument(ctx.tabId, {
+            documentId: ctx.documentId,
+            url: ctx.tabUrl,
+          });
+          return { ok: true, data: projectContentSettings(pub, ctx.tabUrl) };
+        }
+        return { ok: true, data: projectContentSettings(pub) };
+      }
+
+      case 'GET_ADMIN_SETTINGS': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        return { ok: true, data: await loadAdminSettings() };
+      }
+
       case 'GET_SETTINGS': {
-        return { ok: true, data: await loadSettings() };
+        if (ctx.kind === 'content') {
+          recordActiveDocument(ctx.tabId, {
+            documentId: ctx.documentId,
+            url: ctx.tabUrl,
+          });
+          const pub = await loadPublicSettings();
+          return { ok: true, data: projectContentSettings(pub, ctx.tabUrl) };
+        }
+        return { ok: true, data: await loadAdminSettings() };
       }
 
       case 'SAVE_SETTINGS': {
-        const next = await saveSettings(message.patch);
-        await syncOriginStripRules(next);
-        return { ok: true, data: next };
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        const nextPublic = await savePublicSettings(message.patch as PublicSettingsPatch);
+        await syncOriginStripRules(nextPublic);
+        await syncRegisteredContentScripts(nextPublic.siteAutoAttach);
+        await broadcastPublicSettingsToTabs(nextPublic);
+        return { ok: true, data: await loadAdminSettings() };
+      }
+
+      case 'SET_SHOW_FLOATING_DOCK': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        const updated = await setShowFloatingDock(message.show);
+        await broadcastPublicSettingsToTabs(updated);
+        return { ok: true, data: updated };
+      }
+
+      case 'SET_SITE_AUTO_ATTACH': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        const current = await loadPublicSettings();
+        let nextAllSites = current.siteAutoAttach.allSites;
+        const nextOriginSet = new Set(current.siteAutoAttach.origins);
+        let normalizedOrigin: string | null = null;
+
+        if (message.allSites !== undefined) {
+          nextAllSites = message.allSites;
+        }
+        if (message.origin !== undefined && message.enabled !== undefined) {
+          normalizedOrigin = normalizeOriginPattern(message.origin);
+          if (!normalizedOrigin) {
+            return {
+              ok: false,
+              error: '无效的站点来源地址。',
+              code: 'INVALID_PAYLOAD',
+            };
+          }
+          if (message.enabled) {
+            nextOriginSet.add(normalizedOrigin);
+          } else {
+            nextOriginSet.delete(normalizedOrigin);
+          }
+        }
+
+        const updated = await setSiteAutoAttach({
+          allSites: nextAllSites,
+          origins: Array.from(nextOriginSet),
+        });
+        if (message.enabled === false || message.allSites === false) {
+          await reconcilePermissionsChange({
+            pubSettings: updated,
+            removedOrigins:
+              message.allSites === false ? [] : normalizedOrigin ? [normalizedOrigin] : [],
+          });
+        } else {
+          await syncRegisteredContentScripts(updated.siteAutoAttach);
+        }
+        return { ok: true, data: updated };
+      }
+
+      case 'GET_PERMISSION_STATE': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        const pub = await loadPublicSettings();
+        const grantedOrigins = await getGrantedOrigins();
+        const normalizedGranted = grantedOrigins.map((g) => g.trim()).filter(Boolean);
+        const allSitesGranted =
+          normalizedGranted.includes('<all_urls>') ||
+          normalizedGranted.includes('*://*/*') ||
+          (normalizedGranted.includes('http://*/*') && normalizedGranted.includes('https://*/*'));
+
+        let targetTab: chrome.tabs.Tab | undefined;
+        if (typeof chrome !== 'undefined' && chrome.tabs) {
+          if (message.targetTabId !== undefined && typeof chrome.tabs.get === 'function') {
+            try {
+              targetTab = await chrome.tabs.get(message.targetTabId);
+            } catch {
+              targetTab = undefined;
+            }
+          } else if (typeof chrome.tabs.query === 'function') {
+            try {
+              const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+              targetTab = active;
+            } catch {
+              targetTab = undefined;
+            }
+          }
+        }
+
+        const activeTabOrigin = targetTab?.url
+          ? (normalizeOriginPattern(targetTab.url) ?? undefined)
+          : undefined;
+        const hasActiveTabSitePermission = activeTabOrigin
+          ? await hasHostPermission(activeTabOrigin)
+          : false;
+
+        const primaryUrlCheck = validateLlmBaseUrl(pub.primaryProvider.baseUrl);
+        const primaryProviderOrigin = primaryUrlCheck.ok
+          ? primaryUrlCheck.originPattern
+          : normalizeOriginPattern(pub.primaryProvider.baseUrl);
+        const primaryProviderGranted = primaryProviderOrigin
+          ? await hasHostPermission(primaryProviderOrigin)
+          : false;
+
+        const fastUrlCheck = pub.fastTranslationProvider
+          ? validateLlmBaseUrl(pub.fastTranslationProvider.baseUrl)
+          : null;
+        const fastProviderOrigin = pub.fastTranslationProvider
+          ? fastUrlCheck?.ok
+            ? fastUrlCheck.originPattern
+            : normalizeOriginPattern(pub.fastTranslationProvider.baseUrl)
+          : null;
+        const fastProviderGranted = fastProviderOrigin
+          ? await hasHostPermission(fastProviderOrigin)
+          : false;
+
+        let hasStoredPageCache = (await getTranslationCacheCount()) > 0;
+        if (!hasStoredPageCache && typeof indexedDB !== 'undefined') {
+          const db = await getDb();
+          hasStoredPageCache = (await db.count('pageTranslationStates')) > 0;
+        }
+
+        const snapshot: PermissionStateSnapshot = {
+          hasActiveTabSitePermission,
+          ...(activeTabOrigin !== undefined ? { activeTabOrigin } : {}),
+          allSitesGranted,
+          allSitesEnabled: pub.siteAutoAttach.allSites,
+          enabledSiteOrigins: [...pub.siteAutoAttach.origins],
+          primaryProviderOrigin,
+          primaryProviderGranted,
+          fastProviderOrigin,
+          fastProviderGranted,
+          hasStoredPageCache,
+        };
+        return { ok: true, data: snapshot };
       }
 
       case 'GET_DUE_WORDS': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         return { ok: true, data: await getDueWords() };
       }
 
       case 'GET_WORD_BY_LEMMA': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         return { ok: true, data: (await getWordByLemma(message.lemma)) ?? null };
       }
 
       case 'LIST_WORDS': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         return { ok: true, data: await listWords() };
       }
 
       case 'LIST_SENTENCES': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         return { ok: true, data: await listSentences() };
       }
 
       case 'GET_DUE_SENTENCES': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         return { ok: true, data: await getDueSentences() };
       }
 
       case 'GET_STATS': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         const [words, sentences, dueSentences] = await Promise.all([
           listWords(),
           listSentences(),
@@ -146,25 +470,214 @@ export async function handleRuntimeMessage(
         };
       }
 
+      case 'GET_SCAN_VOCABULARY': {
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
+        const dueWords = await getDueWords();
+        const entries: ScanVocabularyEntry[] = dueWords.map((w) => ({
+          lemma: w.lemma,
+          inflections: [...w.inflections],
+        }));
+        return { ok: true, data: entries };
+      }
+
+      case 'GET_WORD_FOR_TAB': {
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
+        const word = await getWordByLemma(message.lemma);
+        if (!word || word.senses.length === 0) {
+          return { ok: true, data: null };
+        }
+        const now = Date.now();
+        const sense =
+          selectDueSense(word, now) ??
+          word.senses.find((s) => isSenseDue(s, now)) ??
+          word.senses[0];
+
+        let isSavedOnCurrentOrigin = false;
+        if (ctx.kind === 'content') {
+          const safeSenseUrl = sanitizeHttpUrl(sense.sourceUrl);
+          if (safeSenseUrl) {
+            try {
+              isSavedOnCurrentOrigin = new URL(safeSenseUrl).origin === ctx.origin;
+            } catch {
+              isSavedOnCurrentOrigin = false;
+            }
+          }
+        }
+
+        const encounterToken =
+          ctx.kind === 'content'
+            ? issueEncounterToken({
+                tabId: ctx.tabId,
+                documentId: ctx.documentId,
+                wordId: word.id,
+                senseId: sense.senseId,
+              })
+            : '';
+
+        const view: TabWordView = {
+          wordId: word.id,
+          senseId: sense.senseId,
+          displayWord: word.displayWord,
+          ...(sense.phonetic !== undefined ? { phonetic: sense.phonetic } : {}),
+          ...(sense.partOfSpeech !== undefined ? { partOfSpeech: sense.partOfSpeech } : {}),
+          contextMeaning: sense.contextMeaning,
+          nuanceNote: sense.nuanceNote,
+          distractors: sense.distractors.map((d) => ({
+            meaning: d.meaning,
+            distinctionNote: d.distinctionNote,
+          })),
+          masteryLevel: sense.masteryLevel,
+          isSavedOnCurrentOrigin,
+          encounterToken,
+        };
+        return { ok: true, data: view };
+      }
+
       case 'UPSERT_WORD_SENSE': {
-        return { ok: true, data: await upsertWordSense(message.input) };
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
+        const safeSourceUrl =
+          sanitizeHttpUrl(resolveNotebookSourceUrl(message.input.sourceUrl, sender)) ?? '';
+        const res = await upsertWordSense({ ...message.input, sourceUrl: safeSourceUrl });
+        if (ctx.kind === 'content') {
+          const undoToken = !res.deduplicated
+            ? issueUndoToken({
+                tabId: ctx.tabId,
+                documentId: ctx.documentId,
+                targetKind: 'word',
+                targetId: res.word.id,
+                senseId: res.sense.senseId,
+              })
+            : undefined;
+          const followUpWriteToken = issueFollowUpWriteToken({
+            tabId: ctx.tabId,
+            documentId: ctx.documentId,
+            targetKind: 'word',
+            targetId: res.word.id,
+            senseId: res.sense.senseId,
+          });
+          const receipt: TabWordSaveReceipt = {
+            wordId: res.word.id,
+            senseId: res.sense.senseId,
+            displayWord: res.word.displayWord,
+            contextMeaning: res.sense.contextMeaning,
+            masteryLevel: res.sense.masteryLevel,
+            deduplicated: res.deduplicated,
+            ...(undoToken !== undefined ? { undoToken } : {}),
+            followUpWriteToken,
+          };
+          return { ok: true, data: receipt };
+        }
+        return { ok: true, data: res };
       }
 
       case 'REMOVE_WORD_SENSE': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         await removeWordSense(message.wordId, message.senseId);
         return { ok: true, data: true };
       }
 
       case 'UPSERT_SENTENCE': {
-        return { ok: true, data: await upsertSentence(message.input) };
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
+        const safeSourceUrl =
+          sanitizeHttpUrl(resolveNotebookSourceUrl(message.input.sourceUrl, sender)) ?? '';
+        const res = await upsertSentence({ ...message.input, sourceUrl: safeSourceUrl });
+        if (ctx.kind === 'content') {
+          const undoToken = !res.deduplicated
+            ? issueUndoToken({
+                tabId: ctx.tabId,
+                documentId: ctx.documentId,
+                targetKind: 'sentence',
+                targetId: res.entry.id,
+              })
+            : undefined;
+          const followUpWriteToken = issueFollowUpWriteToken({
+            tabId: ctx.tabId,
+            documentId: ctx.documentId,
+            targetKind: 'sentence',
+            targetId: res.entry.id,
+          });
+          const receipt: TabSentenceSaveReceipt = {
+            sentenceId: res.entry.id,
+            deduplicated: res.deduplicated,
+            ...(undoToken !== undefined ? { undoToken } : {}),
+            followUpWriteToken,
+          };
+          return { ok: true, data: receipt };
+        }
+        return { ok: true, data: res };
       }
 
       case 'DELETE_SENTENCE': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         await deleteSentence(message.id);
         return { ok: true, data: true };
       }
 
+      case 'UNDO_TAB_SAVE': {
+        if (ctx.kind !== 'content') {
+          return FORBIDDEN_RESPONSE;
+        }
+        const target = consumeUndoToken(message.undoToken, {
+          tabId: ctx.tabId,
+          documentId: ctx.documentId,
+        });
+        if (!target) {
+          return {
+            ok: false,
+            error: '撤销凭证无效、已过期或已被使用。',
+            code: 'FORBIDDEN',
+          };
+        }
+        if (target.targetKind === 'word' && target.senseId) {
+          await removeWordSense(target.targetId, target.senseId);
+        } else {
+          await deleteSentence(target.targetId);
+        }
+        return { ok: true, data: true };
+      }
+
+      case 'IMPORT_NOTEBOOK_BUNDLE': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        const bundleCheck = validateExportBundleJson(message.rawJson);
+        if (!bundleCheck.ok) {
+          return { ok: false, error: bundleCheck.error, code: bundleCheck.code };
+        }
+        const result = await importBundleFromJson(message.rawJson);
+        return { ok: true, data: result };
+      }
+
       case 'RECORD_WORD_ENCOUNTER': {
+        if (ctx.kind === 'content') {
+          if (
+            !message.encounterToken ||
+            !verifyEncounterToken(message.encounterToken, {
+              tabId: ctx.tabId,
+              documentId: ctx.documentId,
+              wordId: message.wordId,
+              senseId: message.senseId,
+            })
+          ) {
+            return {
+              ok: false,
+              error: '缺少或无效的复习凭证，请刷新页面后重试。',
+              code: 'FORBIDDEN',
+            };
+          }
+        }
         const sense = await recordWordEncounter(message.wordId, message.senseId, message.solved);
         await addReviewLog({
           targetType: 'word',
@@ -175,10 +688,24 @@ export async function handleRuntimeMessage(
           solved: message.solved,
           reviewedAt: Date.now(),
         });
+        if (ctx.kind === 'content') {
+          return {
+            ok: true,
+            data: {
+              senseId: sense.senseId,
+              masteryLevel: sense.masteryLevel,
+              nextEligibleAt: sense.nextEligibleAt ?? null,
+              encounterCount: sense.encounterCount,
+            },
+          };
+        }
         return { ok: true, data: sense };
       }
 
       case 'APPEND_WORD_FOLLOWUP': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         const updated = await appendWordFollowUp(
           message.wordId,
           message.senseId,
@@ -188,11 +715,17 @@ export async function handleRuntimeMessage(
       }
 
       case 'APPEND_SENTENCE_FOLLOWUP': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         const updated = await appendSentenceFollowUp(message.sentenceId, message.messages);
         return { ok: true, data: updated };
       }
 
       case 'RECORD_SENTENCE_REVIEW': {
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
         const entry = await recordSentenceReview(message.sentenceId, message.solved);
         const log = await addReviewLog({
           targetType: 'sentence',
@@ -207,58 +740,162 @@ export async function handleRuntimeMessage(
       }
 
       case 'TEST_CONNECTION': {
-        // Ensure temporary DNR rule is synced if testing an unsaved local provider
-        const settings = await loadSettings();
-        const provider = coerceLegacyProviderConfig(message.provider, settings.primaryProvider);
-        await syncOriginStripRules({ ...settings, primaryProvider: provider });
-        const client = createLlmClient(provider);
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        const pub = await loadPublicSettings();
+        const slotName = message.slot ?? 'primary';
+        const fallbackPub =
+          slotName === 'fast' && pub.fastTranslationProvider
+            ? pub.fastTranslationProvider
+            : pub.primaryProvider;
+        const draft: Omit<ProviderConfig, 'apiKey'> = {
+          id: message.provider.id ?? fallbackPub.id,
+          name: message.provider.name ?? fallbackPub.name,
+          type: message.provider.type ?? fallbackPub.type,
+          baseUrl: message.provider.baseUrl ?? fallbackPub.baseUrl,
+          model: message.provider.model ?? fallbackPub.model,
+          stripOriginHeader: message.provider.stripOriginHeader ?? fallbackPub.stripOriginHeader,
+        };
+        const resolved = await resolveDiagnosticProviderConfig({
+          slot: slotName,
+          draft,
+          apiKeyAction: message.apiKeyAction,
+          explicitApiKey: 'apiKey' in message.provider ? message.provider.apiKey : undefined,
+        });
+        if (!resolved.ok) {
+          return { ok: false, error: resolved.error, code: resolved.code };
+        }
+        const provider = resolved.provider;
+        const providerOrigin = new URL(provider.baseUrl).origin;
+        const controller = new AbortController();
+        const slot = acquireLlmSlot({
+          kind: 'diagnostic',
+          origin: providerOrigin,
+          controller,
+        });
+        if (!slot.ok) {
+          return { ok: false, error: slot.error, code: slot.code };
+        }
         try {
-          const res = await client.testConnection();
-          await persistUsage({
-            pageUrl: '',
-            pageTitle: '连接测试',
-            provider,
-            customPricing: settings.customModelPricing,
-            kind: 'TEST_CONNECTION',
-            usage: res.usage,
+          await ensureDnrReady(loadPublicSettings);
+          return await withTemporaryOriginStripRule(provider, async () => {
+            const client = createLlmClient(provider);
+            try {
+              const res = await client.testConnection(controller.signal);
+              await persistUsage({
+                pageUrl: '',
+                pageTitle: '连接测试',
+                provider,
+                customPricing: pub.customModelPricing,
+                kind: 'TEST_CONNECTION',
+                usage: res.usage,
+              });
+              return {
+                ok: true,
+                data: { ok: true, latencyMs: res.latencyMs, usage: res.usage },
+              };
+            } catch (err) {
+              if (err instanceof LlmError && err.partialUsage) {
+                await persistUsage({
+                  pageUrl: '',
+                  pageTitle: '连接测试',
+                  provider,
+                  customPricing: pub.customModelPricing,
+                  kind: 'TEST_CONNECTION',
+                  usage: err.partialUsage,
+                  partialOrFailed: true,
+                });
+              }
+              throw err;
+            }
           });
-          return {
-            ok: true,
-            data: { ok: true, latencyMs: res.latencyMs, usage: res.usage },
-          };
-        } catch (err) {
-          if (err instanceof LlmError && err.partialUsage) {
-            await persistUsage({
-              pageUrl: '',
-              pageTitle: '连接测试',
-              provider,
-              customPricing: settings.customModelPricing,
-              kind: 'TEST_CONNECTION',
-              usage: err.partialUsage,
-              partialOrFailed: true,
-            });
-          }
-          throw err;
+        } finally {
+          slot.release();
         }
       }
 
       case 'LIST_MODELS': {
-        const settings = await loadSettings();
-        const provider = coerceLegacyProviderConfig(message.provider, settings.primaryProvider);
-        await syncOriginStripRules({ ...settings, primaryProvider: provider });
-        const client = createLlmClient(provider);
-        const models = await client.listModels();
-        return { ok: true, data: models };
+        if (!isTrusted) {
+          return FORBIDDEN_RESPONSE;
+        }
+        const pub = await loadPublicSettings();
+        const slotName = message.slot ?? 'primary';
+        const fallbackPub =
+          slotName === 'fast' && pub.fastTranslationProvider
+            ? pub.fastTranslationProvider
+            : pub.primaryProvider;
+        const draft: Omit<ProviderConfig, 'apiKey'> = {
+          id: message.provider.id ?? fallbackPub.id,
+          name: message.provider.name ?? fallbackPub.name,
+          type: message.provider.type ?? fallbackPub.type,
+          baseUrl: message.provider.baseUrl ?? fallbackPub.baseUrl,
+          model: message.provider.model ?? fallbackPub.model,
+          stripOriginHeader: message.provider.stripOriginHeader ?? fallbackPub.stripOriginHeader,
+        };
+        const resolved = await resolveDiagnosticProviderConfig({
+          slot: slotName,
+          draft,
+          apiKeyAction: message.apiKeyAction,
+          explicitApiKey: 'apiKey' in message.provider ? message.provider.apiKey : undefined,
+        });
+        if (!resolved.ok) {
+          return { ok: false, error: resolved.error, code: resolved.code };
+        }
+        const provider = resolved.provider;
+        const providerOrigin = new URL(provider.baseUrl).origin;
+        const controller = new AbortController();
+        const slot = acquireLlmSlot({
+          kind: 'diagnostic',
+          origin: providerOrigin,
+          controller,
+        });
+        if (!slot.ok) {
+          return { ok: false, error: slot.error, code: slot.code };
+        }
+        try {
+          await ensureDnrReady(loadPublicSettings);
+          return await withTemporaryOriginStripRule(provider, async () => {
+            const client = createLlmClient(provider);
+            const models = await client.listModels(controller.signal);
+            return { ok: true, data: models };
+          });
+        } finally {
+          slot.release();
+        }
       }
 
       case 'TRANSLATE_BATCH': {
+        let pageUrl: string;
+        if (ctx.kind === 'content') {
+          const binding = verifyContentPageBinding(ctx, message.expectedPageUrl ?? message.pageUrl);
+          if (!binding.ok) {
+            return { ok: false, error: binding.error, code: binding.code };
+          }
+          pageUrl = binding.pageUrl;
+        } else {
+          pageUrl = message.pageUrl ? normalizePageUrl(message.pageUrl) : '';
+        }
+
         if (message.texts.length === 0) {
           return { ok: true, data: [] };
         }
-        const settings = await loadSettings();
-        const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
-        const translationStyle = message.translationStyle ?? settings.translationStyle;
-        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
+
+        const pub = await loadPublicSettings();
+        const slotName = pub.fastTranslationProvider ? 'fast' : 'primary';
+        const resolved = await resolveRuntimeProviderConfig(slotName);
+        if (!resolved.ok) {
+          return { ok: false, error: resolved.error, code: resolved.code };
+        }
+        if (!resolved.provider) {
+          return {
+            ok: false,
+            error: '请先在“安静书房 → 模型设置”中配置模型接口。',
+            code: 'MISSING_CONFIG',
+          };
+        }
+        const provider = resolved.provider;
+        const translationStyle = message.translationStyle ?? pub.translationStyle;
         const bypassCache = Boolean(message.bypassCache);
         const prepared = (await prepareBatchTranslation({
           texts: message.texts,
@@ -266,6 +903,7 @@ export async function handleRuntimeMessage(
           provider,
           translationStyle,
           bypassCache,
+          expectedPageUrl: message.expectedPageUrl,
         }))!;
 
         if (prepared.rejectedCode) {
@@ -292,7 +930,7 @@ export async function handleRuntimeMessage(
               pageUrl,
               pageTitle: message.pageTitle,
               provider,
-              customPricing: settings.customModelPricing,
+              customPricing: pub.customModelPricing,
               kind: 'TRANSLATE_BATCH',
               usage: ZERO_API_USAGE,
               cacheHitCount: prepared.hitCount,
@@ -302,54 +940,71 @@ export async function handleRuntimeMessage(
           return { ok: true, data: prepared.finalTranslations };
         }
 
-        const client = createLlmClient(provider);
-        const effectiveContextBefore = buildEffectiveBatchContext(
-          message.contextBefore,
-          message.texts,
-          prepared.missingIndices,
-          prepared.cachedMap,
-        );
+        await ensureDnrReady(loadPublicSettings);
+        const providerOrigin = new URL(provider.baseUrl).origin;
+        const controller = new AbortController();
+        const slot = acquireLlmSlot({
+          kind: 'batch',
+          tabId: ctx.kind === 'content' ? ctx.tabId : undefined,
+          origin: providerOrigin,
+          controller,
+        });
+        if (!slot.ok) {
+          return { ok: false, error: slot.error, code: slot.code };
+        }
+
         let raw: string;
         let usage: TokenUsage;
         try {
-          const res = await client.chatWithUsage(
-            buildSectionedBatchMessages(
-              prepared.missingTexts,
-              message.pageTitle,
-              prepared.translationStyle,
-              effectiveContextBefore,
-            ),
-            { temperature: 0.2 },
+          const client = createLlmClient(provider);
+          const effectiveContextBefore = buildEffectiveBatchContext(
+            message.contextBefore,
+            message.texts,
+            prepared.missingIndices,
+            prepared.cachedMap,
           );
-          raw = res.text;
-          usage = res.usage;
-        } catch (err) {
-          if (err instanceof LlmError && err.partialUsage) {
-            await persistUsage({
-              pageUrl,
-              pageTitle: message.pageTitle,
-              provider,
-              customPricing: settings.customModelPricing,
-              kind: 'TRANSLATE_BATCH',
-              usage: err.partialUsage,
-              cacheHitCount: prepared.hitCount,
-              savedEstimatedTokens: prepared.savedEstimatedTokens,
-              partialOrFailed: true,
-            });
-          } else if (prepared.hitCount > 0) {
-            await persistUsage({
-              pageUrl,
-              pageTitle: message.pageTitle,
-              provider,
-              customPricing: settings.customModelPricing,
-              kind: 'TRANSLATE_BATCH',
-              usage: ZERO_API_USAGE,
-              cacheHitCount: prepared.hitCount,
-              savedEstimatedTokens: prepared.savedEstimatedTokens,
-              partialOrFailed: true,
-            });
+          try {
+            const res = await client.chatWithUsage(
+              buildSectionedBatchMessages(
+                prepared.missingTexts,
+                message.pageTitle,
+                prepared.translationStyle,
+                effectiveContextBefore,
+              ),
+              { temperature: 0.2, signal: controller.signal },
+            );
+            raw = res.text;
+            usage = res.usage;
+          } catch (err) {
+            if (err instanceof LlmError && err.partialUsage) {
+              await persistUsage({
+                pageUrl,
+                pageTitle: message.pageTitle,
+                provider,
+                customPricing: pub.customModelPricing,
+                kind: 'TRANSLATE_BATCH',
+                usage: err.partialUsage,
+                cacheHitCount: prepared.hitCount,
+                savedEstimatedTokens: prepared.savedEstimatedTokens,
+                partialOrFailed: true,
+              });
+            } else if (prepared.hitCount > 0) {
+              await persistUsage({
+                pageUrl,
+                pageTitle: message.pageTitle,
+                provider,
+                customPricing: pub.customModelPricing,
+                kind: 'TRANSLATE_BATCH',
+                usage: ZERO_API_USAGE,
+                cacheHitCount: prepared.hitCount,
+                savedEstimatedTokens: prepared.savedEstimatedTokens,
+                partialOrFailed: true,
+              });
+            }
+            throw err;
           }
-          throw err;
+        } finally {
+          slot.release();
         }
 
         const finalMap = finalizeSectionedTranslationStream(raw, prepared.missingTexts.length);
@@ -366,7 +1021,7 @@ export async function handleRuntimeMessage(
           pageUrl,
           pageTitle: message.pageTitle,
           provider,
-          customPricing: settings.customModelPricing,
+          customPricing: pub.customModelPricing,
           kind: 'TRANSLATE_BATCH',
           usage,
           cacheHitCount: prepared.hitCount,
@@ -388,32 +1043,57 @@ export async function handleRuntimeMessage(
       }
 
       case 'OPEN_STUDY_TAB': {
+        if (ctx.kind === 'content') {
+          if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+            return STALE_DOCUMENT_RESPONSE;
+          }
+          const now = Date.now();
+          const prev = openStudyTabLastAtByTab.get(ctx.tabId);
+          if (prev !== undefined && now - prev < OPEN_STUDY_TAB_THROTTLE_MS) {
+            return {
+              ok: false,
+              error: '操作过于频繁，请稍后再试。',
+              code: 'RATE_LIMITED',
+            };
+          }
+          openStudyTabLastAtByTab.set(ctx.tabId, now);
+          if (openStudyTabLastAtByTab.size > 500) {
+            for (const [tid, ts] of openStudyTabLastAtByTab.entries()) {
+              if (now - ts >= OPEN_STUDY_TAB_THROTTLE_MS) {
+                openStudyTabLastAtByTab.delete(tid);
+              }
+            }
+          }
+        }
         await openOrFocusStudyTab(message.hash);
         return { ok: true, data: true };
       }
 
       case 'GET_PAGE_TRANSLATION_STATE': {
-        const settings = await loadSettings();
-        const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
-        const translationStyle = message.translationStyle ?? settings.translationStyle;
-        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
-        const state = pageUrl
-          ? await getPageTranslationState(pageUrl, { ...provider, translationStyle })
+        const resolvedUrl = await resolveScopedReadPageUrl(ctx, message.pageUrl, message.targetTabId);
+        if (!resolvedUrl.ok) {
+          return { ok: false, error: resolvedUrl.error, code: resolvedUrl.code };
+        }
+        const pub = await loadPublicSettings();
+        const provider = pub.fastTranslationProvider ?? pub.primaryProvider;
+        const translationStyle = message.translationStyle ?? pub.translationStyle;
+        const state = resolvedUrl.pageUrl
+          ? await getPageTranslationState(resolvedUrl.pageUrl, { ...provider, translationStyle })
           : null;
         return { ok: true, data: state };
       }
 
       case 'SAVE_PAGE_TRANSLATION_STATE': {
-        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, true);
-        if (!pageUrl) {
-          return { ok: false, error: '无效的页面地址。', code: 'INVALID_PAGE_URL' };
+        const resolvedUrl = await resolveScopedWritePageUrl(
+          ctx,
+          message.pageUrl,
+          message.expectedPageUrl,
+          message.targetTabId,
+        );
+        if (!resolvedUrl.ok) {
+          return { ok: false, error: resolvedUrl.error, code: resolvedUrl.code };
         }
-        if (message.expectedPageUrl !== undefined) {
-          const expectedNorm = normalizePageUrl(message.expectedPageUrl);
-          if (!expectedNorm || expectedNorm !== pageUrl) {
-            return { ok: false, error: '当前页面已切换，请重试。', code: 'PAGE_MISMATCH' };
-          }
-        }
+        const pageUrl = resolvedUrl.pageUrl;
         return runSerializedProfileOp<RuntimeResponse>(async () => {
           const reconciled = await reconcileActiveProfileMetaLocked();
           const hasScopedProfile =
@@ -421,9 +1101,13 @@ export async function handleRuntimeMessage(
             message.translationStyle !== undefined ||
             message.expectedProfileGeneration !== undefined;
           if (hasScopedProfile) {
+            const publicFp = makePublicProviderFingerprint(reconciled.provider);
+            const fpMismatch =
+              message.expectedProviderFingerprint !== undefined &&
+              message.expectedProviderFingerprint !== reconciled.activeBaseFp &&
+              message.expectedProviderFingerprint !== publicFp;
             if (
-              (message.expectedProviderFingerprint !== undefined &&
-                message.expectedProviderFingerprint !== reconciled.activeBaseFp) ||
+              fpMismatch ||
               (message.translationStyle !== undefined &&
                 message.translationStyle !== reconciled.activeStyle) ||
               (message.expectedProfileGeneration !== undefined &&
@@ -452,16 +1136,16 @@ export async function handleRuntimeMessage(
       }
 
       case 'CLEAR_PAGE_TRANSLATION_CACHE': {
-        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, true);
-        if (!pageUrl) {
-          return { ok: false, error: '无效的页面地址。', code: 'INVALID_PAGE_URL' };
+        const resolvedUrl = await resolveScopedWritePageUrl(
+          ctx,
+          message.pageUrl,
+          message.expectedPageUrl,
+          message.targetTabId,
+        );
+        if (!resolvedUrl.ok) {
+          return { ok: false, error: resolvedUrl.error, code: resolvedUrl.code };
         }
-        if (message.expectedPageUrl !== undefined) {
-          const expectedNorm = normalizePageUrl(message.expectedPageUrl);
-          if (!expectedNorm || expectedNorm !== pageUrl) {
-            return { ok: false, error: '当前页面已切换，请重试。', code: 'PAGE_MISMATCH' };
-          }
-        }
+        const pageUrl = resolvedUrl.pageUrl;
         return runSerializedProfileOp<RuntimeResponse>(async () => {
           const hasScopedIntent =
             message.expectedPageUrl !== undefined ||
@@ -475,9 +1159,13 @@ export async function handleRuntimeMessage(
           }
 
           const reconciled = await reconcileActiveProfileMetaLocked();
+          const publicFp = makePublicProviderFingerprint(reconciled.provider);
+          const fpMismatch =
+            message.expectedProviderFingerprint !== undefined &&
+            message.expectedProviderFingerprint !== reconciled.activeBaseFp &&
+            message.expectedProviderFingerprint !== publicFp;
           if (
-            (message.expectedProviderFingerprint !== undefined &&
-              message.expectedProviderFingerprint !== reconciled.activeBaseFp) ||
+            fpMismatch ||
             (message.translationStyle !== undefined &&
               message.translationStyle !== reconciled.activeStyle) ||
             (message.expectedProfileGeneration !== undefined &&
@@ -508,7 +1196,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'CLEAR_ALL_TRANSLATION_CACHE': {
-        if (!isTrustedExtensionSurface(sender)) {
+        if (!isTrusted) {
           return FORBIDDEN_GLOBAL_RESPONSE;
         }
         const clearedCount = await clearAllTranslationCache();
@@ -516,7 +1204,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'GET_TRANSLATION_CACHE_STATS': {
-        if (!isTrustedExtensionSurface(sender)) {
+        if (!isTrusted) {
           return FORBIDDEN_GLOBAL_RESPONSE;
         }
         const count = await getTranslationCacheCount();
@@ -524,13 +1212,16 @@ export async function handleRuntimeMessage(
       }
 
       case 'GET_PAGE_USAGE': {
-        const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
-        const summary = await getPageUsageSummary(pageUrl);
+        const resolvedUrl = await resolveScopedReadPageUrl(ctx, message.pageUrl, message.targetTabId);
+        if (!resolvedUrl.ok) {
+          return { ok: false, error: resolvedUrl.error, code: resolvedUrl.code };
+        }
+        const summary = await getPageUsageSummary(resolvedUrl.pageUrl);
         return { ok: true, data: summary };
       }
 
       case 'GET_USAGE_SUMMARY': {
-        if (!isTrustedExtensionSurface(sender)) {
+        if (!isTrusted) {
           return FORBIDDEN_GLOBAL_RESPONSE;
         }
         const summary = await getGlobalUsageSummary(message.limit);
@@ -538,7 +1229,7 @@ export async function handleRuntimeMessage(
       }
 
       case 'CLEAR_USAGE_LOGS': {
-        if (!isTrustedExtensionSurface(sender)) {
+        if (!isTrusted) {
           return FORBIDDEN_GLOBAL_RESPONSE;
         }
         await clearUsageLogs();
@@ -546,32 +1237,99 @@ export async function handleRuntimeMessage(
       }
 
       case 'SET_DOCK_DOMAIN_HIDDEN': {
-        const updated = await setDockDomainHidden(message.domain, message.hidden);
-        return { ok: true, data: updated };
+        let targetDomain = message.domain;
+        if (ctx.kind === 'content') {
+          if (!isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+            return STALE_DOCUMENT_RESPONSE;
+          }
+          const senderHost = new URL(ctx.origin).hostname.toLowerCase();
+          if (message.domain.trim().toLowerCase() !== senderHost) {
+            return {
+              ok: false,
+              error: '网页上下文只能修改当前站点的悬浮球显示状态。',
+              code: 'FORBIDDEN',
+            };
+          }
+          targetDomain = senderHost;
+        } else if (
+          message.targetTabId !== undefined &&
+          typeof chrome !== 'undefined' &&
+          typeof chrome.tabs?.get === 'function'
+        ) {
+          try {
+            const tab = await chrome.tabs.get(message.targetTabId);
+            const safeTabUrl = sanitizeHttpUrl(tab?.url);
+            if (safeTabUrl) {
+              targetDomain = new URL(safeTabUrl).hostname.toLowerCase();
+            }
+          } catch {
+            // Fall back to message.domain
+          }
+        }
+        const updated = await setDockDomainHidden(targetDomain, message.hidden);
+        await broadcastPublicSettingsToTabs(updated);
+        return {
+          ok: true,
+          data: ctx.kind === 'content' ? projectContentSettings(updated, ctx.tabUrl) : updated,
+        };
       }
 
       case 'SET_FLOATING_DOCK_TOP_RATIO': {
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
         const updated = await setFloatingDockTopRatio(message.ratio);
-        return { ok: true, data: updated };
-      }
-
-      case 'SET_SHOW_FLOATING_DOCK': {
-        const updated = await setShowFloatingDock(message.show);
-        return { ok: true, data: updated };
+        await broadcastPublicSettingsToTabs(updated);
+        return {
+          ok: true,
+          data: ctx.kind === 'content' ? projectContentSettings(updated, ctx.tabUrl) : updated,
+        };
       }
 
       case 'SET_TRANSLATION_STYLE': {
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
         const updated = await setTranslationStyle(message.style);
-        return { ok: true, data: updated };
+        await broadcastPublicSettingsToTabs(updated);
+        return {
+          ok: true,
+          data: ctx.kind === 'content' ? projectContentSettings(updated, ctx.tabUrl) : updated,
+        };
       }
 
       case 'SET_HIGHLIGHT_KEY_POINTS': {
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
         const updated = await setHighlightKeyPoints(message.enabled);
-        return { ok: true, data: updated };
+        await broadcastPublicSettingsToTabs(updated);
+        return {
+          ok: true,
+          data: ctx.kind === 'content' ? projectContentSettings(updated, ctx.tabUrl) : updated,
+        };
       }
 
-      default:
-        return { ok: false, error: '未知的请求类型。' };
+      case 'SET_PREFERRED_TRANSLATION_MODE': {
+        if (ctx.kind === 'content' && !isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+          return STALE_DOCUMENT_RESPONSE;
+        }
+        const updated = await setPreferredTranslationMode(message.mode);
+        await broadcastPublicSettingsToTabs(updated);
+        return {
+          ok: true,
+          data: ctx.kind === 'content' ? projectContentSettings(updated, ctx.tabUrl) : updated,
+        };
+      }
+
+      default: {
+        const _exhaustive: never = message;
+        return {
+          ok: false,
+          error: `未知的请求类型：${String((_exhaustive as { type?: unknown })?.type ?? '')}`,
+          code: 'INVALID_PAYLOAD',
+        };
+      }
     }
   } catch (err) {
     if (err instanceof LlmError) {

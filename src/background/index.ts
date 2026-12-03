@@ -1,15 +1,22 @@
-import type { ContentCommand, RuntimeRequest } from '../shared/types/messages';
+import type { ContentCommand } from '../shared/types/messages';
 import { reconcileActiveProfileMetaFromCommitted } from '../storage/page-state-repo';
-import { loadSettings } from '../storage/settings-store';
-import { syncOriginStripRules } from './dnr';
-import { handleRuntimeMessage } from './router';
+import { ensureSettingsInitialized, loadPublicSettings } from '../storage/settings-store';
+import { cancelTabTasks } from './concurrency';
+import { ensureDnrReady, syncOriginStripRules } from './dnr';
+import {
+  ensureAndDispatchTabCommand,
+  reconcilePermissionsChange,
+  syncRegisteredContentScripts,
+} from './permissions';
+import { clearRouterTabState, handleRuntimeMessage } from './router';
 import { attachStreamPort, STREAM_PORT_NAME } from './stream-handler';
+import { clearActiveDocumentForTab, revokeTabTokens } from './trust';
 
 async function sendCommandToActiveTab(cmd: ContentCommand): Promise<void> {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) return;
-    await chrome.tabs.sendMessage(tab.id, cmd);
+    await ensureAndDispatchTabCommand(tab.id, cmd);
   } catch {
     // Gracefully ignore restricted pages (chrome://, edge://, Web Store) where content script cannot run
   }
@@ -38,7 +45,14 @@ async function reloadOpenStudyTabs(): Promise<void> {
 }
 
 function reconcileStartupState(): void {
-  void loadSettings().then((settings) => syncOriginStripRules(settings));
+  void ensureSettingsInitialized()
+    .then(async () => {
+      await ensureDnrReady(loadPublicSettings);
+      const pub = await loadPublicSettings();
+      await syncOriginStripRules(pub);
+      await syncRegisteredContentScripts(pub.siteAutoAttach);
+    })
+    .catch(() => {});
   void reconcileActiveProfileMetaFromCommitted().catch(() => {});
 }
 
@@ -55,7 +69,34 @@ chrome.runtime.onStartup?.addListener(() => {
   reconcileStartupState();
 });
 
-chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendResponse) => {
+chrome.permissions?.onAdded?.addListener(() => {
+  void loadPublicSettings()
+    .then(async (pub) => {
+      await syncRegisteredContentScripts(pub.siteAutoAttach);
+      await syncOriginStripRules(pub);
+    })
+    .catch(() => {});
+});
+
+chrome.permissions?.onRemoved?.addListener((perms) => {
+  void loadPublicSettings()
+    .then((pub) =>
+      reconcilePermissionsChange({
+        pubSettings: pub,
+        removedOrigins: perms?.origins ?? [],
+      }),
+    )
+    .catch(() => {});
+});
+
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+  cancelTabTasks(tabId);
+  revokeTabTokens(tabId);
+  clearActiveDocumentForTab(tabId);
+  clearRouterTabState(tabId);
+});
+
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   void handleRuntimeMessage(message, sender).then(sendResponse);
   return true;
 });
@@ -63,6 +104,12 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendRespo
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === STREAM_PORT_NAME) {
     attachStreamPort(port);
+  } else {
+    try {
+      port.disconnect();
+    } catch {
+      // Ignore disconnect errors on already-closed port
+    }
   }
 });
 

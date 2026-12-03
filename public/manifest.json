@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "106",
   "name": "LuminaRead — 英语精读与译学助手",
   "version": "0.1.0",
   "description": "按需双语对照翻译、快捷键对话气泡（划词语境指导与长难句拆解拓展）与冷静解谜式英语复习，支持本地及云端 AI 大模型。",
@@ -12,9 +13,10 @@
   "permissions": [
     "storage",
     "activeTab",
+    "scripting",
     "declarativeNetRequestWithHostAccess"
   ],
-  "host_permissions": [
+  "optional_host_permissions": [
     "http://*/*",
     "https://*/*"
   ],
@@ -30,13 +32,6 @@
       "32": "icons/icon-32.png"
     }
   },
-  "content_scripts": [
-    {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
-      "run_at": "document_idle"
-    }
-  ],
   "commands": {
     "open-dialog-bubble": {
       "suggested_key": {

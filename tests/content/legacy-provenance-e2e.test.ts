@@ -1,13 +1,19 @@
 import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { resetDnrStateForTest } from '../../src/background/dnr';
 import { attachStreamPort, STREAM_PORT_NAME } from '../../src/background/stream-handler';
+import { resetTrustStateForTest } from '../../src/background/trust';
 import { BilingualTranslator } from '../../src/content/bilingual-translator';
 import { createTranslateBatchStreamBridge } from '../../src/content/translate-batch-bridge';
 import * as llmClientModule from '../../src/llm/client';
 import { DEFAULT_SETTINGS } from '../../src/shared/types/settings';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
 import { getDb, resetDbForTest } from '../../src/storage/db';
+import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { makeLegacyCacheKey } from '../../src/storage/translation-cache-repo';
+
+const EXT_ID = 'test-id';
 
 interface RecordedIO {
   callback: IntersectionObserverCallback;
@@ -78,7 +84,13 @@ function createPairedPortFactory(options: {
 
     const bgPort = {
       name: STREAM_PORT_NAME,
-      sender: { tab: { url: options.pageUrl } } as chrome.runtime.MessageSender,
+      sender: {
+        id: EXT_ID,
+        frameId: 0,
+        documentId: 'doc-legacy-1',
+        url: options.pageUrl,
+        tab: { id: 1, url: options.pageUrl },
+      } as chrome.runtime.MessageSender,
       postMessage(msg: unknown) {
         if (closed) return;
         const serialized = JSON.parse(JSON.stringify(msg)) as { type?: string };
@@ -145,6 +157,10 @@ describe('Legacy DB v3 provenance end-to-end (F-005)', () => {
   beforeEach(async () => {
     observers = [];
     await resetDbForTest();
+    await resetSettingsStoreForTest();
+    resetTrustStateForTest();
+    resetConcurrencyForTest();
+    resetDnrStateForTest();
 
     class MockIO implements IntersectionObserver {
       readonly root = null;
@@ -222,6 +238,8 @@ describe('Legacy DB v3 provenance end-to-end (F-005)', () => {
         },
       },
       runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
         connect: portFactory.connect,
         lastError: undefined,
       },
@@ -295,6 +313,8 @@ describe('Legacy DB v3 provenance end-to-end (F-005)', () => {
         },
       },
       runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
         connect: portFactory.connect,
         lastError: undefined,
       },

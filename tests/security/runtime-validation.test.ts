@@ -24,6 +24,7 @@ import {
   issueEncounterToken,
   issueFollowUpWriteToken,
   issueUndoToken,
+  isTrustedExtensionSurface,
   isTrustedExtensionSurfaceStrict,
   MAX_CAPABILITY_TOKENS,
   recordActiveDocument,
@@ -615,6 +616,7 @@ describe('fail-closed sender classification, active document binding, and capabi
       reason: 'invalid_sender_id',
     });
     expect(isTrustedExtensionSurfaceStrict(undefined)).toBe(false);
+    expect(isTrustedExtensionSurface(undefined)).toBe(false);
 
     // Foreign extension ID rejected
     expect(

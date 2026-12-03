@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
-import { handleRuntimeMessage } from '../../src/background/router';
+import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
+import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
+import { resetTrustStateForTest } from '../../src/background/trust';
+import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { resetDnrStateForTest } from '../../src/background/dnr';
 import {
   commitBatchTranslationsAtomic,
   getCacheEpochSnapshot,
@@ -13,9 +17,15 @@ import {
   getPageUsageSummary,
   recordUsageEvent,
 } from '../../src/storage/usage-repo';
-import { DEFAULT_SETTINGS, type Settings } from '../../src/shared/types/settings';
+import {
+  DEFAULT_SETTINGS,
+  type AdminSettingsView,
+  type PublicSettings,
+} from '../../src/shared/types/settings';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
 import { makeCacheKey } from '../../src/storage/translation-cache-repo';
+
+const EXT_ID = 'test-id';
 
 function makeTab(url: string, id = 1): chrome.tabs.Tab {
   return {
@@ -35,6 +45,32 @@ function makeTab(url: string, id = 1): chrome.tabs.Tab {
   };
 }
 
+const defaultStudySender: chrome.runtime.MessageSender = {
+  id: EXT_ID,
+  frameId: 0,
+  url: `chrome-extension://${EXT_ID}/study.html#settings`,
+  tab: makeTab(`chrome-extension://${EXT_ID}/study.html#settings`, 12),
+};
+
+const defaultPopupSender: chrome.runtime.MessageSender = {
+  id: EXT_ID,
+  url: `chrome-extension://${EXT_ID}/popup.html`,
+};
+
+function makeContentSender(
+  url: string,
+  tabId = 5,
+  documentId = 'doc-1',
+): chrome.runtime.MessageSender {
+  return {
+    id: EXT_ID,
+    frameId: 0,
+    documentId,
+    url,
+    tab: makeTab(url, tabId),
+  };
+}
+
 describe('background router RPC', () => {
   const storageMap: Record<string, unknown> = {};
   let updateDynamicRules: ReturnType<typeof vi.fn>;
@@ -45,6 +81,11 @@ describe('background router RPC', () => {
 
   beforeEach(async () => {
     await resetDbForTest();
+    await resetSettingsStoreForTest();
+    resetTrustStateForTest();
+    resetConcurrencyForTest();
+    resetRouterStateForTest();
+    resetDnrStateForTest();
     for (const k of Object.keys(storageMap)) delete storageMap[k];
 
     updateDynamicRules = vi.fn().mockResolvedValue(undefined);
@@ -60,6 +101,9 @@ describe('background router RPC', () => {
           set: vi.fn(async (obj: Record<string, unknown>) => {
             Object.assign(storageMap, obj);
           }),
+          remove: vi.fn(async (key: string) => {
+            delete storageMap[key];
+          }),
         },
       },
       declarativeNetRequest: {
@@ -70,8 +114,8 @@ describe('background router RPC', () => {
         ResourceType: { XMLHTTPREQUEST: 'xmlhttprequest', OTHER: 'other' },
       },
       runtime: {
-        id: 'test-id',
-        getURL: (p: string) => `chrome-extension://test-id/${p}`,
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
       },
       tabs: {
         query: tabsQuery,
@@ -83,43 +127,54 @@ describe('background router RPC', () => {
   });
 
   it('saves settings (syncing DNR) and proxies word/sentence CRUD and stats', async () => {
-    const saved = await handleRuntimeMessage({
-      type: 'SAVE_SETTINGS',
-      patch: {
-        primaryProvider: {
-          id: 'local-magpie',
-          name: 'Magpie',
-          type: 'openai-compatible',
-          baseUrl: 'http://127.0.0.1:9000/v1',
-          apiKey: '',
-          model: 'sol6.2',
-          stripOriginHeader: true,
+    const saved = await handleRuntimeMessage(
+      {
+        type: 'SAVE_SETTINGS',
+        patch: {
+          primaryProvider: {
+            id: 'local-magpie',
+            name: 'Magpie',
+            type: 'openai-compatible',
+            baseUrl: 'http://127.0.0.1:9000/v1',
+            apiKey: '',
+            model: 'sol6.2',
+            stripOriginHeader: true,
+          },
         },
       },
-    });
+      defaultStudySender,
+    );
     expect(saved.ok).toBe(true);
+    if (saved.ok) {
+      const admin = saved.data as AdminSettingsView;
+      expect(admin.primaryProvider.baseUrl).toBe('http://127.0.0.1:9000/v1');
+      expect('apiKey' in admin.primaryProvider).toBe(false);
+    }
     expect(updateDynamicRules).toHaveBeenCalledTimes(1);
 
-    const upserted = await handleRuntimeMessage({
-      type: 'UPSERT_WORD_SENSE',
-      input: {
-        lemma: 'subtle',
-        displayWord: 'subtle',
-        wordForm: 'subtle',
-        inflections: ['subtle'],
-        contextMeaning: '微妙的；克制的',
-        nuanceNote: '',
-        otherSenses: [],
-        distractors: [{ meaning: '明显的', distinctionNote: '相反' }],
-        originalSentence: 'A subtle shift in tone.',
-        surroundingParagraph: 'A subtle shift in tone.',
-        sourceUrl: 'https://example.com/1',
-        sourceTitle: 'Tone',
+    const upserted = await handleRuntimeMessage(
+      {
+        type: 'UPSERT_WORD_SENSE',
+        input: {
+          lemma: 'subtle',
+          displayWord: 'subtle',
+          wordForm: 'subtle',
+          inflections: ['subtle'],
+          contextMeaning: '微妙的；克制的',
+          nuanceNote: '',
+          otherSenses: [],
+          distractors: [{ meaning: '明显的', distinctionNote: '相反' }],
+          originalSentence: 'A subtle shift in tone.',
+          surroundingParagraph: 'A subtle shift in tone.',
+          sourceUrl: 'https://example.com/1',
+          sourceTitle: 'Tone',
+        },
       },
-    });
+      defaultStudySender,
+    );
     expect(upserted.ok).toBe(true);
 
-    const stats = await handleRuntimeMessage({ type: 'GET_STATS' });
+    const stats = await handleRuntimeMessage({ type: 'GET_STATS' }, defaultStudySender);
     expect(stats.ok).toBe(true);
     if (stats.ok) {
       expect(stats.data).toMatchObject({ wordCount: 1, sentenceCount: 0 });
@@ -127,14 +182,20 @@ describe('background router RPC', () => {
   });
 
   it('opens Quiet Study tab or focuses existing one with hash', async () => {
-    const res1 = await handleRuntimeMessage({ type: 'OPEN_STUDY_TAB', hash: 'settings' });
+    const res1 = await handleRuntimeMessage(
+      { type: 'OPEN_STUDY_TAB', hash: 'settings' },
+      defaultPopupSender,
+    );
     expect(res1.ok).toBe(true);
     expect(tabsCreate).toHaveBeenCalledWith({
       url: 'chrome-extension://test-id/study.html#settings',
     });
 
     tabsQuery.mockResolvedValue([{ id: 7, url: 'chrome-extension://test-id/study.html#puzzle' }]);
-    const res2 = await handleRuntimeMessage({ type: 'OPEN_STUDY_TAB', hash: 'notebook' });
+    const res2 = await handleRuntimeMessage(
+      { type: 'OPEN_STUDY_TAB', hash: 'notebook' },
+      defaultPopupSender,
+    );
     expect(res2.ok).toBe(true);
     expect(tabsUpdate).toHaveBeenCalledWith(7, {
       active: true,
@@ -143,20 +204,23 @@ describe('background router RPC', () => {
   });
 
   it('uses fastTranslationProvider when configured for TRANSLATE_BATCH', async () => {
-    await handleRuntimeMessage({
-      type: 'SAVE_SETTINGS',
-      patch: {
-        fastTranslationProvider: {
-          id: 'fast',
-          name: 'Fast',
-          type: 'openai-compatible',
-          baseUrl: 'http://127.0.0.1:7777/v1',
-          apiKey: '',
-          model: 'fast-model',
-          stripOriginHeader: true,
+    await handleRuntimeMessage(
+      {
+        type: 'SAVE_SETTINGS',
+        patch: {
+          fastTranslationProvider: {
+            id: 'fast',
+            name: 'Fast',
+            type: 'openai-compatible',
+            baseUrl: 'http://127.0.0.1:7777/v1',
+            apiKey: '',
+            model: 'fast-model',
+            stripOriginHeader: true,
+          },
         },
       },
-    });
+      defaultStudySender,
+    );
 
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
@@ -166,11 +230,14 @@ describe('background router RPC', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const res = await handleRuntimeMessage({
-      type: 'TRANSLATE_BATCH',
-      texts: ['Hello world'],
-      pageTitle: 'Test',
-    });
+    const res = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Hello world'],
+        pageTitle: 'Test',
+      },
+      defaultStudySender,
+    );
     expect(res.ok).toBe(true);
     expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:7777/v1/chat/completions');
     if (res.ok) {
@@ -179,11 +246,14 @@ describe('background router RPC', () => {
 
     // Second call with same text & provider model should hit IndexedDB cache without fetching
     fetchMock.mockClear();
-    const resCached = await handleRuntimeMessage({
-      type: 'TRANSLATE_BATCH',
-      texts: ['Hello world'],
-      pageTitle: 'Test',
-    });
+    const resCached = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Hello world'],
+        pageTitle: 'Test',
+      },
+      defaultStudySender,
+    );
     expect(resCached.ok).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
     if (resCached.ok) {
@@ -322,11 +392,7 @@ describe('background router RPC', () => {
       savedEstimatedTokens: 0,
     });
 
-    const contentSender: chrome.runtime.MessageSender = {
-      id: 'test-id',
-      url: 'https://tryhackme.com/room/1',
-      tab: makeTab('https://tryhackme.com/room/1', 5),
-    };
+    const contentSender = makeContentSender('https://tryhackme.com/room/1', 5, 'doc-global');
 
     for (const req of [
       { type: 'GET_USAGE_SUMMARY' as const },
@@ -389,14 +455,10 @@ describe('background router RPC', () => {
       startPageEpoch: snap2.startPageEpoch,
     });
 
-    const contentSender: chrome.runtime.MessageSender = {
-      id: 'test-id',
-      url: room1,
-      tab: makeTab(room1, 5),
-    };
+    const contentSender = makeContentSender(room1, 5, 'doc-room1');
 
-    // Attempt spoofed same-origin write to room2 from tab at room1
-    const saveRes = await handleRuntimeMessage(
+    // Spoofed same-origin write to room2 from tab at room1 is rejected fail-closed (PAGE_MISMATCH)
+    const spoofSaveRes = await handleRuntimeMessage(
       {
         type: 'SAVE_PAGE_TRANSLATION_STATE',
         pageUrl: room2,
@@ -405,15 +467,39 @@ describe('background router RPC', () => {
       },
       contentSender,
     );
+    expect(spoofSaveRes).toMatchObject({ ok: false, code: 'PAGE_MISMATCH' });
+    expect((await getPageTranslationState(room1, provider))?.mode).toBe('bilingual');
+    expect((await getPageTranslationState(room2, provider))?.mode).toBe('bilingual');
+
+    // Valid write to own URL room1 succeeds without affecting room2
+    const saveRes = await handleRuntimeMessage(
+      {
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        pageUrl: room1,
+        pageTitle: 'Room 1',
+        mode: 'chinese',
+      },
+      contentSender,
+    );
     expect(saveRes.ok).toBe(true);
     expect((await getPageTranslationState(room1, provider))?.mode).toBe('chinese');
     expect((await getPageTranslationState(room2, provider))?.mode).toBe('bilingual');
 
-    // Attempt spoofed same-origin clear of room2 from tab at room1
-    const clearRes = await handleRuntimeMessage(
+    // Spoofed same-origin clear of room2 from tab at room1 is rejected fail-closed (PAGE_MISMATCH)
+    const spoofClearRes = await handleRuntimeMessage(
       {
         type: 'CLEAR_PAGE_TRANSLATION_CACHE',
         pageUrl: room2,
+      },
+      contentSender,
+    );
+    expect(spoofClearRes).toMatchObject({ ok: false, code: 'PAGE_MISMATCH' });
+
+    // Valid clear of own URL room1 clears room1 without touching room2
+    const clearRes = await handleRuntimeMessage(
+      {
+        type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+        pageUrl: room1,
       },
       contentSender,
     );
@@ -423,24 +509,27 @@ describe('background router RPC', () => {
     expect(state2?.cachedKeys).toContain(makeCacheKey(fp, 'Room2 text'));
     expect(state2?.hasLiveCache).toBe(true);
 
-    // Same-origin read is allowed, cross-origin spoof falls back to sender.tab.url
-    const readSameOrigin = await handleRuntimeMessage(
+    // Own URL read succeeds; mismatched same-origin, cross-origin, and blob: spoofs are rejected fail-closed
+    const readOwn = await handleRuntimeMessage(
+      { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: room1 },
+      contentSender,
+    );
+    expect(readOwn.ok).toBe(true);
+    if (readOwn.ok) {
+      expect((readOwn.data as { pageUrl: string } | null)?.pageUrl).toBe(room1);
+    }
+
+    const readOtherPage = await handleRuntimeMessage(
       { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: room2 },
       contentSender,
     );
-    expect(readSameOrigin.ok).toBe(true);
-    if (readSameOrigin.ok) {
-      expect((readSameOrigin.data as { pageUrl: string } | null)?.pageUrl).toBe(room2);
-    }
+    expect(readOtherPage).toMatchObject({ ok: false, code: 'PAGE_MISMATCH' });
 
     const readCrossOrigin = await handleRuntimeMessage(
       { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: 'https://evil.example/other' },
       contentSender,
     );
-    expect(readCrossOrigin.ok).toBe(true);
-    if (readCrossOrigin.ok) {
-      expect((readCrossOrigin.data as { pageUrl: string } | null)?.pageUrl).toBe(room1);
-    }
+    expect(readCrossOrigin).toMatchObject({ ok: false, code: 'PAGE_MISMATCH' });
 
     // blob: URL carrying matching web origin must NOT bypass origin check
     const readBlobSpoof = await handleRuntimeMessage(
@@ -450,10 +539,7 @@ describe('background router RPC', () => {
       },
       contentSender,
     );
-    expect(readBlobSpoof.ok).toBe(true);
-    if (readBlobSpoof.ok) {
-      expect((readBlobSpoof.data as { pageUrl: string } | null)?.pageUrl).toBe(room1);
-    }
+    expect(readBlobSpoof).toMatchObject({ ok: false, code: 'PAGE_MISMATCH' });
   });
 
   it('records usage on TEST_CONNECTION and atomically updates page cache + usage on router TRANSLATE_BATCH', async () => {
@@ -499,10 +585,13 @@ describe('background router RPC', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const testRes = await handleRuntimeMessage({
-      type: 'TEST_CONNECTION',
-      provider: DEFAULT_SETTINGS.primaryProvider,
-    });
+    const testRes = await handleRuntimeMessage(
+      {
+        type: 'TEST_CONNECTION',
+        provider: DEFAULT_SETTINGS.primaryProvider,
+      },
+      defaultStudySender,
+    );
     expect(testRes.ok).toBe(true);
     if (testRes.ok) {
       expect(testRes.data).toMatchObject({
@@ -512,12 +601,15 @@ describe('background router RPC', () => {
     }
 
     const rawUrl = 'https://docs.example.com/guide?utm_source=abc#section';
-    const batchRes = await handleRuntimeMessage({
-      type: 'TRANSLATE_BATCH',
-      texts: ['Guide paragraph'],
-      pageTitle: 'Guide',
-      pageUrl: rawUrl,
-    });
+    const batchRes = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Guide paragraph'],
+        pageTitle: 'Guide',
+        pageUrl: rawUrl,
+      },
+      defaultStudySender,
+    );
     expect(batchRes.ok).toBe(true);
     if (batchRes.ok) {
       expect(batchRes.data).toEqual(['新译文1']);
@@ -540,44 +632,56 @@ describe('background router RPC', () => {
 
     // bypassCache forces LLM refetch instead of reusing cached entry
     fetchMock.mockClear();
-    const bypassRes = await handleRuntimeMessage({
-      type: 'TRANSLATE_BATCH',
-      texts: ['Guide paragraph'],
-      pageTitle: 'Guide',
-      pageUrl: rawUrl,
-      bypassCache: true,
-    });
+    const bypassRes = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Guide paragraph'],
+        pageTitle: 'Guide',
+        pageUrl: rawUrl,
+        bypassCache: true,
+      },
+      defaultStudySender,
+    );
     expect(bypassRes.ok).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('updates dock preferences via SET_DOCK_DOMAIN_HIDDEN, SET_FLOATING_DOCK_TOP_RATIO, and SET_SHOW_FLOATING_DOCK', async () => {
-    const r1 = await handleRuntimeMessage({
-      type: 'SET_DOCK_DOMAIN_HIDDEN',
-      domain: 'Example.COM',
-      hidden: true,
-    });
+    const r1 = await handleRuntimeMessage(
+      {
+        type: 'SET_DOCK_DOMAIN_HIDDEN',
+        domain: 'Example.COM',
+        hidden: true,
+      },
+      defaultPopupSender,
+    );
     expect(r1.ok).toBe(true);
     if (r1.ok) {
-      expect((r1.data as Settings).hiddenDockDomains).toEqual(['example.com']);
+      expect((r1.data as PublicSettings).hiddenDockDomains).toEqual(['example.com']);
     }
 
-    const r2 = await handleRuntimeMessage({
-      type: 'SET_FLOATING_DOCK_TOP_RATIO',
-      ratio: 0.45,
-    });
+    const r2 = await handleRuntimeMessage(
+      {
+        type: 'SET_FLOATING_DOCK_TOP_RATIO',
+        ratio: 0.45,
+      },
+      defaultPopupSender,
+    );
     expect(r2.ok).toBe(true);
     if (r2.ok) {
-      expect((r2.data as Settings).floatingDockTopRatio).toBe(0.45);
+      expect((r2.data as PublicSettings).floatingDockTopRatio).toBe(0.45);
     }
 
-    const r3 = await handleRuntimeMessage({
-      type: 'SET_SHOW_FLOATING_DOCK',
-      show: false,
-    });
+    const r3 = await handleRuntimeMessage(
+      {
+        type: 'SET_SHOW_FLOATING_DOCK',
+        show: false,
+      },
+      defaultPopupSender,
+    );
     expect(r3.ok).toBe(true);
     if (r3.ok) {
-      expect((r3.data as Settings).showFloatingDock).toBe(false);
+      expect((r3.data as PublicSettings).showFloatingDock).toBe(false);
     }
   });
 
@@ -660,6 +764,7 @@ describe('background router RPC', () => {
         { type: 'GET_USAGE_SUMMARY' },
         {
           id: 'test-id',
+          frameId: 0,
           url: 'https://tryhackme.com/room/1',
           tab: makeTab('https://tryhackme.com/room/1', 5),
         },
@@ -681,17 +786,20 @@ describe('background router RPC', () => {
       ),
     );
 
-    const batchPromise = handleRuntimeMessage({
-      type: 'TRANSLATE_BATCH',
-      texts: ['Unattributed paragraph before clearAll'],
-      pageTitle: 'No URL',
-    });
+    const batchPromise = handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Unattributed paragraph before clearAll'],
+        pageTitle: 'No URL',
+      },
+      defaultStudySender,
+    );
 
     await vi.waitFor(() => {
       expect(typeof resolveFetch).toBe('function');
     });
 
-    await handleRuntimeMessage({ type: 'CLEAR_ALL_TRANSLATION_CACHE' });
+    await handleRuntimeMessage({ type: 'CLEAR_ALL_TRANSLATION_CACHE' }, defaultStudySender);
 
     resolveFetch(
       new Response(
@@ -750,28 +858,37 @@ describe('background router RPC', () => {
     );
 
     // Pre-switch request A starts before provider switch
-    const batchAPromise = handleRuntimeMessage({
-      type: 'TRANSLATE_BATCH',
-      texts: ['Old A paragraph'],
-      pageTitle: 'Switch Race',
-      pageUrl,
-    });
+    const batchAPromise = handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Old A paragraph'],
+        pageTitle: 'Switch Race',
+        pageUrl,
+      },
+      defaultStudySender,
+    );
 
     await vi.waitFor(() => {
       expect(typeof resolveFetchA).toBe('function');
     });
 
     // User switches settings to Provider B and translates under B (migrating page row to B)
-    await handleRuntimeMessage({
-      type: 'SAVE_SETTINGS',
-      patch: { primaryProvider: providerB },
-    });
-    const batchBRes = await handleRuntimeMessage({
-      type: 'TRANSLATE_BATCH',
-      texts: ['Fresh B paragraph'],
-      pageTitle: 'Switch Race',
-      pageUrl,
-    });
+    await handleRuntimeMessage(
+      {
+        type: 'SAVE_SETTINGS',
+        patch: { primaryProvider: providerB },
+      },
+      defaultStudySender,
+    );
+    const batchBRes = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Fresh B paragraph'],
+        pageTitle: 'Switch Race',
+        pageUrl,
+      },
+      defaultStudySender,
+    );
     expect(batchBRes.ok).toBe(true);
 
     // Now the stale Provider A fetch finally resolves -> must NOT migrate page row back to A or pollute cache
@@ -848,13 +965,16 @@ describe('background router RPC', () => {
     const baseFpA = makeProviderFingerprint(providerA);
 
     // Toggle highlightKeyPoints does NOT bump profileGeneration
-    const hlRes = await handleRuntimeMessage({
-      type: 'SET_HIGHLIGHT_KEY_POINTS',
-      enabled: false,
-    });
+    const hlRes = await handleRuntimeMessage(
+      {
+        type: 'SET_HIGHLIGHT_KEY_POINTS',
+        enabled: false,
+      },
+      defaultStudySender,
+    );
     expect(hlRes.ok).toBe(true);
     if (hlRes.ok) {
-      const s = hlRes.data as typeof DEFAULT_SETTINGS;
+      const s = hlRes.data as PublicSettings;
       expect(s.highlightKeyPoints).toBe(false);
       expect(s.profileGeneration).toBe(0);
     }
@@ -870,13 +990,16 @@ describe('background router RPC', () => {
     expect(prepGen0?.epochSnap?.startProfileGeneration).toBe(0);
 
     // Switch standard (gen 0) -> concise (gen 1) -> standard (gen 2), simulating interrupted mirror on gen 1
-    const toConcise = await handleRuntimeMessage({
-      type: 'SET_TRANSLATION_STYLE',
-      style: 'concise',
-    });
+    const toConcise = await handleRuntimeMessage(
+      {
+        type: 'SET_TRANSLATION_STYLE',
+        style: 'concise',
+      },
+      defaultStudySender,
+    );
     expect(toConcise.ok).toBe(true);
     if (toConcise.ok) {
-      expect((toConcise.data as typeof DEFAULT_SETTINGS).profileGeneration).toBe(1);
+      expect((toConcise.data as PublicSettings).profileGeneration).toBe(1);
     }
 
     // Corrupt cacheMeta back to stale gen 0 to simulate crash before mirror update on B
@@ -891,13 +1014,16 @@ describe('background router RPC', () => {
     }
 
     // Switch back concise -> standard (gen 2)
-    const backToStd = await handleRuntimeMessage({
-      type: 'SET_TRANSLATION_STYLE',
-      style: 'standard',
-    });
+    const backToStd = await handleRuntimeMessage(
+      {
+        type: 'SET_TRANSLATION_STYLE',
+        style: 'standard',
+      },
+      defaultStudySender,
+    );
     expect(backToStd.ok).toBe(true);
     if (backToStd.ok) {
-      expect((backToStd.data as typeof DEFAULT_SETTINGS).profileGeneration).toBe(2);
+      expect((backToStd.data as PublicSettings).profileGeneration).toBe(2);
     }
 
     // Obsolete gen 0 standard commit MUST be rejected even though style returned to standard (F-004 A->B->A)
@@ -923,7 +1049,7 @@ describe('background router RPC', () => {
         translationStyle: 'standard',
         expectedProfileGeneration: 0,
       },
-      { tab: { url: pageX } } as chrome.runtime.MessageSender,
+      makeContentSender(pageX, 5, 'doc-x'),
     );
     expect(staleClear.ok).toBe(false);
     if (!staleClear.ok) {
@@ -940,7 +1066,7 @@ describe('background router RPC', () => {
         translationStyle: 'standard',
         expectedProfileGeneration: 2,
       },
-      { tab: { url: pageY } } as chrome.runtime.MessageSender,
+      makeContentSender(pageY, 5, 'doc-y'),
     );
     expect(wrongPageClear.ok).toBe(false);
     if (!wrongPageClear.ok) {
@@ -959,7 +1085,7 @@ describe('background router RPC', () => {
         translationStyle: 'standard',
         expectedProfileGeneration: 0,
       },
-      { tab: { url: pageX } } as chrome.runtime.MessageSender,
+      makeContentSender(pageX, 5, 'doc-x'),
     );
     expect(staleSave.ok).toBe(false);
     if (!staleSave.ok) {

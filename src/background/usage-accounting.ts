@@ -54,7 +54,7 @@ export function computeSavedEstimatedTokens(
 export async function persistUsage(params: {
   pageUrl: string;
   pageTitle: string;
-  provider: ProviderConfig;
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>;
   customPricing: Settings['customModelPricing'];
   kind: UsageRequestKind;
   usage: TokenUsage;
