@@ -44,6 +44,7 @@ interface ActiveTaskRecord {
   timeoutId?: ReturnType<typeof setTimeout>;
   timedOut: boolean;
   released: boolean;
+  onTimeout?: (err: AppError) => void;
 }
 
 function normalizeOriginKey(rawOrigin: string | undefined): string | undefined {
@@ -97,10 +98,18 @@ export class TaskManager {
       clearTimeout(record.timeoutId);
       record.timeoutId = undefined;
     }
+    record.onTimeout = undefined;
     this.activeTasks.delete(record);
   }
 
   acquireTask(params: AcquireTaskParams): AcquireTaskResult {
+    return this.acquireTaskInternal(params);
+  }
+
+  private acquireTaskInternal(
+    params: AcquireTaskParams,
+    onTimeout?: (err: AppError) => void,
+  ): AcquireTaskResult {
     if (params.kind === 'diagnostic' && this.countDiagnosticTasks() >= MAX_CONCURRENT_DIAGNOSTIC_TASKS) {
       return {
         ok: false,
@@ -135,17 +144,20 @@ export class TaskManager {
       controller,
       timedOut: false,
       released: false,
+      ...(onTimeout !== undefined ? { onTimeout } : {}),
     };
 
     if (typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0) {
       record.timeoutId = setTimeout(() => {
         if (record.released) return;
+        const timeoutErr = new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', {
+          retryable: true,
+        });
+        const timeoutCallback = record.onTimeout;
         record.timedOut = true;
         this.cleanupRecord(record);
-        safeAbort(
-          record.controller,
-          new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', { retryable: true }),
-        );
+        safeAbort(record.controller, timeoutErr);
+        timeoutCallback?.(timeoutErr);
       }, params.timeoutMs);
     }
 
@@ -168,28 +180,84 @@ export class TaskManager {
     };
   }
 
-  async runManagedTask<T>(
+  runManagedTask<T>(
     params: AcquireTaskParams,
     fn: (task: ManagedTaskHandle) => Promise<T>,
   ): Promise<T> {
-    const acquired = this.acquireTask(params);
-    if (!acquired.ok) {
-      throw new AppError(acquired.code, acquired.error, { retryable: true });
-    }
-    const { task } = acquired;
-    try {
-      return await fn(task);
-    } catch (err) {
-      if (task.timedOut()) {
-        throw new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', {
-          retryable: true,
-          cause: err,
-        });
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let taskHandle: ManagedTaskHandle | undefined;
+
+      const onTimeout = (timeoutErr: AppError): void => {
+        if (settled) return;
+        settled = true;
+        taskHandle?.release();
+        reject(timeoutErr);
+      };
+
+      const acquired = this.acquireTaskInternal(params, onTimeout);
+      if (!acquired.ok) {
+        settled = true;
+        reject(new AppError(acquired.code, acquired.error, { retryable: true }));
+        return;
       }
-      throw err;
-    } finally {
-      task.release();
-    }
+
+      const { task } = acquired;
+      taskHandle = task;
+
+      let taskPromise: Promise<T>;
+      try {
+        taskPromise = Promise.resolve(fn(task));
+      } catch (err) {
+        task.release();
+        if (!settled) {
+          settled = true;
+          if (task.timedOut()) {
+            reject(
+              new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', {
+                retryable: true,
+                cause: err,
+              }),
+            );
+          } else {
+            reject(err);
+          }
+        }
+        return;
+      }
+
+      taskPromise.then(
+        (value) => {
+          task.release();
+          if (settled) return;
+          settled = true;
+          if (task.timedOut()) {
+            reject(
+              new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', {
+                retryable: true,
+              }),
+            );
+            return;
+          }
+          resolve(value);
+        },
+        (err) => {
+          task.release();
+          if (settled) return;
+          settled = true;
+          if (task.timedOut()) {
+            reject(
+              new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', {
+                retryable: true,
+                cause: err,
+              }),
+            );
+            return;
+          }
+          reject(err);
+        },
+      );
+    });
   }
 
   cancelTask(taskId: number): boolean {
@@ -261,6 +329,7 @@ export class TaskManager {
         clearTimeout(record.timeoutId);
       }
       record.released = true;
+      record.onTimeout = undefined;
     }
     this.activeTasks.clear();
     this.nextTaskId = 1;

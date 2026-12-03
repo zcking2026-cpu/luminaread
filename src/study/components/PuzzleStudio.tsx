@@ -4,6 +4,15 @@ import type { SentenceEntry } from '../../shared/types/models';
 import type { PuzzleType, SentencePuzzle } from '../../shared/types/puzzle';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
 
+interface PendingReviewAttempt {
+  optionId: string;
+  sentenceId: string;
+  solved: boolean;
+  puzzleType: PuzzleType;
+  hintsUsed: number;
+  clientOpId: string;
+}
+
 function makeReviewOpId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `review_${crypto.randomUUID()}`;
@@ -54,11 +63,24 @@ export function PuzzleStudio({
 
   const [revealedHints, setRevealedHints] = useState(0);
   const [chosenOptionId, setChosenOptionId] = useState<string | null>(null);
+  const [pendingReview, setPendingReview] = useState<PendingReviewAttempt | null>(null);
+  const [savingReview, setSavingReview] = useState(false);
+  const [reviewSaveError, setReviewSaveError] = useState<string | null>(null);
   const [imitationDraft, setImitationDraft] = useState('');
   const [imitationStreaming, setImitationStreaming] = useState(false);
   const [imitationFeedback, setImitationFeedback] = useState('');
 
   const activeStreamRef = useRef<{ abort: () => void } | null>(null);
+  const mountedRef = useRef(true);
+  const reviewGenRef = useRef(0);
+  const savingReviewRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadCandidates = useCallback(async () => {
     const [due, all] = await Promise.all([
@@ -91,9 +113,14 @@ export function PuzzleStudio({
   const generatePuzzle = useCallback(
     (sentence: SentenceEntry, targetType: PuzzleType, forceFresh = false) => {
       const cacheKey = `${sentence.id}:${targetType}`;
+      reviewGenRef.current += 1;
+      savingReviewRef.current = false;
       setError(null);
       setRevealedHints(0);
       setChosenOptionId(null);
+      setPendingReview(null);
+      setSavingReview(false);
+      setReviewSaveError(null);
       setImitationDraft('');
       setImitationFeedback('');
 
@@ -147,24 +174,71 @@ export function PuzzleStudio({
     };
   }, [activeSentence, puzzleType, generatePuzzle]);
 
-  const handleChooseOption = async (optionId: string) => {
-    if (!puzzle || !activeSentence || chosenOptionId) return;
-    setChosenOptionId(optionId);
-    const solved = optionId === puzzle.correctOptionId;
+  const submitReview = useCallback(
+    async (attempt: PendingReviewAttempt) => {
+      if (savingReviewRef.current) return;
+      const gen = reviewGenRef.current;
+      savingReviewRef.current = true;
+      setSavingReview(true);
+      setReviewSaveError(null);
+      try {
+        if (onRecordReview) {
+          await onRecordReview(
+            attempt.sentenceId,
+            attempt.solved,
+            attempt.puzzleType,
+            attempt.hintsUsed,
+          );
+        } else {
+          await sendBgMessage({
+            type: 'RECORD_SENTENCE_REVIEW',
+            sentenceId: attempt.sentenceId,
+            solved: attempt.solved,
+            puzzleType: attempt.puzzleType,
+            hintsUsed: attempt.hintsUsed,
+            clientOpId: attempt.clientOpId,
+          });
+          onDataChanged?.();
+        }
+        if (!mountedRef.current || reviewGenRef.current !== gen) return;
+        setPendingReview(null);
+        setReviewSaveError(null);
+      } catch (err) {
+        if (!mountedRef.current || reviewGenRef.current !== gen) return;
+        setReviewSaveError(
+          err instanceof Error && err.message ? err.message : '复习记录保存失败，请点击重试。',
+        );
+      } finally {
+        if (reviewGenRef.current === gen) {
+          savingReviewRef.current = false;
+          if (mountedRef.current) {
+            setSavingReview(false);
+          }
+        }
+      }
+    },
+    [onDataChanged, onRecordReview],
+  );
 
-    if (onRecordReview) {
-      await onRecordReview(activeSentence.id, solved, puzzle.type, revealedHints);
-    } else {
-      await sendBgMessage({
-        type: 'RECORD_SENTENCE_REVIEW',
-        sentenceId: activeSentence.id,
-        solved,
-        puzzleType: puzzle.type,
-        hintsUsed: revealedHints,
-        clientOpId: makeReviewOpId(),
-      });
-      onDataChanged?.();
+  const handleChooseOption = async (optionId: string) => {
+    if (!puzzle || !activeSentence || savingReview || (chosenOptionId !== null && !reviewSaveError)) {
+      return;
     }
+    if (pendingReview && reviewSaveError) {
+      await submitReview(pendingReview);
+      return;
+    }
+    const attempt: PendingReviewAttempt = {
+      optionId,
+      sentenceId: activeSentence.id,
+      solved: optionId === puzzle.correctOptionId,
+      puzzleType: puzzle.type,
+      hintsUsed: revealedHints,
+      clientOpId: makeReviewOpId(),
+    };
+    setChosenOptionId(optionId);
+    setPendingReview(attempt);
+    await submitReview(attempt);
   };
 
   const handleNextSentence = () => {
@@ -390,6 +464,22 @@ export function PuzzleStudio({
                 <div style={{ marginTop: 8 }}>{puzzle.walkthrough}</div>
                 <div className="study-muted" style={{ marginTop: 8 }}>
                   参考译文：{activeSentence.translation}
+                </div>
+              </div>
+            )}
+
+            {reviewSaveError && pendingReview && (
+              <div className="study-notice study-notice--warn" role="alert">
+                <div>{reviewSaveError}</div>
+                <div className="study-row" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="study-btn study-btn--primary"
+                    disabled={savingReview}
+                    onClick={() => void submitReview(pendingReview)}
+                  >
+                    重试保存复习记录
+                  </button>
                 </div>
               </div>
             )}

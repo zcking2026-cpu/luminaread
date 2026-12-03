@@ -145,6 +145,107 @@ describe('TaskManager', () => {
     expect((caught as AppError).retryable).toBe(true);
   });
 
+  it('rejects immediately at deadline when callback ignores signal and never settles', async () => {
+    vi.useFakeTimers();
+
+    let capturedSignal: AbortSignal | undefined;
+    const pendingPromise = manager.runManagedTask(
+      { kind: 'batch', timeoutMs: 25 },
+      (task) => {
+        capturedSignal = task.signal;
+        return new Promise<string>(() => {});
+      },
+    );
+
+    expect(manager.getSnapshot().globalActive).toBe(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    vi.advanceTimersByTime(25);
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(manager.getSnapshot().globalActive).toBe(0);
+
+    let caught: unknown;
+    try {
+      await pendingPromise;
+    } catch (err) {
+      caught = err;
+    }
+    expect(isAppError(caught)).toBe(true);
+    expect((caught as AppError).code).toBe('TASK_TIMEOUT');
+    expect((caught as AppError).retryable).toBe(true);
+  });
+
+  it('still rejects with TASK_TIMEOUT when callback resolves late after timeoutMs without unhandled rejections', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+
+    try {
+      let lateResolved = false;
+      const pendingPromise = manager.runManagedTask({ kind: 'batch', timeoutMs: 25 }, () => {
+        return new Promise<string>((resolve) => {
+          setTimeout(() => {
+            lateResolved = true;
+            resolve('late-success');
+          }, 45);
+        });
+      });
+
+      let caught: unknown;
+      let resolvedValue: string | undefined;
+      try {
+        resolvedValue = await pendingPromise;
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(resolvedValue).toBeUndefined();
+      expect(isAppError(caught)).toBe(true);
+      expect((caught as AppError).code).toBe('TASK_TIMEOUT');
+      expect(manager.getSnapshot().globalActive).toBe(0);
+
+      await new Promise((resolve) => setTimeout(resolve, 65));
+      expect(lateResolved).toBe(true);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  it('swallows late rejection after timeoutMs with zero unhandled rejections', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+
+    try {
+      let lateRejected = false;
+      const pendingPromise = manager.runManagedTask({ kind: 'batch', timeoutMs: 25 }, () => {
+        return new Promise<string>((_resolve, reject) => {
+          setTimeout(() => {
+            lateRejected = true;
+            reject(new Error('late-failure'));
+          }, 45);
+        });
+      });
+
+      let caught: unknown;
+      try {
+        await pendingPromise;
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(isAppError(caught)).toBe(true);
+      expect((caught as AppError).code).toBe('TASK_TIMEOUT');
+      expect(manager.getSnapshot().globalActive).toBe(0);
+
+      await new Promise((resolve) => setTimeout(resolve, 65));
+      expect(lateRejected).toBe(true);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
   it('cancels individual tasks, tab tasks, and normalized origin tasks', () => {
     const c1 = new AbortController();
     const c2 = new AbortController();

@@ -4,7 +4,15 @@ import type { ScanVocabularyEntry, TabWordView } from '../../shared/types/messag
 import type { ContentPublicSettings } from '../../shared/types/settings';
 import type { WordMarkClickPayload } from '../word-scanner';
 
+function makeEncounterOpId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `enc_${crypto.randomUUID()}`;
+  }
+  return `enc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export interface ActiveEncounter {
+  opId: string;
   lemma: string;
   wordView: TabWordView;
   sentence: string;
@@ -38,7 +46,7 @@ export function isValidTabWordView(val: unknown): val is TabWordView {
 /**
  * Manages vocabulary scanning with sequence/mount guards against stale responses,
  * underline mark click lookups (`GET_WORD_FOR_TAB`), encounter quiz open/close state,
- * and `RECORD_WORD_ENCOUNTER` submission with `encounterToken`.
+ * and `RECORD_WORD_ENCOUNTER` submission with `encounterToken` and `clientOpId`.
  */
 export function useWordEncounter({
   initialSettings,
@@ -132,6 +140,7 @@ export function useWordEncounter({
           if (!isValidTabWordView(wordView)) return;
           callbacksRef.current.onBeforeOpenEncounter?.();
           setEncounter({
+            opId: makeEncounterOpId(),
             lemma: payload.lemma,
             wordView,
             sentence: payload.sentence,
@@ -160,6 +169,7 @@ export function useWordEncounter({
         senseId,
         solved: true,
         encounterToken: target.wordView.encounterToken,
+        clientOpId: target.opId,
       })
         .then(() => {
           if (!localMountedRef.current || !mountedRef.current) return;
@@ -179,6 +189,7 @@ export function useWordEncounter({
       senseId,
       solved: false,
       encounterToken: target.wordView.encounterToken,
+      clientOpId: target.opId,
     }).catch(() => {});
   }, []);
 

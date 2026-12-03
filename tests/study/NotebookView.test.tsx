@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { handleRuntimeMessage } from '../../src/background/router';
-import { MAX_EXPORT_BUNDLE_BYTES } from '../../src/shared/validation/limits';
+import { MAX_EXPORT_BUNDLE_BYTES, MAX_USER_NOTE_CHARS } from '../../src/shared/validation/limits';
 import { resetDbForTest } from '../../src/storage/db';
 import { upsertWordSense } from '../../src/storage/word-repo';
 import { upsertSentence } from '../../src/storage/sentence-repo';
@@ -339,6 +339,63 @@ describe('NotebookView', () => {
         expect.objectContaining({ type: 'DELETE_SENTENCE' }),
       );
       expect(screen.getByText(/暂无匹配的长难句记录/)).toBeInTheDocument();
+    });
+  });
+
+  it('enforces note length limit, surfaces warning on failure while preserving draft, and clears warning on retry success', async () => {
+    let failNextSenseSave = false;
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req: { type: string; rawJson?: string }) => {
+      if (req.type === 'SET_SENSE_STATE' && failNextSenseSave) {
+        failNextSenseSave = false;
+        return { ok: false, error: '存储写入受限', code: 'STORAGE_ERROR' };
+      }
+      return baseImpl(req);
+    });
+
+    render(<NotebookView onPracticeSentence={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByText('address')).toBeInTheDocument();
+    });
+
+    const noteButtons = screen.getAllByRole('button', { name: '备注' });
+    fireEvent.click(noteButtons[0]);
+
+    const input = screen.getByPlaceholderText('写一句帮助自己记住的联想或备注…') as HTMLInputElement;
+    expect(input).toHaveAttribute('maxLength', String(MAX_USER_NOTE_CHARS));
+    expect(screen.getByText(`0/${MAX_USER_NOTE_CHARS}`)).toBeInTheDocument();
+
+    // 1. Over-limit note shows warning notice and retains editor + draft
+    const oversizedNote = 'x'.repeat(MAX_USER_NOTE_CHARS + 5);
+    fireEvent.change(input, { target: { value: oversizedNote } });
+    expect(screen.getByText(`${oversizedNote.length}/${MAX_USER_NOTE_CHARS}`)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      const warnNotice = screen.getByText(/备注保存失败/);
+      expect(warnNotice).toHaveClass('study-notice--warn');
+    });
+    expect(screen.getByPlaceholderText('写一句帮助自己记住的联想或备注…')).toHaveValue(oversizedNote);
+
+    // 2. Valid-length note when RPC fails still shows warning notice and retains editor + draft
+    failNextSenseSave = true;
+    const validDraft = '记住这个语境含义';
+    fireEvent.change(input, { target: { value: validDraft } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      const warnNotice = screen.getByText(/备注保存失败：存储写入受限/);
+      expect(warnNotice).toHaveClass('study-notice--warn');
+    });
+    expect(screen.getByPlaceholderText('写一句帮助自己记住的联想或备注…')).toHaveValue(validDraft);
+
+    // 3. Retry save succeeds -> clears editor and prior error notice, displays saved note
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(screen.queryByPlaceholderText('写一句帮助自己记住的联想或备注…')).not.toBeInTheDocument();
+      expect(screen.queryByText(/备注保存失败/)).not.toBeInTheDocument();
+      expect(screen.getByText(`个人备注：${validDraft}`)).toBeInTheDocument();
     });
   });
 });

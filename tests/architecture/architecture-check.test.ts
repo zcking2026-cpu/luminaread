@@ -82,4 +82,207 @@ describe('architecture DAG & boundary checker', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('catches aliased cross-layer imports (with tsconfig fallback and custom paths) and cycles containing aliased imports', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-alias-test-'));
+    try {
+      // No tsconfig.json present: must fall back to { "@/*": ["src/*"] }
+      writeFixtureFiles(tmpRoot, {
+        'src/storage/db.ts': `export const secret = 1;\n`,
+        'src/shared/a.ts': `
+          import { bVal } from '@/shared/b';
+          import { secret } from '@/storage/db';
+          export const aVal = bVal + secret;
+        `,
+        'src/shared/b.ts': `
+          import { aVal } from './a';
+          export const bVal = aVal + 1;
+        `,
+        'src/content/bad-alias.ts': `
+          import { secret } from '@/storage/db';
+          export const leaked = secret;
+        `,
+      });
+
+      const result = checkArchitecture({
+        rootDir: tmpRoot,
+        checkDist: false,
+        enforceLineLimits: false,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(
+        result.layerViolations.some(
+          (v: string) =>
+            v.includes('[shared -> storage]') &&
+            v.includes('src/shared/a.ts') &&
+            v.includes('src/storage/db.ts'),
+        ),
+      ).toBe(true);
+      expect(
+        result.layerViolations.some(
+          (v: string) =>
+            v.includes('[content -> storage]') &&
+            v.includes('src/content/bad-alias.ts') &&
+            v.includes('src/storage/db.ts'),
+        ),
+      ).toBe(true);
+      expect(
+        result.cycles.some(
+          (cycle: string[]) =>
+            cycle.includes('src/shared/a.ts') && cycle.includes('src/shared/b.ts'),
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    // Explicit tsconfig.json with custom compilerOptions.paths alias
+    const customTsconfigRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'luminaread-arch-tsconfig-paths-test-'),
+    );
+    try {
+      writeFixtureFiles(customTsconfigRoot, {
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: {
+            baseUrl: '.',
+            paths: {
+              '~/*': ['src/*'],
+            },
+          },
+        }),
+        'src/storage/db.ts': `export const secret = 1;\n`,
+        'src/popup/view.ts': `
+          import { secret } from '~/storage/db';
+          export const leaked = secret;
+        `,
+      });
+
+      const customRes = checkArchitecture({
+        rootDir: customTsconfigRoot,
+        checkDist: false,
+        enforceLineLimits: false,
+      });
+
+      expect(customRes.ok).toBe(false);
+      expect(
+        customRes.layerViolations.some(
+          (v: string) =>
+            v.includes('[popup -> storage]') &&
+            v.includes('src/popup/view.ts') &&
+            v.includes('src/storage/db.ts'),
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(customTsconfigRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('catches bracket element-access DOM sinks for innerHTML and dangerouslySetInnerHTML', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-dom-sink-test-'));
+    try {
+      writeFixtureFiles(tmpRoot, {
+        'src/content/sink.ts': `
+          export function unsafeWrite(el: Record<string, unknown>) {
+            el['innerHTML'] = 'x';
+            return el[\`dangerouslySetInnerHTML\`];
+          }
+        `,
+      });
+
+      const result = checkArchitecture({
+        rootDir: tmpRoot,
+        checkDist: false,
+        enforceLineLimits: false,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(
+        result.hygieneViolations.some((v: string) => v.includes("forbidden DOM sink 'innerHTML'")),
+      ).toBe(true);
+      expect(
+        result.hygieneViolations.some((v: string) =>
+          v.includes("forbidden DOM sink 'dangerouslySetInnerHTML'"),
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces dist frontend bundle presence and native indexedDB isolation under checkDist: true', () => {
+    // (a) Missing Popup/Study entry bundles -> fails in distViolations
+    const missingBundleRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-dist-a-'));
+    try {
+      writeFixtureFiles(missingBundleRoot, {
+        'src/shared/ok.ts': `export const ok = true;\n`,
+        'dist/content.js': `console.log('content');\n`,
+        'dist/popup.html': `<!doctype html><html><head><script type="module" src="/assets/popup-abc.js"></script></head></html>`,
+        'dist/study.html': `<!doctype html><html><head><script type="module" src="/assets/study-missing.js"></script></head></html>`,
+        'dist/assets/popup-abc.js': `console.log('popup');\n`,
+      });
+
+      const missingRes = checkArchitecture({
+        rootDir: missingBundleRoot,
+        checkDist: true,
+        enforceLineLimits: false,
+      });
+      expect(missingRes.ok).toBe(false);
+      expect(
+        missingRes.distViolations.some((v: string) => v.includes('assets/study-missing.js')),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(missingBundleRoot, { recursive: true, force: true });
+    }
+
+    // (b) Study bundle calling native indexedDB.open('other-db') -> fails in distViolations
+    const leakyDistRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-dist-b-'));
+    try {
+      writeFixtureFiles(leakyDistRoot, {
+        'src/shared/ok.ts': `export const ok = true;\n`,
+        'dist/content.js': `console.log('content');\n`,
+        'dist/popup.html': `<!doctype html><html><head><script type="module" src="/assets/popup-abc.js"></script></head></html>`,
+        'dist/study.html': `<!doctype html><html><head><script type="module" src="/assets/study-def.js"></script></head></html>`,
+        'dist/assets/popup-abc.js': `console.log('popup');\n`,
+        'dist/assets/study-def.js': `indexedDB.open('other-db');\n`,
+      });
+
+      const leakyRes = checkArchitecture({
+        rootDir: leakyDistRoot,
+        checkDist: true,
+        enforceLineLimits: false,
+      });
+      expect(leakyRes.ok).toBe(false);
+      expect(
+        leakyRes.distViolations.some(
+          (v: string) => v.includes('dist/assets/study-def.js') && v.includes('indexedDB'),
+        ),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(leakyDistRoot, { recursive: true, force: true });
+    }
+
+    // (c) Valid minimal dist with content.js, popup.html, study.html, assets/popup-abc.js, assets/study-def.js -> passes
+    const validDistRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-dist-c-'));
+    try {
+      writeFixtureFiles(validDistRoot, {
+        'src/shared/ok.ts': `export const ok = true;\n`,
+        'dist/content.js': `console.log('content clean');\n`,
+        'dist/popup.html': `<!doctype html><html><head><script type="module" crossorigin src="/assets/popup-abc.js"></script></head></html>`,
+        'dist/study.html': `<!doctype html><html><head><script type="module" crossorigin src="/assets/study-def.js"></script></head></html>`,
+        'dist/assets/popup-abc.js': `console.log('popup clean');\n`,
+        'dist/assets/study-def.js': `console.log('study clean');\n`,
+      });
+
+      const validRes = checkArchitecture({
+        rootDir: validDistRoot,
+        checkDist: true,
+        enforceLineLimits: false,
+      });
+      expect(validRes.distViolations).toEqual([]);
+      expect(validRes.ok).toBe(true);
+    } finally {
+      fs.rmSync(validDistRoot, { recursive: true, force: true });
+    }
+  });
 });

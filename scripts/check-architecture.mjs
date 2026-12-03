@@ -24,7 +24,12 @@ export const ENTRYPOINT_LINE_LIMITS = Object.freeze({
   'src/study/components/SettingsView.tsx': 320,
 });
 
-const DIST_FORBIDDEN_IDB_PATTERN = /luminaread-db|luminaread-secrets-db|IDBDatabase/;
+const DIST_FORBIDDEN_IDB_PATTERN =
+  /\bindexedDB\b|\bIDBDatabase\b|luminaread-db|luminaread-secrets-db/;
+
+const DEFAULT_TS_PATHS = Object.freeze({
+  '@/*': ['src/*'],
+});
 
 function toPosix(p) {
   return p.split(path.sep).join('/');
@@ -44,6 +49,20 @@ function walkSourceFiles(dir) {
   return results.sort();
 }
 
+function walkJsFiles(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkJsFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
 export function getLayerForRelPath(relPosixPath) {
   const parts = relPosixPath.split('/');
   if (parts[0] !== 'src' || parts.length < 3) return null;
@@ -51,22 +70,140 @@ export function getLayerForRelPath(relPosixPath) {
   return Object.prototype.hasOwnProperty.call(ALLOWED_LAYER_DEPS, candidate) ? candidate : null;
 }
 
-function resolveRelativeModule(fromAbsPath, specifier, existingSet) {
-  const base = path.resolve(path.dirname(fromAbsPath), specifier);
-  const candidates = [
-    base,
-    `${base}.ts`,
-    `${base}.tsx`,
-    path.join(base, 'index.ts'),
-    path.join(base, 'index.tsx'),
-  ];
-  for (const candidate of candidates) {
-    const normalized = path.normalize(candidate);
-    if (existingSet.has(normalized)) {
-      return normalized;
+function loadTsPathAliases(rootDir) {
+  let baseUrl = rootDir;
+  let hasExplicitBaseUrl = false;
+  let rawPaths = DEFAULT_TS_PATHS;
+
+  const tsconfigPath = path.join(rootDir, 'tsconfig.json');
+  if (fs.existsSync(tsconfigPath)) {
+    const parsed = ts.readConfigFile(tsconfigPath, (p) => fs.readFileSync(p, 'utf8'));
+    if (!parsed.error && parsed.config && typeof parsed.config === 'object') {
+      const compilerOptions = parsed.config.compilerOptions;
+      if (compilerOptions && typeof compilerOptions === 'object') {
+        if (typeof compilerOptions.baseUrl === 'string' && compilerOptions.baseUrl.trim()) {
+          baseUrl = path.resolve(rootDir, compilerOptions.baseUrl);
+          hasExplicitBaseUrl = true;
+        }
+        if (
+          compilerOptions.paths &&
+          typeof compilerOptions.paths === 'object' &&
+          Object.keys(compilerOptions.paths).length > 0
+        ) {
+          rawPaths = compilerOptions.paths;
+        }
+      }
+    }
+  }
+
+  const rules = [];
+  for (const [pattern, targets] of Object.entries(rawPaths)) {
+    if (!Array.isArray(targets) || targets.length === 0) continue;
+    const validTargets = targets.filter((t) => typeof t === 'string' && t.length > 0);
+    if (validTargets.length === 0) continue;
+
+    const starIdx = pattern.indexOf('*');
+    if (starIdx === -1) {
+      rules.push({
+        hasWildcard: false,
+        prefix: pattern,
+        suffix: '',
+        targets: validTargets,
+      });
+    } else if (pattern.indexOf('*', starIdx + 1) === -1) {
+      rules.push({
+        hasWildcard: true,
+        prefix: pattern.slice(0, starIdx),
+        suffix: pattern.slice(starIdx + 1),
+        targets: validTargets,
+      });
+    }
+  }
+
+  rules.sort((a, b) => {
+    if (a.hasWildcard !== b.hasWildcard) return a.hasWildcard ? 1 : -1;
+    return b.prefix.length - a.prefix.length;
+  });
+
+  return { baseUrl, hasExplicitBaseUrl, rules };
+}
+
+function resolveCandidateInSet(base, existingSet) {
+  const bases = [base];
+  if (/\.(m?js|jsx)$/.test(base)) {
+    bases.push(base.replace(/\.(m?js|jsx)$/, ''));
+  }
+  for (const b of bases) {
+    const candidates = [
+      b,
+      `${b}.ts`,
+      `${b}.tsx`,
+      path.join(b, 'index.ts'),
+      path.join(b, 'index.tsx'),
+    ];
+    for (const candidate of candidates) {
+      const normalized = path.normalize(candidate);
+      if (existingSet.has(normalized)) {
+        return normalized;
+      }
     }
   }
   return null;
+}
+
+function resolveLocalModule(fromAbsPath, specifier, existingSet, aliasConfig) {
+  if (specifier.startsWith('.')) {
+    const base = path.resolve(path.dirname(fromAbsPath), specifier);
+    return resolveCandidateInSet(base, existingSet);
+  }
+
+  for (const rule of aliasConfig.rules) {
+    let matched = null;
+    if (rule.hasWildcard) {
+      if (
+        specifier.startsWith(rule.prefix) &&
+        specifier.endsWith(rule.suffix) &&
+        specifier.length >= rule.prefix.length + rule.suffix.length
+      ) {
+        matched = specifier.slice(rule.prefix.length, specifier.length - rule.suffix.length);
+      }
+    } else if (specifier === rule.prefix) {
+      matched = '';
+    }
+    if (matched === null) continue;
+
+    for (const target of rule.targets) {
+      const substituted = rule.hasWildcard ? target.replace('*', matched) : target;
+      const base = path.resolve(aliasConfig.baseUrl, substituted);
+      const resolved = resolveCandidateInSet(base, existingSet);
+      if (resolved) return resolved;
+    }
+  }
+
+  if (aliasConfig.hasExplicitBaseUrl) {
+    const base = path.resolve(aliasConfig.baseUrl, specifier);
+    return resolveCandidateInSet(base, existingSet);
+  }
+
+  return null;
+}
+
+function extractHtmlLocalScriptRefs(htmlContent) {
+  const refs = [];
+  const scriptTagRegex = /<script\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>/gi;
+  let match;
+  while ((match = scriptTagRegex.exec(htmlContent)) !== null) {
+    const rawSrc = (match[1] ?? match[2] ?? '').trim();
+    if (!rawSrc || rawSrc.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawSrc)) {
+      continue;
+    }
+    const noQuery = rawSrc.split(/[?#]/)[0];
+    const normalizedRel = toPosix(noQuery).replace(/^(?:\.\/|\/)+/, '');
+    if (normalizedRel.endsWith('.js')) {
+      refs.push(normalizedRel);
+    }
+  }
+  return refs;
 }
 
 export function extractSpecifiersFromSource(sourceText, fileName = 'file.tsx') {
@@ -129,6 +266,20 @@ export function extractSpecifiersFromSource(sourceText, fileName = 'file.tsx') {
     ) {
       const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
       hygieneViolations.push(`line ${line + 1}: forbidden DOM sink '${node.name.text}'`);
+    }
+
+    if (ts.isElementAccessExpression(node) && node.argumentExpression) {
+      let argExpr = node.argumentExpression;
+      while (ts.isParenthesizedExpression(argExpr)) {
+        argExpr = argExpr.expression;
+      }
+      if (
+        (ts.isStringLiteral(argExpr) || ts.isNoSubstitutionTemplateLiteral(argExpr)) &&
+        (argExpr.text === 'innerHTML' || argExpr.text === 'dangerouslySetInnerHTML')
+      ) {
+        const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+        hygieneViolations.push(`line ${line + 1}: forbidden DOM sink '${argExpr.text}'`);
+      }
     }
 
     if (
@@ -203,6 +354,7 @@ export function checkArchitecture({
   const srcDir = path.join(rootDir, 'src');
   const absFiles = walkSourceFiles(srcDir);
   const existingSet = new Set(absFiles.map((f) => path.normalize(f)));
+  const aliasConfig = loadTsPathAliases(rootDir);
 
   const adjacency = new Map();
   const layerViolations = [];
@@ -239,9 +391,8 @@ export function checkArchitecture({
     }
 
     for (const { specifier } of specifiers) {
-      if (specifier.startsWith('.')) {
-        const resolvedAbs = resolveRelativeModule(absFile, specifier, existingSet);
-        if (!resolvedAbs) continue;
+      const resolvedAbs = resolveLocalModule(absFile, specifier, existingSet, aliasConfig);
+      if (resolvedAbs) {
         const targetRel = toPosix(path.relative(rootDir, resolvedAbs));
         adjacency.get(rel).push(targetRel);
 
@@ -254,7 +405,7 @@ export function checkArchitecture({
             );
           }
         }
-      } else {
+      } else if (!specifier.startsWith('.')) {
         const pkgName = specifier.startsWith('@')
           ? specifier.split('/').slice(0, 2).join('/')
           : specifier.split('/')[0];
@@ -274,25 +425,78 @@ export function checkArchitecture({
     if (!fs.existsSync(distDir)) {
       distViolations.push('dist/ directory not found; run `pnpm run build` first');
     } else {
+      const scannedFiles = new Set();
       const checkFile = (absPath, label) => {
+        const normalized = path.normalize(absPath);
+        if (scannedFiles.has(normalized)) return;
+        scannedFiles.add(normalized);
         const content = fs.readFileSync(absPath, 'utf8');
-        if (DIST_FORBIDDEN_IDB_PATTERN.test(content)) {
-          distViolations.push(`${label} contains forbidden IndexedDB / storage markers`);
+        const match = content.match(DIST_FORBIDDEN_IDB_PATTERN);
+        if (match) {
+          distViolations.push(
+            `${label} contains forbidden IndexedDB / storage marker '${match[0]}'`,
+          );
         }
       };
 
       const contentJs = path.join(distDir, 'content.js');
-      if (fs.existsSync(contentJs)) {
+      if (fs.existsSync(contentJs) && fs.statSync(contentJs).isFile()) {
         checkFile(contentJs, 'dist/content.js');
       } else {
         distViolations.push('dist/content.js not found');
       }
 
       const assetsDir = path.join(distDir, 'assets');
-      if (fs.existsSync(assetsDir)) {
-        for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true })) {
-          if (entry.isFile() && entry.name.endsWith('.js')) {
-            checkFile(path.join(assetsDir, entry.name), `dist/assets/${entry.name}`);
+      const hasAssetsDir = fs.existsSync(assetsDir) && fs.statSync(assetsDir).isDirectory();
+      if (!hasAssetsDir) {
+        distViolations.push('dist/assets/ directory not found');
+      } else {
+        for (const assetJs of walkJsFiles(assetsDir)) {
+          const relAsset = toPosix(path.relative(distDir, assetJs));
+          checkFile(assetJs, `dist/${relAsset}`);
+        }
+      }
+
+      for (const surface of [
+        { name: 'Popup', htmlFile: 'popup.html' },
+        { name: 'Study', htmlFile: 'study.html' },
+      ]) {
+        const htmlPath = path.join(distDir, surface.htmlFile);
+        if (!fs.existsSync(htmlPath) || !fs.statSync(htmlPath).isFile()) {
+          distViolations.push(`dist/${surface.htmlFile} not found`);
+          continue;
+        }
+
+        const htmlContent = fs.readFileSync(htmlPath, 'utf8');
+        const scriptRefs = extractHtmlLocalScriptRefs(htmlContent);
+        const assetScriptRefs = scriptRefs.filter((ref) => ref.startsWith('assets/'));
+
+        if (assetScriptRefs.length === 0) {
+          distViolations.push(
+            `dist/${surface.htmlFile} is missing a <script src="...assets/..."> ${surface.name} entry JS reference`,
+          );
+        }
+
+        for (const ref of scriptRefs) {
+          const absRef = path.resolve(distDir, ref);
+          const relFromDist = toPosix(path.relative(distDir, absRef));
+          const isInsideDist = !relFromDist.startsWith('..') && !path.isAbsolute(relFromDist);
+          const isAssetRef = ref.startsWith('assets/');
+          const relFromAssets = toPosix(path.relative(assetsDir, absRef));
+          const isInsideAssets =
+            !relFromAssets.startsWith('..') && !path.isAbsolute(relFromAssets);
+
+          if (
+            !isInsideDist ||
+            (isAssetRef && !isInsideAssets) ||
+            !fs.existsSync(absRef) ||
+            !fs.statSync(absRef).isFile()
+          ) {
+            distViolations.push(
+              `dist/${surface.htmlFile} references missing ${surface.name} entry JS asset 'dist/${ref}'`,
+            );
+          } else {
+            checkFile(absRef, `dist/${relFromDist}`);
           }
         }
       }

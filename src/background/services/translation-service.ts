@@ -48,6 +48,7 @@ import {
 } from '../usage-accounting';
 import {
   FORBIDDEN_GLOBAL_RESPONSE,
+  requireContentDocCurrent,
   resolveScopedReadPageUrl,
   resolveScopedWritePageUrl,
   type ServiceContext,
@@ -122,6 +123,23 @@ function emitCachedBatchProgress(
   }
 }
 
+async function ensureStreamDocCurrent(session: StreamSessionContext): Promise<boolean> {
+  if (session.abortEarly()) return false;
+  if (session.ctx.kind !== 'content') return true;
+  const stale = await requireContentDocCurrent(session.ctx);
+  if (!stale) {
+    return !session.abortEarly();
+  }
+  if (!session.abortEarly()) {
+    session.emitTerminal({
+      type: 'ERROR',
+      code: 'STALE_DOCUMENT',
+      error: !stale.ok ? stale.error : '当前页面文档已过期，请刷新页面后重试。',
+    });
+  }
+  return false;
+}
+
 async function handleTranslateBatchRpc(
   message: Extract<TranslationRuntimeRequest, { type: 'TRANSLATE_BATCH' }>,
   scope: ServiceContext,
@@ -179,6 +197,10 @@ async function handleTranslateBatchRpc(
   }
 
   if (prepared.missingTexts.length === 0) {
+    const staleBeforeCommit = await requireContentDocCurrent(ctx);
+    if (staleBeforeCommit) {
+      return staleBeforeCommit;
+    }
     if (prepared.hitCount > 0) {
       await commitBatchCache({
         pageUrl,
@@ -205,6 +227,10 @@ async function handleTranslateBatchRpc(
   }
 
   await ensureDnrReady(loadPublicSettings);
+  const staleBeforeLlm = await requireContentDocCurrent(ctx);
+  if (staleBeforeLlm) {
+    return staleBeforeLlm;
+  }
   const providerOrigin = new URL(provider.baseUrl).origin;
   const { raw, usage } = await defaultTaskManager.runManagedTask<{
     raw: string;
@@ -498,7 +524,7 @@ export async function handleTranslateBatchStream(
       matchesActiveProvider: false,
     }));
 
-    if (session.abortEarly()) return;
+    if (!(await ensureStreamDocCurrent(session))) return;
 
     const finalTranslations: string[] = new Array(req.texts.length).fill('');
     const finalMarkupFormats: Array<TranslationMarkupFormat | undefined> = new Array(
@@ -607,6 +633,7 @@ export async function handleTranslateBatchStream(
   });
 
   if (missingTexts.length === 0) {
+    if (!(await ensureStreamDocCurrent(session))) return;
     emitCachedBatchProgress(req.texts, cachedMap, markupFormats, session.safePost);
 
     if (hitKeys.length > 0) {
@@ -649,6 +676,7 @@ export async function handleTranslateBatchStream(
   }
 
   await ensureDnrReady(loadPublicSettings);
+  if (!(await ensureStreamDocCurrent(session))) return;
   if (!session.acquireStreamSlot(translationProvider)) return;
 
   emitCachedBatchProgress(req.texts, cachedMap, markupFormats, session.safePost);
@@ -801,6 +829,7 @@ export async function handleQuickTranslateStream(
   session.setUsageMeta({ provider: translationProvider });
 
   await ensureDnrReady(loadPublicSettings);
+  if (!(await ensureStreamDocCurrent(session))) return;
   if (!session.acquireStreamSlot(translationProvider)) return;
 
   const translationClient = createLlmClient(translationProvider);

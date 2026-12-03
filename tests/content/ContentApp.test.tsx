@@ -1017,7 +1017,12 @@ describe('ContentApp controller', () => {
       senseId: 's1',
       solved: true,
       encounterToken: 'enc_tok_resilient',
+      clientOpId: expect.any(String),
     });
+    const encounterCall = sendMessageMock.mock.calls.find(
+      (call) => (call[0] as { type?: string })?.type === 'RECORD_WORD_ENCOUNTER',
+    )?.[0] as { clientOpId?: string } | undefined;
+    expect(encounterCall?.clientOpId?.trim().length).toBeGreaterThan(0);
     expect(onWordSolvedOnPage).toHaveBeenCalledWith('resilient');
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '关闭重遇卡片' }));
@@ -1917,5 +1922,119 @@ describe('ContentApp controller', () => {
       await Promise.resolve();
     });
     expect(scanFn).not.toHaveBeenCalled();
+  });
+
+  it('includes a non-empty per-attempt clientOpId on both missed and solved RECORD_WORD_ENCOUNTER calls (F-001)', async () => {
+    const markClickHolder: {
+      cb:
+        | ((payload: {
+            lemma: string;
+            wordForm: string;
+            sentence: string;
+            rect: DOMRect;
+            el: HTMLElement;
+          }) => void)
+        | null;
+    } = { cb: null };
+
+    const tabWord: TabWordView = {
+      wordId: 'w1',
+      senseId: 's1',
+      displayWord: 'resilient',
+      contextMeaning: '有韧性的',
+      nuanceNote: '强调在压力下迅速恢复',
+      distractors: [{ meaning: '脆弱的', distinctionNote: '含义相反' }],
+      masteryLevel: 1,
+      isSavedOnCurrentOrigin: false,
+      encounterToken: 'enc_tok_resilient',
+    };
+
+    sendMessageMock.mockImplementation(async (req: { type: string }) => {
+      if (req.type === 'GET_WORD_FOR_TAB') return { ok: true, data: tabWord };
+      if (req.type === 'RECORD_WORD_ENCOUNTER') {
+        return { ok: true, data: { senseId: 's1', masteryLevel: 1 } };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return { ok: true, data: createEmptyPageUsageSummary(window.location.href) };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      return { ok: true, data: BASE_CONTENT_SETTINGS };
+    });
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={BASE_CONTENT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={(cb) => {
+            markClickHolder.cb = cb;
+          }}
+        />,
+      );
+    });
+
+    // Attempt 1: missed
+    await act(async () => {
+      markClickHolder.cb?.({
+        lemma: 'resilient',
+        wordForm: 'resilient',
+        sentence: 'A resilient system.',
+        rect: { top: 10, left: 10, bottom: 20, right: 50, width: 40, height: 10 } as DOMRect,
+        el: document.createElement('span'),
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '脆弱的' }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '关闭重遇卡片' }));
+    });
+
+    // Attempt 2: solved
+    await act(async () => {
+      markClickHolder.cb?.({
+        lemma: 'resilient',
+        wordForm: 'resilient',
+        sentence: 'A resilient system.',
+        rect: { top: 10, left: 10, bottom: 20, right: 50, width: 40, height: 10 } as DOMRect,
+        el: document.createElement('span'),
+      });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '有韧性的' }));
+    });
+
+    const encounterCalls = sendMessageMock.mock.calls
+      .map((call) => call[0] as { type?: string; solved?: boolean; clientOpId?: string })
+      .filter((req) => req.type === 'RECORD_WORD_ENCOUNTER');
+
+    expect(encounterCalls).toHaveLength(2);
+    expect(encounterCalls[0]).toEqual(
+      expect.objectContaining({
+        type: 'RECORD_WORD_ENCOUNTER',
+        wordId: 'w1',
+        senseId: 's1',
+        solved: false,
+        encounterToken: 'enc_tok_resilient',
+        clientOpId: expect.any(String),
+      }),
+    );
+    expect(encounterCalls[1]).toEqual(
+      expect.objectContaining({
+        type: 'RECORD_WORD_ENCOUNTER',
+        wordId: 'w1',
+        senseId: 's1',
+        solved: true,
+        encounterToken: 'enc_tok_resilient',
+        clientOpId: expect.any(String),
+      }),
+    );
+    expect(encounterCalls[0].clientOpId!.trim().length).toBeGreaterThan(0);
+    expect(encounterCalls[1].clientOpId!.trim().length).toBeGreaterThan(0);
+    expect(encounterCalls[1].clientOpId).not.toBe(encounterCalls[0].clientOpId);
   });
 });

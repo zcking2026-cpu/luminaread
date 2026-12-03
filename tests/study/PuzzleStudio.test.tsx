@@ -219,4 +219,93 @@ describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
     expect(logs[0].targetId).toBe(entry.id);
     expect(logs[0].id).toMatch(/^op:review_/);
   });
+
+  it('keeps pending review on RECORD_SENTENCE_REVIEW failure and retries with the exact same clientOpId', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    let reviewAttempts = 0;
+    sendMessageMock.mockImplementation(async (req: unknown) => {
+      const typed = req as { type?: string };
+      if (typed.type === 'RECORD_SENTENCE_REVIEW') {
+        reviewAttempts += 1;
+        if (reviewAttempts === 1) {
+          return { ok: false, error: '后台暂不可用', code: 'NETWORK_ERROR' };
+        }
+      }
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+    });
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onDataChanged = vi.fn();
+
+    render(
+      <PuzzleStudio
+        openStream={openStream}
+        onOpenSettings={vi.fn()}
+        onDataChanged={onDataChanged}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(openStream).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '',
+        puzzle: { ...samplePuzzle, sentenceId: entry.id },
+      });
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /What makes the argument compelling/ }),
+    );
+
+    await waitFor(() => {
+      const alertBanner = screen.getByRole('alert');
+      expect(alertBanner).toHaveClass('study-notice', 'study-notice--warn');
+      expect(alertBanner).toHaveTextContent('后台暂不可用');
+      expect(screen.getByRole('button', { name: '重试保存复习记录' })).toBeInTheDocument();
+    });
+    expect(onDataChanged).not.toHaveBeenCalled();
+    expect(await listReviewLogs()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole('button', { name: '重试保存复习记录' }));
+
+    await waitFor(() => {
+      expect(onDataChanged).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '重试保存复习记录' })).not.toBeInTheDocument();
+    });
+
+    const reviewCalls = sendMessageMock.mock.calls
+      .map((call) => call[0] as { type?: string; clientOpId?: string })
+      .filter((req) => req.type === 'RECORD_SENTENCE_REVIEW');
+    expect(reviewCalls).toHaveLength(2);
+    expect(reviewCalls[0].clientOpId).toEqual(expect.any(String));
+    expect(reviewCalls[0].clientOpId!.length).toBeGreaterThan(0);
+    expect(reviewCalls[1].clientOpId).toBe(reviewCalls[0].clientOpId);
+
+    const logs = await listReviewLogs();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].targetType).toBe('sentence');
+    expect(logs[0].targetId).toBe(entry.id);
+    expect(logs[0].id).toBe(`op:${reviewCalls[0].clientOpId}`);
+  });
 });

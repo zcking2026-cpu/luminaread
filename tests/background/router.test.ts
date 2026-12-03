@@ -2,7 +2,13 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
 import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
-import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
+import {
+  markTabNavigated,
+  recordActiveDocument,
+  resetTrustStateForTest,
+} from '../../src/background/trust';
+import * as llmClientModule from '../../src/llm/client';
+import * as pageStateRepo from '../../src/storage/page-state-repo';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
 import {
@@ -1113,6 +1119,100 @@ describe('background router RPC', () => {
     expect(staleSave.ok).toBe(false);
     if (!staleSave.ok) {
       expect(staleSave.code).toBe('PROFILE_MISMATCH');
+    }
+  });
+
+  it('rejects TRANSLATE_BATCH RPC with STALE_DOCUMENT without calling LLM or committing cache if tab navigates mid-flight during async preparation (B2-F-003)', async () => {
+    const pageUrl = 'https://docs.example.com/mid-flight-nav';
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient');
+
+    try {
+      // Case 1: Live LLM path — tab navigates while ensureDnrReady (updateDynamicRules) is pending
+      let resolveDnrUpdate!: () => void;
+      updateDynamicRules.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveDnrUpdate = resolve;
+          }),
+      );
+
+      await recordActiveDocument(5, { documentId: 'doc-nav-live', url: pageUrl });
+      const livePromise = handleRuntimeMessage(
+        {
+          type: 'TRANSLATE_BATCH',
+          texts: ['Uncached paragraph needing LLM'],
+          pageTitle: 'Mid-flight Nav Live',
+          pageUrl,
+          expectedPageUrl: pageUrl,
+        },
+        makeContentSender(pageUrl, 5, 'doc-nav-live'),
+      );
+
+      await vi.waitFor(() => {
+        expect(updateDynamicRules).toHaveBeenCalledTimes(1);
+      });
+
+      await markTabNavigated(5);
+      resolveDnrUpdate();
+
+      const liveRes = await livePromise;
+      expect(liveRes).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(createClientSpy).not.toHaveBeenCalled();
+
+      // Case 2: Cache-hit-only path — tab navigates while prepareBatchTranslation is pending
+      const snap = await getCacheEpochSnapshot(pageUrl);
+      await commitBatchTranslationsAtomic({
+        pageUrl,
+        pageTitle: 'Mid-flight Nav Cache',
+        provider,
+        hitKeys: [],
+        newEntries: [{ sourceText: 'Cached paragraph', translation: '已缓存译文' }],
+        bypassCache: false,
+        startGlobalClearVersion: snap.startGlobalClearVersion,
+        startNextEpoch: snap.startNextEpoch,
+        startPageEpoch: snap.startPageEpoch,
+      });
+
+      await recordActiveDocument(5, { documentId: 'doc-nav-cache', url: pageUrl });
+      const origGetEpoch = pageStateRepo.getCacheEpochSnapshot;
+      const epochSpy = vi
+        .spyOn(pageStateRepo, 'getCacheEpochSnapshot')
+        .mockImplementationOnce(async (...args) => {
+          const snapshot = await origGetEpoch(...args);
+          await markTabNavigated(5);
+          return snapshot;
+        });
+      const commitSpy = vi.spyOn(pageStateRepo, 'commitBatchTranslationsAtomic');
+
+      try {
+        const cacheRes = await handleRuntimeMessage(
+          {
+            type: 'TRANSLATE_BATCH',
+            texts: ['Cached paragraph'],
+            pageTitle: 'Mid-flight Nav Cache',
+            pageUrl,
+            expectedPageUrl: pageUrl,
+          },
+          makeContentSender(pageUrl, 5, 'doc-nav-cache'),
+        );
+        expect(epochSpy).toHaveBeenCalledTimes(1);
+        expect(cacheRes).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+        expect(commitSpy).not.toHaveBeenCalled();
+      } finally {
+        commitSpy.mockRestore();
+        epochSpy.mockRestore();
+      }
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(createClientSpy).not.toHaveBeenCalled();
+      expect((await getPageUsageSummary(pageUrl)).requestCount).toBe(0);
+    } finally {
+      createClientSpy.mockRestore();
     }
   });
 });

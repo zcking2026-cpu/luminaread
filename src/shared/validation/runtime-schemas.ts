@@ -73,6 +73,7 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const MAX_OBJECT_DEPTH = 24;
 const MAX_ID_CHARS = 128;
+const MAX_PERSISTED_RECORD_ID_CHARS = 2048;
 const MAX_TOKEN_CHARS = 256;
 const MAX_URL_CHARS = 2048;
 const MAX_DOMAIN_CHARS = 253;
@@ -867,7 +868,7 @@ function validateStudySentenceForStream(
   }
 
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: MAX_ID_CHARS,
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
@@ -1558,12 +1559,12 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'REMOVE_WORD_SENSE': {
       const wordId = validateString(raw.wordId, 'wordId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!wordId.ok) return wordId;
       const senseId = validateString(raw.senseId, 'senseId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!senseId.ok) return senseId;
@@ -1572,7 +1573,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'DELETE_WORD': {
       const wordId = validateString(raw.wordId, 'wordId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!wordId.ok) return wordId;
@@ -1581,7 +1582,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'SET_WORD_MUTED': {
       const wordId = validateString(raw.wordId, 'wordId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!wordId.ok) return wordId;
@@ -1592,12 +1593,12 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'SET_SENSE_STATE': {
       const wordId = validateString(raw.wordId, 'wordId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!wordId.ok) return wordId;
       const senseId = validateString(raw.senseId, 'senseId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!senseId.ok) return senseId;
@@ -1641,13 +1642,19 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
     }
 
     case 'DELETE_SENTENCE': {
-      const id = validateString(raw.id, 'id', { maxLen: MAX_ID_CHARS, nonEmpty: true });
+      const id = validateString(raw.id, 'id', {
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+        nonEmpty: true,
+      });
       if (!id.ok) return id;
       return ok({ type: 'DELETE_SENTENCE', id: id.value });
     }
 
     case 'SET_SENTENCE_STATE': {
-      const id = validateString(raw.id, 'id', { maxLen: MAX_ID_CHARS, nonEmpty: true });
+      const id = validateString(raw.id, 'id', {
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+        nonEmpty: true,
+      });
       if (!id.ok) return id;
       if (!isPlainObject(raw.patch)) {
         return failInvalid('patch 必须是对象。');
@@ -1704,12 +1711,12 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'RECORD_WORD_ENCOUNTER': {
       const wordId = validateString(raw.wordId, 'wordId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!wordId.ok) return wordId;
       const senseId = validateString(raw.senseId, 'senseId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!senseId.ok) return senseId;
@@ -1742,12 +1749,12 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'APPEND_WORD_FOLLOWUP': {
       const wordId = validateString(raw.wordId, 'wordId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!wordId.ok) return wordId;
       const senseId = validateString(raw.senseId, 'senseId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!senseId.ok) return senseId;
@@ -1766,7 +1773,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'APPEND_SENTENCE_FOLLOWUP': {
       const sentenceId = validateString(raw.sentenceId, 'sentenceId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!sentenceId.ok) return sentenceId;
@@ -1784,7 +1791,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
 
     case 'RECORD_SENTENCE_REVIEW': {
       const sentenceId = validateString(raw.sentenceId, 'sentenceId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
         nonEmpty: true,
       });
       if (!sentenceId.ok) return sentenceId;
@@ -2236,15 +2243,15 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
       });
       if (!question.ok) return question;
       const savedWordId = validateOptionalString(raw.savedWordId, 'savedWordId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
       });
       if (!savedWordId.ok) return savedWordId;
       const savedSenseId = validateOptionalString(raw.savedSenseId, 'savedSenseId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
       });
       if (!savedSenseId.ok) return savedSenseId;
       const savedSentenceId = validateOptionalString(raw.savedSentenceId, 'savedSentenceId', {
-        maxLen: MAX_ID_CHARS,
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
       });
       if (!savedSentenceId.ok) return savedSentenceId;
       const followUpWriteToken = validateOptionalString(

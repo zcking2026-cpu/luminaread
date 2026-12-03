@@ -4,7 +4,7 @@ import type { ImportNotebookResult } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
 import { exportToJson, exportToMarkdown } from '../../shared/utils/export';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
-import { MAX_EXPORT_BUNDLE_BYTES } from '../../shared/validation/limits';
+import { MAX_EXPORT_BUNDLE_BYTES, MAX_USER_NOTE_CHARS } from '../../shared/validation/limits';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 
 export interface NotebookViewProps {
@@ -68,6 +68,55 @@ function MasteryDots({ level }: { level: number }) {
   );
 }
 
+function InlineNoteEditor({
+  value,
+  placeholder,
+  saving,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  value: string;
+  placeholder: string;
+  saving: boolean;
+  onChange: (next: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="study-row" style={{ flexWrap: 'wrap' }}>
+      <input
+        type="text"
+        className="study-input"
+        style={{ flex: 1, minWidth: 200 }}
+        maxLength={MAX_USER_NOTE_CHARS}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+      />
+      <span className="study-muted" style={{ fontSize: 12 }}>
+        {value.length}/{MAX_USER_NOTE_CHARS}
+      </span>
+      <button
+        type="button"
+        className="study-btn study-btn--primary"
+        disabled={saving}
+        onClick={onSave}
+      >
+        保存
+      </button>
+      <button
+        type="button"
+        className="study-btn"
+        disabled={saving}
+        onClick={onCancel}
+      >
+        取消
+      </button>
+    </div>
+  );
+}
+
 export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookViewProps) {
   const [subView, setSubView] = useState<SubView>('words');
   const [words, setWords] = useState<WordEntry[]>([]);
@@ -77,6 +126,7 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
   const [statusMsg, setStatusMsg] = useState<{ kind: 'calm' | 'warn'; text: string } | null>(null);
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
 
   const reload = useCallback(async () => {
     const [w, s] = await Promise.all([
@@ -257,22 +307,43 @@ function readFileAsText(file: File): Promise<string> {
   };
 
   const saveNote = async (target: { kind: 'sense'; wordId: string; senseId: string } | { kind: 'sentence'; id: string }) => {
-    if (target.kind === 'sense') {
-      await sendBgMessage({
-        type: 'SET_SENSE_STATE',
-        wordId: target.wordId,
-        senseId: target.senseId,
-        patch: { userNote: noteDraft.trim() },
+    if (savingNote) return;
+    const trimmed = noteDraft.trim();
+    if (trimmed.length > MAX_USER_NOTE_CHARS) {
+      setStatusMsg({
+        kind: 'warn',
+        text: `备注保存失败：最多支持 ${MAX_USER_NOTE_CHARS} 个字符（当前 ${trimmed.length} 字符）。`,
       });
-    } else {
-      await sendBgMessage({
-        type: 'SET_SENTENCE_STATE',
-        id: target.id,
-        patch: { userNote: noteDraft.trim() },
-      });
+      return;
     }
-    setEditingNoteKey(null);
-    await reload();
+    setSavingNote(true);
+    try {
+      if (target.kind === 'sense') {
+        await sendBgMessage({
+          type: 'SET_SENSE_STATE',
+          wordId: target.wordId,
+          senseId: target.senseId,
+          patch: { userNote: trimmed },
+        });
+      } else {
+        await sendBgMessage({
+          type: 'SET_SENTENCE_STATE',
+          id: target.id,
+          patch: { userNote: trimmed },
+        });
+      }
+      await reload();
+      setEditingNoteKey(null);
+      setStatusMsg((prev) => (prev?.kind === 'warn' ? null : prev));
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : '请稍后重试。';
+      setStatusMsg({
+        kind: 'warn',
+        text: `备注保存失败：${msg}`,
+      });
+    } finally {
+      setSavingNote(false);
+    }
   };
 
   return (
@@ -486,32 +557,16 @@ function readFileAsText(file: File): Promise<string> {
                     )}
 
                     {editingNoteKey === noteKey && (
-                      <div className="study-row">
-                        <input
-                          type="text"
-                          className="study-input"
-                          style={{ flex: 1 }}
-                          value={noteDraft}
-                          onChange={(e) => setNoteDraft(e.target.value)}
-                          placeholder="写一句帮助自己记住的联想或备注…"
-                        />
-                        <button
-                          type="button"
-                          className="study-btn study-btn--primary"
-                          onClick={() =>
-                            void saveNote({ kind: 'sense', wordId: word.id, senseId: sense.senseId })
-                          }
-                        >
-                          保存
-                        </button>
-                        <button
-                          type="button"
-                          className="study-btn"
-                          onClick={() => setEditingNoteKey(null)}
-                        >
-                          取消
-                        </button>
-                      </div>
+                      <InlineNoteEditor
+                        value={noteDraft}
+                        placeholder="写一句帮助自己记住的联想或备注…"
+                        saving={savingNote}
+                        onChange={setNoteDraft}
+                        onSave={() =>
+                          void saveNote({ kind: 'sense', wordId: word.id, senseId: sense.senseId })
+                        }
+                        onCancel={() => setEditingNoteKey(null)}
+                      />
                     )}
 
                     {sense.followUpHistory.length > 0 && (
@@ -637,30 +692,14 @@ function readFileAsText(file: File): Promise<string> {
                 )}
 
                 {editingNoteKey === noteKey && (
-                  <div className="study-row">
-                    <input
-                      type="text"
-                      className="study-input"
-                      style={{ flex: 1 }}
-                      value={noteDraft}
-                      onChange={(e) => setNoteDraft(e.target.value)}
-                      placeholder="记录自己对这句的理解心得…"
-                    />
-                    <button
-                      type="button"
-                      className="study-btn study-btn--primary"
-                      onClick={() => void saveNote({ kind: 'sentence', id: s.id })}
-                    >
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      className="study-btn"
-                      onClick={() => setEditingNoteKey(null)}
-                    >
-                      取消
-                    </button>
-                  </div>
+                  <InlineNoteEditor
+                    value={noteDraft}
+                    placeholder="记录自己对这句的理解心得…"
+                    saving={savingNote}
+                    onChange={setNoteDraft}
+                    onSave={() => void saveNote({ kind: 'sentence', id: s.id })}
+                    onCancel={() => setEditingNoteKey(null)}
+                  />
                 )}
 
                 <SafeExternalLink

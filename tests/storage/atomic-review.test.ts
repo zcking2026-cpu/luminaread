@@ -436,4 +436,188 @@ describe('atomic review repo & notebook RPCs', () => {
     ).toEqual({ ok: true, data: true });
     expect(await listWords()).toHaveLength(0);
   });
+
+  it('rolls back word and sentence mutations atomically when reviewLogs.put fails mid-transaction', async () => {
+    const { word, sense, sentence } = await seedWordAndSentence();
+
+    expect(word.senses[0].encounterCount).toBe(0);
+    expect(word.senses[0].masteryLevel).toBe(0);
+    expect(sentence.reviewCount).toBe(0);
+    expect(sentence.masteryLevel).toBe(0);
+    expect(await listReviewLogs()).toHaveLength(0);
+
+    const originalPut = IDBObjectStore.prototype.put;
+    let wordsPutCount = 0;
+    let sentencesPutCount = 0;
+    let reviewLogsPutCount = 0;
+
+    IDBObjectStore.prototype.put = function injectedPut(
+      this: IDBObjectStore,
+      value: unknown,
+      key?: IDBValidKey,
+    ) {
+      if (this.name === 'words') {
+        wordsPutCount += 1;
+      } else if (this.name === 'sentences') {
+        sentencesPutCount += 1;
+      } else if (this.name === 'reviewLogs') {
+        reviewLogsPutCount += 1;
+        throw new DOMException('Simulated reviewLogs put failure', 'AbortError');
+      }
+      return originalPut.call(this, value, key);
+    };
+
+    try {
+      await expect(
+        recordWordEncounterAtomic({
+          wordId: word.id,
+          senseId: sense.senseId,
+          solved: true,
+          puzzleType: 'in-page-meaning',
+          clientOpId: 'op-word-rollback-1',
+          now: 300_000,
+        }),
+      ).rejects.toThrow('Simulated reviewLogs put failure');
+
+      await expect(
+        recordSentenceReviewAtomic({
+          sentenceId: sentence.id,
+          solved: true,
+          puzzleType: 'structure',
+          hintsUsed: 0,
+          reflection: 'should roll back',
+          clientOpId: 'op-sent-rollback-1',
+          now: 305_000,
+        }),
+      ).rejects.toThrow('Simulated reviewLogs put failure');
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+
+    // Confirm both primary store puts executed before the injected reviewLogs failure
+    expect(wordsPutCount).toBe(1);
+    expect(sentencesPutCount).toBe(1);
+    expect(reviewLogsPutCount).toBe(2);
+
+    // Read back from IDB to verify single-transaction rollback left both records untouched and 0 reviewLogs
+    const wordAfter = await getWordByLemma('resilient');
+    expect(wordAfter?.senses[0].encounterCount).toBe(0);
+    expect(wordAfter?.senses[0].masteryLevel).toBe(0);
+    expect(wordAfter?.senses[0].lastEncounteredAt).toBeUndefined();
+
+    const sentencesAfter = await listSentences();
+    expect(sentencesAfter).toHaveLength(1);
+    expect(sentencesAfter[0].reviewCount).toBe(0);
+    expect(sentencesAfter[0].masteryLevel).toBe(0);
+    expect(sentencesAfter[0].lastReviewedAt).toBeUndefined();
+
+    expect(await listReviewLogs()).toHaveLength(0);
+  });
+
+  it('allows trusted Study RPCs to mute, edit, and delete a restored word with a 200-character ID while keeping clientOpId bounded', async () => {
+    const longWordId = `word_${'a'.repeat(195)}`;
+    const longSenseId = `sense_${'b'.repeat(194)}`;
+    expect(longWordId.length).toBe(200);
+    expect(longSenseId.length).toBe(200);
+
+    const now = 1_700_000_000_000;
+    const backupBundle = {
+      version: 1,
+      exportedAt: now,
+      words: [
+        {
+          id: longWordId,
+          lemma: 'tenacious',
+          displayWord: 'tenacious',
+          inflections: ['tenacious'],
+          senses: [
+            {
+              senseId: longSenseId,
+              wordForm: 'tenacious',
+              contextMeaning: '顽强的；坚持不懈的',
+              nuanceNote: '强调咬定目标不放松',
+              otherSenses: [],
+              distractors: [{ meaning: '健忘的', distinctionNote: '无关' }],
+              originalSentence: 'A tenacious backup keeps long legacy IDs manageable.',
+              surroundingParagraph: 'A tenacious backup keeps long legacy IDs manageable.',
+              sourceUrl: 'https://example.com/legacy',
+              sourceTitle: 'Legacy Backup',
+              followUpHistory: [],
+              masteryLevel: 0,
+              encounterCount: 0,
+              muted: false,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          muted: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      sentences: [],
+    };
+
+    const importRes = await handleRuntimeMessage(
+      {
+        type: 'IMPORT_NOTEBOOK_BUNDLE',
+        rawJson: JSON.stringify(backupBundle),
+      },
+      studySender,
+    );
+    expect(importRes).toEqual({
+      ok: true,
+      data: { wordsAdded: 1, wordsMerged: 0, sentencesAdded: 0, sanitizedUrlsCount: 0 },
+    });
+
+    const restoredWord = await getWordByLemma('tenacious');
+    expect(restoredWord?.id).toBe(longWordId);
+    expect(restoredWord?.senses[0].senseId).toBe(longSenseId);
+
+    // Mute word with 200-char wordId
+    expect(
+      await handleRuntimeMessage(
+        { type: 'SET_WORD_MUTED', wordId: longWordId, muted: true },
+        studySender,
+      ),
+    ).toEqual({ ok: true, data: true });
+    expect((await getWordByLemma('tenacious'))?.muted).toBe(true);
+
+    // Edit sense with 200-char wordId & senseId
+    expect(
+      await handleRuntimeMessage(
+        {
+          type: 'SET_SENSE_STATE',
+          wordId: longWordId,
+          senseId: longSenseId,
+          patch: { muted: true, masteryLevel: 2, userNote: '长 ID 备份恢复可编辑' },
+        },
+        studySender,
+      ),
+    ).toEqual({ ok: true, data: true });
+    expect((await getWordByLemma('tenacious'))?.senses[0]).toMatchObject({
+      muted: true,
+      masteryLevel: 2,
+      userNote: '长 ID 备份恢复可编辑',
+    });
+
+    // clientOpId limit remains strictly bounded at 128 chars
+    const badClientOpRes = await handleRuntimeMessage(
+      {
+        type: 'RECORD_WORD_ENCOUNTER',
+        wordId: longWordId,
+        senseId: longSenseId,
+        solved: true,
+        clientOpId: 'c'.repeat(129),
+      },
+      studySender,
+    );
+    expect(badClientOpRes).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
+
+    // Delete word with 200-char wordId
+    expect(
+      await handleRuntimeMessage({ type: 'DELETE_WORD', wordId: longWordId }, studySender),
+    ).toEqual({ ok: true, data: true });
+    expect(await listWords()).toHaveLength(0);
+  });
 });
