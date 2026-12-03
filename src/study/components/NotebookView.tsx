@@ -2,8 +2,14 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
 import type { ImportNotebookResult } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
-import { exportToJson, exportToMarkdown } from '../../shared/utils/export';
+import {
+  exportToJson,
+  exportToMarkdown,
+  type AnyExportBundle,
+  type ExportBundleV2,
+} from '../../shared/utils/export';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
+import { normalizePageUrl } from '../../shared/utils/url';
 import { MAX_EXPORT_BUNDLE_BYTES, MAX_USER_NOTE_CHARS } from '../../shared/validation/limits';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 
@@ -39,6 +45,20 @@ function SafeExternalLink({
     >
       {label}
     </a>
+  );
+}
+
+function isValidExportBundleV2(value: unknown): value is ExportBundleV2 {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<ExportBundleV2>;
+  return (
+    candidate.version === 2 &&
+    typeof candidate.exportedAt === 'number' &&
+    Array.isArray(candidate.words) &&
+    Array.isArray(candidate.sentences) &&
+    Array.isArray(candidate.learningItems) &&
+    Array.isArray(candidate.learningSources) &&
+    Array.isArray(candidate.learningEvents)
   );
 }
 
@@ -204,37 +224,53 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
     const map = new Map<
       string,
       {
+        key: string;
         sourceUrl: string;
         sourceTitle: string;
+        hasExplicitTitle: boolean;
         wordSenses: Array<{ word: WordEntry; sense: WordSense }>;
         sentences: SentenceEntry[];
       }
     >();
 
+    const getOrCreateGroup = (sourceUrl: string, sourceTitle: string) => {
+      const normalizedUrl = sourceUrl ? normalizePageUrl(sourceUrl) : '';
+      const key = normalizedUrl || sourceTitle || '未记录来源';
+      const displayUrl = sourceUrl
+        ? sanitizeHttpUrl(sourceUrl)
+          ? normalizedUrl
+          : sourceUrl
+        : '';
+      const existing = map.get(key);
+      if (existing) {
+        if (!existing.hasExplicitTitle && sourceTitle) {
+          existing.sourceTitle = sourceTitle;
+          existing.hasExplicitTitle = true;
+        }
+        return existing;
+      }
+      const created = {
+        key,
+        sourceUrl: displayUrl,
+        sourceTitle: sourceTitle || displayUrl || '未命名网页',
+        hasExplicitTitle: Boolean(sourceTitle),
+        wordSenses: [] as Array<{ word: WordEntry; sense: WordSense }>,
+        sentences: [] as SentenceEntry[],
+      };
+      map.set(key, created);
+      return created;
+    };
+
     for (const w of words) {
       for (const s of w.senses) {
-        const key = s.sourceUrl || s.sourceTitle || '未记录来源';
-        const group = map.get(key) ?? {
-          sourceUrl: s.sourceUrl,
-          sourceTitle: s.sourceTitle || s.sourceUrl || '未命名网页',
-          wordSenses: [],
-          sentences: [],
-        };
+        const group = getOrCreateGroup(s.sourceUrl, s.sourceTitle);
         group.wordSenses.push({ word: w, sense: s });
-        map.set(key, group);
       }
     }
 
     for (const s of sentences) {
-      const key = s.sourceUrl || s.sourceTitle || '未记录来源';
-      const group = map.get(key) ?? {
-        sourceUrl: s.sourceUrl,
-        sourceTitle: s.sourceTitle || s.sourceUrl || '未命名网页',
-        wordSenses: [],
-        sentences: [],
-      };
+      const group = getOrCreateGroup(s.sourceUrl, s.sourceTitle);
       group.sentences.push(s);
-      map.set(key, group);
     }
 
     const groups = Array.from(map.values());
@@ -246,9 +282,14 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
         g.wordSenses.some(
           ({ word, sense }) =>
             word.displayWord.toLowerCase().includes(lowerQ) ||
-            sense.contextMeaning.toLowerCase().includes(lowerQ),
+            sense.contextMeaning.toLowerCase().includes(lowerQ) ||
+            sense.sourceUrl.toLowerCase().includes(lowerQ),
         ) ||
-        g.sentences.some((s) => s.sentence.toLowerCase().includes(lowerQ)),
+        g.sentences.some(
+          (s) =>
+            s.sentence.toLowerCase().includes(lowerQ) ||
+            s.sourceUrl.toLowerCase().includes(lowerQ),
+        ),
     );
   }, [words, sentences, lowerQ]);
 
@@ -314,12 +355,26 @@ function readFileAsText(file: File): Promise<string> {
     setStatusMsg({ kind: 'calm', text: '已导出 Markdown 学习笔记。' });
   };
 
-  const handleExportJson = () => {
+  const handleExportJson = async () => {
     if (loadState !== 'loaded') {
       setStatusMsg({ kind: 'warn', text: '学习记录尚未加载完成，暂无法导出。' });
       return;
     }
-    const json = exportToJson({ version: 1, exportedAt: Date.now(), words, sentences });
+    let bundle: AnyExportBundle = {
+      version: 1,
+      exportedAt: Date.now(),
+      words,
+      sentences,
+    };
+    try {
+      const v2Bundle = await sendBgMessage<ExportBundleV2>({ type: 'EXPORT_NOTEBOOK_BUNDLE' });
+      if (isValidExportBundleV2(v2Bundle)) {
+        bundle = v2Bundle;
+      }
+    } catch {
+      // Fall back to local v1 bundle when EXPORT_NOTEBOOK_BUNDLE RPC is unavailable
+    }
+    const json = exportToJson(bundle);
     const byteLength = new TextEncoder().encode(json).byteLength;
     triggerDownload(
       json,
@@ -425,7 +480,7 @@ function readFileAsText(file: File): Promise<string> {
               type="button"
               className="study-btn"
               disabled={loadState !== 'loaded'}
-              onClick={handleExportJson}
+              onClick={() => void handleExportJson()}
             >
               导出 JSON 备份
             </button>
@@ -561,6 +616,7 @@ function readFileAsText(file: File): Promise<string> {
                         </strong>
                         {sense.partOfSpeech && <span className="study-pill">{sense.partOfSpeech}</span>}
                         {sense.phonetic && <span className="study-muted">{sense.phonetic}</span>}
+                        {sense.muted && <span className="study-pill">义项已静音</span>}
                       </div>
                       <MasteryDots level={sense.masteryLevel} />
                     </div>
@@ -591,6 +647,21 @@ function readFileAsText(file: File): Promise<string> {
                           }}
                         >
                           {isMastered ? '放回复习' : '标为已掌握'}
+                        </button>
+                        <button
+                          type="button"
+                          className="study-btn"
+                          onClick={async () => {
+                            await sendBgMessage({
+                              type: 'SET_SENSE_STATE',
+                              wordId: word.id,
+                              senseId: sense.senseId,
+                              patch: { muted: !sense.muted },
+                            });
+                            await reload();
+                          }}
+                        >
+                          {sense.muted ? '恢复此义项' : '静音此义项'}
                         </button>
                         <button
                           type="button"
@@ -674,7 +745,14 @@ function readFileAsText(file: File): Promise<string> {
             return (
               <article key={s.id} className="study-card">
                 <div className="study-row study-row--between">
-                  <MasteryDots level={s.masteryLevel} />
+                  <div className="study-row">
+                    <MasteryDots level={s.masteryLevel} />
+                    {s.imitations && s.imitations.length > 0 && (
+                      <span className="study-pill study-pill--accent">
+                        已仿写 {s.imitations.length} 次
+                      </span>
+                    )}
+                  </div>
                   <div className="study-row">
                     <button
                       type="button"
@@ -773,6 +851,22 @@ function readFileAsText(file: File): Promise<string> {
                   />
                 )}
 
+                {s.followUpHistory.length > 0 && (
+                  <details>
+                    <summary className="study-muted" style={{ cursor: 'pointer' }}>
+                      查看气泡追问记录（{s.followUpHistory.length} 条）
+                    </summary>
+                    <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {s.followUpHistory.map((m, i) => (
+                        <div key={i} className="study-muted">
+                          <strong>{m.role === 'user' ? '问：' : '答：'}</strong>
+                          {m.content}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+
                 <SafeExternalLink
                   url={s.sourceUrl}
                   label={`来源：${s.sourceTitle || s.sourceUrl || '未记录来源'}`}
@@ -793,7 +887,7 @@ function readFileAsText(file: File): Promise<string> {
           </div>
         ) : (
           articleGroups.map((group) => (
-            <article key={group.sourceUrl || group.sourceTitle} className="study-card">
+            <article key={group.key} className="study-card">
               <div className="study-row study-row--between">
                 <div>
                   <h3 className="study-card-title">{group.sourceTitle}</h3>

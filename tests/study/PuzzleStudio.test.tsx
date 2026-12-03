@@ -2,8 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { handleRuntimeMessage } from '../../src/background/router';
 import { resetDbForTest } from '../../src/storage/db';
+import { saveSentenceImitation, saveSentencePuzzle } from '../../src/storage/learning-repo';
 import { listReviewLogs } from '../../src/storage/review-log-repo';
 import { upsertSentence } from '../../src/storage/sentence-repo';
+import { upsertWordSense } from '../../src/storage/word-repo';
 import { PuzzleStudio } from '../../src/study/components/PuzzleStudio';
 import type { StreamDonePayload, StreamRequest } from '../../src/shared/types/messages';
 import type { SentencePuzzle } from '../../src/shared/types/puzzle';
@@ -421,5 +423,278 @@ describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
     expect(logs).toHaveLength(1);
     expect(logs[0].targetId).toBe(initialSentenceId);
     expect(logs[0].id).toBe(`op:${reviewCalls[0].clientOpId}`);
+  });
+
+  it('hydrates persisted sentence.cachedPuzzles with zero openStream calls and forces regeneration on 换一道题', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    await saveSentencePuzzle(entry.id, {
+      ...samplePuzzle,
+      sentenceId: entry.id,
+    });
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+
+    render(<PuzzleStudio openStream={openStream} onOpenSettings={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    });
+    expect(openStream).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '换一道题' }));
+    await waitFor(() => {
+      expect(openStream).toHaveBeenCalledTimes(1);
+    });
+    expect(openStream.mock.calls[0][0].kind).toBe('GENERATE_PUZZLE');
+
+    const regeneratedPrompt = '如果删去修饰成分，句子核心对比落在哪两个概念之间？';
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '',
+        puzzle: {
+          ...samplePuzzle,
+          puzzleId: 'puz_regenerated',
+          sentenceId: entry.id,
+          prompt: regeneratedPrompt,
+        },
+      });
+    });
+
+    expect(screen.getByText(regeneratedPrompt)).toBeInTheDocument();
+  });
+
+  it('renders persisted sentence.imitations history and appends newly completed imitations', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: {
+        patterns: [{ template: 'What makes X compelling is not A, but B.', explanation: '对比强调' }],
+        examples: [],
+      },
+    });
+
+    await saveSentencePuzzle(entry.id, { ...samplePuzzle, sentenceId: entry.id });
+    await saveSentenceImitation(
+      entry.id,
+      'What makes reading calm is not speed, but patience.',
+      '历史点评：主语从句节奏非常稳。',
+    );
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+
+    render(<PuzzleStudio openStream={openStream} onOpenSettings={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    });
+
+    const imitationSummary = screen.getByText(/顺手试写一句（可选）/);
+    fireEvent.click(imitationSummary);
+
+    expect(
+      screen.getByText('What makes reading calm is not speed, but patience.'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('历史点评：主语从句节奏非常稳。')).toBeInTheDocument();
+
+    const textarea = screen.getByPlaceholderText(/试着用相似的句式/);
+    fireEvent.change(textarea, {
+      target: { value: 'What makes practice stick is not pressure, but curiosity.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+
+    expect(openStream).toHaveBeenCalledTimes(1);
+    expect(openStream.mock.calls[0][0].kind).toBe('IMITATION_FEEDBACK');
+
+    act(() => {
+      activeHandlers!.onDone({ fullProse: '新点评：用词自然且准确承接了对比结构。' });
+    });
+
+    expect(
+      screen.getByText('What makes practice stick is not pressure, but curiosity.'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('新点评：用词自然且准确承接了对比结构。')).toBeInTheDocument();
+    expect(screen.getByText('历史点评：主语从句节奏非常稳。')).toBeInTheDocument();
+  });
+
+  it('switches to 生词复习 tab, reviews a word sense card, and sends RECORD_WORD_ENCOUNTER with clientOpId and study-word-review', async () => {
+    const { word, sense } = await upsertWordSense({
+      lemma: 'restraint',
+      displayWord: 'restraint',
+      wordForm: 'restraint',
+      inflections: ['restraints'],
+      phonetic: '/rɪˈstreɪnt/',
+      partOfSpeech: 'n.',
+      contextMeaning: '克制，节制',
+      nuanceNote: '此处强调行文不过度渲染，而保持冷静分寸。',
+      otherSenses: ['约束装置', '限制措施'],
+      distractors: [
+        { meaning: '新奇与独特', distinctionNote: '那是 novelty 的含义。' },
+        { meaning: '仓促与草率', distinctionNote: '与克制语义相反。' },
+      ],
+      originalSentence:
+        'What makes the argument compelling is not its novelty, but its restraint.',
+      surroundingParagraph:
+        'What makes the argument compelling is not its novelty, but its restraint.',
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+    });
+
+    const onDataChanged = vi.fn();
+    render(
+      <PuzzleStudio
+        openStream={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onDataChanged={onDataChanged}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'restraint' })).toBeInTheDocument();
+    });
+    expect(screen.getByText('/rɪˈstreɪnt/')).toBeInTheDocument();
+    expect(screen.getByText('n.')).toBeInTheDocument();
+    expect(screen.getByText(/出处：On Clarity/)).toBeInTheDocument();
+    expect(screen.getByText('初遇 (0/4)')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '给一点提示' }));
+    expect(screen.getByText(/此处强调行文不过度渲染/)).toBeInTheDocument();
+    expect(screen.getByText(/约束装置；限制措施/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '克制，节制' }));
+
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'RECORD_WORD_ENCOUNTER',
+          wordId: word.id,
+          senseId: sense.senseId,
+          solved: true,
+          puzzleType: 'study-word-review',
+          hintsUsed: 1,
+          clientOpId: expect.any(String),
+        }),
+      );
+      expect(onDataChanged).toHaveBeenCalledTimes(1);
+    });
+
+    expect(screen.getByRole('button', { name: '下一个词' })).toBeInTheDocument();
+
+    const logs = await listReviewLogs();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].targetType).toBe('word');
+    expect(logs[0].targetId).toBe(word.id);
+    expect(logs[0].senseId).toBe(sense.senseId);
+    expect(logs[0].puzzleType).toBe('study-word-review');
+    expect(logs[0].hintsUsed).toBe(1);
+    expect(logs[0].solved).toBe(true);
+  });
+
+  it('supports self-check fallback without distractors and retries failed RECORD_WORD_ENCOUNTER with the same clientOpId', async () => {
+    const { word, sense } = await upsertWordSense({
+      lemma: 'candor',
+      displayWord: 'candor',
+      wordForm: 'candor',
+      inflections: [],
+      phonetic: '/ˈkændər/',
+      partOfSpeech: 'n.',
+      contextMeaning: '坦率，直言不讳',
+      nuanceNote: '强调真诚不加掩饰的表达态度。',
+      otherSenses: [],
+      distractors: [],
+      originalSentence: 'She spoke with quiet candor about the limits of the study.',
+      surroundingParagraph: 'She spoke with quiet candor about the limits of the study.',
+      sourceUrl: 'https://example.com/candor',
+      sourceTitle: 'Notes on Candor',
+    });
+
+    let encounterAttempts = 0;
+    sendMessageMock.mockImplementation(async (req: unknown) => {
+      const typed = req as { type?: string };
+      if (typed.type === 'RECORD_WORD_ENCOUNTER') {
+        encounterAttempts += 1;
+        if (encounterAttempts === 1) {
+          return { ok: false, error: '生词保存暂时失败', code: 'NETWORK_ERROR' };
+        }
+      }
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+    });
+
+    const onDataChanged = vi.fn();
+    render(
+      <PuzzleStudio
+        openStream={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onDataChanged={onDataChanged}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'candor' })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: '记得这个语境义项' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '需要再看一遍' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '记得这个语境义项' }));
+
+    await waitFor(() => {
+      const alertBanner = screen.getByRole('alert');
+      expect(alertBanner).toHaveTextContent('生词保存暂时失败');
+      expect(screen.getByRole('button', { name: '重试保存复习记录' })).toBeInTheDocument();
+    });
+    expect(onDataChanged).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '重试保存复习记录' }));
+
+    await waitFor(() => {
+      expect(onDataChanged).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    const encounterCalls = sendMessageMock.mock.calls
+      .map((call) => call[0] as { type?: string; wordId?: string; senseId?: string; clientOpId?: string })
+      .filter((req) => req.type === 'RECORD_WORD_ENCOUNTER');
+    expect(encounterCalls).toHaveLength(2);
+    expect(encounterCalls[0].wordId).toBe(word.id);
+    expect(encounterCalls[0].senseId).toBe(sense.senseId);
+    expect(encounterCalls[1].clientOpId).toBe(encounterCalls[0].clientOpId);
+
+    const logs = await listReviewLogs();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].targetType).toBe('word');
+    expect(logs[0].targetId).toBe(word.id);
+    expect(logs[0].id).toBe(`op:${encounterCalls[0].clientOpId}`);
   });
 });

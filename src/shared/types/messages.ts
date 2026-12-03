@@ -157,12 +157,16 @@ export type RuntimeRequest =
     }
   | { type: 'UNDO_TAB_SAVE'; undoToken: string }
   | { type: 'IMPORT_NOTEBOOK_BUNDLE'; rawJson: string }
+  | { type: 'EXPORT_NOTEBOOK_BUNDLE' }
+  | { type: 'LIST_LEARNING_ITEMS'; kind?: 'word_sense' | 'sentence' }
+  | { type: 'GET_DUE_LEARNING_ITEMS'; kind?: 'word_sense' | 'sentence' }
   | {
       type: 'RECORD_WORD_ENCOUNTER';
       wordId: string;
       senseId: string;
       solved: boolean;
       puzzleType?: string;
+      hintsUsed?: number;
       encounterToken?: string;
       clientOpId?: string;
     }

@@ -11,6 +11,11 @@ import { validateExportBundleJson } from '../../shared/validation/runtime-schema
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 import { importBundleFromJson } from '../../storage/notebook-import-repo';
 import {
+  exportLearningBundleV2,
+  getDueLearningItems,
+  listLearningItems,
+} from '../../storage/learning-repo';
+import {
   recordSentenceReviewAtomic,
   recordWordEncounterAtomic,
 } from '../../storage/review-repo';
@@ -68,6 +73,9 @@ export type NotebookRuntimeRequest = Extract<
       | 'SET_SENTENCE_STATE'
       | 'UNDO_TAB_SAVE'
       | 'IMPORT_NOTEBOOK_BUNDLE'
+      | 'EXPORT_NOTEBOOK_BUNDLE'
+      | 'LIST_LEARNING_ITEMS'
+      | 'GET_DUE_LEARNING_ITEMS'
       | 'RECORD_WORD_ENCOUNTER'
       | 'APPEND_WORD_FOLLOWUP'
       | 'APPEND_SENTENCE_FOLLOWUP'
@@ -315,6 +323,24 @@ export async function handleNotebookMessage(
       return { ok: true, data: result };
     }
 
+    case 'EXPORT_NOTEBOOK_BUNDLE': {
+      if (!isTrusted) return FORBIDDEN_RESPONSE;
+      const bundle = await exportLearningBundleV2();
+      return { ok: true, data: bundle };
+    }
+
+    case 'LIST_LEARNING_ITEMS': {
+      if (!isTrusted) return FORBIDDEN_RESPONSE;
+      const items = await listLearningItems(message.kind ? { kind: message.kind } : undefined);
+      return { ok: true, data: items };
+    }
+
+    case 'GET_DUE_LEARNING_ITEMS': {
+      if (!isTrusted) return FORBIDDEN_RESPONSE;
+      const items = await getDueLearningItems(Date.now(), message.kind);
+      return { ok: true, data: items };
+    }
+
     case 'RECORD_WORD_ENCOUNTER': {
       if (ctx.kind === 'content') {
         const stale = await requireContentDocCurrent(ctx);
@@ -340,6 +366,7 @@ export async function handleNotebookMessage(
         senseId: message.senseId,
         solved: message.solved,
         puzzleType: message.puzzleType,
+        hintsUsed: message.hintsUsed,
         clientOpId: message.clientOpId,
       });
       if (ctx.kind === 'content') {

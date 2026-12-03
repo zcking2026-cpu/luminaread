@@ -1,4 +1,14 @@
 import type {
+  AnyExportBundle,
+  FsrsCardState,
+  FsrsRating,
+  FsrsState,
+  LearningEvent,
+  LearningItem,
+  LearningItemKind,
+  LearningSource,
+} from '../types/learning';
+import type {
   ImportNotebookResult,
   PageTranslationMode,
   RuntimeRequest,
@@ -9,7 +19,6 @@ import type {
 import type {
   ClauseNode,
   Distractor,
-  ExportBundle,
   FollowUpMessage,
   SentenceDissection,
   SentenceEntry,
@@ -1709,6 +1718,33 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       return ok({ type: 'IMPORT_NOTEBOOK_BUNDLE', rawJson: rawJson.value });
     }
 
+    case 'EXPORT_NOTEBOOK_BUNDLE':
+      return ok({ type: 'EXPORT_NOTEBOOK_BUNDLE' });
+
+    case 'LIST_LEARNING_ITEMS': {
+      const kind = validateOptionalEnum<LearningItemKind>(raw.kind, 'kind', [
+        'word_sense',
+        'sentence',
+      ]);
+      if (!kind.ok) return kind;
+      return ok({
+        type: 'LIST_LEARNING_ITEMS',
+        ...(kind.value !== undefined ? { kind: kind.value } : {}),
+      });
+    }
+
+    case 'GET_DUE_LEARNING_ITEMS': {
+      const kind = validateOptionalEnum<LearningItemKind>(raw.kind, 'kind', [
+        'word_sense',
+        'sentence',
+      ]);
+      if (!kind.ok) return kind;
+      return ok({
+        type: 'GET_DUE_LEARNING_ITEMS',
+        ...(kind.value !== undefined ? { kind: kind.value } : {}),
+      });
+    }
+
     case 'RECORD_WORD_ENCOUNTER': {
       const wordId = validateString(raw.wordId, 'wordId', {
         maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
@@ -1726,6 +1762,12 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         maxLen: MAX_PUZZLE_TYPE_LABEL_CHARS,
       });
       if (!puzzleType.ok) return puzzleType;
+      const hintsUsed = validateOptionalFiniteNumber(raw.hintsUsed, 'hintsUsed', {
+        integer: true,
+        min: 0,
+        max: 10,
+      });
+      if (!hintsUsed.ok) return hintsUsed;
       const encounterToken = validateOptionalString(raw.encounterToken, 'encounterToken', {
         maxLen: MAX_TOKEN_CHARS,
         nonEmpty: true,
@@ -1742,6 +1784,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         senseId: senseId.value,
         solved: solved.value,
         ...(puzzleType.value !== undefined ? { puzzleType: puzzleType.value } : {}),
+        ...(hintsUsed.value !== undefined ? { hintsUsed: hintsUsed.value } : {}),
         ...(encounterToken.value !== undefined ? { encounterToken: encounterToken.value } : {}),
         ...(clientOpId.value !== undefined ? { clientOpId: clientOpId.value } : {}),
       });
@@ -2441,10 +2484,257 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
   }
 }
 
+const FSRS_STATES: readonly FsrsState[] = ['new', 'learning', 'review', 'relearning'];
+
+function validateFsrsCardState(
+  raw: unknown,
+  field: string,
+): ValidationResult<FsrsCardState> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const stability = validateFiniteNumber(raw.stability, `${field}.stability`, { min: 0 });
+  if (!stability.ok) return stability;
+  const difficulty = validateFiniteNumber(raw.difficulty, `${field}.difficulty`, { min: 0, max: 10 });
+  if (!difficulty.ok) return difficulty;
+  const elapsedDays = validateFiniteNumber(raw.elapsedDays, `${field}.elapsedDays`, { min: 0 });
+  if (!elapsedDays.ok) return elapsedDays;
+  const scheduledDays = validateFiniteNumber(raw.scheduledDays, `${field}.scheduledDays`, { min: 0 });
+  if (!scheduledDays.ok) return scheduledDays;
+  const reps = validateFiniteNumber(raw.reps, `${field}.reps`, { integer: true, min: 0 });
+  if (!reps.ok) return reps;
+  const lapses = validateFiniteNumber(raw.lapses, `${field}.lapses`, { integer: true, min: 0 });
+  if (!lapses.ok) return lapses;
+  const state = validateEnum(raw.state, `${field}.state`, FSRS_STATES);
+  if (!state.ok) return state;
+  const lastReviewAt = validateNullableFiniteNumber(raw.lastReviewAt, `${field}.lastReviewAt`);
+  if (!lastReviewAt.ok) return lastReviewAt;
+  const dueAt = validateNullableFiniteNumber(raw.dueAt, `${field}.dueAt`);
+  if (!dueAt.ok) return dueAt;
+
+  return ok({
+    stability: stability.value,
+    difficulty: difficulty.value,
+    elapsedDays: elapsedDays.value,
+    scheduledDays: scheduledDays.value,
+    reps: reps.value,
+    lapses: lapses.value,
+    state: state.value,
+    lastReviewAt: lastReviewAt.value ?? null,
+    dueAt: dueAt.value ?? null,
+  });
+}
+
+function validateLearningSourceEntry(
+  raw: unknown,
+  field: string,
+): ValidationResult<{ source: LearningSource; sanitizedUrlsCount: number }> {
+  if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
+  const id = validateString(raw.id, `${field}.id`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+  const normalizedUrlRaw = validateString(raw.normalizedUrl, `${field}.normalizedUrl`, {});
+  if (!normalizedUrlRaw.ok) return normalizedUrlRaw;
+  const { url: normalizedUrl, sanitized } = sanitizeSourceUrlWithCounter(normalizedUrlRaw.value);
+  const title = validateString(raw.title, `${field}.title`, {});
+  if (!title.ok) return title;
+  const itemCount = validateFiniteNumber(raw.itemCount, `${field}.itemCount`, {
+    integer: true,
+    min: 0,
+  });
+  if (!itemCount.ok) return itemCount;
+  const createdAt = validateFiniteNumber(raw.createdAt, `${field}.createdAt`);
+  if (!createdAt.ok) return createdAt;
+  const updatedAt = validateFiniteNumber(raw.updatedAt, `${field}.updatedAt`);
+  if (!updatedAt.ok) return updatedAt;
+
+  return ok({
+    source: {
+      id: id.value,
+      normalizedUrl,
+      title: title.value,
+      itemCount: itemCount.value,
+      createdAt: createdAt.value,
+      updatedAt: updatedAt.value,
+    },
+    sanitizedUrlsCount: sanitized ? 1 : 0,
+  });
+}
+
+function validateLearningEventEntry(
+  raw: unknown,
+  field: string,
+): ValidationResult<LearningEvent> {
+  if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
+  const id = validateString(raw.id, `${field}.id`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+  let itemId: string | null = null;
+  if (raw.itemId !== null && raw.itemId !== undefined) {
+    const itemIdRes = validateString(raw.itemId, `${field}.itemId`, {
+      maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!itemIdRes.ok) return itemIdRes;
+    itemId = itemIdRes.value;
+  }
+  const targetType = validateEnum<'word' | 'sentence'>(raw.targetType, `${field}.targetType`, [
+    'word',
+    'sentence',
+  ]);
+  if (!targetType.ok) return targetType;
+  const targetId = validateString(raw.targetId, `${field}.targetId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!targetId.ok) return targetId;
+  let senseId: string | null = null;
+  if (raw.senseId !== null && raw.senseId !== undefined) {
+    const senseRes = validateString(raw.senseId, `${field}.senseId`, {
+      maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!senseRes.ok) return senseRes;
+    senseId = senseRes.value;
+  }
+  const puzzleType = validateString(raw.puzzleType, `${field}.puzzleType`, {
+    maxLen: MAX_PUZZLE_TYPE_LABEL_CHARS,
+  });
+  if (!puzzleType.ok) return puzzleType;
+  const hintsUsed = validateFiniteNumber(raw.hintsUsed, `${field}.hintsUsed`, {
+    integer: true,
+    min: 0,
+    max: 10,
+  });
+  if (!hintsUsed.ok) return hintsUsed;
+  const solved = validateBoolean(raw.solved, `${field}.solved`);
+  if (!solved.ok) return solved;
+  const ratingRaw = validateFiniteNumber(raw.rating, `${field}.rating`, {
+    integer: true,
+    min: 1,
+    max: 4,
+  });
+  if (!ratingRaw.ok) return ratingRaw;
+  const reflection = validateOptionalString(raw.reflection, `${field}.reflection`, {});
+  if (!reflection.ok) return reflection;
+  const reviewedAt = validateFiniteNumber(raw.reviewedAt, `${field}.reviewedAt`);
+  if (!reviewedAt.ok) return reviewedAt;
+
+  return ok({
+    id: id.value,
+    itemId,
+    targetType: targetType.value,
+    targetId: targetId.value,
+    senseId,
+    puzzleType: puzzleType.value,
+    hintsUsed: hintsUsed.value,
+    solved: solved.value,
+    rating: ratingRaw.value as FsrsRating,
+    ...(reflection.value !== undefined ? { reflection: reflection.value } : {}),
+    reviewedAt: reviewedAt.value,
+  });
+}
+
+function validateLearningItemV2Entry(
+  raw: unknown,
+  field: string,
+): ValidationResult<{ item: LearningItem; sanitizedUrlsCount: number }> {
+  if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
+  const id = validateString(raw.id, `${field}.id`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+  const kind = validateEnum<LearningItemKind>(raw.kind, `${field}.kind`, ['word_sense', 'sentence']);
+  if (!kind.ok) return kind;
+  const sourceId = validateString(raw.sourceId, `${field}.sourceId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceId.ok) return sourceId;
+  const rawSourceUrlCheck = validateString(raw.rawSourceUrl, `${field}.rawSourceUrl`, {});
+  if (!rawSourceUrlCheck.ok) return rawSourceUrlCheck;
+  const { url: rawSourceUrl, sanitized } = sanitizeSourceUrlWithCounter(rawSourceUrlCheck.value);
+  const sourceTitle = validateString(raw.sourceTitle, `${field}.sourceTitle`, {});
+  if (!sourceTitle.ok) return sourceTitle;
+  const dedupeKey = validateString(raw.dedupeKey, `${field}.dedupeKey`, { nonEmpty: true });
+  if (!dedupeKey.ok) return dedupeKey;
+  const fsrs = validateFsrsCardState(raw.fsrs, `${field}.fsrs`);
+  if (!fsrs.ok) return fsrs;
+  const masteryLevel = validateFiniteNumber(raw.masteryLevel, `${field}.masteryLevel`, {
+    integer: true,
+    min: 0,
+    max: MASTERY_MAX,
+  });
+  if (!masteryLevel.ok) return masteryLevel;
+  const dueAt = validateNullableFiniteNumber(raw.dueAt, `${field}.dueAt`);
+  if (!dueAt.ok) return dueAt;
+  const muted = validateBoolean(raw.muted, `${field}.muted`);
+  if (!muted.ok) return muted;
+  const reviewCount = validateFiniteNumber(raw.reviewCount, `${field}.reviewCount`, {
+    integer: true,
+    min: 0,
+  });
+  if (!reviewCount.ok) return reviewCount;
+  const lastReviewedAt = validateOptionalFiniteNumber(raw.lastReviewedAt, `${field}.lastReviewedAt`);
+  if (!lastReviewedAt.ok) return lastReviewedAt;
+  const createdAt = validateFiniteNumber(raw.createdAt, `${field}.createdAt`);
+  if (!createdAt.ok) return createdAt;
+  const updatedAt = validateFiniteNumber(raw.updatedAt, `${field}.updatedAt`);
+  if (!updatedAt.ok) return updatedAt;
+
+  if (!isPlainObject(raw.payload) || raw.payload.kind !== kind.value) {
+    return failInvalid(`字段 ${field}.payload 类型不匹配。`);
+  }
+
+  const wordId = validateOptionalString(raw.wordId, `${field}.wordId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!wordId.ok) return wordId;
+  const senseId = validateOptionalString(raw.senseId, `${field}.senseId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!senseId.ok) return senseId;
+  const sentenceId = validateOptionalString(raw.sentenceId, `${field}.sentenceId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!sentenceId.ok) return sentenceId;
+
+  const item: LearningItem = {
+    ...(raw as unknown as LearningItem),
+    id: id.value,
+    kind: kind.value,
+    ...(wordId.value !== undefined ? { wordId: wordId.value } : {}),
+    ...(senseId.value !== undefined ? { senseId: senseId.value } : {}),
+    ...(sentenceId.value !== undefined ? { sentenceId: sentenceId.value } : {}),
+    sourceId: sourceId.value,
+    rawSourceUrl,
+    sourceTitle: sourceTitle.value,
+    dedupeKey: dedupeKey.value,
+    fsrs: fsrs.value,
+    masteryLevel: masteryLevel.value,
+    dueAt: dueAt.value ?? null,
+    muted: muted.value,
+    reviewCount: reviewCount.value,
+    ...(lastReviewedAt.value !== undefined ? { lastReviewedAt: lastReviewedAt.value } : {}),
+    createdAt: createdAt.value,
+    updatedAt: updatedAt.value,
+  };
+
+  return ok({ item, sanitizedUrlsCount: sanitized ? 1 : 0 });
+}
+
 function validateExportBundleObjectInternal(
   raw: unknown,
   byteLengthAlreadyChecked: boolean,
-): ValidationResult<{ bundle: ExportBundle; sanitizedUrlsCount: number }> {
+): ValidationResult<{ bundle: AnyExportBundle; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) {
     return failInvalid('导入失败：JSON 备份格式不正确，顶层必须是对象。');
   }
@@ -2466,8 +2756,8 @@ function validateExportBundleObjectInternal(
     }
   }
 
-  if (raw.version !== 1) {
-    return failInvalid('导入失败：JSON 备份格式版本不受支持（仅支持 version: 1）。');
+  if (raw.version !== 1 && raw.version !== 2) {
+    return failInvalid('导入失败：JSON 备份格式版本不受支持（仅支持 version: 1 或 2）。');
   }
 
   if (!Array.isArray(raw.words) || !Array.isArray(raw.sentences)) {
@@ -2504,12 +2794,69 @@ function validateExportBundleObjectInternal(
     sanitizedUrlsCount += sentRes.value.sanitizedUrlsCount;
   }
 
+  if (raw.version === 1) {
+    return ok({
+      bundle: {
+        version: 1,
+        exportedAt: exportedAt.value,
+        words,
+        sentences,
+      },
+      sanitizedUrlsCount,
+    });
+  }
+
+  if (
+    !Array.isArray(raw.learningItems) ||
+    !Array.isArray(raw.learningSources) ||
+    !Array.isArray(raw.learningEvents)
+  ) {
+    return failInvalid(
+      '导入失败：v2 JSON 备份缺少 learningItems、learningSources 或 learningEvents 数组。',
+    );
+  }
+  if (raw.learningItems.length > MAX_IMPORT_WORDS + MAX_IMPORT_SENTENCES) {
+    return failTooLarge('导入失败：v2 学习条目数超过上限。');
+  }
+  if (raw.learningSources.length > MAX_IMPORT_WORDS + MAX_IMPORT_SENTENCES) {
+    return failTooLarge('导入失败：v2 来源条目数超过上限。');
+  }
+  if (raw.learningEvents.length > 50_000) {
+    return failTooLarge('导入失败：v2 复习事件数超过上限。');
+  }
+
+  const learningItems: LearningItem[] = [];
+  for (let i = 0; i < raw.learningItems.length; i += 1) {
+    const itemRes = validateLearningItemV2Entry(raw.learningItems[i], `learningItems[${i}]`);
+    if (!itemRes.ok) return itemRes;
+    learningItems.push(itemRes.value.item);
+    sanitizedUrlsCount += itemRes.value.sanitizedUrlsCount;
+  }
+
+  const learningSources: LearningSource[] = [];
+  for (let i = 0; i < raw.learningSources.length; i += 1) {
+    const srcRes = validateLearningSourceEntry(raw.learningSources[i], `learningSources[${i}]`);
+    if (!srcRes.ok) return srcRes;
+    learningSources.push(srcRes.value.source);
+    sanitizedUrlsCount += srcRes.value.sanitizedUrlsCount;
+  }
+
+  const learningEvents: LearningEvent[] = [];
+  for (let i = 0; i < raw.learningEvents.length; i += 1) {
+    const evtRes = validateLearningEventEntry(raw.learningEvents[i], `learningEvents[${i}]`);
+    if (!evtRes.ok) return evtRes;
+    learningEvents.push(evtRes.value);
+  }
+
   return ok({
     bundle: {
-      version: 1,
+      version: 2,
       exportedAt: exportedAt.value,
       words,
       sentences,
+      learningItems,
+      learningSources,
+      learningEvents,
     },
     sanitizedUrlsCount,
   });
@@ -2517,13 +2864,13 @@ function validateExportBundleObjectInternal(
 
 export function validateExportBundleObject(
   raw: unknown,
-): ValidationResult<{ bundle: ExportBundle; sanitizedUrlsCount: number }> {
+): ValidationResult<{ bundle: AnyExportBundle; sanitizedUrlsCount: number }> {
   return validateExportBundleObjectInternal(raw, false);
 }
 
 export function validateExportBundleJson(
   rawJson: string,
-): ValidationResult<{ bundle: ExportBundle; sanitizedUrlsCount: number }> {
+): ValidationResult<{ bundle: AnyExportBundle; sanitizedUrlsCount: number }> {
   if (typeof rawJson !== 'string') {
     return failInvalid('导入失败：输入内容必须是 JSON 字符串。');
   }

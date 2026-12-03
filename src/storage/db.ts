@@ -1,13 +1,25 @@
-import { openDB, deleteDB, type DBSchema, type IDBPDatabase } from 'idb';
+import { openDB, deleteDB, unwrap, type DBSchema, type IDBPDatabase } from 'idb';
+import { deriveGentleRating, initializeFsrsFromLegacy } from '../shared/srs/fsrs';
+import {
+  makeSentenceDedupeKey,
+  makeSentenceItemId,
+  makeWordSenseDedupeKey,
+  makeWordSenseItemId,
+  UNKNOWN_LEARNING_SOURCE_ID,
+  type LearningEvent,
+  type LearningItem,
+  type LearningSource,
+} from '../shared/types/learning';
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { ReviewLog, SentenceEntry, WordEntry } from '../shared/types/models';
 import type { TranslationMarkupFormat, TranslationStyle } from '../shared/types/settings';
 import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
+import { normalizePageUrl } from '../shared/utils/url';
 
 export type { UsageLogEntry, UsageRequestKind };
 
 export const DB_NAME = 'luminaread-db';
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 export const DB_UPGRADE_BLOCKED_CODE = 'DB_UPGRADE_BLOCKED';
 export const DEFAULT_DB_OPEN_TIMEOUT_MS = 5000;
 
@@ -134,11 +146,287 @@ export interface LuminaSchema extends DBSchema {
       'by-createdAt': number;
     };
   };
+  learningItems: {
+    key: string;
+    value: LearningItem;
+    indexes: {
+      'by-kind': string;
+      'by-lemma': string;
+      'by-sourceId': string;
+      'by-dueAt': number;
+      'by-updatedAt': number;
+    };
+  };
+  learningSources: {
+    key: string;
+    value: LearningSource;
+    indexes: {
+      'by-updatedAt': number;
+    };
+  };
+  learningEvents: {
+    key: string;
+    value: LearningEvent;
+    indexes: {
+      'by-itemId': string;
+      'by-reviewedAt': number;
+      'by-targetId': string;
+    };
+  };
 }
 
 let dbPromise: Promise<IDBPDatabase<LuminaSchema>> | null = null;
 
-function applySchemaUpgrade(db: IDBPDatabase<LuminaSchema>): void {
+function resolveSourceId(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return UNKNOWN_LEARNING_SOURCE_ID;
+  const normalized = normalizePageUrl(trimmed);
+  return normalized || UNKNOWN_LEARNING_SOURCE_ID;
+}
+
+function recordSourceAccumulator(
+  map: Map<string, LearningSource>,
+  rawUrl: string,
+  title: string,
+  createdAt: number,
+  updatedAt: number,
+): string {
+  const sourceId = resolveSourceId(rawUrl);
+  const existing = map.get(sourceId);
+  if (existing) {
+    existing.itemCount += 1;
+    if (!existing.title && title) {
+      existing.title = title;
+    }
+    existing.createdAt = Math.min(existing.createdAt, createdAt);
+    existing.updatedAt = Math.max(existing.updatedAt, updatedAt);
+    return sourceId;
+  }
+  map.set(sourceId, {
+    id: sourceId,
+    normalizedUrl: sourceId === UNKNOWN_LEARNING_SOURCE_ID ? '' : sourceId,
+    title: title || (sourceId === UNKNOWN_LEARNING_SOURCE_ID ? '未记录来源' : sourceId),
+    itemCount: 1,
+    createdAt,
+    updatedAt,
+  });
+  return sourceId;
+}
+
+/**
+ * Pure native IDBRequest backfill executed inside the single `versionchange` transaction.
+ * Zero non-IDB awaits or Promises so the transaction can never auto-commit prematurely.
+ * Leaves legacy `words`/`sentences`/`reviewLogs` intact as read-only snapshots and NEVER
+ * touches `translationCache`/`cacheMeta`/`pageTranslationStates`/`usageRollups`/`usageLogs`.
+ */
+function backfillV3ToV4Native(rawTx: IDBTransaction): void {
+  const names = rawTx.objectStoreNames;
+  const hasWords = names.contains('words');
+  const hasSentences = names.contains('sentences');
+  const hasReviewLogs = names.contains('reviewLogs');
+
+  const itemStore = rawTx.objectStore('learningItems');
+  const sourceStore = rawTx.objectStore('learningSources');
+  const eventStore = rawTx.objectStore('learningEvents');
+
+  const sourceMap = new Map<string, LearningSource>();
+  let wordsData: WordEntry[] = [];
+  let sentencesData: SentenceEntry[] = [];
+  let logsData: ReviewLog[] = [];
+
+  const flushMigratedData = (): void => {
+    for (const word of wordsData) {
+      if (!word || !Array.isArray(word.senses)) continue;
+      for (let senseIdx = 0; senseIdx < word.senses.length; senseIdx += 1) {
+        const sense = word.senses[senseIdx];
+        if (!sense || !sense.senseId) continue;
+        const createdAt = Number.isFinite(sense.createdAt) ? sense.createdAt : word.createdAt || 0;
+        const updatedAt = Number.isFinite(sense.updatedAt) ? sense.updatedAt : word.updatedAt || createdAt;
+        const rawSourceUrl = typeof sense.sourceUrl === 'string' ? sense.sourceUrl : '';
+        const sourceTitle = typeof sense.sourceTitle === 'string' ? sense.sourceTitle : '';
+        const sourceId = recordSourceAccumulator(
+          sourceMap,
+          rawSourceUrl,
+          sourceTitle,
+          createdAt,
+          updatedAt,
+        );
+        const fsrs = initializeFsrsFromLegacy({
+          masteryLevel: sense.masteryLevel,
+          reviewCount: sense.encounterCount,
+          lastReviewedAt: sense.lastEncounteredAt,
+          nextEligibleAt: sense.nextEligibleAt,
+          createdAt,
+          now: updatedAt,
+        });
+
+        const item: LearningItem = {
+          id: makeWordSenseItemId(word.id, sense.senseId),
+          kind: 'word_sense',
+          wordId: word.id,
+          senseId: sense.senseId,
+          senseOrder: senseIdx,
+          lemma: word.lemma,
+          displayWord: word.displayWord,
+          inflections: Array.isArray(word.inflections) ? [...word.inflections] : [word.lemma],
+          wordMuted: Boolean(word.muted),
+          sourceId,
+          rawSourceUrl,
+          sourceTitle,
+          dedupeKey: makeWordSenseDedupeKey(word.lemma, rawSourceUrl, sense.originalSentence ?? ''),
+          payload: {
+            kind: 'word_sense',
+            wordForm: sense.wordForm ?? word.displayWord,
+            ...(sense.phonetic !== undefined ? { phonetic: sense.phonetic } : {}),
+            ...(sense.partOfSpeech !== undefined ? { partOfSpeech: sense.partOfSpeech } : {}),
+            contextMeaning: sense.contextMeaning ?? '',
+            nuanceNote: sense.nuanceNote ?? '',
+            otherSenses: Array.isArray(sense.otherSenses) ? [...sense.otherSenses] : [],
+            distractors: Array.isArray(sense.distractors) ? [...sense.distractors] : [],
+            originalSentence: sense.originalSentence ?? '',
+            surroundingParagraph: sense.surroundingParagraph ?? '',
+            followUpHistory: Array.isArray(sense.followUpHistory) ? [...sense.followUpHistory] : [],
+            ...(sense.userNote !== undefined ? { userNote: sense.userNote } : {}),
+          },
+          fsrs,
+          masteryLevel: Math.max(0, Math.min(4, Math.floor(sense.masteryLevel || 0))),
+          dueAt: fsrs.dueAt,
+          muted: Boolean(sense.muted),
+          reviewCount: Math.max(0, Math.floor(sense.encounterCount || 0)),
+          ...(sense.lastEncounteredAt !== undefined ? { lastReviewedAt: sense.lastEncounteredAt } : {}),
+          createdAt,
+          updatedAt,
+        };
+        itemStore.put(item);
+      }
+    }
+
+    for (const sentence of sentencesData) {
+      if (!sentence || !sentence.id) continue;
+      const createdAt = Number.isFinite(sentence.createdAt) ? sentence.createdAt : 0;
+      const updatedAt = Number.isFinite(sentence.updatedAt) ? sentence.updatedAt : createdAt;
+      const rawSourceUrl = typeof sentence.sourceUrl === 'string' ? sentence.sourceUrl : '';
+      const sourceTitle = typeof sentence.sourceTitle === 'string' ? sentence.sourceTitle : '';
+      const sourceId = recordSourceAccumulator(
+        sourceMap,
+        rawSourceUrl,
+        sourceTitle,
+        createdAt,
+        updatedAt,
+      );
+      const fsrs = initializeFsrsFromLegacy({
+        masteryLevel: sentence.masteryLevel,
+        reviewCount: sentence.reviewCount,
+        lastReviewedAt: sentence.lastReviewedAt,
+        nextEligibleAt: sentence.nextEligibleAt,
+        createdAt,
+        now: updatedAt,
+      });
+
+      const item: LearningItem = {
+        id: makeSentenceItemId(sentence.id),
+        kind: 'sentence',
+        sentenceId: sentence.id,
+        sourceId,
+        rawSourceUrl,
+        sourceTitle,
+        dedupeKey: makeSentenceDedupeKey(rawSourceUrl, sentence.sentence ?? ''),
+        payload: {
+          kind: 'sentence',
+          sentence: sentence.sentence ?? '',
+          translation: sentence.translation ?? '',
+          surroundingParagraph: sentence.surroundingParagraph ?? '',
+          dissection: sentence.dissection ?? { coreTrunk: '', clauses: [], grammarPoints: [] },
+          extensions: sentence.extensions ?? { patterns: [], examples: [] },
+          followUpHistory: Array.isArray(sentence.followUpHistory)
+            ? [...sentence.followUpHistory]
+            : [],
+          ...(sentence.userNote !== undefined ? { userNote: sentence.userNote } : {}),
+        },
+        fsrs,
+        masteryLevel: Math.max(0, Math.min(4, Math.floor(sentence.masteryLevel || 0))),
+        dueAt: fsrs.dueAt,
+        muted: Boolean(sentence.muted),
+        reviewCount: Math.max(0, Math.floor(sentence.reviewCount || 0)),
+        ...(sentence.lastReviewedAt !== undefined ? { lastReviewedAt: sentence.lastReviewedAt } : {}),
+        ...(sentence.cachedPuzzles !== undefined ? { cachedPuzzles: sentence.cachedPuzzles } : {}),
+        ...(sentence.imitations !== undefined ? { imitations: sentence.imitations } : {}),
+        createdAt,
+        updatedAt,
+      };
+      itemStore.put(item);
+    }
+
+    for (const source of sourceMap.values()) {
+      sourceStore.put(source);
+    }
+
+    for (const log of logsData) {
+      if (!log || !log.id) continue;
+      const senseId = typeof log.senseId === 'string' && log.senseId.length > 0 ? log.senseId : null;
+      const itemId =
+        log.targetType === 'sentence'
+          ? makeSentenceItemId(log.targetId)
+          : senseId !== null
+            ? makeWordSenseItemId(log.targetId, senseId)
+            : null;
+      const evt: LearningEvent = {
+        id: `event:${log.id}`,
+        itemId,
+        targetType: log.targetType,
+        targetId: log.targetId,
+        senseId,
+        puzzleType: log.puzzleType,
+        hintsUsed: Math.max(0, Math.floor(log.hintsUsed || 0)),
+        solved: Boolean(log.solved),
+        rating: deriveGentleRating(Boolean(log.solved), log.hintsUsed || 0),
+        ...(log.reflection !== undefined ? { reflection: log.reflection } : {}),
+        reviewedAt: Number.isFinite(log.reviewedAt) ? log.reviewedAt : 0,
+      };
+      eventStore.put(evt);
+    }
+  };
+
+  const readLogs = (): void => {
+    if (!hasReviewLogs) {
+      flushMigratedData();
+      return;
+    }
+    const req = rawTx.objectStore('reviewLogs').getAll();
+    req.onsuccess = () => {
+      logsData = Array.isArray(req.result) ? (req.result as ReviewLog[]) : [];
+      flushMigratedData();
+    };
+  };
+
+  const readSentences = (): void => {
+    if (!hasSentences) {
+      readLogs();
+      return;
+    }
+    const req = rawTx.objectStore('sentences').getAll();
+    req.onsuccess = () => {
+      sentencesData = Array.isArray(req.result) ? (req.result as SentenceEntry[]) : [];
+      readLogs();
+    };
+  };
+
+  if (hasWords) {
+    const req = rawTx.objectStore('words').getAll();
+    req.onsuccess = () => {
+      wordsData = Array.isArray(req.result) ? (req.result as WordEntry[]) : [];
+      readSentences();
+    };
+  } else {
+    readSentences();
+  }
+}
+
+function applySchemaUpgrade(
+  db: IDBPDatabase<LuminaSchema>,
+  oldVersion: number,
+  rawTx: IDBTransaction,
+): void {
   if (!db.objectStoreNames.contains('words')) {
     const wordStore = db.createObjectStore('words', { keyPath: 'id' });
     wordStore.createIndex('by-lemma', 'lemma', { unique: true });
@@ -172,6 +460,31 @@ function applySchemaUpgrade(db: IDBPDatabase<LuminaSchema>): void {
     usageLogStore.createIndex('by-pageUrl', 'pageUrl');
     usageLogStore.createIndex('by-createdAt', 'createdAt');
   }
+
+  if (oldVersion < 4) {
+    if (!db.objectStoreNames.contains('learningItems')) {
+      const itemStore = db.createObjectStore('learningItems', { keyPath: 'id' });
+      itemStore.createIndex('by-kind', 'kind', { unique: false });
+      itemStore.createIndex('by-lemma', 'lemma', { unique: false });
+      itemStore.createIndex('by-sourceId', 'sourceId', { unique: false });
+      itemStore.createIndex('by-dueAt', 'dueAt', { unique: false });
+      itemStore.createIndex('by-updatedAt', 'updatedAt', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('learningSources')) {
+      const sourceStore = db.createObjectStore('learningSources', { keyPath: 'id' });
+      sourceStore.createIndex('by-updatedAt', 'updatedAt', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('learningEvents')) {
+      const eventStore = db.createObjectStore('learningEvents', { keyPath: 'id' });
+      eventStore.createIndex('by-itemId', 'itemId', { unique: false });
+      eventStore.createIndex('by-reviewedAt', 'reviewedAt', { unique: false });
+      eventStore.createIndex('by-targetId', 'targetId', { unique: false });
+    }
+
+    if (oldVersion > 0) {
+      backfillV3ToV4Native(rawTx);
+    }
+  }
 }
 
 export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabase<LuminaSchema>> {
@@ -182,19 +495,39 @@ export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabas
   const timeoutMs = Math.max(0, options?.openTimeoutMs ?? DEFAULT_DB_OPEN_TIMEOUT_MS);
   let resolvedDb: IDBPDatabase<LuminaSchema> | null = null;
   let settled = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let blockedTimer: ReturnType<typeof setTimeout> | null = null;
 
   const currentPromise: Promise<IDBPDatabase<LuminaSchema>> = new Promise((resolve, reject) => {
-    const clearTimer = () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
+    const clearBlockedTimer = () => {
+      if (blockedTimer !== null) {
+        clearTimeout(blockedTimer);
+        blockedTimer = null;
       }
     };
 
+    const startBlockedTimer = () => {
+      if (settled || blockedTimer !== null) return;
+      blockedTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (dbPromise === currentPromise) {
+          dbPromise = null;
+        }
+        const err = new Error(
+          '数据库正在升级，请关闭或刷新已打开的安静书房标签页后重试。',
+        ) as Error & { code?: string };
+        err.code = DB_UPGRADE_BLOCKED_CODE;
+        reject(err);
+      }, timeoutMs);
+    };
+
     const rawOpenPromise = openDB<LuminaSchema>(DB_NAME, DB_VERSION, {
-      upgrade(db) {
-        applySchemaUpgrade(db);
+      upgrade(db, oldVersion, _newVersion, tx) {
+        // Prevent idb's eagerly-created tx.done promise from emitting an unhandled rejection if versionchange aborts
+        tx.done.catch(() => {});
+        // Once versionchange actually begins, clear the blocked timer so large migrations never time out
+        clearBlockedTimer();
+        applySchemaUpgrade(db, oldVersion, unwrap(tx));
       },
       blocking(_currentVersion, _blockedVersion, event) {
         if (resolvedDb) {
@@ -216,7 +549,8 @@ export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabas
         }
       },
       blocked() {
-        // Handled by bounded openTimeoutMs timer below
+        // Start bounded timeout ONLY when blocked by another open connection
+        startBlockedTimer();
       },
       terminated() {
         resolvedDb = null;
@@ -226,24 +560,10 @@ export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabas
       },
     });
 
-    timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      if (dbPromise === currentPromise) {
-        dbPromise = null;
-      }
-
-      const err = new Error(
-        '数据库正在升级，请关闭或刷新已打开的安静书房标签页后重试。',
-      ) as Error & { code?: string };
-      err.code = DB_UPGRADE_BLOCKED_CODE;
-      reject(err);
-    }, timeoutMs);
-
     // Always attach settlement handlers so a late-resolving open after timeout closes its stale handle and never leaks
     rawOpenPromise.then(
       (db) => {
-        clearTimer();
+        clearBlockedTimer();
         if (settled) {
           try {
             db.close();
@@ -257,7 +577,7 @@ export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabas
         resolve(db);
       },
       (err) => {
-        clearTimer();
+        clearBlockedTimer();
         if (settled) return;
         settled = true;
         if (dbPromise === currentPromise) {

@@ -447,21 +447,18 @@ describe('atomic review repo & notebook RPCs', () => {
     expect(await listReviewLogs()).toHaveLength(0);
 
     const originalPut = IDBObjectStore.prototype.put;
-    let wordsPutCount = 0;
-    let sentencesPutCount = 0;
-    let reviewLogsPutCount = 0;
+    let itemsPutCount = 0;
+    let eventsPutCount = 0;
 
     IDBObjectStore.prototype.put = function injectedPut(
       this: IDBObjectStore,
       value: unknown,
       key?: IDBValidKey,
     ) {
-      if (this.name === 'words') {
-        wordsPutCount += 1;
-      } else if (this.name === 'sentences') {
-        sentencesPutCount += 1;
-      } else if (this.name === 'reviewLogs') {
-        reviewLogsPutCount += 1;
+      if (this.name === 'learningItems') {
+        itemsPutCount += 1;
+      } else if (this.name === 'learningEvents') {
+        eventsPutCount += 1;
         throw new DOMException('Simulated reviewLogs put failure', 'AbortError');
       }
       return originalPut.call(this, value, key);
@@ -494,10 +491,9 @@ describe('atomic review repo & notebook RPCs', () => {
       IDBObjectStore.prototype.put = originalPut;
     }
 
-    // Confirm both primary store puts executed before the injected reviewLogs failure
-    expect(wordsPutCount).toBe(1);
-    expect(sentencesPutCount).toBe(1);
-    expect(reviewLogsPutCount).toBe(2);
+    // Confirm both primary store puts executed before the injected learningEvents failure
+    expect(itemsPutCount).toBe(2);
+    expect(eventsPutCount).toBe(2);
 
     // Read back from IDB to verify single-transaction rollback left both records untouched and 0 reviewLogs
     const wordAfter = await getWordByLemma('resilient');

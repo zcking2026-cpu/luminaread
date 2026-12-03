@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openBgStream, sendBgMessage, type OpenStreamFn } from '../../shared/messaging';
-import type { SentenceEntry } from '../../shared/types/models';
+import type { SentenceEntry, WordEntry } from '../../shared/types/models';
 import type { SentencePuzzle } from '../../shared/types/puzzle';
 import {
   DEFAULT_PUBLIC_SETTINGS,
@@ -28,6 +28,7 @@ function readTabFromHash(): StudyTabId {
 export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
   const [activeTab, setActiveTab] = useState<StudyTabId>(readTabFromHash);
   const [dueSentenceCount, setDueSentenceCount] = useState(0);
+  const [dueWordCount, setDueWordCount] = useState(0);
   const [focusedSentenceId, setFocusedSentenceId] = useState<string | null>(null);
   const puzzleSessionCacheRef = useRef<Map<string, SentencePuzzle>>(new Map());
 
@@ -36,11 +37,15 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
   };
 
   const refreshDueCount = useCallback(async () => {
-    try {
-      const due = await sendBgMessage<SentenceEntry[]>({ type: 'GET_DUE_SENTENCES' });
-      setDueSentenceCount(due.length);
-    } catch {
-      // ignore
+    const [dueSentencesRes, dueWordsRes] = await Promise.allSettled([
+      sendBgMessage<SentenceEntry[]>({ type: 'GET_DUE_SENTENCES' }),
+      sendBgMessage<WordEntry[]>({ type: 'GET_DUE_WORDS' }),
+    ]);
+    if (dueSentencesRes.status === 'fulfilled' && Array.isArray(dueSentencesRes.value)) {
+      setDueSentenceCount(dueSentencesRes.value.length);
+    }
+    if (dueWordsRes.status === 'fulfilled' && Array.isArray(dueWordsRes.value)) {
+      setDueWordCount(dueWordsRes.value.length);
     }
   }, []);
 
@@ -72,6 +77,7 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
         activeTab={activeTab}
         onSelect={selectTab}
         dueSentenceCount={dueSentenceCount}
+        dueWordCount={dueWordCount}
       />
 
       {reviewQueue.failedReviews.length > 0 && (
@@ -119,6 +125,7 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
             onSubmitReview={reviewQueue.submitReview}
             openStream={openStream}
             sessionCache={puzzleSessionCacheRef.current}
+            dueWordCount={dueWordCount}
           />
         )}
 

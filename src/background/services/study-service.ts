@@ -22,6 +22,7 @@ import {
   splitStreamOutput,
 } from '../../shared/utils/stream-parser';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
+import { saveSentenceImitation, saveSentencePuzzle } from '../../storage/learning-repo';
 import { appendSentenceFollowUp, upsertSentence } from '../../storage/sentence-repo';
 import { loadPublicSettings } from '../../storage/settings-store';
 import { appendWordFollowUp, upsertWordSense } from '../../storage/word-repo';
@@ -497,6 +498,8 @@ export async function handleStudyStream(
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
 
+      await saveSentencePuzzle(req.sentence.id, puzzle).catch(() => {});
+
       session.emitTerminal({
         type: 'DONE',
         payload: {
@@ -550,6 +553,8 @@ export async function handleStudyStream(
       });
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
+
+      await saveSentenceImitation(req.sentence.id, req.userImitation, full).catch(() => {});
 
       session.emitTerminal({
         type: 'DONE',

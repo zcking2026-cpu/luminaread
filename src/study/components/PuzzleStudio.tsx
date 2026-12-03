@@ -2,17 +2,30 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { openBgStream, sendBgMessage, type OpenStreamFn } from '../../shared/messaging';
 import type { SentenceEntry } from '../../shared/types/models';
 import type { PuzzleType, SentencePuzzle } from '../../shared/types/puzzle';
+import type { ImitationRecord } from '../../shared/types/srs';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
 import {
   useSentenceReviewQueue,
   type PendingReviewAttempt,
 } from './useSentenceReviewQueue';
+import { WordReviewPanel } from './WordReviewPanel';
+
+type StudyMode = 'sentences' | 'words';
+
+const MAX_LOCAL_IMITATIONS = 20;
 
 function makeReviewOpId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `review_${crypto.randomUUID()}`;
   }
   return `review_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function makeImitationRecordId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `imit_${crypto.randomUUID()}`;
+  }
+  return `imit_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export interface PuzzleStudioProps {
@@ -29,6 +42,7 @@ export interface PuzzleStudioProps {
   ) => Promise<void>;
   onSubmitReview?: (attempt: PendingReviewAttempt) => Promise<void>;
   sessionCache?: Map<string, SentencePuzzle>;
+  dueWordCount?: number;
 }
 
 const PUZZLE_TYPE_ORDER: readonly PuzzleType[] = ['structure', 'nuance', 'pivot'];
@@ -47,10 +61,12 @@ export function PuzzleStudio({
   onRecordReview,
   onSubmitReview,
   sessionCache,
+  dueWordCount = 0,
 }: PuzzleStudioProps) {
   const localCacheRef = useRef<Map<string, SentencePuzzle>>(new Map());
   const cache = sessionCache ?? localCacheRef.current;
 
+  const [mode, setMode] = useState<StudyMode>('sentences');
   const [sentences, setSentences] = useState<SentenceEntry[]>([]);
   const [selectedSentenceId, setSelectedSentenceId] = useState<string | null>(null);
   const [puzzleType, setPuzzleType] = useState<PuzzleType>('structure');
@@ -68,11 +84,19 @@ export function PuzzleStudio({
   const localReviewQueue = useSentenceReviewQueue({ onDataChanged, onRecordReview });
   const isExternallyManagedReview = onSubmitReview !== undefined && onRecordReview === undefined;
 
+  useEffect(() => {
+    if (focusedSentenceId) {
+      setMode('sentences');
+    }
+  }, [focusedSentenceId]);
+
   const loadCandidates = useCallback(async () => {
-    const [due, all] = await Promise.all([
+    const [dueRes, allRes] = await Promise.allSettled([
       sendBgMessage<SentenceEntry[]>({ type: 'GET_DUE_SENTENCES' }),
       sendBgMessage<SentenceEntry[]>({ type: 'LIST_SENTENCES' }),
     ]);
+    const due = dueRes.status === 'fulfilled' && Array.isArray(dueRes.value) ? dueRes.value : [];
+    const all = allRes.status === 'fulfilled' && Array.isArray(allRes.value) ? allRes.value : [];
     const ordered = [
       ...due,
       ...all.filter((s) => !due.some((d) => d.id === s.id)),
@@ -95,6 +119,9 @@ export function PuzzleStudio({
   }, [loadCandidates]);
 
   const activeSentence = sentences.find((s) => s.id === selectedSentenceId) ?? null;
+  const activeSentenceId = activeSentence?.id ?? null;
+  const activeSentenceRef = useRef<SentenceEntry | null>(activeSentence);
+  activeSentenceRef.current = activeSentence;
 
   const generatePuzzle = useCallback(
     (sentence: SentenceEntry, targetType: PuzzleType, forceFresh = false) => {
@@ -105,10 +132,20 @@ export function PuzzleStudio({
       setImitationDraft('');
       setImitationFeedback('');
 
-      if (!forceFresh && cache.has(cacheKey)) {
-        setPuzzle(cache.get(cacheKey)!);
-        setLoading(false);
-        return;
+      if (!forceFresh) {
+        const cachedInSession = cache.get(cacheKey);
+        if (cachedInSession) {
+          setPuzzle(cachedInSession);
+          setLoading(false);
+          return;
+        }
+        const persisted = sentence.cachedPuzzles?.[targetType]?.puzzle;
+        if (persisted) {
+          cache.set(cacheKey, persisted);
+          setPuzzle(persisted);
+          setLoading(false);
+          return;
+        }
       }
 
       activeStreamRef.current?.abort();
@@ -127,9 +164,26 @@ export function PuzzleStudio({
           },
           onDone(payload) {
             setLoading(false);
-            if (payload.puzzle) {
-              cache.set(cacheKey, payload.puzzle);
-              setPuzzle(payload.puzzle);
+            const generatedPuzzle = payload.puzzle;
+            if (generatedPuzzle) {
+              cache.set(cacheKey, generatedPuzzle);
+              setPuzzle(generatedPuzzle);
+              setSentences((prev) =>
+                prev.map((item) =>
+                  item.id === sentence.id
+                    ? {
+                        ...item,
+                        cachedPuzzles: {
+                          ...(item.cachedPuzzles ?? {}),
+                          [targetType]: {
+                            puzzle: generatedPuzzle,
+                            generatedAt: Date.now(),
+                          },
+                        },
+                      }
+                    : item,
+                ),
+              );
             } else {
               setError({
                 message: '本次生成的思考题格式略有偏差，点击下方“重新出题”即可。',
@@ -148,12 +202,12 @@ export function PuzzleStudio({
   );
 
   useEffect(() => {
-    if (!activeSentence) return;
-    generatePuzzle(activeSentence, puzzleType, false);
+    if (mode !== 'sentences' || !activeSentenceId || !activeSentenceRef.current) return;
+    generatePuzzle(activeSentenceRef.current, puzzleType, false);
     return () => {
       activeStreamRef.current?.abort();
     };
-  }, [activeSentence, puzzleType, generatePuzzle]);
+  }, [mode, activeSentenceId, puzzleType, generatePuzzle]);
 
   const handleChooseOption = async (optionId: string) => {
     if (!puzzle || !activeSentence || chosenOptionId !== null) {
@@ -187,6 +241,8 @@ export function PuzzleStudio({
 
   const handleSubmitImitation = () => {
     if (!activeSentence || !imitationDraft.trim() || imitationStreaming) return;
+    const sentenceId = activeSentence.id;
+    const submittedDraft = imitationDraft.trim();
     setImitationStreaming(true);
     setImitationFeedback('');
     activeStreamRef.current?.abort();
@@ -195,7 +251,7 @@ export function PuzzleStudio({
       {
         kind: 'IMITATION_FEEDBACK',
         sentence: activeSentence,
-        userImitation: imitationDraft.trim(),
+        userImitation: submittedDraft,
       },
       {
         onDelta(prose) {
@@ -203,7 +259,32 @@ export function PuzzleStudio({
         },
         onDone(payload) {
           setImitationStreaming(false);
-          setImitationFeedback(payload.fullProse);
+          const cleanFeedback = payload.fullProse.trim();
+          if (submittedDraft && cleanFeedback) {
+            const record: ImitationRecord = {
+              id: makeImitationRecordId(),
+              draft: submittedDraft,
+              feedback: cleanFeedback,
+              createdAt: Date.now(),
+            };
+            setSentences((prev) =>
+              prev.map((item) =>
+                item.id === sentenceId
+                  ? {
+                      ...item,
+                      imitations: [record, ...(item.imitations ?? [])].slice(
+                        0,
+                        MAX_LOCAL_IMITATIONS,
+                      ),
+                    }
+                  : item,
+              ),
+            );
+            setImitationDraft('');
+            setImitationFeedback('');
+          } else {
+            setImitationFeedback(payload.fullProse);
+          }
         },
         onError(err) {
           setImitationStreaming(false);
@@ -213,23 +294,101 @@ export function PuzzleStudio({
     );
   };
 
+  const modeSwitchBar = (
+    <div className="study-row study-row--between">
+      <div className="study-tabs" role="tablist" aria-label="安静书房练习模式">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'sentences'}
+          className={`study-tab ${mode === 'sentences' ? 'study-tab--active' : ''}`}
+          onClick={() => setMode('sentences')}
+        >
+          长难句解谜
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'words'}
+          className={`study-tab ${mode === 'words' ? 'study-tab--active' : ''}`}
+          onClick={() => setMode('words')}
+        >
+          生词复习{dueWordCount > 0 ? ` (${dueWordCount})` : ''}
+        </button>
+      </div>
+      <span className="study-muted">
+        {mode === 'sentences' ? '剥离句式主干 · 渐进线索' : '语境生词回想 · 不限时零压'}
+      </span>
+    </div>
+  );
+
+  const localFailedReviewBanners = !isExternallyManagedReview
+    ? localReviewQueue.failedReviews.map((item) => {
+        const isRetrying = localReviewQueue.savingOpIds.includes(item.attempt.clientOpId);
+        return (
+          <div
+            key={item.attempt.clientOpId}
+            className="study-notice study-notice--warn"
+            role="alert"
+          >
+            <div>{item.error}</div>
+            <div className="study-row" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="study-btn study-btn--primary"
+                disabled={isRetrying}
+                onClick={() => void localReviewQueue.submitReview(item.attempt)}
+              >
+                重试保存复习记录
+              </button>
+              <button
+                type="button"
+                className="study-btn"
+                disabled={isRetrying}
+                onClick={() => localReviewQueue.dismissFailedReview(item.attempt.clientOpId)}
+              >
+                忽略此条
+              </button>
+            </div>
+          </div>
+        );
+      })
+    : null;
+
+  if (mode === 'words') {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+        {modeSwitchBar}
+        {localFailedReviewBanners}
+        <WordReviewPanel onDataChanged={onDataChanged} />
+      </div>
+    );
+  }
+
   if (sentences.length === 0) {
     return (
-      <section className="study-card">
-        <h2 className="study-card-title">还没有收藏长难句</h2>
-        <p className="study-muted" style={{ margin: 0 }}>
-          在任意英文网页中选中看不透的长难句，按下快捷键 <kbd className="study-kbd">Alt+Q</kbd>{' '}
-          唤出对话气泡完成拆解后，句子就会安静沉淀到这里，供你随时做无压力的思考解谜。
-        </p>
-      </section>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+        {modeSwitchBar}
+        {localFailedReviewBanners}
+        <section className="study-card">
+          <h2 className="study-card-title">还没有收藏长难句</h2>
+          <p className="study-muted" style={{ margin: 0 }}>
+            在任意英文网页中选中看不透的长难句，按下快捷键 <kbd className="study-kbd">Alt+Q</kbd>{' '}
+            唤出对话气泡完成拆解后，句子就会安静沉淀到这里，供你随时做无压力的思考解谜。
+          </p>
+        </section>
+      </div>
     );
   }
 
   const chosenOption = puzzle?.options.find((o) => o.id === chosenOptionId) ?? null;
   const isCorrect = Boolean(puzzle && chosenOptionId === puzzle.correctOptionId);
+  const imitationHistory = activeSentence?.imitations ?? [];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      {modeSwitchBar}
+
       <section className="study-card">
         <div className="study-row study-row--between">
           <div className="study-row">
@@ -270,37 +429,7 @@ export function PuzzleStudio({
         </div>
       </section>
 
-      {!isExternallyManagedReview &&
-        localReviewQueue.failedReviews.map((item) => {
-          const isRetrying = localReviewQueue.savingOpIds.includes(item.attempt.clientOpId);
-          return (
-            <div
-              key={item.attempt.clientOpId}
-              className="study-notice study-notice--warn"
-              role="alert"
-            >
-              <div>{item.error}</div>
-              <div className="study-row" style={{ marginTop: 10 }}>
-                <button
-                  type="button"
-                  className="study-btn study-btn--primary"
-                  disabled={isRetrying}
-                  onClick={() => void localReviewQueue.submitReview(item.attempt)}
-                >
-                  重试保存复习记录
-                </button>
-                <button
-                  type="button"
-                  className="study-btn"
-                  disabled={isRetrying}
-                  onClick={() => localReviewQueue.dismissFailedReview(item.attempt.clientOpId)}
-                >
-                  忽略此条
-                </button>
-              </div>
-            </div>
-          );
-        })}
+      {localFailedReviewBanners}
 
       <section className="study-card">
         {loading && <div className="study-muted">正在结合这条长难句构思一道冷静思考题…</div>}
@@ -434,10 +563,11 @@ export function PuzzleStudio({
               </div>
             )}
 
-            {chosenOption && (
+            {(chosenOption || imitationHistory.length > 0) && (
               <details className="study-card" style={{ padding: '14px 16px', boxShadow: 'none' }}>
                 <summary style={{ cursor: 'pointer', fontWeight: 500, color: 'var(--accent-ink)' }}>
                   顺手试写一句（可选）
+                  {imitationHistory.length > 0 ? ` · 已有 ${imitationHistory.length} 条记录` : ''}
                 </summary>
                 <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
                   {activeSentence.extensions.patterns.length > 0 && (
@@ -464,6 +594,26 @@ export function PuzzleStudio({
                   </div>
                   {imitationFeedback && (
                     <div className="study-hint-box study-prose">{imitationFeedback}</div>
+                  )}
+                  {imitationHistory.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+                      <div className="study-muted" style={{ fontWeight: 500 }}>
+                        历史仿写记录（{imitationHistory.length}）
+                      </div>
+                      {imitationHistory.map((item) => (
+                        <div
+                          key={item.id}
+                          className="study-hint-box"
+                          style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                        >
+                          <div style={{ fontWeight: 500 }}>{item.draft}</div>
+                          <div className="study-prose">{item.feedback}</div>
+                          <div className="study-muted" style={{ fontSize: 12 }}>
+                            {new Date(item.createdAt).toLocaleString()}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   )}
                 </div>
               </details>

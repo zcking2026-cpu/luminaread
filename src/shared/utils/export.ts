@@ -1,9 +1,10 @@
+import type { AnyExportBundle, ExportBundleV2 } from '../types/learning';
 import type { ExportBundle, SentenceEntry, WordEntry } from '../types/models';
 import { validateExportBundleJson } from '../validation/runtime-schemas';
 import { sanitizeHttpUrl } from '../validation/url-security';
 import { MASTERY_LABELS } from './mastery';
 
-export type { ExportBundle };
+export type { AnyExportBundle, ExportBundle, ExportBundleV2 };
 
 function encodeMarkdownLinkDestination(url: string): string {
   return url
@@ -135,11 +136,11 @@ export function exportToMarkdown(words: WordEntry[], sentences: SentenceEntry[])
   return lines.join('\n');
 }
 
-export function exportToJson(bundle: ExportBundle): string {
+export function exportToJson(bundle: AnyExportBundle): string {
   return JSON.stringify(bundle, null, 2);
 }
 
-export function parseImportJson(raw: string): ExportBundle {
+export function parseImportJson(raw: string): AnyExportBundle {
   const res = validateExportBundleJson(raw);
   if (!res.ok) {
     throw new Error(res.error);

@@ -98,6 +98,9 @@ export async function handleRuntimeMessage(
       case 'SET_SENTENCE_STATE':
       case 'UNDO_TAB_SAVE':
       case 'IMPORT_NOTEBOOK_BUNDLE':
+      case 'EXPORT_NOTEBOOK_BUNDLE':
+      case 'LIST_LEARNING_ITEMS':
+      case 'GET_DUE_LEARNING_ITEMS':
       case 'RECORD_WORD_ENCOUNTER':
       case 'APPEND_WORD_FOLLOWUP':
       case 'APPEND_SENTENCE_FOLLOWUP':

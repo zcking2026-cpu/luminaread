@@ -123,6 +123,11 @@ export function ContentApp(props: ContentAppProps) {
   onNavigateRef.current = (nextUrl: string) => {
     translation.resetForNavigation(nextUrl);
     wordEncounter.closeEncounter();
+    const activeSettings = settingsSync.settingsRef.current;
+    if (!activeSettings.globalDoNotDisturb && !activeSettings.isCurrentDomainMuted) {
+      onClearWordScan();
+    }
+    void wordEncounter.refreshWordScan(activeSettings);
     setDialogState(null);
     setSelectionTrigger(null);
   };

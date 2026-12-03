@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { handleRuntimeMessage } from '../../src/background/router';
 import { MAX_EXPORT_BUNDLE_BYTES, MAX_USER_NOTE_CHARS } from '../../src/shared/validation/limits';
 import { resetDbForTest } from '../../src/storage/db';
+import { saveSentenceImitation } from '../../src/storage/learning-repo';
 import { upsertWordSense } from '../../src/storage/word-repo';
 import { upsertSentence } from '../../src/storage/sentence-repo';
 import { NotebookView } from '../../src/study/components/NotebookView';
@@ -271,10 +272,12 @@ describe('NotebookView', () => {
       });
 
       fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
-      expect(createObjectURLMock).toHaveBeenCalledTimes(1);
-      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
-      const calmNotice = screen.getByText('已导出完整 JSON 备份。');
-      expect(calmNotice).not.toHaveClass('study-notice--warn');
+      await waitFor(() => {
+        expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+        expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+        const calmNotice = screen.getByText('已导出完整 JSON 备份。');
+        expect(calmNotice).not.toHaveClass('study-notice--warn');
+      });
       unmount();
 
       // Now add a sentence with large local followUpHistory exceeding MAX_EXPORT_BUNDLE_BYTES (10 MB)
@@ -299,10 +302,15 @@ describe('NotebookView', () => {
       });
 
       fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
-      expect(createObjectURLMock).toHaveBeenCalledTimes(2);
-      expect(anchorClickSpy).toHaveBeenCalledTimes(2);
-      const warnNotice = screen.getByText(/超过 10 MB 恢复上限/);
-      expect(warnNotice).toHaveClass('study-notice--warn');
+      await waitFor(
+        () => {
+          expect(createObjectURLMock).toHaveBeenCalledTimes(2);
+          expect(anchorClickSpy).toHaveBeenCalledTimes(2);
+          const warnNotice = screen.getByText(/超过 10 MB 恢复上限/);
+          expect(warnNotice).toHaveClass('study-notice--warn');
+        },
+        { timeout: 4000 },
+      );
     } finally {
       Object.defineProperty(URL, 'createObjectURL', {
         value: origCreateObjectURL,
@@ -459,9 +467,248 @@ describe('NotebookView', () => {
       });
 
       fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
-      expect(createObjectURLMock).toHaveBeenCalledTimes(1);
-      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByText('已导出完整 JSON 备份。')).toBeInTheDocument();
+      await waitFor(() => {
+        expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+        expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+        expect(screen.getByText('已导出完整 JSON 备份。')).toBeInTheDocument();
+      });
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', {
+        value: origCreateObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        value: origRevokeObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('aggregates #sec-1 and #sec-2 URLs under a single normalized article group while preserving raw sourceUrls on entry cards', async () => {
+    await upsertWordSense({
+      lemma: 'nuance',
+      displayWord: 'nuance',
+      wordForm: 'nuance',
+      inflections: ['nuance'],
+      partOfSpeech: 'n.',
+      contextMeaning: '细微差别',
+      nuanceNote: '强调微妙层次',
+      otherSenses: [],
+      distractors: [],
+      originalSentence: 'The essay captures the nuance of quiet leadership.',
+      surroundingParagraph: 'The essay captures the nuance of quiet leadership.',
+      sourceUrl: 'https://example.com/essay#sec-1',
+      sourceTitle: 'Quiet Leadership Essay',
+    });
+    await upsertSentence({
+      sentence: 'Not every signal deserves an immediate reaction.',
+      translation: '并非每个信号都值得立刻做出反应。',
+      surroundingParagraph: 'Not every signal deserves an immediate reaction.',
+      sourceUrl: 'https://example.com/essay#sec-2',
+      sourceTitle: 'Quiet Leadership Essay',
+      dissection: { coreTrunk: 'Not every signal deserves a reaction.', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    render(<NotebookView onPracticeSentence={vi.fn()} />);
+
+    // Words card preserves original #sec-1 sourceUrl
+    await waitFor(() => {
+      expect(screen.getByText('nuance')).toBeInTheDocument();
+    });
+    const wordLink = screen.getByRole('link', { name: 'Quiet Leadership Essay' });
+    expect(wordLink).toHaveAttribute('href', 'https://example.com/essay#sec-1');
+
+    // Sentences card preserves original #sec-2 sourceUrl
+    fireEvent.click(screen.getByRole('button', { name: /长难句本/ }));
+    const sentenceLink = screen.getByRole('link', { name: '来源：Quiet Leadership Essay' });
+    expect(sentenceLink).toHaveAttribute('href', 'https://example.com/essay#sec-2');
+
+    // Articles view aggregates #sec-1 and #sec-2 into a single article card
+    fireEvent.click(screen.getByRole('button', { name: /按文章浏览 \(3\)/ }));
+    expect(screen.getAllByText('Quiet Leadership Essay')).toHaveLength(1);
+    const articleLink = screen.getByRole('link', { name: 'https://example.com/essay' });
+    expect(articleLink).toHaveAttribute('href', 'https://example.com/essay');
+    const essayCard = articleLink.closest('article');
+    expect(essayCard).not.toBeNull();
+    expect(essayCard).toHaveTextContent('1 个生词义项 · 1 条长难句');
+    expect(essayCard).toHaveTextContent('nuance');
+    expect(essayCard).toHaveTextContent('Not every signal deserves an immediate reaction.');
+  });
+
+  it('toggles per-sense mute via SET_SENSE_STATE and displays muted pill', async () => {
+    render(<NotebookView onPracticeSentence={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByText('address')).toBeInTheDocument();
+    });
+
+    const muteButtons = screen.getAllByRole('button', { name: '静音此义项' });
+    expect(muteButtons).toHaveLength(2);
+    expect(screen.queryByText('义项已静音')).not.toBeInTheDocument();
+
+    fireEvent.click(muteButtons[0]);
+
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'SET_SENSE_STATE',
+          patch: { muted: true },
+        }),
+      );
+      expect(screen.getByText('义项已静音')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '恢复此义项' })).toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: '静音此义项' })).toHaveLength(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '恢复此义项' }));
+
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'SET_SENSE_STATE',
+          patch: { muted: false },
+        }),
+      );
+      expect(screen.queryByText('义项已静音')).not.toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: '静音此义项' })).toHaveLength(2);
+    });
+  });
+
+  it('renders sentence followUpHistory turns and saved imitation count pill in sentences view', async () => {
+    const { entry } = await upsertSentence({
+      sentence: 'Rarely have such modest tools produced such durable clarity.',
+      translation: '如此朴素的工具很少能带来如此持久的清晰感。',
+      surroundingParagraph: 'Rarely have such modest tools produced such durable clarity.',
+      sourceUrl: 'https://example.com/clarity-tools',
+      sourceTitle: 'Modest Tools',
+      dissection: {
+        coreTrunk: 'Modest tools have rarely produced durable clarity.',
+        clauses: [],
+        grammarPoints: ['否定副词前置倒装'],
+      },
+      extensions: { patterns: [], examples: [] },
+      followUpHistory: [
+        { role: 'user', content: '这里为什么把 have 提前了？', createdAt: 100 },
+        { role: 'assistant', content: '否定副词 Rarely 置于句首会触发部分倒装。', createdAt: 200 },
+      ],
+    });
+    await saveSentenceImitation(
+      entry.id,
+      'Rarely have quiet habits produced such lasting calm.',
+      '倒装结构非常自然准确。',
+      300,
+    );
+    await saveSentenceImitation(
+      entry.id,
+      'Seldom have simple notes created such clear recall.',
+      '句型迁移恰当。',
+      400,
+    );
+
+    render(<NotebookView onPracticeSentence={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByText(/长难句本 \(2\)/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /长难句本/ }));
+
+    expect(screen.getByText('已仿写 2 次')).toBeInTheDocument();
+    expect(screen.getByText('查看气泡追问记录（2 条）')).toBeInTheDocument();
+    expect(screen.getByText('这里为什么把 have 提前了？')).toBeInTheDocument();
+    expect(screen.getByText('否定副词 Rarely 置于句首会触发部分倒装。')).toBeInTheDocument();
+  });
+
+  it('exports ExportBundleV2 via EXPORT_NOTEBOOK_BUNDLE when available and falls back to v1 if RPC fails', async () => {
+    const readBlobText = (blob: Blob): Promise<string> => {
+      if (typeof blob.text === 'function') {
+        return blob.text();
+      }
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Blob read failed'));
+        reader.readAsText(blob);
+      });
+    };
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const capturedBlobs: Blob[] = [];
+    const createObjectURLMock = vi.fn((blob: Blob) => {
+      capturedBlobs.push(blob);
+      return `blob:mock-v2-${capturedBlobs.length}`;
+    });
+    const revokeObjectURLMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      render(<NotebookView onPracticeSentence={vi.fn()} />);
+      await waitFor(() => {
+        expect(screen.getByText('address')).toBeInTheDocument();
+      });
+
+      // 1. EXPORT_NOTEBOOK_BUNDLE succeeds -> exports version 2 bundle
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
+      await waitFor(() => {
+        expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+        expect(screen.getByText('已导出完整 JSON 备份。')).toBeInTheDocument();
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith({ type: 'EXPORT_NOTEBOOK_BUNDLE' });
+
+      const v2Parsed = JSON.parse(await readBlobText(capturedBlobs[0])) as {
+        version: number;
+        words: unknown[];
+        sentences: unknown[];
+        learningItems: unknown[];
+        learningSources: unknown[];
+        learningEvents: unknown[];
+      };
+      expect(v2Parsed.version).toBe(2);
+      expect(v2Parsed.words).toHaveLength(1);
+      expect(v2Parsed.sentences).toHaveLength(1);
+      expect(v2Parsed.learningItems).toHaveLength(3);
+      expect(v2Parsed.learningSources.length).toBeGreaterThanOrEqual(2);
+      expect(Array.isArray(v2Parsed.learningEvents)).toBe(true);
+
+      // 2. EXPORT_NOTEBOOK_BUNDLE rejected -> gracefully falls back to version 1 bundle
+      const baseImpl = sendMessageMock.getMockImplementation()!;
+      sendMessageMock.mockImplementation(async (req: { type: string; rawJson?: string }) => {
+        if (req.type === 'EXPORT_NOTEBOOK_BUNDLE') {
+          return { ok: false, error: 'Unsupported RPC', code: 'INVALID_PAYLOAD' };
+        }
+        return baseImpl(req);
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
+      await waitFor(() => {
+        expect(createObjectURLMock).toHaveBeenCalledTimes(2);
+      });
+
+      const v1Parsed = JSON.parse(await readBlobText(capturedBlobs[1])) as {
+        version: number;
+        words: unknown[];
+        sentences: unknown[];
+        learningItems?: unknown[];
+      };
+      expect(v1Parsed.version).toBe(1);
+      expect(v1Parsed.words).toHaveLength(1);
+      expect(v1Parsed.sentences).toHaveLength(1);
+      expect(v1Parsed.learningItems).toBeUndefined();
     } finally {
       Object.defineProperty(URL, 'createObjectURL', {
         value: origCreateObjectURL,
