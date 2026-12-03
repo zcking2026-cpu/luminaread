@@ -52,7 +52,7 @@ import {
   commitBatchTranslationsAtomic,
   getCacheEpochSnapshot,
 } from '../../src/storage/page-state-repo';
-import { listSentences, upsertSentence } from '../../src/storage/sentence-repo';
+import { listSentences, setSentenceState, upsertSentence } from '../../src/storage/sentence-repo';
 import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { getWordByLemma, listWords, setSenseState, upsertWordSense } from '../../src/storage/word-repo';
 
@@ -2689,6 +2689,67 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
         expect(contents).toContain('并发句追加 C');
         expect(contents).toHaveLength(7);
       }
+
+      // 6) Overlapping note edits and review updates preserve concurrent follow-up saves (F-003)
+      await Promise.all([
+        handleRuntimeMessage(
+          {
+            type: 'UPSERT_WORD_SENSE',
+            input: {
+              ...wordInputBase,
+              followUpHistory: [{ role: 'user', content: '并发备注期词追问 D', createdAt: 7001 }],
+            },
+          },
+          contentSender,
+        ),
+        setSenseState(savedWord.id, savedWord.senses[0].senseId, { userNote: '重要词汇备注' }),
+        handleRuntimeMessage(
+          {
+            type: 'RECORD_WORD_ENCOUNTER',
+            wordId: savedWord.id,
+            senseId: savedWord.senses[0].senseId,
+            solved: true,
+          },
+          studySender,
+        ),
+        handleRuntimeMessage(
+          {
+            type: 'UPSERT_SENTENCE',
+            input: {
+              ...sentInputBase,
+              followUpHistory: [{ role: 'user', content: '并发复习期句追问 D', createdAt: 8001 }],
+            },
+          },
+          contentSender,
+        ),
+        setSentenceState(sentences[0].id, { userNote: '重要长难句备注' }),
+        handleRuntimeMessage(
+          {
+            type: 'RECORD_SENTENCE_REVIEW',
+            sentenceId: sentences[0].id,
+            solved: true,
+            puzzleType: 'clause-role',
+            hintsUsed: 0,
+          },
+          studySender,
+        ),
+      ]);
+
+      const afterNoteWord = await getWordByLemma('tenacious');
+      expect(afterNoteWord?.senses[0].userNote).toBe('重要词汇备注');
+      expect(afterNoteWord?.senses[0].encounterCount).toBe(1);
+      expect(afterNoteWord?.senses[0].followUpHistory.map((m) => m.content)).toContain(
+        '并发备注期词追问 D',
+      );
+      expect(afterNoteWord?.senses[0].followUpHistory).toHaveLength(8);
+
+      const afterNoteSents = await listSentences();
+      expect(afterNoteSents[0].userNote).toBe('重要长难句备注');
+      expect(afterNoteSents[0].reviewCount).toBe(1);
+      expect(afterNoteSents[0].followUpHistory.map((m) => m.content)).toContain(
+        '并发复习期句追问 D',
+      );
+      expect(afterNoteSents[0].followUpHistory).toHaveLength(8);
     }
   });
 });

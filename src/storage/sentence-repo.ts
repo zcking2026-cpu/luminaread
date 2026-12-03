@@ -136,8 +136,13 @@ export async function recordSentenceReview(
   now: number = Date.now(),
 ): Promise<SentenceEntry> {
   const db = await getDb();
-  const entry = await db.get('sentences', id);
-  if (!entry) throw new Error(`SentenceEntry not found: ${id}`);
+  const tx = db.transaction('sentences', 'readwrite');
+  const store = tx.objectStore('sentences');
+  const entry = await store.get(id);
+  if (!entry) {
+    await tx.done;
+    throw new Error(`SentenceEntry not found: ${id}`);
+  }
   entry.reviewCount += 1;
   entry.lastReviewedAt = now;
 
@@ -150,7 +155,8 @@ export async function recordSentenceReview(
   }
 
   entry.updatedAt = now;
-  await db.put('sentences', entry);
+  await store.put(entry);
+  await tx.done;
   return entry;
 }
 
@@ -159,8 +165,13 @@ export async function setSentenceState(
   patch: { muted?: boolean; masteryLevel?: number; userNote?: string },
 ): Promise<void> {
   const db = await getDb();
-  const entry = await db.get('sentences', id);
-  if (!entry) return;
+  const tx = db.transaction('sentences', 'readwrite');
+  const store = tx.objectStore('sentences');
+  const entry = await store.get(id);
+  if (!entry) {
+    await tx.done;
+    return;
+  }
   if (patch.muted !== undefined) entry.muted = patch.muted;
   if (patch.masteryLevel !== undefined) {
     entry.masteryLevel = Math.max(0, Math.min(MASTERY_MAX, patch.masteryLevel));
@@ -168,5 +179,6 @@ export async function setSentenceState(
   }
   if (patch.userNote !== undefined) entry.userNote = patch.userNote;
   entry.updatedAt = Date.now();
-  await db.put('sentences', entry);
+  await store.put(entry);
+  await tx.done;
 }

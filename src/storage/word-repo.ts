@@ -176,16 +176,23 @@ export async function upsertWordSense(
 
 export async function removeWordSense(wordId: string, senseId: string): Promise<void> {
   const db = await getDb();
-  const word = await db.get('words', wordId);
-  if (!word) return;
+  const tx = db.transaction('words', 'readwrite');
+  const store = tx.objectStore('words');
+  const word = await store.get(wordId);
+  if (!word) {
+    await tx.done;
+    return;
+  }
   const remaining = word.senses.filter((s) => s.senseId !== senseId);
   if (remaining.length === 0) {
-    await db.delete('words', wordId);
+    await store.delete(wordId);
+    await tx.done;
     return;
   }
   word.senses = remaining;
   word.updatedAt = Date.now();
-  await db.put('words', word);
+  await store.put(word);
+  await tx.done;
 }
 
 export async function deleteWord(wordId: string): Promise<void> {
@@ -226,10 +233,18 @@ export async function recordWordEncounter(
   now: number = Date.now(),
 ): Promise<WordSense> {
   const db = await getDb();
-  const word = await db.get('words', wordId);
-  if (!word) throw new Error(`WordEntry not found: ${wordId}`);
+  const tx = db.transaction('words', 'readwrite');
+  const store = tx.objectStore('words');
+  const word = await store.get(wordId);
+  if (!word) {
+    await tx.done;
+    throw new Error(`WordEntry not found: ${wordId}`);
+  }
   const sense = word.senses.find((s) => s.senseId === senseId);
-  if (!sense) throw new Error(`WordSense not found: ${senseId}`);
+  if (!sense) {
+    await tx.done;
+    throw new Error(`WordSense not found: ${senseId}`);
+  }
 
   sense.encounterCount += 1;
   sense.lastEncounteredAt = now;
@@ -245,17 +260,24 @@ export async function recordWordEncounter(
 
   sense.updatedAt = now;
   word.updatedAt = now;
-  await db.put('words', word);
+  await store.put(word);
+  await tx.done;
   return sense;
 }
 
 export async function setWordMuted(wordId: string, muted: boolean): Promise<void> {
   const db = await getDb();
-  const word = await db.get('words', wordId);
-  if (!word) return;
+  const tx = db.transaction('words', 'readwrite');
+  const store = tx.objectStore('words');
+  const word = await store.get(wordId);
+  if (!word) {
+    await tx.done;
+    return;
+  }
   word.muted = muted;
   word.updatedAt = Date.now();
-  await db.put('words', word);
+  await store.put(word);
+  await tx.done;
 }
 
 export async function setSenseState(
@@ -264,10 +286,18 @@ export async function setSenseState(
   patch: { muted?: boolean; masteryLevel?: number; userNote?: string },
 ): Promise<void> {
   const db = await getDb();
-  const word = await db.get('words', wordId);
-  if (!word) return;
+  const tx = db.transaction('words', 'readwrite');
+  const store = tx.objectStore('words');
+  const word = await store.get(wordId);
+  if (!word) {
+    await tx.done;
+    return;
+  }
   const sense = word.senses.find((s) => s.senseId === senseId);
-  if (!sense) return;
+  if (!sense) {
+    await tx.done;
+    return;
+  }
 
   if (patch.muted !== undefined) sense.muted = patch.muted;
   if (patch.masteryLevel !== undefined) {
@@ -277,5 +307,6 @@ export async function setSenseState(
   if (patch.userNote !== undefined) sense.userNote = patch.userNote;
   sense.updatedAt = Date.now();
   word.updatedAt = sense.updatedAt;
-  await db.put('words', word);
+  await store.put(word);
+  await tx.done;
 }
