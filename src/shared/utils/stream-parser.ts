@@ -211,27 +211,122 @@ export function parseSentenceAnalysis(
   };
 }
 
+function parseTopLevelJsonArray(text: string): unknown[] | null {
+  const cleaned = stripOuterCodeFences(text).trim();
+  if (!cleaned.startsWith('[') || !cleaned.endsWith(']')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(cleaned);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseBatchTranslations(raw: string, expectedCount: number): string[] {
-  const parsed = extractJsonObject(raw);
-  if (Array.isArray(parsed)) {
-    const items = parsed.map((item) => (typeof item === 'string' ? item.trim() : String(item ?? '')));
+  if (expectedCount <= 0) return [];
+  const unwrapped = stripOuterWrappers(raw).trim();
+  if (!unwrapped) return [];
+
+  // Only treat as JSON array when the response itself is a top-level JSON array,
+  // never plucking an incidental "[1, 2]" array embedded inside translated prose (F-014).
+  const parsedArray = parseTopLevelJsonArray(unwrapped);
+  if (parsedArray) {
+    const items = parsedArray.map((item) =>
+      typeof item === 'string' ? item.trim() : String(item ?? ''),
+    );
     if (items.length > 0) {
       return items.slice(0, expectedCount);
     }
   }
 
-  // Fallback for numbered lines like "[1] ..." or "1. ..."
-  const numbered = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => line.replace(/^(?:\[\d+\]|\d+[.)、])\s*/, '').trim())
-    .filter(Boolean);
-
-  if (numbered.length >= expectedCount) {
-    return numbered.slice(0, expectedCount);
+  // Single-section response without <<<P1>>>: NEVER split on newlines and truncate bullets 2..N.
+  // F-014: Strip ONLY an explicit leading "[1] " bracket wrapper, never stripping a real "1. " list item.
+  if (expectedCount === 1) {
+    const single = unwrapped.replace(/^\[1\]\s+/, '').trim();
+    return single ? [single] : [];
   }
-  return numbered;
+
+  // Group multi-line numbered blocks only on unindented sequential headers (1..expectedCount).
+  // Prefer unambiguous bracketed [k] headers first; for plain "k." headers, reject ambiguous
+  // unindented sublists where ANY in-range section number repeats (F-003 / F-009).
+  const lines = unwrapped.split(/\r?\n/);
+  const tryGroupByPattern = (
+    regex: RegExp,
+    requireUniqueNumbers: boolean,
+  ): string[] | null => {
+    if (requireUniqueNumbers) {
+      const counts = new Map<number, number>();
+      for (const line of lines) {
+        const m = line.match(regex);
+        if (!m) continue;
+        const num = Number(m[1]);
+        if (num >= 1 && num <= expectedCount) {
+          counts.set(num, (counts.get(num) ?? 0) + 1);
+        }
+      }
+      if ((counts.get(1) ?? 0) !== 1) return null;
+      for (const c of counts.values()) {
+        if (c > 1) return null;
+      }
+    }
+
+    const grouped: string[] = [];
+    let nextExpected = 1;
+    let started = false;
+
+    for (const line of lines) {
+      const m = line.match(regex);
+      if (m && nextExpected <= expectedCount && Number(m[1]) === nextExpected) {
+        started = true;
+        grouped.push(m[2].trimEnd());
+        nextExpected += 1;
+      } else if (started && grouped.length > 0) {
+        grouped[grouped.length - 1] = `${grouped[grouped.length - 1]}\n${line}`.trimEnd();
+      }
+    }
+
+    if (!started || grouped.length === 0) return null;
+    return grouped.map((item) => item.trim()).filter(Boolean).slice(0, expectedCount);
+  };
+
+  const bracketed = tryGroupByPattern(/^\[(\d+)\]\s+(.*)$/, false);
+  if (bracketed && bracketed.length > 0) {
+    return bracketed;
+  }
+
+  const plainNumbered = tryGroupByPattern(/^(\d+)[.)、]\s+(.*)$/, true);
+  if (plainNumbered && plainNumbered.length > 0) {
+    return plainNumbered;
+  }
+
+  // F-003 + F-009: Reject ambiguous responses where ANY unindented in-range plain section number
+  // (1..expectedCount) repeats BEFORE running either the blank-line or single-line heuristic fallback.
+  const plainCounts = new Map<number, number>();
+  for (const line of lines) {
+    const m = line.match(/^(\d+)[.)、]\s+/);
+    if (!m) continue;
+    const num = Number(m[1]);
+    if (num >= 1 && num <= expectedCount) {
+      plainCounts.set(num, (plainCounts.get(num) ?? 0) + 1);
+      if ((plainCounts.get(num) ?? 0) > 1) {
+        return [];
+      }
+    }
+  }
+
+  // Fallback for blank-line-separated paragraphs before falling back to single lines
+  const paragraphs = unwrapped
+    .split(/\r?\n\s*\r?\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paragraphs.length >= expectedCount) {
+    return paragraphs.slice(0, expectedCount);
+  }
+
+  const nonEmptyLines = lines.map((line) => line.trim()).filter(Boolean);
+  return nonEmptyLines.slice(0, expectedCount);
 }
 
 function stripOuterCodeFences(raw: string): string {
@@ -242,13 +337,101 @@ function stripOuterCodeFences(raw: string): string {
     .replace(/\s*```\s*$/i, '');
 }
 
+const OPENING_WRAPPER_TAGS = ['<untrusted_source>', '<untrusted_title>', '<untrusted_context>'];
+const CLOSING_WRAPPER_TAGS = ['</untrusted_source>', '</untrusted_title>', '</untrusted_context>'];
+
+function stripTrailingPartialTag(text: string, tags: string[]): string {
+  const lower = text.toLowerCase();
+  for (const tag of tags) {
+    const maxCheck = Math.min(lower.length, tag.length);
+    for (let len = maxCheck; len >= 2; len--) {
+      if (lower.endsWith(tag.slice(0, len))) {
+        return text.slice(0, text.length - len);
+      }
+    }
+  }
+  return text;
+}
+
+function isLeadingPartialTagPrefix(text: string, tags: string[]): boolean {
+  const trimmed = text.trimStart().toLowerCase();
+  if (!trimmed.startsWith('<')) return false;
+  return tags.some((tag) => tag.startsWith(trimmed) && trimmed.length < tag.length);
+}
+
+function stripSectionWrappers(body: string): string {
+  return body
+    .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
+    .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '')
+    .trim();
+}
+
+export function stripOuterWrappers(raw: string): string {
+  let out = stripOuterCodeFences(raw);
+  let prev = '';
+  while (out !== prev) {
+    prev = out;
+    out = out
+      .replace(/^\s*<untrusted_title>[\s\S]*?<\/untrusted_title>\s*/i, '')
+      .replace(/^\s*<untrusted_context>[\s\S]*?<\/untrusted_context>\s*/i, '')
+      .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
+      .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '');
+  }
+  return out;
+}
+
+const ALL_WRAPPER_TAGS = [...OPENING_WRAPPER_TAGS, ...CLOSING_WRAPPER_TAGS];
+
+export function stripQuickTranslateWrappers(
+  raw: string,
+  options?: { streaming?: boolean },
+): string {
+  const streaming = options?.streaming ?? false;
+  let out = stripOuterCodeFences(raw);
+
+  // 1. Remove closed <untrusted_title>...</untrusted_title> and <untrusted_context>...</untrusted_context>
+  // anywhere in the output while preserving clean prose before AND after closed echoes (F-010).
+  let prev = '';
+  while (out !== prev) {
+    prev = out;
+    out = out
+      .replace(/<untrusted_title>[\s\S]*?<\/untrusted_title>/gi, '')
+      .replace(/<untrusted_context>[\s\S]*?<\/untrusted_context>/gi, '')
+      .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
+      .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '');
+  }
+
+  // 2. Suppress any remaining unclosed <untrusted_title> or <untrusted_context> opening tag
+  // (leading OR trailing after clean prose), preserving everything before it (F-004 / F-010).
+  const unclosedMetaMatch = out.match(/<untrusted_(?:title|context)>/i);
+  if (unclosedMetaMatch && unclosedMetaMatch.index !== undefined) {
+    out = out.slice(0, unclosedMetaMatch.index);
+  }
+
+  if (isLeadingPartialTagPrefix(out, OPENING_WRAPPER_TAGS)) {
+    return '';
+  }
+
+  out = stripTrailingPartialTag(out, ALL_WRAPPER_TAGS);
+  // Strip any stray outer <untrusted_source> that was revealed after removing leading metadata
+  out = out
+    .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
+    .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '');
+
+  return streaming ? out.replace(/^\s+/, '') : out.trim();
+}
+
+export function stripStreamingOuterWrappers(raw: string): string {
+  return stripQuickTranslateWrappers(raw, { streaming: true });
+}
+
 export function parseSectionedTranslationStream(
   raw: string,
   expectedCount: number,
 ): { completed: Record<number, string>; partial?: { index: number; text: string } } {
   if (expectedCount <= 0) return { completed: {} };
 
-  const cleaned = stripOuterCodeFences(raw);
+  const cleaned = stripOuterWrappers(raw);
   const matches = Array.from(cleaned.matchAll(new RegExp(SECTION_MARKER_REGEX.source, 'g')));
   if (matches.length === 0) {
     return { completed: {} };
@@ -264,14 +447,23 @@ export function parseSectionedTranslationStream(
     if (i < matches.length - 1) {
       const nextIndex = matches[i + 1].index ?? cleaned.length;
       if (idx >= 0 && idx < expectedCount) {
-        const body = cleaned.slice(start, nextIndex).trim();
+        const body = stripSectionWrappers(cleaned.slice(start, nextIndex));
         if (body) {
           completed[idx] = body;
         }
       }
     } else if (idx >= 0 && idx < expectedCount) {
-      let tail = cleaned.slice(start).trimStart();
-      tail = tail.replace(/<{1,3}(?:P\d*>*)?$/, '').trimEnd();
+      let tail = cleaned
+        .slice(start)
+        .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
+        .trimStart();
+      if (isLeadingPartialTagPrefix(tail, OPENING_WRAPPER_TAGS)) {
+        return { completed };
+      }
+      tail = stripTrailingPartialTag(
+        tail.replace(/<{1,3}(?:P\d*>*)?$/, ''),
+        CLOSING_WRAPPER_TAGS,
+      ).trimEnd();
       if (tail) {
         return { completed, partial: { index: idx, text: tail } };
       }
@@ -287,7 +479,7 @@ export function finalizeSectionedTranslationStream(
 ): Record<number, string> {
   if (expectedCount <= 0) return {};
 
-  const cleaned = stripOuterCodeFences(raw).trim();
+  const cleaned = stripOuterWrappers(raw).trim();
   const matches = Array.from(cleaned.matchAll(new RegExp(SECTION_MARKER_REGEX.source, 'g')));
   const result: Record<number, string> = {};
   let foundValidMarker = false;
@@ -300,7 +492,7 @@ export function finalizeSectionedTranslationStream(
     const start = (match.index ?? 0) + match[0].length;
     const end =
       i + 1 < matches.length ? (matches[i + 1].index ?? cleaned.length) : cleaned.length;
-    const body = cleaned.slice(start, end).trim();
+    const body = stripSectionWrappers(cleaned.slice(start, end));
     if (body) {
       result[idx] = body;
     }
@@ -310,7 +502,7 @@ export function finalizeSectionedTranslationStream(
     return result;
   }
 
-  const fallback = parseBatchTranslations(raw, expectedCount);
+  const fallback = parseBatchTranslations(cleaned, expectedCount);
   for (let i = 0; i < fallback.length && i < expectedCount; i++) {
     const text = fallback[i]?.trim();
     if (text) {

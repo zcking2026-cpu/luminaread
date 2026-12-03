@@ -1,15 +1,44 @@
 import type { PageTranslationMode } from '../shared/types/messages';
-import type { BilingualStyle } from '../shared/types/settings';
-import { isEnglishText } from '../shared/utils/text';
+import type {
+  BilingualStyle,
+  TranslationMarkupFormat,
+  TranslationStyle,
+} from '../shared/types/settings';
+import { parseSafeInlineMarkup } from '../shared/utils/inline-markup';
+import { isTranslatableProseText } from '../shared/utils/text';
 import { normalizePageUrl } from '../shared/utils/url';
 
-export type BatchProgressCallback = (index: number, text: string, done: boolean) => void;
+export type BatchProgressCallback = (
+  index: number,
+  text: string,
+  done: boolean,
+  markupFormat?: TranslationMarkupFormat,
+) => void;
+
+export interface ForcedRetranslateIntent {
+  expectedPageUrl?: string;
+  expectedProviderFingerprint?: string;
+  translationStyle?: TranslationStyle;
+  expectedProfileGeneration?: number;
+}
 
 export interface BatchTranslateOptions {
   cacheOnly?: boolean;
   bypassCache?: boolean;
   pageUrl?: string;
+  expectedPageUrl?: string;
+  translationStyle?: TranslationStyle;
+  expectedProviderFingerprint?: string;
+  expectedProfileGeneration?: number;
+  legacyTexts?: Array<string | undefined>;
 }
+
+export type BatchTranslateReturn =
+  | string[]
+  | {
+      translations: string[];
+      markupFormats?: Array<TranslationMarkupFormat | undefined>;
+    };
 
 export interface BatchUsageCallbackPayload {
   usagePersisted?: boolean;
@@ -22,15 +51,17 @@ export interface BilingualTranslatorOptions {
     pageTitle: string,
     signal: AbortSignal,
     options?: BatchTranslateOptions,
-  ) => Promise<string[]>;
+  ) => Promise<BatchTranslateReturn>;
   translateBatchStream?: (
     texts: string[],
     pageTitle: string,
     signal: AbortSignal,
     onProgress: BatchProgressCallback,
     options?: BatchTranslateOptions,
-  ) => Promise<string[]>;
+  ) => Promise<BatchTranslateReturn>;
   style: BilingualStyle;
+  translationStyle?: TranslationStyle;
+  highlightKeyPoints?: boolean;
   batchSize?: number;
   maxBatchChars?: number;
   maxConcurrent?: number;
@@ -43,17 +74,38 @@ interface RenderTranslationState {
   loading: boolean;
   streaming: boolean;
   isError: boolean;
+  enableHighlights?: boolean;
 }
 
-const CANDIDATE_SELECTOR = 'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, div';
+interface CachedTranslationEntry {
+  text: string;
+  markupFormat?: TranslationMarkupFormat;
+}
+
+const CANDIDATE_SELECTOR =
+  'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, dt, figcaption, summary, legend, label, div';
 const EXCLUDED_ANCESTORS =
-  'nav, header, footer, aside, pre, code, script, style, noscript, svg, button, form, input, textarea, select, [contenteditable]:not([contenteditable="false"]), #luminaread-root, .lr-bilingual-block';
+  'nav, header, footer, pre, code, kbd, samp, script, style, noscript, svg, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), #luminaread-root, .lr-bilingual-block';
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
-const NEST_INSIDE_TAGS = new Set(['LI', 'TD', 'TH', 'DD']);
+const SHORT_LABEL_TAGS = new Set([
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'SUMMARY',
+  'DT',
+  'LEGEND',
+  'LABEL',
+]);
+const NEST_INSIDE_TAGS = new Set(['LI', 'TD', 'TH', 'DD', 'DT', 'FIGCAPTION']);
+const PHRASING_NEST_TAGS = new Set(['SUMMARY', 'LEGEND', 'LABEL']);
+const SEMANTIC_CONTENT_CONTAINERS =
+  'aside, [role="complementary"], [role="dialog"], [aria-modal="true"], article, form';
 const LEAF_DIV_FORBIDDEN_CHILDREN =
   'p, div, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, table, pre, section, article, nav, header, footer, aside';
-const FORM_CONTROL_CHILDREN =
-  'form, input, textarea, select, button[type="submit"], button[type="reset"], [contenteditable]:not([contenteditable="false"])';
+const CONTROL_CANDIDATE_SELECTOR = 'form, input, textarea, select, button, [contenteditable]';
 const NESTED_CONTAINER_CHILDREN = 'pre, ul, ol, table';
 const EMBEDDED_MEDIA_SELECTOR = 'img, picture, video, audio, figure, iframe, canvas';
 const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG']);
@@ -63,10 +115,99 @@ const DEFAULT_MAX_BATCH_CHARS = 3500;
 const DEFAULT_MAX_CONCURRENT = 2;
 const FLUSH_DEBOUNCE_MS = 60;
 const MUTATION_DEBOUNCE_MS = 180;
+const TEXT_UPDATE_DEBOUNCE_MS = 450;
 const MIN_NON_BUTTON_TEXT_CHARS = 8;
+const PREFORMATTED_WHITE_SPACE = new Set(['pre', 'pre-wrap', 'pre-line', 'break-spaces']);
 
 function hasEmbeddedMedia(el: HTMLElement): boolean {
   return Boolean(el.querySelector(EMBEDDED_MEDIA_SELECTOR));
+}
+
+function isTransparentColor(color: string | undefined): boolean {
+  const trimmed = color?.trim().toLowerCase();
+  if (!trimmed || trimmed === 'transparent') return true;
+  if (/^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)$/.test(trimmed)) return true;
+  if (/\/\s*0(?:\.0+)?%?\s*\)$/.test(trimmed)) return true;
+  return false;
+}
+
+function isHorizontalLayout(cs: CSSStyleDeclaration): boolean {
+  if (cs.display === 'grid' || cs.display === 'inline-grid') return true;
+  if (
+    (cs.display === 'flex' || cs.display === 'inline-flex') &&
+    (!cs.flexDirection || cs.flexDirection.startsWith('row'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasVisibleBorder(cs: CSSStyleDeclaration): boolean {
+  const sides: Array<[string, string]> = [
+    [cs.borderTopStyle, cs.borderTopWidth],
+    [cs.borderRightStyle, cs.borderRightWidth],
+    [cs.borderBottomStyle, cs.borderBottomWidth],
+    [cs.borderLeftStyle, cs.borderLeftWidth],
+  ];
+  return sides.some(
+    ([style, width]) => Boolean(style) && style !== 'none' && parseFloat(width || '0') > 0,
+  );
+}
+
+function isMultiColumnOrHorizontalSelf(cs: CSSStyleDeclaration): boolean {
+  if (
+    (cs.display === 'flex' || cs.display === 'inline-flex') &&
+    (!cs.flexDirection || cs.flexDirection.startsWith('row'))
+  ) {
+    return true;
+  }
+  if (cs.display === 'grid' || cs.display === 'inline-grid') {
+    if (cs.gridAutoFlow?.toLowerCase().includes('column')) return true;
+    const cols = cs.gridTemplateColumns?.trim().toLowerCase() ?? '';
+    if (cols && cols !== 'none') {
+      // Multi-track grid template (e.g. "1fr 1fr", "200px 1fr", "repeat(2, ...)") stays horizontal.
+      // F-015: Strip named grid line tokens like "[main-start] 1fr [main-end]" before counting tracks.
+      if (/\brepeat\(\s*(?:auto-fill|auto-fit|[2-9]\d*)/i.test(cols)) return true;
+      const normalizedCols = cols.replace(/\[[^\]]*\]/g, ' ').trim();
+      const trackCount = normalizedCols ? normalizedCols.split(/\s+/).filter(Boolean).length : 0;
+      if (trackCount >= 2) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isStyledBoxContainer(sourceEl: HTMLElement): boolean {
+  if (HEADING_TAGS.has(sourceEl.tagName)) return false;
+  const cs = window.getComputedStyle(sourceEl);
+  if (isMultiColumnOrHorizontalSelf(cs)) return false;
+
+  const hasBg = !isTransparentColor(cs.backgroundColor);
+  const hasBorder = hasVisibleBorder(cs);
+  const hasCardShape =
+    parseFloat(cs.borderTopLeftRadius || '0') >= 4 &&
+    (parseFloat(cs.paddingTop || '0') >= 6 || parseFloat(cs.paddingLeft || '0') >= 8);
+  const hasPreLines = PREFORMATTED_WHITE_SPACE.has(cs.whiteSpace?.trim().toLowerCase() ?? '');
+  return hasBg || hasBorder || hasCardShape || hasPreLines;
+}
+
+function shouldPreserveLineBreaks(el: HTMLElement): boolean {
+  if (el.querySelector('br')) return true;
+  const ws = window.getComputedStyle(el).whiteSpace?.trim().toLowerCase() ?? '';
+  return PREFORMATTED_WHITE_SPACE.has(ws);
+}
+
+function normalizeExtractedText(raw: string, preserveLineBreaks: boolean): string {
+  if (!preserveLineBreaks) {
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\f\v]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function isValidNonZeroCssValue(value: string | undefined): boolean {
@@ -86,19 +227,28 @@ function clearHiddenNested(el: HTMLElement): void {
   clearTypographyVars(el);
 }
 
-function shouldNestInside(sourceEl: HTMLElement): boolean {
-  if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) return true;
-  const parent = sourceEl.parentElement;
-  if (!parent) return false;
-  const pcs = window.getComputedStyle(parent);
-  if (pcs.display === 'grid' || pcs.display === 'inline-grid') return true;
+function getNestingPlacement(sourceEl: HTMLElement): {
+  nest: boolean;
+  styledCard: boolean;
+  phrasingNest: boolean;
+} {
   if (
-    (pcs.display === 'flex' || pcs.display === 'inline-flex') &&
-    (!pcs.flexDirection || pcs.flexDirection.startsWith('row'))
+    PHRASING_NEST_TAGS.has(sourceEl.tagName) ||
+    (HEADING_TAGS.has(sourceEl.tagName) && sourceEl.parentElement?.tagName === 'SUMMARY')
   ) {
-    return true;
+    return { nest: true, styledCard: false, phrasingNest: true };
   }
-  return false;
+  if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
+    return { nest: true, styledCard: false, phrasingNest: false };
+  }
+  const parent = sourceEl.parentElement;
+  if (parent && isHorizontalLayout(window.getComputedStyle(parent))) {
+    return { nest: true, styledCard: false, phrasingNest: false };
+  }
+  if (isStyledBoxContainer(sourceEl)) {
+    return { nest: true, styledCard: true, phrasingNest: false };
+  }
+  return { nest: false, styledCard: false, phrasingNest: false };
 }
 
 function collectTextFromChildren(root: Node, excludeButtons: boolean): string {
@@ -113,6 +263,10 @@ function collectTextFromChildren(root: Node, excludeButtons: boolean): string {
       ) {
         continue;
       }
+      if (tag === 'BR') {
+        text += '\n';
+        continue;
+      }
       text += collectTextFromChildren(node, excludeButtons);
     } else if (node.nodeType === Node.TEXT_NODE) {
       text += node.textContent ?? '';
@@ -122,15 +276,30 @@ function collectTextFromChildren(root: Node, excludeButtons: boolean): string {
 }
 
 function extractSourceText(el: HTMLElement): string {
-  // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD or flex/grid containers
-  return collectTextFromChildren(el, false).replace(/\s+/g, ' ').trim();
+  // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD or styled cards
+  return normalizeExtractedText(collectTextFromChildren(el, false), shouldPreserveLineBreaks(el));
 }
 
 function extractTextExcludingButtons(el: HTMLElement): string {
-  return collectTextFromChildren(el, true).replace(/\s+/g, ' ').trim();
+  return normalizeExtractedText(collectTextFromChildren(el, true), shouldPreserveLineBreaks(el));
 }
 
-function collectFormattedChildren(root: Node, plainLength: number, inBold: boolean): string {
+function isNearViewport(el: HTMLElement, fallbackBlock?: HTMLElement): boolean {
+  // F-009: When Chinese mode hides sourceEl (display: none -> zero rect), measure the connected translation sibling.
+  const target =
+    el.dataset.lrHiddenSource === 'true' && fallbackBlock?.isConnected ? fallbackBlock : el;
+  if (typeof target.getBoundingClientRect !== 'function') return true;
+  const rect = target.getBoundingClientRect();
+  const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+  return rect.bottom >= -240 && rect.top <= vh + 240;
+}
+
+function collectFormattedChildren(
+  root: Node,
+  plainLength: number,
+  inBold: boolean,
+  preserveLineBreaks: boolean,
+): string {
   let out = '';
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
@@ -138,19 +307,29 @@ function collectFormattedChildren(root: Node, plainLength: number, inBold: boole
       if (node.classList.contains('lr-bilingual-block') || IGNORED_TEXT_TAGS.has(tag)) {
         continue;
       }
+      if (tag === 'BR') {
+        out += '\n';
+        continue;
+      }
       if (!inBold && (tag === 'STRONG' || tag === 'B')) {
         const raw = collectTextFromChildren(node, false);
+        const hasHardBreak = preserveLineBreaks && raw.includes('\n');
         const inner = raw.replace(/\s+/g, ' ').trim();
-        if (inner.length >= 2 && inner.length <= 80 && inner.length < plainLength * 0.85) {
+        if (
+          !hasHardBreak &&
+          inner.length >= 2 &&
+          inner.length <= 80 &&
+          inner.length < plainLength * 0.85
+        ) {
           const lead = /^\s/.test(raw) ? ' ' : '';
           const trail = /\s$/.test(raw) ? ' ' : '';
           out += `${lead}**${inner}**${trail}`;
           continue;
         }
-        out += collectFormattedChildren(node, plainLength, true);
+        out += collectFormattedChildren(node, plainLength, true, preserveLineBreaks);
         continue;
       }
-      out += collectFormattedChildren(node, plainLength, inBold);
+      out += collectFormattedChildren(node, plainLength, inBold, preserveLineBreaks);
     } else if (node.nodeType === Node.TEXT_NODE) {
       out += node.textContent ?? '';
     }
@@ -159,30 +338,176 @@ function collectFormattedChildren(root: Node, plainLength: number, inBold: boole
 }
 
 function extractFormattedSourceText(el: HTMLElement): string {
-  const plain = extractSourceText(el);
+  const preserveLineBreaks = shouldPreserveLineBreaks(el);
+  const plain = normalizeExtractedText(collectTextFromChildren(el, false), preserveLineBreaks);
   if (!plain) return '';
-  return collectFormattedChildren(el, plain.length, false).replace(/\s+/g, ' ').trim();
+  return normalizeExtractedText(
+    collectFormattedChildren(el, plain.length, false, preserveLineBreaks),
+    preserveLineBreaks,
+  );
 }
 
-function renderSafeFormattedText(container: HTMLElement, text: string): void {
-  container.replaceChildren();
-  const pattern = /\*\*([^*\n]+?)\*\*/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+/**
+ * Exact pre-feature (main) formatted source extractor for lossless DB v3 cache compatibility:
+ * treats <br> as an empty element, collapses all whitespace to single spaces, and wraps <strong>/<b>
+ * without the post-feature hasHardBreak exemption.
+ */
+function collectLegacyTextFromChildren(root: Node): string {
+  let text = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (node.classList.contains('lr-bilingual-block') || IGNORED_TEXT_TAGS.has(tag)) {
+        continue;
+      }
+      text += collectLegacyTextFromChildren(node);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      text += node.textContent ?? '';
     }
-    const strong = document.createElement('strong');
-    strong.textContent = match[1];
-    container.appendChild(strong);
-    lastIndex = match.index + match[0].length;
   }
+  return text;
+}
 
-  if (lastIndex < text.length) {
-    container.appendChild(document.createTextNode(text.slice(lastIndex)));
+function collectLegacyFormattedChildren(root: Node, plainLength: number, inBold: boolean): string {
+  let out = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (node.classList.contains('lr-bilingual-block') || IGNORED_TEXT_TAGS.has(tag)) {
+        continue;
+      }
+      if (!inBold && (tag === 'STRONG' || tag === 'B')) {
+        const raw = collectLegacyTextFromChildren(node);
+        const inner = raw.replace(/\s+/g, ' ').trim();
+        if (inner.length >= 2 && inner.length <= 80 && inner.length < plainLength * 0.85) {
+          const lead = /^\s/.test(raw) ? ' ' : '';
+          const trail = /\s$/.test(raw) ? ' ' : '';
+          out += `${lead}**${inner}**${trail}`;
+          continue;
+        }
+        out += collectLegacyFormattedChildren(node, plainLength, true);
+        continue;
+      }
+      out += collectLegacyFormattedChildren(node, plainLength, inBold);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent ?? '';
+    }
   }
+  return out;
+}
+
+function extractLegacyFormattedSourceText(el: HTMLElement): string {
+  const plain = collectLegacyTextFromChildren(el).replace(/\s+/g, ' ').trim();
+  if (!plain) return '';
+  return collectLegacyFormattedChildren(el, plain.length, false).replace(/\s+/g, ' ').trim();
+}
+
+function makeMemoryCacheKey(formattedText: string, legacyIdentity: string | undefined): string {
+  return `K:${formattedText.length}:${formattedText}:${legacyIdentity ?? ''}`;
+}
+
+function makeSourceRevisionKey(formattedText: string, legacyIdentity: string | undefined): string {
+  return `${formattedText.length}:${formattedText}:${legacyIdentity ?? ''}`;
+}
+
+function renderSafeFormattedText(
+  container: HTMLElement,
+  text: string,
+  options?: { enableHighlights?: boolean; streaming?: boolean },
+): void {
+  container.replaceChildren();
+  const tokens = parseSafeInlineMarkup(text, {
+    enableHighlights: options?.enableHighlights ?? true,
+    streaming: options?.streaming ?? false,
+  });
+
+  for (const token of tokens) {
+    if (token.type === 'text') {
+      container.appendChild(document.createTextNode(token.value));
+    } else if (token.type === 'bold') {
+      const strong = document.createElement('strong');
+      strong.textContent = token.value;
+      container.appendChild(strong);
+    } else {
+      const mark = document.createElement('mark');
+      mark.className = 'lr-key-highlight';
+      if (token.bold) {
+        const strong = document.createElement('strong');
+        strong.textContent = token.value;
+        mark.appendChild(strong);
+      } else {
+        mark.textContent = token.value;
+      }
+      container.appendChild(mark);
+    }
+  }
+}
+
+/**
+ * Single native-control predicate shared across discovery, live eligibility, and Chinese-mode placement:
+ * - Form inputs, nested forms, and editable elements are always blocking controls.
+ * - <button> is blocking if explicit type="submit"|"reset", OR if type is omitted/invalid AND
+ *   the button is associated with a form (inside <form>, .form !== null, or has [form] attribute).
+ * - Explicit <button type="button"> is an operable non-blocking inline control even when form-associated.
+ */
+function isBlockingFormControl(el: Element): boolean {
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'FORM' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  if (
+    el.hasAttribute('contenteditable') &&
+    el.getAttribute('contenteditable')?.trim().toLowerCase() !== 'false'
+  ) {
+    return true;
+  }
+  if (tag === 'BUTTON') {
+    const rawType = el.getAttribute('type')?.trim().toLowerCase();
+    if (rawType === 'submit' || rawType === 'reset') return true;
+    if (rawType === 'button') return false;
+    // Omitted or invalid type defaults to submit when associated with a form
+    const btn = el as HTMLButtonElement;
+    return btn.form !== null || el.closest('form') !== null || el.hasAttribute('form');
+  }
+  return false;
+}
+
+function hasBlockingFormControlDescendant(el: HTMLElement): boolean {
+  const candidates = el.querySelectorAll(CONTROL_CANDIDATE_SELECTOR);
+  for (const ctrl of Array.from(candidates)) {
+    if (isBlockingFormControl(ctrl)) return true;
+  }
+  return false;
+}
+
+function hasOperableInlineControl(el: HTMLElement): boolean {
+  if (el.querySelector('label, summary')) return true;
+  const buttons = el.querySelectorAll('button');
+  for (const btn of Array.from(buttons)) {
+    if (!isBlockingFormControl(btn)) return true;
+  }
+  return false;
+}
+
+function isEligibleReadableElement(el: HTMLElement): boolean {
+  if (!el.isConnected) return false;
+  if (el.closest(EXCLUDED_ANCESTORS)) return false;
+  if (hasBlockingFormControlDescendant(el)) return false;
+  if (el.querySelector('button')) {
+    if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) return false;
+  }
+  if (el.querySelector(NESTED_CONTAINER_CHILDREN)) return false;
+  return true;
+}
+
+function isTranslatableElementText(el: HTMLElement, text: string): boolean {
+  if (SHORT_LABEL_TAGS.has(el.tagName)) {
+    return isTranslatableHeadingText(text);
+  }
+  if (el.tagName === 'DIV') {
+    return isTranslatableProseText(text, { minChars: 12, minLatin: 8 });
+  }
+  return isTranslatableProseText(text, { minChars: 8, minLatin: 6 });
 }
 
 function isTranslatableHeadingText(text: string): boolean {
@@ -201,9 +526,8 @@ function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
 
   for (const el of all) {
     if (el.closest(EXCLUDED_ANCESTORS)) continue;
-    if (el.querySelector(FORM_CONTROL_CHILDREN)) continue;
+    if (hasBlockingFormControlDescendant(el)) continue;
     if (el.querySelector('button')) {
-      if (el.tagName === 'DIV') continue;
       if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
     }
     if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
@@ -211,12 +535,12 @@ function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
     if (el.tagName === 'DIV') {
       if (el.querySelector(LEAF_DIV_FORBIDDEN_CHILDREN)) continue;
       const text = extractSourceText(el);
-      if (text.length < 25 || !isEnglishText(text)) continue;
+      if (!isTranslatableProseText(text, { minChars: 12, minLatin: 8 })) continue;
       rawAccepted.push(el);
       continue;
     }
 
-    if (HEADING_TAGS.has(el.tagName)) {
+    if (SHORT_LABEL_TAGS.has(el.tagName)) {
       if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
       const text = extractSourceText(el);
       if (!isTranslatableHeadingText(text)) continue;
@@ -227,12 +551,11 @@ function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
     // Skip container elements that wrap other block paragraphs to avoid duplicate translations
     if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
     const text = extractSourceText(el);
-    if (text.length < 15) continue;
-    if (!isEnglishText(text)) continue;
+    if (!isTranslatableProseText(text, { minChars: 8, minLatin: 6 })) continue;
     rawAccepted.push(el);
   }
 
-  // Deduplicate ancestors if a nested candidate (e.g. leaf div inside li/td) was already accepted
+  // Deduplicate ancestors if a nested candidate (e.g. leaf div inside li/td, or h2 inside summary) was already accepted
   const acceptedSet = new Set(rawAccepted);
   const ancestorsToDrop = new Set<HTMLElement>();
   for (const el of rawAccepted) {
@@ -256,6 +579,18 @@ function findTopLevelMainElements(root: ParentNode): HTMLElement[] {
   });
 }
 
+function findTopLevelWrapperUnderBody(
+  el: HTMLElement,
+  bodyEl: Element,
+  mainEl: HTMLElement,
+): HTMLElement {
+  let cur: HTMLElement = el;
+  while (cur.parentElement && cur.parentElement !== bodyEl && !cur.parentElement.contains(mainEl)) {
+    cur = cur.parentElement;
+  }
+  return cur;
+}
+
 function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
   const allBlocks = collectReadableBlocksIn(root);
   if (allBlocks.length === 0) return allBlocks;
@@ -273,16 +608,49 @@ function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] 
 
   const allChars = allBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
   const mainChars = mainBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
-  if (allChars > 0 && mainChars / allChars >= 0.5) {
-    return mainBlocks;
+  if (allChars === 0 || mainChars / allChars < 0.5) {
+    return allBlocks;
   }
 
-  return allBlocks;
+  // Dominant single <main> / [role="main"] detected:
+  // Always keep <main> blocks; outside <main>, keep any semantic content panel (>= 1 eligible block)
+  // and keep generic wrappers only when substantive (>= 2 blocks OR >= 60 chars), skipping small promo widgets.
+  const keptSet = new Set<HTMLElement>(mainBlocks);
+  const genericGroups = new Map<HTMLElement, HTMLElement[]>();
+  const bodyEl = root as Element;
+
+  for (const el of allBlocks) {
+    if (keptSet.has(el)) continue;
+    const semanticContainer = el.closest(SEMANTIC_CONTENT_CONTAINERS);
+    if (semanticContainer && !semanticContainer.contains(mainEl)) {
+      keptSet.add(el);
+      continue;
+    }
+    const wrapper = findTopLevelWrapperUnderBody(el, bodyEl, mainEl);
+    const list = genericGroups.get(wrapper) ?? [];
+    list.push(el);
+    genericGroups.set(wrapper, list);
+  }
+
+  for (const group of genericGroups.values()) {
+    const groupChars = group.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+    if (group.length >= 2 || groupChars >= 60) {
+      for (const el of group) {
+        keptSet.add(el);
+      }
+    }
+  }
+
+  return allBlocks.filter((el) => keptSet.has(el));
 }
 
 export class BilingualTranslator {
   private mode: PageTranslationMode = 'off';
   private style: BilingualStyle;
+  private translationStyle: TranslationStyle;
+  private sessionTranslationStyle: TranslationStyle;
+  private highlightKeyPoints: boolean;
+  private forcedRetranslateIntent: ForcedRetranslateIntent | null = null;
   private readonly batchSize: number;
   private readonly maxBatchChars: number;
   private readonly maxConcurrent: number;
@@ -291,8 +659,12 @@ export class BilingualTranslator {
   private readonly onRestoreStateChangeCallback?: BilingualTranslatorOptions['onRestoreStateChange'];
   private readonly onBatchSettledCallback?: BilingualTranslatorOptions['onBatchSettled'];
   private readonly getPageUrl: () => string;
-  private readonly cache = new Map<string, string>();
+  private readonly cache = new Map<string, CachedTranslationEntry>();
   private readonly injectedBySource = new Map<HTMLElement, HTMLElement>();
+  private readonly sourceTextByElement = new Map<HTMLElement, string>();
+  private readonly renderedSourceTextByElement = new Map<HTMLElement, string>();
+  private sourceRevisionByElement = new WeakMap<HTMLElement, string>();
+  private renderedRevisionByElement = new WeakMap<HTMLElement, string>();
   private readonly observedSet = new Set<HTMLElement>();
   private readonly pendingSet = new Set<HTMLElement>();
   private readonly inFlightSet = new Set<HTMLElement>();
@@ -308,6 +680,7 @@ export class BilingualTranslator {
   private controller: AbortController | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private mutationTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly textUpdateTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
 
   constructor(options: BilingualTranslatorOptions) {
     if (!options.translateBatchStream && !options.translateBatch) {
@@ -321,6 +694,9 @@ export class BilingualTranslator {
       options.getPageUrl ??
       (() => (typeof window !== 'undefined' ? window.location.href : ''));
     this.style = options.style;
+    this.translationStyle = options.translationStyle ?? 'standard';
+    this.sessionTranslationStyle = this.translationStyle;
+    this.highlightKeyPoints = options.highlightKeyPoints ?? true;
     this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
     this.maxBatchChars = options.maxBatchChars ?? DEFAULT_MAX_BATCH_CHARS;
     this.maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
@@ -345,11 +721,145 @@ export class BilingualTranslator {
     this.onRestoreStateChangeCallback?.(this.getRestoreState());
   }
 
+  private getLegacySourceIdentity(el: HTMLElement, formattedText: string): string | undefined {
+    if (this.sessionTranslationStyle !== 'standard') {
+      return undefined;
+    }
+    const legacy = extractLegacyFormattedSourceText(el);
+    return legacy && legacy !== formattedText ? legacy : undefined;
+  }
+
+  private getElementSourceSnapshot(el: HTMLElement): {
+    formattedText: string;
+    legacyIdentity: string | undefined;
+    revision: string;
+  } {
+    const formattedText = extractFormattedSourceText(el);
+    const legacyIdentity = formattedText
+      ? this.getLegacySourceIdentity(el, formattedText)
+      : undefined;
+    const revision = formattedText ? makeSourceRevisionKey(formattedText, legacyIdentity) : '';
+    return { formattedText, legacyIdentity, revision };
+  }
+
+  private getMemoryCacheEntry(
+    el: HTMLElement,
+    formattedText: string,
+    legacyIdentity?: string,
+  ): CachedTranslationEntry | undefined {
+    const leg =
+      legacyIdentity !== undefined
+        ? legacyIdentity
+        : this.getLegacySourceIdentity(el, formattedText);
+    return this.cache.get(
+      makeMemoryCacheKey(formattedText, this.sessionTranslationStyle === 'standard' ? leg : undefined),
+    );
+  }
+
+  private setMemoryCacheEntry(
+    formattedText: string,
+    legacyIdentity: string | undefined,
+    entry: CachedTranslationEntry,
+  ): void {
+    this.cache.set(
+      makeMemoryCacheKey(
+        formattedText,
+        this.sessionTranslationStyle === 'standard' ? legacyIdentity : undefined,
+      ),
+      entry,
+    );
+  }
+
+  private setTrackedSource(el: HTMLElement, formattedText: string, revision: string): void {
+    this.sourceTextByElement.set(el, formattedText);
+    this.sourceRevisionByElement.set(el, revision);
+  }
+
+  private clearTrackedSource(el: HTMLElement): void {
+    this.sourceTextByElement.delete(el);
+    this.sourceRevisionByElement.delete(el);
+  }
+
+  private setRenderedSource(el: HTMLElement, formattedText: string, revision: string): void {
+    this.renderedSourceTextByElement.set(el, formattedText);
+    this.renderedRevisionByElement.set(el, revision);
+  }
+
+  private fulfillPendingFromMemoryCache(skipBypass: boolean): void {
+    let restoreStateChanged = false;
+    for (const el of Array.from(this.pendingSet)) {
+      if (skipBypass && this.bypassElements.has(el)) continue;
+      const { formattedText, legacyIdentity, revision } = this.getElementSourceSnapshot(el);
+      if (!formattedText) continue;
+      const cached = this.getMemoryCacheEntry(el, formattedText, legacyIdentity);
+      if (!cached) continue;
+      this.pendingSet.delete(el);
+      this.setTrackedSource(el, formattedText, revision);
+      this.setRenderedSource(el, formattedText, revision);
+      if (this.uncachedRestoredSet.delete(el) && this.restoreCacheOnly) {
+        restoreStateChanged = true;
+      }
+      this.renderTranslation(el, cached.text, {
+        loading: false,
+        streaming: false,
+        isError: false,
+        enableHighlights: cached.markupFormat === 'v1-hl',
+      });
+    }
+    if (restoreStateChanged) {
+      this.emitRestoreState();
+    }
+  }
+
   setStyle(style: BilingualStyle): void {
     this.style = style;
     for (const block of this.injectedBySource.values()) {
       block.dataset.lrStyle = style;
     }
+  }
+
+  setHighlightKeyPoints(enabled: boolean): void {
+    this.highlightKeyPoints = Boolean(enabled);
+    const val = this.highlightKeyPoints ? 'on' : 'off';
+    for (const block of this.injectedBySource.values()) {
+      block.dataset.lrHighlights = val;
+    }
+  }
+
+  setTranslationStyle(
+    style: TranslationStyle,
+    options?: { allowLiveFromCacheOnly?: boolean },
+  ): void {
+    const normalized: TranslationStyle = style === 'concise' ? 'concise' : 'standard';
+    const allowLiveFromCacheOnly = Boolean(options?.allowLiveFromCacheOnly);
+    if (
+      this.translationStyle === normalized &&
+      !(allowLiveFromCacheOnly && this.restoreCacheOnly && this.mode !== 'off')
+    ) {
+      return;
+    }
+
+    this.translationStyle = normalized;
+    this.clearMemoryCache();
+
+    if (this.mode === 'off') {
+      return;
+    }
+
+    const prevMode = this.mode;
+    if (this.restoreCacheOnly && !allowLiveFromCacheOnly) {
+      // Passive external style broadcast on a cache-only restored tab MUST stay cache-only (0 LLM calls, INV-1)
+      this.restoreCachedMode(prevMode);
+      return;
+    }
+
+    this.cleanupActiveTranslation();
+    this.restoreCacheOnly = false;
+    this.uncachedRestoredSet.clear();
+    this.sessionGeneration += 1;
+    this.mode = prevMode;
+    this.emitRestoreState();
+    this.startObservers();
   }
 
   setMode(mode: PageTranslationMode): void {
@@ -415,15 +925,26 @@ export class BilingualTranslator {
     this.restoreCacheOnly = false;
 
     for (const [sourceEl, block] of Array.from(this.injectedBySource.entries())) {
+      const currentSnapshot = sourceEl.isConnected
+        ? this.getElementSourceSnapshot(sourceEl)
+        : { formattedText: '', legacyIdentity: undefined, revision: '' };
+      const renderedRevision = this.renderedRevisionByElement.get(sourceEl);
       const isFinalized =
+        block.isConnected &&
         block.dataset.lrLoading === 'false' &&
         block.dataset.lrStreaming === 'false' &&
-        block.dataset.lrError === 'false';
+        block.dataset.lrError === 'false' &&
+        Boolean(currentSnapshot.formattedText) &&
+        currentSnapshot.revision === renderedRevision;
       if (!isFinalized) {
         block.remove();
         delete sourceEl.dataset.lrHiddenSource;
         clearHiddenNested(sourceEl);
         this.injectedBySource.delete(sourceEl);
+        this.renderedSourceTextByElement.delete(sourceEl);
+        this.renderedRevisionByElement.delete(sourceEl);
+        this.sourceTextByElement.delete(sourceEl);
+        this.sourceRevisionByElement.delete(sourceEl);
       }
     }
 
@@ -445,11 +966,19 @@ export class BilingualTranslator {
     this.observeReadableBlocks();
   }
 
-  retranslateCurrentPage(targetMode: 'bilingual' | 'chinese'): void {
+  retranslateCurrentPage(
+    targetMode: 'bilingual' | 'chinese',
+    intent?: ForcedRetranslateIntent,
+  ): void {
+    if (intent?.translationStyle) {
+      this.translationStyle = intent.translationStyle;
+    }
+    this.cacheGeneration += 1;
     this.cache.clear();
     this.restoreCacheOnly = false;
     this.uncachedRestoredSet.clear();
     this.cleanupActiveTranslation();
+    this.forcedRetranslateIntent = intent ?? null;
 
     if (document.body) {
       for (const el of collectReadableBlocks(document.body)) {
@@ -522,6 +1051,9 @@ export class BilingualTranslator {
       mo.observe(document.body, {
         childList: true,
         subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['contenteditable', 'type', 'form'],
       });
     }
     return mo;
@@ -529,6 +1061,7 @@ export class BilingualTranslator {
 
   private startObservers(): void {
     this.sessionPageUrl = normalizePageUrl(this.getPageUrl());
+    this.sessionTranslationStyle = this.translationStyle;
     this.controller = new AbortController();
     this.observer = this.createIntersectionObserver();
 
@@ -542,6 +1075,7 @@ export class BilingualTranslator {
   private cleanupActiveTranslation(): void {
     this.sessionGeneration += 1;
     this.mode = 'off';
+    this.forcedRetranslateIntent = null;
     this.controller?.abort();
     this.controller = null;
     this.observer?.disconnect();
@@ -556,9 +1090,17 @@ export class BilingualTranslator {
       clearTimeout(this.mutationTimer);
       this.mutationTimer = null;
     }
+    for (const timer of this.textUpdateTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.textUpdateTimers.clear();
     this.pendingSet.clear();
     this.inFlightSet.clear();
     this.observedSet.clear();
+    this.sourceTextByElement.clear();
+    this.renderedSourceTextByElement.clear();
+    this.sourceRevisionByElement = new WeakMap<HTMLElement, string>();
+    this.renderedRevisionByElement = new WeakMap<HTMLElement, string>();
     this.bypassElements = new WeakSet<HTMLElement>();
     this.activeBatches = 0;
 
@@ -583,6 +1125,15 @@ export class BilingualTranslator {
       if (sourceEl.isConnected) continue;
       block.remove();
       this.injectedBySource.delete(sourceEl);
+      this.sourceTextByElement.delete(sourceEl);
+      this.sourceRevisionByElement.delete(sourceEl);
+      this.renderedSourceTextByElement.delete(sourceEl);
+      this.renderedRevisionByElement.delete(sourceEl);
+      const pendingTimer = this.textUpdateTimers.get(sourceEl);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        this.textUpdateTimers.delete(sourceEl);
+      }
       this.observedSet.delete(sourceEl);
       this.pendingSet.delete(sourceEl);
       this.inFlightSet.delete(sourceEl);
@@ -597,6 +1148,8 @@ export class BilingualTranslator {
       this.observedSet.delete(sourceEl);
       this.pendingSet.delete(sourceEl);
       this.inFlightSet.delete(sourceEl);
+      this.sourceTextByElement.delete(sourceEl);
+      this.sourceRevisionByElement.delete(sourceEl);
       if (this.uncachedRestoredSet.delete(sourceEl)) {
         restoreStateChanged = true;
       }
@@ -635,17 +1188,216 @@ export class BilingualTranslator {
   private isOwnUiNode(node: Node | null): boolean {
     if (!node) return false;
     const el = node instanceof Element ? node : node.parentElement;
-    return el ? el.closest('#luminaread-root, .lr-bilingual-block') !== null : false;
+    return el
+      ? el.closest('#luminaread-root, .lr-bilingual-block, .lr-encounter-mark') !== null
+      : false;
+  }
+
+  private findTrackedSourceForNode(node: Node | null): HTMLElement | null {
+    let cur: Node | null = node;
+    while (cur) {
+      if (cur instanceof HTMLElement && this.sourceTextByElement.has(cur)) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  private removeBlockAndResetSource(sourceEl: HTMLElement): void {
+    const existing = this.injectedBySource.get(sourceEl);
+    if (existing) {
+      existing.remove();
+      this.injectedBySource.delete(sourceEl);
+    }
+    delete sourceEl.dataset.lrHiddenSource;
+    clearHiddenNested(sourceEl);
+    this.renderedSourceTextByElement.delete(sourceEl);
+    this.renderedRevisionByElement.delete(sourceEl);
+  }
+
+  private recheckSingleSourceBlock(sourceEl: HTMLElement): void {
+    if (this.mode === 'off') return;
+    if (!isEligibleReadableElement(sourceEl)) {
+      this.removeBlockAndResetSource(sourceEl);
+      this.sourceTextByElement.delete(sourceEl);
+      this.sourceRevisionByElement.delete(sourceEl);
+      this.observedSet.delete(sourceEl);
+      this.observer?.unobserve(sourceEl);
+      this.pendingSet.delete(sourceEl);
+      if (this.uncachedRestoredSet.delete(sourceEl) && this.restoreCacheOnly) {
+        this.emitRestoreState();
+      }
+      return;
+    }
+    if (this.inFlightSet.has(sourceEl) || this.pendingSet.has(sourceEl)) {
+      return;
+    }
+
+    const prevRevision = this.sourceRevisionByElement.get(sourceEl) ?? '';
+    const existingBlock = this.injectedBySource.get(sourceEl);
+    const blockDetached = Boolean(existingBlock && !existingBlock.isConnected);
+    const {
+      formattedText: nextText,
+      legacyIdentity: nextLegacy,
+      revision: nextRevision,
+    } = this.getElementSourceSnapshot(sourceEl);
+
+    if (!nextText || !isTranslatableElementText(sourceEl, nextText)) {
+      if (existingBlock) {
+        this.removeBlockAndResetSource(sourceEl);
+      }
+      this.sourceTextByElement.delete(sourceEl);
+      this.sourceRevisionByElement.delete(sourceEl);
+      this.observedSet.delete(sourceEl);
+      this.observer?.unobserve(sourceEl);
+      return;
+    }
+
+    if (nextRevision === prevRevision && !blockDetached) {
+      if (existingBlock && existingBlock.isConnected) {
+        // F-007: Reapply visibility even when prose text is unchanged (e.g., empty/icon-only inline button added/removed)
+        this.applyModeToBlock(sourceEl, existingBlock);
+      }
+      return;
+    }
+
+    const cached = this.getMemoryCacheEntry(sourceEl, nextText, nextLegacy);
+    if (this.restoreCacheOnly) {
+      if (cached) {
+        this.sourceTextByElement.set(sourceEl, nextText);
+        this.sourceRevisionByElement.set(sourceEl, nextRevision);
+        this.renderedSourceTextByElement.set(sourceEl, nextText);
+        this.renderedRevisionByElement.set(sourceEl, nextRevision);
+        if (this.uncachedRestoredSet.delete(sourceEl)) {
+          this.emitRestoreState();
+        }
+        this.renderTranslation(sourceEl, cached.text, {
+          loading: false,
+          streaming: false,
+          isError: false,
+          enableHighlights: cached.markupFormat === 'v1-hl',
+        });
+      } else {
+        // Keep 0-token invariant: unhide updated source and mark as uncached for optional continuation
+        this.removeBlockAndResetSource(sourceEl);
+        this.sourceTextByElement.set(sourceEl, nextText);
+        this.sourceRevisionByElement.set(sourceEl, nextRevision);
+        if (!this.uncachedRestoredSet.has(sourceEl)) {
+          this.uncachedRestoredSet.add(sourceEl);
+          this.emitRestoreState();
+        }
+      }
+      return;
+    }
+
+    if (cached) {
+      this.sourceTextByElement.set(sourceEl, nextText);
+      this.sourceRevisionByElement.set(sourceEl, nextRevision);
+      this.renderedSourceTextByElement.set(sourceEl, nextText);
+      this.renderedRevisionByElement.set(sourceEl, nextRevision);
+      this.renderTranslation(sourceEl, cached.text, {
+        loading: false,
+        streaming: false,
+        isError: false,
+        enableHighlights: cached.markupFormat === 'v1-hl',
+      });
+      return;
+    }
+
+    if (!isNearViewport(sourceEl, existingBlock)) {
+      // Defer offscreen re-translation until the element intersects the viewport again
+      this.removeBlockAndResetSource(sourceEl);
+      this.sourceTextByElement.delete(sourceEl);
+      this.sourceRevisionByElement.delete(sourceEl);
+      this.observedSet.add(sourceEl);
+      this.observer?.observe(sourceEl);
+      return;
+    }
+
+    this.sourceTextByElement.set(sourceEl, nextText);
+    this.sourceRevisionByElement.set(sourceEl, nextRevision);
+    this.pendingSet.add(sourceEl);
+    this.scheduleFlush();
+  }
+
+  private scheduleTextUpdateFor(sourceEl: HTMLElement): void {
+    const existing = this.textUpdateTimers.get(sourceEl);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      this.textUpdateTimers.delete(sourceEl);
+      this.recheckSingleSourceBlock(sourceEl);
+    }, TEXT_UPDATE_DEBOUNCE_MS);
+    this.textUpdateTimers.set(sourceEl, timer);
   }
 
   private handleMutations(mutations: MutationRecord[]): void {
     if (this.mode === 'off' || typeof Element === 'undefined') return;
     let hasExternalAddition = false;
     let hasExternalRemoval = false;
+    const updatedTrackedSources = new Set<HTMLElement>();
 
     for (const mutation of mutations) {
-      if (mutation.type !== 'childList') continue;
       if (this.isOwnUiNode(mutation.target)) continue;
+
+      if (mutation.type === 'attributes') {
+        if (mutation.target instanceof HTMLElement) {
+          // 1. Keep ancestor-to-descendant invalidation (e.g., ancestor contenteditable toggled to true)
+          for (const tracked of Array.from(this.sourceTextByElement.keys())) {
+            if (tracked === mutation.target || mutation.target.contains(tracked)) {
+              if (!isEligibleReadableElement(tracked)) {
+                this.removeBlockAndResetSource(tracked);
+                this.sourceTextByElement.delete(tracked);
+                this.sourceRevisionByElement.delete(tracked);
+                this.observedSet.delete(tracked);
+                this.observer?.unobserve(tracked);
+                this.pendingSet.delete(tracked);
+                if (this.uncachedRestoredSet.delete(tracked) && this.restoreCacheOnly) {
+                  this.emitRestoreState();
+                }
+                const pendingTimer = this.textUpdateTimers.get(tracked);
+                if (pendingTimer) {
+                  clearTimeout(pendingTimer);
+                  this.textUpdateTimers.delete(tracked);
+                }
+              }
+            }
+          }
+          // 2. F-007: Route descendant attribute mutations (e.g., <button type="submit"> / [form]) to tracked source ancestor
+          const trackedAncestor = this.findTrackedSourceForNode(mutation.target);
+          if (trackedAncestor) {
+            updatedTrackedSources.add(trackedAncestor);
+          }
+          // 3. Rediscover blocks that transitioned from ineligible -> eligible (e.g., submit -> button, contenteditable -> false)
+          hasExternalAddition = true;
+        }
+        continue;
+      }
+
+      if (mutation.type === 'characterData') {
+        const tracked = this.findTrackedSourceForNode(mutation.target);
+        if (tracked) {
+          updatedTrackedSources.add(tracked);
+        } else {
+          hasExternalAddition = true;
+        }
+        continue;
+      }
+
+      if (mutation.type !== 'childList') continue;
+
+      const trackedTarget = this.findTrackedSourceForNode(mutation.target);
+      if (trackedTarget) {
+        const hasExternalChildChange = [
+          ...Array.from(mutation.addedNodes),
+          ...Array.from(mutation.removedNodes),
+        ].some((n) => !this.isOwnUiNode(n));
+        if (hasExternalChildChange) {
+          updatedTrackedSources.add(trackedTarget);
+        }
+      }
 
       if (!hasExternalAddition && mutation.addedNodes.length > 0) {
         for (const added of Array.from(mutation.addedNodes)) {
@@ -669,12 +1421,14 @@ export class BilingualTranslator {
           }
         }
       }
-
-      if (hasExternalAddition && hasExternalRemoval) break;
     }
 
     if (hasExternalRemoval) {
       this.pruneDisconnectedBlocks();
+    }
+
+    for (const sourceEl of updatedTrackedSources) {
+      this.scheduleTextUpdateFor(sourceEl);
     }
 
     if (!hasExternalAddition) return;
@@ -689,13 +1443,23 @@ export class BilingualTranslator {
 
   private handleVisibleBlock(el: HTMLElement): void {
     if (this.mode === 'off' || !el.isConnected) return;
-    if (this.injectedBySource.has(el) || this.inFlightSet.has(el)) return;
-    const text = extractFormattedSourceText(el);
+    const existingBlock = this.injectedBySource.get(el);
+    if ((existingBlock && existingBlock.isConnected) || this.inFlightSet.has(el)) return;
+    const { formattedText: text, legacyIdentity, revision } = this.getElementSourceSnapshot(el);
     if (!text) return;
-    const cached = this.cache.get(text);
-    if (cached) {
-      this.renderTranslation(el, cached, { loading: false, streaming: false, isError: false });
-      return;
+    this.setTrackedSource(el, text, revision);
+    if (!this.bypassElements.has(el)) {
+      const cached = this.getMemoryCacheEntry(el, text, legacyIdentity);
+      if (cached) {
+        this.setRenderedSource(el, text, revision);
+        this.renderTranslation(el, cached.text, {
+          loading: false,
+          streaming: false,
+          isError: false,
+          enableHighlights: cached.markupFormat === 'v1-hl',
+        });
+        return;
+      }
     }
     this.pendingSet.add(el);
     this.scheduleFlush();
@@ -717,10 +1481,22 @@ export class BilingualTranslator {
         return;
       }
 
+      for (const el of Array.from(this.pendingSet)) {
+        if (!isEligibleReadableElement(el)) {
+          this.pendingSet.delete(el);
+          this.bypassElements.delete(el);
+          this.removeBlockAndResetSource(el);
+          this.clearTrackedSource(el);
+        }
+      }
+      if (this.pendingSet.size === 0) break;
+
       const batch: HTMLElement[] = [];
       let batchChars = 0;
 
       if (this.restoreCacheOnly) {
+        this.fulfillPendingFromMemoryCache(false);
+        if (this.pendingSet.size === 0) break;
         for (const el of this.pendingSet) {
           const textLen = extractFormattedSourceText(el).length;
           if (
@@ -741,6 +1517,21 @@ export class BilingualTranslator {
         void this.runBatch(batch, { cacheOnly: true });
         continue;
       }
+
+      for (const el of Array.from(this.pendingSet)) {
+        if (!isNearViewport(el, this.injectedBySource.get(el))) {
+          this.pendingSet.delete(el);
+          // F-016: Preserve this.bypassElements membership when deferring an offscreen forced-retranslation block
+          this.removeBlockAndResetSource(el);
+          this.clearTrackedSource(el);
+          this.observedSet.add(el);
+          this.observer?.observe(el);
+        }
+      }
+      if (this.pendingSet.size === 0) break;
+
+      this.fulfillPendingFromMemoryCache(true);
+      if (this.pendingSet.size === 0) break;
 
       let hasBypassCandidate = false;
       for (const el of this.pendingSet) {
@@ -791,65 +1582,135 @@ export class BilingualTranslator {
     const capturedPageUrl = this.sessionPageUrl || liveUrl;
     const capturedTitle = document.title || '';
     const texts = batch.map((el) => extractFormattedSourceText(el));
+    const legacyIdentities = batch.map((el, i) => this.getLegacySourceIdentity(el, texts[i]));
+    const batchRevisions = batch.map((_, i) => makeSourceRevisionKey(texts[i], legacyIdentities[i]));
+    batch.forEach((el, i) => {
+      this.setTrackedSource(el, texts[i], batchRevisions[i]);
+    });
     const completedIndices = new Set<number>();
     const isCacheOnly = Boolean(batchOpts.cacheOnly);
+    const isBypass = Boolean(batchOpts.bypassCache);
+    const forcedIntent = isBypass ? this.forcedRetranslateIntent : null;
+    const effectiveStyle = forcedIntent?.translationStyle ?? this.sessionTranslationStyle;
+    const legacyTexts =
+      effectiveStyle === 'standard'
+        ? batch.map((_, idx) => {
+            const legacy = legacyIdentities[idx];
+            const collapsedNew = texts[idx].replace(/\s+/g, ' ').trim();
+            return legacy !== undefined && legacy !== collapsedNew ? legacy : undefined;
+          })
+        : undefined;
+    const hasLegacyTexts = Boolean(legacyTexts && legacyTexts.some((t) => t !== undefined));
     const requestOptions: BatchTranslateOptions = {
       ...(isCacheOnly ? { cacheOnly: true } : {}),
-      ...(batchOpts.bypassCache ? { bypassCache: true } : {}),
+      ...(isBypass ? { bypassCache: true } : {}),
       pageUrl: capturedPageUrl,
+      translationStyle: effectiveStyle,
+      ...(hasLegacyTexts ? { legacyTexts } : {}),
+      ...(forcedIntent?.expectedPageUrl !== undefined
+        ? { expectedPageUrl: forcedIntent.expectedPageUrl }
+        : {}),
+      ...(forcedIntent?.expectedProviderFingerprint !== undefined
+        ? { expectedProviderFingerprint: forcedIntent.expectedProviderFingerprint }
+        : {}),
+      ...(forcedIntent?.expectedProfileGeneration !== undefined
+        ? { expectedProfileGeneration: forcedIntent.expectedProfileGeneration }
+        : {}),
     };
     this.activeBatches += 1;
     let hadError = false;
 
     try {
-      const translations = this.translateBatchStream
+      const rawBatchResult = this.translateBatchStream
         ? await this.translateBatchStream(
             texts,
             capturedTitle,
             signal,
-            (idx, text, done) => {
+            (
+              ...progressArgs: [
+                index: number,
+                text: string,
+                done: boolean,
+                markupFormat?: TranslationMarkupFormat,
+              ]
+            ) => {
+              const [idx, text, done, progressMarkupFormat] = progressArgs;
               if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
               const el = batch[idx];
               if (!el) return;
 
+              // Preserve explicit legacy `undefined` when progress callback passed a 4th argument;
+              // default to 'v1-hl' only for legacy 3-argument test mocks.
+              const resolvedFormat: TranslationMarkupFormat | undefined =
+                progressArgs.length >= 4 ? (progressMarkupFormat ?? undefined) : 'v1-hl';
+              const enableHighlights = resolvedFormat === 'v1-hl';
+
               if (done) {
                 completedIndices.add(idx);
                 this.inFlightSet.delete(el);
-                if (!el.isConnected) return;
+                if (!isEligibleReadableElement(el)) {
+                  this.removeBlockAndResetSource(el);
+                  this.clearTrackedSource(el);
+                  return;
+                }
+                const liveRevision = this.getElementSourceSnapshot(el).revision;
                 const trimmed = text.trim();
                 if (trimmed) {
                   if (batchCacheGen === this.cacheGeneration) {
-                    this.cache.set(texts[idx], trimmed);
+                    this.setMemoryCacheEntry(texts[idx], legacyIdentities[idx], {
+                      text: trimmed,
+                      markupFormat: resolvedFormat,
+                    });
+                  }
+                  if (
+                    this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
+                    liveRevision !== batchRevisions[idx]
+                  ) {
+                    return;
                   }
                   if (this.uncachedRestoredSet.delete(el)) {
                     this.emitRestoreState();
                   }
+                  this.setRenderedSource(el, texts[idx], batchRevisions[idx]);
                   this.renderTranslation(el, trimmed, {
                     loading: false,
                     streaming: false,
                     isError: false,
+                    enableHighlights,
                   });
                 } else if (isCacheOnly) {
                   if (!this.uncachedRestoredSet.has(el)) {
                     this.uncachedRestoredSet.add(el);
                     this.emitRestoreState();
                   }
-                } else {
+                } else if (
+                  this.sourceRevisionByElement.get(el) === batchRevisions[idx] &&
+                  liveRevision === batchRevisions[idx]
+                ) {
                   this.renderTranslation(el, '（该段译文暂缺，可重试）', {
                     loading: false,
                     streaming: false,
                     isError: true,
+                    enableHighlights: false,
                   });
                 }
                 return;
               }
 
-              if (!el.isConnected || isCacheOnly) return;
+              if (!isEligibleReadableElement(el) || isCacheOnly) return;
+              const liveRevision = this.getElementSourceSnapshot(el).revision;
+              if (
+                this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
+                liveRevision !== batchRevisions[idx]
+              ) {
+                return;
+              }
               if (!completedIndices.has(idx) && text.trim().length > 0) {
                 this.renderTranslation(el, text, {
                   loading: false,
                   streaming: true,
                   isError: false,
+                  enableHighlights,
                 });
               }
             },
@@ -857,37 +1718,67 @@ export class BilingualTranslator {
           )
         : await this.translateBatch!(texts, capturedTitle, signal, requestOptions);
 
+      const translations = Array.isArray(rawBatchResult)
+        ? rawBatchResult
+        : rawBatchResult.translations;
+      const batchMarkupFormats = Array.isArray(rawBatchResult)
+        ? undefined
+        : rawBatchResult.markupFormats;
+
       if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
 
       let restoreStateChanged = false;
       batch.forEach((el, idx) => {
         if (completedIndices.has(idx)) return;
         this.inFlightSet.delete(el);
+        if (!isEligibleReadableElement(el)) {
+          this.removeBlockAndResetSource(el);
+          this.clearTrackedSource(el);
+          return;
+        }
+        const liveRevision = this.getElementSourceSnapshot(el).revision;
         const translated = translations[idx]?.trim();
+        const resolvedFormat: TranslationMarkupFormat | undefined = batchMarkupFormats
+          ? (batchMarkupFormats[idx] ?? undefined)
+          : 'v1-hl';
+        const enableHighlights = resolvedFormat === 'v1-hl';
         if (translated) {
           if (batchCacheGen === this.cacheGeneration) {
-            this.cache.set(texts[idx], translated);
+            this.setMemoryCacheEntry(texts[idx], legacyIdentities[idx], {
+              text: translated,
+              markupFormat: resolvedFormat,
+            });
+          }
+          if (
+            this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
+            liveRevision !== batchRevisions[idx]
+          ) {
+            return;
           }
           if (this.uncachedRestoredSet.delete(el)) {
             restoreStateChanged = true;
           }
-          if (el.isConnected) {
-            this.renderTranslation(el, translated, {
-              loading: false,
-              streaming: false,
-              isError: false,
-            });
-          }
+          this.setRenderedSource(el, texts[idx], batchRevisions[idx]);
+          this.renderTranslation(el, translated, {
+            loading: false,
+            streaming: false,
+            isError: false,
+            enableHighlights,
+          });
         } else if (isCacheOnly) {
-          if (el.isConnected && !this.uncachedRestoredSet.has(el)) {
+          if (!this.uncachedRestoredSet.has(el)) {
             this.uncachedRestoredSet.add(el);
             restoreStateChanged = true;
           }
-        } else if (el.isConnected) {
+        } else if (
+          this.sourceRevisionByElement.get(el) === batchRevisions[idx] &&
+          liveRevision === batchRevisions[idx]
+        ) {
           this.renderTranslation(el, '（该段译文暂缺，可重试）', {
             loading: false,
             streaming: false,
             isError: true,
+            enableHighlights: false,
           });
         }
       });
@@ -907,11 +1798,12 @@ export class BilingualTranslator {
             this.uncachedRestoredSet.add(el);
             restoreStateChanged = true;
           }
-        } else if (el.isConnected) {
+        } else if (el.isConnected && this.sourceRevisionByElement.get(el) === batchRevisions[idx]) {
           this.renderTranslation(el, `翻译暂不可用：${msg}`, {
             loading: false,
             streaming: false,
             isError: true,
+            enableHighlights: false,
           });
         }
       });
@@ -922,6 +1814,75 @@ export class BilingualTranslator {
       if (gen === this.sessionGeneration && !signal.aborted) {
         this.activeBatches = Math.max(0, this.activeBatches - 1);
         this.onBatchSettledCallback?.({ hadError });
+        if (this.isEnabled()) {
+          let cacheOnlyStateChanged = false;
+          for (let i = 0; i < batch.length; i++) {
+            const el = batch[i];
+            if (this.inFlightSet.has(el) || this.pendingSet.has(el)) continue;
+            if (!isEligibleReadableElement(el)) {
+              this.removeBlockAndResetSource(el);
+              this.clearTrackedSource(el);
+              this.observedSet.delete(el);
+              this.observer?.unobserve(el);
+              if (this.uncachedRestoredSet.delete(el)) {
+                cacheOnlyStateChanged = true;
+              }
+              continue;
+            }
+            const {
+              formattedText: latestText,
+              legacyIdentity: latestLegacy,
+              revision: latestRevision,
+            } = this.getElementSourceSnapshot(el);
+            if (!latestText || !isTranslatableElementText(el, latestText)) {
+              // F-017 + F-011: Remove stuck loading placeholder and clear tracking + observedSet so identical text can recover (A -> empty -> A)
+              this.removeBlockAndResetSource(el);
+              this.clearTrackedSource(el);
+              this.observedSet.delete(el);
+              this.observer?.unobserve(el);
+              if (this.uncachedRestoredSet.delete(el)) {
+                cacheOnlyStateChanged = true;
+              }
+              continue;
+            }
+            // Skip if a newer batch already rendered this exact latest revision
+            if (latestRevision === this.renderedRevisionByElement.get(el)) continue;
+            if (latestRevision === batchRevisions[i]) continue;
+            const cachedLatest = this.getMemoryCacheEntry(el, latestText, latestLegacy);
+            if (cachedLatest) {
+              this.setTrackedSource(el, latestText, latestRevision);
+              this.setRenderedSource(el, latestText, latestRevision);
+              if (this.uncachedRestoredSet.delete(el)) {
+                cacheOnlyStateChanged = true;
+              }
+              this.renderTranslation(el, cachedLatest.text, {
+                loading: false,
+                streaming: false,
+                isError: false,
+                enableHighlights: cachedLatest.markupFormat === 'v1-hl',
+              });
+            } else if (this.restoreCacheOnly) {
+              // F-010: Source mutated while cache-only batch was in flight; never hide newer source
+              this.removeBlockAndResetSource(el);
+              this.setTrackedSource(el, latestText, latestRevision);
+              if (!this.uncachedRestoredSet.has(el)) {
+                this.uncachedRestoredSet.add(el);
+                cacheOnlyStateChanged = true;
+              }
+            } else if (isNearViewport(el, this.injectedBySource.get(el))) {
+              this.setTrackedSource(el, latestText, latestRevision);
+              this.pendingSet.add(el);
+            } else {
+              this.removeBlockAndResetSource(el);
+              this.clearTrackedSource(el);
+              this.observedSet.add(el);
+              this.observer?.observe(el);
+            }
+          }
+          if (cacheOnlyStateChanged && this.restoreCacheOnly) {
+            this.emitRestoreState();
+          }
+        }
         if (this.isEnabled() && this.pendingSet.size > 0) {
           this.drainQueue();
         }
@@ -934,7 +1895,12 @@ export class BilingualTranslator {
     const isStreaming = block.dataset.lrStreaming === 'true';
     const isError = block.dataset.lrError === 'true';
     const effectiveMode: 'bilingual' | 'chinese' =
-      this.mode === 'chinese' && !isLoading && !isStreaming && !isError && !hasEmbeddedMedia(sourceEl)
+      this.mode === 'chinese' &&
+      !isLoading &&
+      !isStreaming &&
+      !isError &&
+      !hasEmbeddedMedia(sourceEl) &&
+      !hasOperableInlineControl(sourceEl)
         ? 'chinese'
         : 'bilingual';
 
@@ -989,23 +1955,47 @@ export class BilingualTranslator {
     text: string,
     state: RenderTranslationState,
   ): void {
+    const placement = getNestingPlacement(sourceEl);
+    const desiredTag = placement.phrasingNest ? 'SPAN' : 'DIV';
     let block = this.injectedBySource.get(sourceEl);
+    if (block && block.tagName.toUpperCase() !== desiredTag) {
+      block.remove();
+      block = undefined;
+    }
     if (!block) {
-      block = document.createElement('div');
+      block = document.createElement(placement.phrasingNest ? 'span' : 'div');
       block.className = 'lr-bilingual-block';
       block.dataset.lrStyle = this.style;
+      block.dataset.lrHighlights = this.highlightKeyPoints ? 'on' : 'off';
       block.setAttribute('lang', 'zh-CN');
-      if (shouldNestInside(sourceEl)) {
+      this.injectedBySource.set(sourceEl, block);
+    } else {
+      block.dataset.lrHighlights = this.highlightKeyPoints ? 'on' : 'off';
+    }
+    if (placement.styledCard) {
+      block.dataset.lrNestedCard = 'true';
+    } else {
+      delete block.dataset.lrNestedCard;
+    }
+    const needsAttach =
+      !block.isConnected ||
+      (placement.nest
+        ? block.parentElement !== sourceEl
+        : block.previousElementSibling !== sourceEl);
+    if (needsAttach) {
+      if (placement.nest) {
         sourceEl.appendChild(block);
       } else {
         sourceEl.insertAdjacentElement('afterend', block);
       }
-      this.injectedBySource.set(sourceEl, block);
     }
     block.dataset.lrLoading = state.loading ? 'true' : 'false';
     block.dataset.lrStreaming = state.streaming ? 'true' : 'false';
     block.dataset.lrError = state.isError ? 'true' : 'false';
-    renderSafeFormattedText(block, text);
+    renderSafeFormattedText(block, text, {
+      enableHighlights: state.enableHighlights ?? true,
+      streaming: state.streaming,
+    });
     this.applyModeToBlock(sourceEl, block);
   }
 }

@@ -28,7 +28,60 @@ interface PriceDraft {
   output: string;
 }
 
+type LiveSyncedField =
+  | 'hiddenDockDomains'
+  | 'showFloatingDock'
+  | 'translationStyle'
+  | 'highlightKeyPoints'
+  | 'profileGeneration'
+  | 'floatingDockTopRatio'
+  | 'preferredTranslationMode';
+
+type DirtyField = 'showFloatingDock' | 'translationStyle' | 'highlightKeyPoints';
+
+type DirtyFieldValues = {
+  [K in DirtyField]: Settings[K];
+};
+
+const DIRTY_FIELDS: readonly DirtyField[] = [
+  'showFloatingDock',
+  'translationStyle',
+  'highlightKeyPoints',
+];
+
+interface ExternalFieldRecord<T> {
+  value: T;
+  version: number;
+}
+
+type LatestExternalFields = {
+  [K in LiveSyncedField]?: ExternalFieldRecord<Settings[K]>;
+};
+
+interface EditRevs {
+  showFloatingDock: number;
+  translationStyle: number;
+  highlightKeyPoints: number;
+}
+
+interface PendingSaveEcho {
+  id: number;
+  startStorageVersion: number;
+  startEditRevs: EditRevs;
+  patchSent: Partial<Pick<Settings, DirtyField>>;
+  consumedEchoFields: Partial<Record<DirtyField, boolean>>;
+  completed: boolean;
+}
+
 const SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
+
+function areStringArraysEqual(a: unknown, b: readonly string[]): boolean {
+  if (!Array.isArray(a) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 const DEFAULT_FAST_DRAFT: ProviderConfig = {
   ...DEFAULT_SETTINGS.primaryProvider,
@@ -180,6 +233,146 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   );
   const [newDomain, setNewDomain] = useState('');
   const showFloatingDockDirtyRef = useRef(false);
+  const translationStyleDirtyRef = useRef(false);
+  const highlightKeyPointsDirtyRef = useRef(false);
+  const showFloatingDockEditRevRef = useRef(0);
+  const translationStyleEditRevRef = useRef(0);
+  const highlightKeyPointsEditRevRef = useRef(0);
+  const latestLocalDirtyValuesRef = useRef<DirtyFieldValues>({
+    showFloatingDock: DEFAULT_SETTINGS.showFloatingDock,
+    translationStyle: DEFAULT_SETTINGS.translationStyle,
+    highlightKeyPoints: DEFAULT_SETTINGS.highlightKeyPoints,
+  });
+  const storageVersionRef = useRef(0);
+  const latestExternalFieldsRef = useRef<LatestExternalFields>({});
+  const maxProfileGenerationRef = useRef(DEFAULT_SETTINGS.profileGeneration);
+  const saveSeqRef = useRef(0);
+  const pendingSaveEchoesRef = useRef<PendingSaveEcho[]>([]);
+
+  const pruneCompletedSaveEchoes = () => {
+    const dirtyState: Record<DirtyField, { dirty: boolean; editRev: number }> = {
+      showFloatingDock: {
+        dirty: showFloatingDockDirtyRef.current,
+        editRev: showFloatingDockEditRevRef.current,
+      },
+      translationStyle: {
+        dirty: translationStyleDirtyRef.current,
+        editRev: translationStyleEditRevRef.current,
+      },
+      highlightKeyPoints: {
+        dirty: highlightKeyPointsDirtyRef.current,
+        editRev: highlightKeyPointsEditRevRef.current,
+      },
+    };
+
+    pendingSaveEchoesRef.current = pendingSaveEchoesRef.current.filter((save) => {
+      if (!save.completed) return true;
+      let hasRemaining = false;
+      for (const field of DIRTY_FIELDS) {
+        if (!(field in save.patchSent) || save.consumedEchoFields[field]) continue;
+        const { dirty, editRev } = dirtyState[field];
+        if (dirty && editRev > save.startEditRevs[field]) {
+          hasRemaining = true;
+        } else {
+          save.consumedEchoFields[field] = true;
+        }
+      }
+      return hasRemaining;
+    });
+  };
+
+  const resolveLiveSyncedOverrides = (
+    incoming: Settings,
+    startStorageVersion: number,
+    startEditRevs: EditRevs,
+  ): {
+    overrides: Pick<Settings, LiveSyncedField>;
+    keepDirty: Record<DirtyField, boolean>;
+  } => {
+    const ext = latestExternalFieldsRef.current;
+
+    const resolveDirtyField = <K extends DirtyField>(
+      field: K,
+      dirty: boolean,
+      currentEditRev: number,
+      localValue: Settings[K],
+    ): { value: Settings[K]; keepDirty: boolean } => {
+      if (dirty && currentEditRev > startEditRevs[field]) {
+        return {
+          value: localValue,
+          keepDirty: true,
+        };
+      }
+      const extRecord = ext[field];
+      if (extRecord && extRecord.version > startStorageVersion) {
+        return {
+          value: extRecord.value,
+          keepDirty: false,
+        };
+      }
+      return {
+        value: incoming[field],
+        keepDirty: false,
+      };
+    };
+
+    const showFloatingDockRes = resolveDirtyField(
+      'showFloatingDock',
+      showFloatingDockDirtyRef.current,
+      showFloatingDockEditRevRef.current,
+      latestLocalDirtyValuesRef.current.showFloatingDock,
+    );
+    const translationStyleRes = resolveDirtyField(
+      'translationStyle',
+      translationStyleDirtyRef.current,
+      translationStyleEditRevRef.current,
+      latestLocalDirtyValuesRef.current.translationStyle,
+    );
+    const highlightKeyPointsRes = resolveDirtyField(
+      'highlightKeyPoints',
+      highlightKeyPointsDirtyRef.current,
+      highlightKeyPointsEditRevRef.current,
+      latestLocalDirtyValuesRef.current.highlightKeyPoints,
+    );
+
+    const hiddenDockDomains =
+      ext.hiddenDockDomains && ext.hiddenDockDomains.version > startStorageVersion
+        ? ext.hiddenDockDomains.value
+        : incoming.hiddenDockDomains;
+
+    const floatingDockTopRatio =
+      ext.floatingDockTopRatio && ext.floatingDockTopRatio.version > startStorageVersion
+        ? ext.floatingDockTopRatio.value
+        : incoming.floatingDockTopRatio;
+
+    const preferredTranslationMode =
+      ext.preferredTranslationMode && ext.preferredTranslationMode.version > startStorageVersion
+        ? ext.preferredTranslationMode.value
+        : incoming.preferredTranslationMode;
+
+    const profileGeneration = Math.max(
+      maxProfileGenerationRef.current,
+      incoming.profileGeneration,
+      ext.profileGeneration?.value ?? 0,
+    );
+
+    return {
+      overrides: {
+        hiddenDockDomains,
+        showFloatingDock: showFloatingDockRes.value,
+        translationStyle: translationStyleRes.value,
+        highlightKeyPoints: highlightKeyPointsRes.value,
+        profileGeneration,
+        floatingDockTopRatio,
+        preferredTranslationMode,
+      },
+      keepDirty: {
+        showFloatingDock: showFloatingDockRes.keepDirty,
+        translationStyle: translationStyleRes.keepDirty,
+        highlightKeyPoints: highlightKeyPointsRes.keepDirty,
+      },
+    };
+  };
 
   const primaryFp = makeProviderFingerprint(settings.primaryProvider);
   const fastFp = makeProviderFingerprint(fastDraft);
@@ -192,11 +385,206 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
     setFastPriceDraft(buildPriceDraft(fastDraft, settings.customModelPricing));
   }, [fastFp, settings.customModelPricing]);
 
+  // Subscribe to chrome.storage.onChanged BEFORE issuing the initial GET_SETTINGS request
+  // so external updates arriving while GET_SETTINGS is in flight are always observed.
   useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged?.addListener) return;
+
+    const isSupersededOwnSaveEcho = <K extends DirtyField>(
+      field: K,
+      incomingValue: Settings[K],
+      currentDirty: boolean,
+      currentEditRev: number,
+    ): boolean => {
+      for (const save of pendingSaveEchoesRef.current) {
+        if (
+          !save.consumedEchoFields[field] &&
+          field in save.patchSent &&
+          save.patchSent[field] === incomingValue
+        ) {
+          save.consumedEchoFields[field] = true;
+          return currentDirty && currentEditRev > save.startEditRevs[field];
+        }
+      }
+      return false;
+    };
+
+    const handleStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'local') return;
+      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
+      if (!rawNew || typeof rawNew !== 'object') return;
+
+      const rawOld = changes[SETTINGS_STORAGE_KEY]?.oldValue as Partial<Settings> | undefined;
+      const nextVersion = ++storageVersionRef.current;
+
+      const hiddenDockDomainsChanged =
+        Array.isArray(rawNew.hiddenDockDomains) &&
+        (rawOld === undefined ||
+          !areStringArraysEqual(rawOld.hiddenDockDomains, rawNew.hiddenDockDomains));
+      const showFloatingDockRawChanged =
+        typeof rawNew.showFloatingDock === 'boolean' &&
+        (rawOld === undefined || rawNew.showFloatingDock !== rawOld.showFloatingDock);
+      const translationStyleRawChanged =
+        (rawNew.translationStyle === 'standard' || rawNew.translationStyle === 'concise') &&
+        (rawOld === undefined || rawNew.translationStyle !== rawOld.translationStyle);
+      const highlightKeyPointsRawChanged =
+        typeof rawNew.highlightKeyPoints === 'boolean' &&
+        (rawOld === undefined || rawNew.highlightKeyPoints !== rawOld.highlightKeyPoints);
+      const profileGenerationChanged =
+        typeof rawNew.profileGeneration === 'number' &&
+        (rawOld === undefined ||
+          rawNew.profileGeneration !== rawOld.profileGeneration ||
+          rawNew.profileGeneration > maxProfileGenerationRef.current);
+      const floatingDockTopRatioChanged =
+        typeof rawNew.floatingDockTopRatio === 'number' &&
+        (rawOld === undefined || rawNew.floatingDockTopRatio !== rawOld.floatingDockTopRatio);
+      const preferredTranslationModeChanged =
+        (rawNew.preferredTranslationMode === 'bilingual' ||
+          rawNew.preferredTranslationMode === 'chinese') &&
+        (rawOld === undefined ||
+          rawNew.preferredTranslationMode !== rawOld.preferredTranslationMode);
+
+      const applyShowFloatingDock =
+        showFloatingDockRawChanged &&
+        !isSupersededOwnSaveEcho(
+          'showFloatingDock',
+          rawNew.showFloatingDock as boolean,
+          showFloatingDockDirtyRef.current,
+          showFloatingDockEditRevRef.current,
+        );
+      const applyTranslationStyle =
+        translationStyleRawChanged &&
+        !isSupersededOwnSaveEcho(
+          'translationStyle',
+          rawNew.translationStyle as Settings['translationStyle'],
+          translationStyleDirtyRef.current,
+          translationStyleEditRevRef.current,
+        );
+      const applyHighlightKeyPoints =
+        highlightKeyPointsRawChanged &&
+        !isSupersededOwnSaveEcho(
+          'highlightKeyPoints',
+          rawNew.highlightKeyPoints as boolean,
+          highlightKeyPointsDirtyRef.current,
+          highlightKeyPointsEditRevRef.current,
+        );
+
+      const ext = latestExternalFieldsRef.current;
+      if (hiddenDockDomainsChanged) {
+        ext.hiddenDockDomains = {
+          value: rawNew.hiddenDockDomains as string[],
+          version: nextVersion,
+        };
+      }
+      if (applyShowFloatingDock) {
+        showFloatingDockDirtyRef.current = false;
+        ext.showFloatingDock = {
+          value: rawNew.showFloatingDock as boolean,
+          version: nextVersion,
+        };
+      }
+      if (applyTranslationStyle) {
+        translationStyleDirtyRef.current = false;
+        ext.translationStyle = {
+          value: rawNew.translationStyle as Settings['translationStyle'],
+          version: nextVersion,
+        };
+      }
+      if (applyHighlightKeyPoints) {
+        highlightKeyPointsDirtyRef.current = false;
+        ext.highlightKeyPoints = {
+          value: rawNew.highlightKeyPoints as boolean,
+          version: nextVersion,
+        };
+      }
+      if (profileGenerationChanged) {
+        const nextProfileGen = Math.max(
+          maxProfileGenerationRef.current,
+          rawNew.profileGeneration as number,
+        );
+        maxProfileGenerationRef.current = nextProfileGen;
+        ext.profileGeneration = {
+          value: nextProfileGen,
+          version: nextVersion,
+        };
+      }
+      if (floatingDockTopRatioChanged) {
+        ext.floatingDockTopRatio = {
+          value: rawNew.floatingDockTopRatio as number,
+          version: nextVersion,
+        };
+      }
+      if (preferredTranslationModeChanged) {
+        ext.preferredTranslationMode = {
+          value: rawNew.preferredTranslationMode as Settings['preferredTranslationMode'],
+          version: nextVersion,
+        };
+      }
+
+      pruneCompletedSaveEchoes();
+
+      setSettings((prev) => ({
+        ...prev,
+        hiddenDockDomains: hiddenDockDomainsChanged
+          ? (rawNew.hiddenDockDomains as string[])
+          : prev.hiddenDockDomains,
+        showFloatingDock: applyShowFloatingDock
+          ? (rawNew.showFloatingDock as boolean)
+          : prev.showFloatingDock,
+        translationStyle: applyTranslationStyle
+          ? (rawNew.translationStyle as Settings['translationStyle'])
+          : prev.translationStyle,
+        highlightKeyPoints: applyHighlightKeyPoints
+          ? (rawNew.highlightKeyPoints as boolean)
+          : prev.highlightKeyPoints,
+        profileGeneration: profileGenerationChanged
+          ? Math.max(prev.profileGeneration, rawNew.profileGeneration as number)
+          : prev.profileGeneration,
+        floatingDockTopRatio: floatingDockTopRatioChanged
+          ? (rawNew.floatingDockTopRatio as number)
+          : prev.floatingDockTopRatio,
+        preferredTranslationMode: preferredTranslationModeChanged
+          ? (rawNew.preferredTranslationMode as Settings['preferredTranslationMode'])
+          : prev.preferredTranslationMode,
+      }));
+    };
+
+    chrome.storage.onChanged.addListener(handleStorageChange);
+    return () => {
+      chrome.storage.onChanged.removeListener(handleStorageChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadStartStorageVersion = storageVersionRef.current;
+    const loadStartEditRevs: EditRevs = {
+      showFloatingDock: showFloatingDockEditRevRef.current,
+      translationStyle: translationStyleEditRevRef.current,
+      highlightKeyPoints: highlightKeyPointsEditRevRef.current,
+    };
+
     void (async () => {
       try {
         const loaded = await sendBgMessage<Settings>({ type: 'GET_SETTINGS' });
-        setSettings(loaded);
+        if (cancelled) return;
+        maxProfileGenerationRef.current = Math.max(
+          maxProfileGenerationRef.current,
+          loaded.profileGeneration,
+        );
+        const { overrides } = resolveLiveSyncedOverrides(
+          loaded,
+          loadStartStorageVersion,
+          loadStartEditRevs,
+        );
+        setSettings((prev) => ({
+          ...loaded,
+          ...overrides,
+          profileGeneration: Math.max(prev.profileGeneration, overrides.profileGeneration),
+        }));
         if (loaded.fastTranslationProvider) {
           setEnableFastModel(true);
           setFastDraft(loaded.fastTranslationProvider);
@@ -210,6 +598,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           sendBgMessage<GlobalUsageSummary>({ type: 'GET_USAGE_SUMMARY', limit: 10 }),
           sendBgMessage<{ count: number }>({ type: 'GET_TRANSLATION_CACHE_STATS' }),
         ]);
+        if (cancelled) return;
         if (summary) {
           setUsageSummary(summary);
         }
@@ -223,6 +612,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       if (typeof chrome !== 'undefined' && chrome.commands?.getAll) {
         try {
           const all = await chrome.commands.getAll();
+          if (cancelled) return;
           setCommands(
             all
               .filter((c) => c.name === 'open-dialog-bubble' || c.name === 'toggle-bilingual')
@@ -237,50 +627,9 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         }
       }
     })();
-  }, []);
 
-  useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged?.addListener) return;
-
-    const handleStorageChange = (
-      changes: Record<string, chrome.storage.StorageChange>,
-      areaName: string,
-    ) => {
-      if (areaName !== 'local') return;
-      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
-      if (!rawNew || typeof rawNew !== 'object') return;
-
-      const rawOld = changes[SETTINGS_STORAGE_KEY]?.oldValue as Partial<Settings> | undefined;
-      const showFloatingDockExternallyChanged =
-        typeof rawNew.showFloatingDock === 'boolean' &&
-        (rawOld === undefined || rawNew.showFloatingDock !== rawOld.showFloatingDock);
-
-      if (showFloatingDockExternallyChanged) {
-        showFloatingDockDirtyRef.current = false;
-      }
-      setSettings((prev) => ({
-        ...prev,
-        hiddenDockDomains: Array.isArray(rawNew.hiddenDockDomains)
-          ? rawNew.hiddenDockDomains
-          : prev.hiddenDockDomains,
-        showFloatingDock: showFloatingDockExternallyChanged
-          ? (rawNew.showFloatingDock as boolean)
-          : prev.showFloatingDock,
-        floatingDockTopRatio:
-          typeof rawNew.floatingDockTopRatio === 'number'
-            ? rawNew.floatingDockTopRatio
-            : prev.floatingDockTopRatio,
-        preferredTranslationMode:
-          rawNew.preferredTranslationMode === 'bilingual' ||
-          rawNew.preferredTranslationMode === 'chinese'
-            ? rawNew.preferredTranslationMode
-            : prev.preferredTranslationMode,
-      }));
-    };
-
-    chrome.storage.onChanged.addListener(handleStorageChange);
     return () => {
-      chrome.storage.onChanged.removeListener(handleStorageChange);
+      cancelled = true;
     };
   }, []);
 
@@ -388,31 +737,86 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       }
     }
 
+    const patch: Partial<Settings> = {
+      primaryProvider: settings.primaryProvider,
+      fastTranslationProvider: enableFastModel ? fastDraft : null,
+      autoSaveLookups: settings.autoSaveLookups,
+      showSelectionTrigger: settings.showSelectionTrigger,
+      globalDoNotDisturb: settings.globalDoNotDisturb,
+      mutedDomains: settings.mutedDomains,
+      theme: settings.theme,
+      bilingualStyle: settings.bilingualStyle,
+      autoRestorePageTranslation: settings.autoRestorePageTranslation,
+      customModelPricing: nextCustomModelPricing,
+    };
+    const dirtyPatch: Partial<Pick<Settings, DirtyField>> = {};
+    if (showFloatingDockDirtyRef.current) {
+      patch.showFloatingDock = latestLocalDirtyValuesRef.current.showFloatingDock;
+      dirtyPatch.showFloatingDock = patch.showFloatingDock;
+    }
+    if (translationStyleDirtyRef.current) {
+      patch.translationStyle = latestLocalDirtyValuesRef.current.translationStyle;
+      dirtyPatch.translationStyle = patch.translationStyle;
+    }
+    if (highlightKeyPointsDirtyRef.current) {
+      patch.highlightKeyPoints = latestLocalDirtyValuesRef.current.highlightKeyPoints;
+      dirtyPatch.highlightKeyPoints = patch.highlightKeyPoints;
+    }
+
+    const saveId = ++saveSeqRef.current;
+    const saveStartStorageVersion = storageVersionRef.current;
+    const saveStartEditRevs: EditRevs = {
+      showFloatingDock: showFloatingDockEditRevRef.current,
+      translationStyle: translationStyleEditRevRef.current,
+      highlightKeyPoints: highlightKeyPointsEditRevRef.current,
+    };
+    const saveRecord: PendingSaveEcho = {
+      id: saveId,
+      startStorageVersion: saveStartStorageVersion,
+      startEditRevs: saveStartEditRevs,
+      patchSent: dirtyPatch,
+      consumedEchoFields: {},
+      completed: false,
+    };
+    pendingSaveEchoesRef.current.push(saveRecord);
+
     try {
-      const patch: Partial<Settings> = {
-        primaryProvider: settings.primaryProvider,
-        fastTranslationProvider: enableFastModel ? fastDraft : null,
-        autoSaveLookups: settings.autoSaveLookups,
-        showSelectionTrigger: settings.showSelectionTrigger,
-        globalDoNotDisturb: settings.globalDoNotDisturb,
-        mutedDomains: settings.mutedDomains,
-        theme: settings.theme,
-        bilingualStyle: settings.bilingualStyle,
-        autoRestorePageTranslation: settings.autoRestorePageTranslation,
-        customModelPricing: nextCustomModelPricing,
-      };
-      if (showFloatingDockDirtyRef.current) {
-        patch.showFloatingDock = settings.showFloatingDock;
-      }
       const saved = await sendBgMessage<Settings>({
         type: 'SAVE_SETTINGS',
         patch,
       });
-      showFloatingDockDirtyRef.current = false;
-      setSettings(saved);
-      onSettingsChanged?.(saved);
+      saveRecord.completed = true;
+      maxProfileGenerationRef.current = Math.max(
+        maxProfileGenerationRef.current,
+        saved.profileGeneration,
+      );
+      if (saveId !== saveSeqRef.current) {
+        pruneCompletedSaveEchoes();
+        return;
+      }
+
+      const { overrides, keepDirty } = resolveLiveSyncedOverrides(
+        saved,
+        saveStartStorageVersion,
+        saveStartEditRevs,
+      );
+      showFloatingDockDirtyRef.current = keepDirty.showFloatingDock;
+      translationStyleDirtyRef.current = keepDirty.translationStyle;
+      highlightKeyPointsDirtyRef.current = keepDirty.highlightKeyPoints;
+      pruneCompletedSaveEchoes();
+
+      const merged: Settings = {
+        ...saved,
+        ...overrides,
+      };
+      setSettings((prev) => ({
+        ...merged,
+        profileGeneration: Math.max(prev.profileGeneration, merged.profileGeneration),
+      }));
+      onSettingsChanged?.(merged);
       setStatusMessage({ kind: 'calm', text: '配置已保存并同步到本地请求规则。' });
     } catch (err) {
+      pendingSaveEchoesRef.current = pendingSaveEchoesRef.current.filter((s) => s !== saveRecord);
       setStatusMessage({
         kind: 'warn',
         text: err instanceof Error ? err.message : '保存失败',
@@ -742,7 +1146,43 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           <span>全局安静勿扰（暂停所有网页的旧词重遇下划线提示）</span>
         </label>
 
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={settings.highlightKeyPoints}
+            onChange={(e) => {
+              const next = e.target.checked;
+              highlightKeyPointsDirtyRef.current = true;
+              highlightKeyPointsEditRevRef.current += 1;
+              latestLocalDirtyValuesRef.current.highlightKeyPoints = next;
+              setSettings((p) => ({ ...p, highlightKeyPoints: next }));
+            }}
+          />
+          <span>译文重点信息标记（柔和标出关键结论、核心概念与必做步骤，0-token 实时开关）</span>
+        </label>
+
         <div className="study-grid">
+          <label className="study-field">
+            <span className="study-label">默认译文风格</span>
+            <select
+              className="study-select"
+              value={settings.translationStyle}
+              onChange={(e) => {
+                const next = e.target.value as Settings['translationStyle'];
+                translationStyleDirtyRef.current = true;
+                translationStyleEditRevRef.current += 1;
+                latestLocalDirtyValuesRef.current.translationStyle = next;
+                setSettings((p) => ({
+                  ...p,
+                  translationStyle: next,
+                }));
+              }}
+            >
+              <option value="standard">标准完整版（忠实完整翻译）</option>
+              <option value="concise">精简易懂版（通俗直白、篇幅更紧凑）</option>
+            </select>
+          </label>
+
           <label className="study-field">
             <span className="study-label">双语译文样式</span>
             <select
@@ -832,8 +1272,11 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
             type="checkbox"
             checked={settings.showFloatingDock}
             onChange={(e) => {
+              const next = e.target.checked;
               showFloatingDockDirtyRef.current = true;
-              setSettings((p) => ({ ...p, showFloatingDock: e.target.checked }));
+              showFloatingDockEditRevRef.current += 1;
+              latestLocalDirtyValuesRef.current.showFloatingDock = next;
+              setSettings((p) => ({ ...p, showFloatingDock: next }));
             }}
           />
           <span>显示页面右侧常驻翻译悬浮按钮</span>
@@ -861,6 +1304,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
                     type="button"
                     className="study-pill-remove"
                     onClick={() => {
+                      const removeStartStorageVersion = storageVersionRef.current;
                       setSettings((p) => ({
                         ...p,
                         hiddenDockDomains: p.hiddenDockDomains.filter((item) => item !== d),
@@ -871,7 +1315,12 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
                         hidden: false,
                       })
                         .then((updated) => {
-                          if (updated && Array.isArray(updated.hiddenDockDomains)) {
+                          if (
+                            updated &&
+                            Array.isArray(updated.hiddenDockDomains) &&
+                            (latestExternalFieldsRef.current.hiddenDockDomains?.version ?? 0) <=
+                              removeStartStorageVersion
+                          ) {
                             setSettings((p) => ({
                               ...p,
                               hiddenDockDomains: updated.hiddenDockDomains,

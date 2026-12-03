@@ -3,11 +3,13 @@ import { buildSectionedBatchMessages } from '../llm/prompts';
 import { LlmError, type TokenUsage } from '../llm/types';
 import type { RuntimeRequest, RuntimeResponse } from '../shared/types/messages';
 import { finalizeSectionedTranslationStream } from '../shared/utils/stream-parser';
+import { normalizePageUrl } from '../shared/utils/url';
 import {
   clearAllTranslationCache,
   clearPageTranslationCache,
   getPageTranslationState,
   getTranslationCacheCount,
+  reconcileActiveProfileMetaLocked,
   savePageTranslationState,
 } from '../storage/page-state-repo';
 import { addReviewLog } from '../storage/review-log-repo';
@@ -21,10 +23,13 @@ import {
 } from '../storage/sentence-repo';
 import {
   loadSettings,
+  runSerializedProfileOp,
   saveSettings,
   setDockDomainHidden,
   setFloatingDockTopRatio,
+  setHighlightKeyPoints,
   setShowFloatingDock,
+  setTranslationStyle,
 } from '../storage/settings-store';
 import {
   clearUsageLogs,
@@ -233,14 +238,24 @@ export async function handleRuntimeMessage(
         }
         const settings = await loadSettings();
         const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
+        const translationStyle = message.translationStyle ?? settings.translationStyle;
         const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
         const bypassCache = Boolean(message.bypassCache);
         const prepared = (await prepareBatchTranslation({
           texts: message.texts,
           pageUrl,
           provider,
+          translationStyle,
           bypassCache,
         }))!;
+
+        if (prepared.rejectedCode) {
+          return {
+            ok: false,
+            error: prepared.rejectedError ?? '当前翻译配置已变更，请重试。',
+            code: prepared.rejectedCode,
+          };
+        }
 
         if (prepared.missingTexts.length === 0) {
           if (prepared.hitCount > 0) {
@@ -248,6 +263,7 @@ export async function handleRuntimeMessage(
               pageUrl,
               pageTitle: message.pageTitle,
               provider,
+              translationStyle: prepared.translationStyle,
               hitKeys: prepared.hitKeys,
               newEntries: [],
               bypassCache: false,
@@ -272,7 +288,11 @@ export async function handleRuntimeMessage(
         let usage: TokenUsage;
         try {
           const res = await client.chatWithUsage(
-            buildSectionedBatchMessages(prepared.missingTexts, message.pageTitle),
+            buildSectionedBatchMessages(
+              prepared.missingTexts,
+              message.pageTitle,
+              prepared.translationStyle,
+            ),
             { temperature: 0.2 },
           );
           raw = res.text;
@@ -331,6 +351,7 @@ export async function handleRuntimeMessage(
           pageUrl,
           pageTitle: message.pageTitle,
           provider,
+          translationStyle: prepared.translationStyle,
           hitKeys: prepared.hitKeys,
           newEntries: newlyTranslated,
           bypassCache,
@@ -348,8 +369,11 @@ export async function handleRuntimeMessage(
       case 'GET_PAGE_TRANSLATION_STATE': {
         const settings = await loadSettings();
         const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
+        const translationStyle = message.translationStyle ?? settings.translationStyle;
         const pageUrl = resolveAuthoritativePageUrl(message.pageUrl, sender, false);
-        const state = pageUrl ? await getPageTranslationState(pageUrl, provider) : null;
+        const state = pageUrl
+          ? await getPageTranslationState(pageUrl, { ...provider, translationStyle })
+          : null;
         return { ok: true, data: state };
       }
 
@@ -358,15 +382,47 @@ export async function handleRuntimeMessage(
         if (!pageUrl) {
           return { ok: false, error: '无效的页面地址。', code: 'INVALID_PAGE_URL' };
         }
-        const settings = await loadSettings();
-        const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
-        const saved = await savePageTranslationState({
-          pageUrl,
-          pageTitle: message.pageTitle,
-          mode: message.mode,
-          provider,
+        if (message.expectedPageUrl !== undefined) {
+          const expectedNorm = normalizePageUrl(message.expectedPageUrl);
+          if (!expectedNorm || expectedNorm !== pageUrl) {
+            return { ok: false, error: '当前页面已切换，请重试。', code: 'PAGE_MISMATCH' };
+          }
+        }
+        return runSerializedProfileOp<RuntimeResponse>(async () => {
+          const reconciled = await reconcileActiveProfileMetaLocked();
+          const hasScopedProfile =
+            message.expectedProviderFingerprint !== undefined ||
+            message.translationStyle !== undefined ||
+            message.expectedProfileGeneration !== undefined;
+          if (hasScopedProfile) {
+            if (
+              (message.expectedProviderFingerprint !== undefined &&
+                message.expectedProviderFingerprint !== reconciled.activeBaseFp) ||
+              (message.translationStyle !== undefined &&
+                message.translationStyle !== reconciled.activeStyle) ||
+              (message.expectedProfileGeneration !== undefined &&
+                message.expectedProfileGeneration !== reconciled.settings.profileGeneration)
+            ) {
+              return {
+                ok: false,
+                error: '当前翻译配置已变更，请重试。',
+                code: 'PROFILE_MISMATCH',
+              };
+            }
+          }
+          const saved = await savePageTranslationState({
+            pageUrl,
+            pageTitle: message.pageTitle,
+            mode: message.mode,
+            provider: {
+              ...reconciled.provider,
+              translationStyle: reconciled.activeStyle,
+            },
+            expectedProfileGeneration: reconciled.activeProfileGeneration,
+            expectedProfileFingerprint: reconciled.activeProfileFp,
+          });
+          return { ok: true, data: saved };
         });
-        return { ok: true, data: saved };
       }
 
       case 'CLEAR_PAGE_TRANSLATION_CACHE': {
@@ -374,8 +430,55 @@ export async function handleRuntimeMessage(
         if (!pageUrl) {
           return { ok: false, error: '无效的页面地址。', code: 'INVALID_PAGE_URL' };
         }
-        const cleared = await clearPageTranslationCache(pageUrl);
-        return { ok: true, data: cleared };
+        if (message.expectedPageUrl !== undefined) {
+          const expectedNorm = normalizePageUrl(message.expectedPageUrl);
+          if (!expectedNorm || expectedNorm !== pageUrl) {
+            return { ok: false, error: '当前页面已切换，请重试。', code: 'PAGE_MISMATCH' };
+          }
+        }
+        return runSerializedProfileOp<RuntimeResponse>(async () => {
+          const hasScopedIntent =
+            message.expectedPageUrl !== undefined ||
+            message.translationStyle !== undefined ||
+            message.expectedProviderFingerprint !== undefined ||
+            message.expectedProfileGeneration !== undefined;
+
+          if (!hasScopedIntent) {
+            const cleared = await clearPageTranslationCache(pageUrl);
+            return { ok: true, data: cleared };
+          }
+
+          const reconciled = await reconcileActiveProfileMetaLocked();
+          if (
+            (message.expectedProviderFingerprint !== undefined &&
+              message.expectedProviderFingerprint !== reconciled.activeBaseFp) ||
+            (message.translationStyle !== undefined &&
+              message.translationStyle !== reconciled.activeStyle) ||
+            (message.expectedProfileGeneration !== undefined &&
+              message.expectedProfileGeneration !== reconciled.settings.profileGeneration)
+          ) {
+            return {
+              ok: false,
+              error: '当前翻译配置已变更，请重试。',
+              code: 'PROFILE_MISMATCH',
+            };
+          }
+
+          const cleared = await clearPageTranslationCache(pageUrl, {
+            targetBaseProviderFp: reconciled.activeBaseFp,
+            translationStyle: reconciled.activeStyle,
+            expectedProfileGeneration: reconciled.activeProfileGeneration,
+            expectedProfileFingerprint: reconciled.activeProfileFp,
+          });
+          if (cleared.aborted) {
+            return {
+              ok: false,
+              error: '当前翻译配置已变更，请重试。',
+              code: 'PROFILE_MISMATCH',
+            };
+          }
+          return { ok: true, data: cleared };
+        });
       }
 
       case 'CLEAR_ALL_TRANSLATION_CACHE': {
@@ -431,6 +534,16 @@ export async function handleRuntimeMessage(
         return { ok: true, data: updated };
       }
 
+      case 'SET_TRANSLATION_STYLE': {
+        const updated = await setTranslationStyle(message.style);
+        return { ok: true, data: updated };
+      }
+
+      case 'SET_HIGHLIGHT_KEY_POINTS': {
+        const updated = await setHighlightKeyPoints(message.enabled);
+        return { ok: true, data: updated };
+      }
+
       default:
         return { ok: false, error: '未知的请求类型。' };
     }
@@ -438,9 +551,14 @@ export async function handleRuntimeMessage(
     if (err instanceof LlmError) {
       return { ok: false, error: err.message, code: err.code };
     }
+    const errCode =
+      err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+        ? (err as { code: string }).code
+        : undefined;
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
+      ...(errCode ? { code: errCode } : {}),
     };
   }
 }

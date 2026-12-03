@@ -1,4 +1,5 @@
 import type { ContentCommand, RuntimeRequest } from '../shared/types/messages';
+import { reconcileActiveProfileMetaFromCommitted } from '../storage/page-state-repo';
 import { loadSettings } from '../storage/settings-store';
 import { syncOriginStripRules } from './dnr';
 import { handleRuntimeMessage } from './router';
@@ -36,15 +37,22 @@ async function reloadOpenStudyTabs(): Promise<void> {
   }
 }
 
-chrome.runtime.onInstalled.addListener((details) => {
+function reconcileStartupState(): void {
   void loadSettings().then((settings) => syncOriginStripRules(settings));
+  void reconcileActiveProfileMetaFromCommitted().catch(() => {});
+}
+
+reconcileStartupState();
+
+chrome.runtime.onInstalled.addListener((details) => {
+  reconcileStartupState();
   if (details?.reason === 'update') {
     void reloadOpenStudyTabs();
   }
 });
 
 chrome.runtime.onStartup?.addListener(() => {
-  void loadSettings().then((settings) => syncOriginStripRules(settings));
+  reconcileStartupState();
 });
 
 chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendResponse) => {

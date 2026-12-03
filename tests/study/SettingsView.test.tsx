@@ -406,4 +406,421 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
       expect(screen.getByText(/暂无页面 Token 与费用记录/)).toBeInTheDocument();
     });
   });
+
+  it('supports translationStyle & highlightKeyPoints with non-clobbering dirty-ref saves and live storage sync', async () => {
+    render(<SettingsView />);
+
+    const styleSelect = (await screen.findByLabelText(/默认译文风格/)) as HTMLSelectElement;
+    const hlCheckbox = screen.getByLabelText(/译文重点信息标记/) as HTMLInputElement;
+    expect(styleSelect.value).toBe('standard');
+    expect(hlCheckbox.checked).toBe(true);
+
+    // Untouched save MUST omit translationStyle, highlightKeyPoints, and profileGeneration
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+    await waitFor(() => {
+      const saveCall = sendMessageMock.mock.calls.find((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCall).toBeDefined();
+      const patch = saveCall![0].patch as Record<string, unknown>;
+      expect('translationStyle' in patch).toBe(false);
+      expect('highlightKeyPoints' in patch).toBe(false);
+      expect('profileGeneration' in patch).toBe(false);
+    });
+
+    // External storage update syncs both controls live
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            luminaread_settings_v1: {
+              oldValue: DEFAULT_SETTINGS,
+              newValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'concise',
+                highlightKeyPoints: false,
+                profileGeneration: 2,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(styleSelect.value).toBe('concise');
+    expect(hlCheckbox.checked).toBe(false);
+
+    // Explicit user edits in SettingsView ARE persisted on save
+    fireEvent.change(styleSelect, { target: { value: 'standard' } });
+    fireEvent.click(hlCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      const lastPatch = saveCalls[saveCalls.length - 1][0].patch as Record<string, unknown>;
+      expect(lastPatch.translationStyle).toBe('standard');
+      expect(lastPatch.highlightKeyPoints).toBe(true);
+      expect('profileGeneration' in lastPatch).toBe(false);
+    });
+  });
+
+  it('preserves newer chrome.storage.onChanged updates when initial mount GET_SETTINGS resolves late with stale values', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    let resolveGetSettings!: (res: { ok: true; data: Settings }) => void;
+    const getSettingsPromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+      resolveGetSettings = resolve;
+    });
+    sendMessageMock.mockImplementation((req) => {
+      if (req.type === 'GET_SETTINGS') return getSettingsPromise;
+      if (req.type === 'SAVE_SETTINGS') {
+        return Promise.resolve({
+          ok: true,
+          data: {
+            ...DEFAULT_SETTINGS,
+            ...req.patch,
+            translationStyle: 'standard',
+            highlightKeyPoints: true,
+            profileGeneration: 1,
+          },
+        });
+      }
+      return baseImpl(req);
+    });
+
+    const onSettingsChanged = vi.fn();
+    render(<SettingsView onSettingsChanged={onSettingsChanged} />);
+
+    // chrome.storage.onChanged listener must already be subscribed before GET_SETTINGS resolves
+    expect(storageListeners.length).toBeGreaterThan(0);
+
+    const styleSelect = screen.getByLabelText(/默认译文风格/) as HTMLSelectElement;
+    const hlCheckbox = screen.getByLabelText(/译文重点信息标记/) as HTMLInputElement;
+    const themeSelect = screen.getByLabelText(/界面主题/) as HTMLSelectElement;
+
+    // External storage change arrives BEFORE initial GET_SETTINGS resolves
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            luminaread_settings_v1: {
+              oldValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'standard',
+                highlightKeyPoints: true,
+                profileGeneration: 1,
+              },
+              newValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'concise',
+                highlightKeyPoints: false,
+                profileGeneration: 5,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(styleSelect.value).toBe('concise');
+    expect(hlCheckbox.checked).toBe(false);
+
+    // Delayed mount GET_SETTINGS resolves with stale snapshot (except non-live theme='dark')
+    await act(async () => {
+      resolveGetSettings({
+        ok: true,
+        data: {
+          ...DEFAULT_SETTINGS,
+          theme: 'dark',
+          translationStyle: 'standard',
+          highlightKeyPoints: true,
+          profileGeneration: 1,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(themeSelect.value).toBe('dark');
+    });
+    expect(styleSelect.value).toBe('concise');
+    expect(hlCheckbox.checked).toBe(false);
+
+    // Subsequent unrelated save must also preserve profileGeneration >= 5 even if response carries stale 1
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+    await waitFor(() => {
+      expect(onSettingsChanged).toHaveBeenCalledWith(
+        expect.objectContaining({
+          profileGeneration: 5,
+        }),
+      );
+    });
+  });
+
+  it('preserves newer external storage updates that arrive while SAVE_SETTINGS is pending', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    let resolveSave!: (res: { ok: true; data: Settings }) => void;
+    const savePromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+      resolveSave = resolve;
+    });
+    sendMessageMock.mockImplementation((req) => {
+      if (req.type === 'SAVE_SETTINGS') return savePromise;
+      return baseImpl(req);
+    });
+
+    const onSettingsChanged = vi.fn();
+    render(<SettingsView onSettingsChanged={onSettingsChanged} />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
+    });
+
+    const styleSelect = screen.getByLabelText(/默认译文风格/) as HTMLSelectElement;
+    const hlCheckbox = screen.getByLabelText(/译文重点信息标记/) as HTMLInputElement;
+    const themeSelect = screen.getByLabelText(/界面主题/) as HTMLSelectElement;
+
+    // User edits unrelated setting and clicks Save -> SAVE_SETTINGS is pending
+    fireEvent.change(themeSelect, { target: { value: 'dark' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'SAVE_SETTINGS',
+          patch: expect.objectContaining({ theme: 'dark' }),
+        }),
+      );
+    });
+
+    // While SAVE_SETTINGS is pending, Dock/Popup updates translationStyle & highlightKeyPoints via storage
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            luminaread_settings_v1: {
+              oldValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'standard',
+                highlightKeyPoints: true,
+                profileGeneration: 1,
+              },
+              newValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'concise',
+                highlightKeyPoints: false,
+                profileGeneration: 4,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(styleSelect.value).toBe('concise');
+    expect(hlCheckbox.checked).toBe(false);
+
+    // Delayed SAVE_SETTINGS resolves with older snapshot
+    await act(async () => {
+      resolveSave({
+        ok: true,
+        data: {
+          ...DEFAULT_SETTINGS,
+          theme: 'dark',
+          translationStyle: 'standard',
+          highlightKeyPoints: true,
+          profileGeneration: 1,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('配置已保存并同步到本地请求规则。')).toBeInTheDocument();
+    });
+    expect(styleSelect.value).toBe('concise');
+    expect(hlCheckbox.checked).toBe(false);
+    expect(onSettingsChanged).toHaveBeenCalledWith(
+      expect.objectContaining({
+        theme: 'dark',
+        translationStyle: 'concise',
+        highlightKeyPoints: false,
+        profileGeneration: 4,
+      }),
+    );
+  });
+
+  it('preserves a newer local edit and its dirty flag when made before a pending save storage notification and reply', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    let saveCount = 0;
+    let resolveFirstSave!: (res: { ok: true; data: Settings }) => void;
+    const firstSavePromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    sendMessageMock.mockImplementation((req) => {
+      if (req.type === 'SAVE_SETTINGS') {
+        saveCount += 1;
+        if (saveCount === 1) return firstSavePromise;
+      }
+      return baseImpl(req);
+    });
+
+    const onSettingsChanged = vi.fn();
+    render(<SettingsView onSettingsChanged={onSettingsChanged} />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
+    });
+
+    const styleSelect = screen.getByLabelText(/默认译文风格/) as HTMLSelectElement;
+    expect(styleSelect.value).toBe('standard');
+
+    // User selects 'concise' and triggers Save #1 (pending)
+    fireEvent.change(styleSelect, { target: { value: 'concise' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(1);
+      expect(saveCalls[0][0].patch.translationStyle).toBe('concise');
+    });
+
+    // Before Save #1's storage notification AND reply arrive, user edits back to 'standard' locally
+    fireEvent.change(styleSelect, { target: { value: 'standard' } });
+    expect(styleSelect.value).toBe('standard');
+
+    // Save #1's own storage.onChanged notification arrives (standard -> concise)
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            luminaread_settings_v1: {
+              oldValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'standard',
+                profileGeneration: 0,
+              },
+              newValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'concise',
+                profileGeneration: 1,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(styleSelect.value).toBe('standard');
+
+    // Save #1's SAVE_SETTINGS reply resolves with 'concise'
+    await act(async () => {
+      resolveFirstSave({
+        ok: true,
+        data: {
+          ...DEFAULT_SETTINGS,
+          translationStyle: 'concise',
+          profileGeneration: 1,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('配置已保存并同步到本地请求规则。')).toBeInTheDocument();
+    });
+    expect(styleSelect.value).toBe('standard');
+    expect(onSettingsChanged).toHaveBeenCalledWith(
+      expect.objectContaining({
+        translationStyle: 'standard',
+        profileGeneration: 1,
+      }),
+    );
+
+    // Clicking Save a second time MUST still include translationStyle: 'standard'
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(2);
+      expect(saveCalls[1][0].patch.translationStyle).toBe('standard');
+    });
+  });
+
+  it('preserves a newer local edit even when pending save reply resolves before its delayed storage echo arrives', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    let saveCount = 0;
+    let resolveFirstSave!: (res: { ok: true; data: Settings }) => void;
+    const firstSavePromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    sendMessageMock.mockImplementation((req) => {
+      if (req.type === 'SAVE_SETTINGS') {
+        saveCount += 1;
+        if (saveCount === 1) return firstSavePromise;
+      }
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
+    });
+
+    const styleSelect = screen.getByLabelText(/默认译文风格/) as HTMLSelectElement;
+
+    // User selects 'concise' and triggers Save #1 (pending)
+    fireEvent.change(styleSelect, { target: { value: 'concise' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(1);
+    });
+
+    // User locally switches back to 'standard' while Save #1 is in flight
+    fireEvent.change(styleSelect, { target: { value: 'standard' } });
+    expect(styleSelect.value).toBe('standard');
+
+    // Save #1 reply arrives FIRST
+    await act(async () => {
+      resolveFirstSave({
+        ok: true,
+        data: {
+          ...DEFAULT_SETTINGS,
+          translationStyle: 'concise',
+          profileGeneration: 1,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('配置已保存并同步到本地请求规则。')).toBeInTheDocument();
+    });
+    expect(styleSelect.value).toBe('standard');
+
+    // Save #1's delayed storage.onChanged echo arrives AFTER reply
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            luminaread_settings_v1: {
+              oldValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'standard',
+                profileGeneration: 0,
+              },
+              newValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'concise',
+                profileGeneration: 1,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(styleSelect.value).toBe('standard');
+
+    // Save #2 MUST still include translationStyle: 'standard'
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(2);
+      expect(saveCalls[1][0].patch.translationStyle).toBe('standard');
+    });
+  });
 });

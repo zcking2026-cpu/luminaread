@@ -1,4 +1,4 @@
-import type { ProviderConfig } from '../types/settings';
+import type { ProviderConfig, TranslationStyle } from '../types/settings';
 
 const ALLOWED_DOC_QUERY_KEYS = new Set([
   'id',
@@ -97,4 +97,18 @@ export function makeProviderFingerprint(
   provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
 ): string {
   return `${provider.type}|${normalizeBaseUrl(provider.baseUrl)}|${provider.model.trim()}`;
+}
+
+/**
+ * Collision-free translation cache profile identifier:
+ * - 'standard' uses bare makeProviderFingerprint(provider) for lossless DB v3 upgrade compatibility.
+ * - 'concise' uses the reserved 'style:concise|' prefix strictly outside all ProviderType prefixes
+ *   ('openai-compatible|', 'gemini|', 'anthropic|') so no user-configured model ID can ever alias it.
+ */
+export function makeTranslationCacheProfile(
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
+  style: TranslationStyle = 'standard',
+): string {
+  const baseFp = makeProviderFingerprint(provider);
+  return style === 'concise' ? `style:concise|${baseFp}` : baseFp;
 }

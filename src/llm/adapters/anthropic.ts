@@ -69,7 +69,7 @@ export const anthropicAdapter: LlmAdapter = {
       signal: options.signal,
       body: JSON.stringify({
         model: config.model.trim(),
-        max_tokens: 2048,
+        max_tokens: 4096,
         temperature: options.temperature ?? 0.3,
         stream: true,
         ...(systemMsg ? { system: systemMsg } : {}),

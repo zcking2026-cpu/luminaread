@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { FloatingDock, isAllowedEvent, type FloatingDockProps } from '../../src/content/components/FloatingDock';
 import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../src/storage/usage-repo';
 
@@ -215,23 +215,43 @@ describe('FloatingDock', () => {
     const onRetranslate = vi.fn();
     const onHideOnSite = vi.fn();
     const onDragCommit = vi.fn();
+    const onExpandChange = vi.fn();
+    const onSelectTranslationStyle = vi.fn();
+    const onToggleHighlightKeyPoints = vi.fn();
 
-    renderDock({
-      requireTrustedEvents: undefined, // default true
+    const dockProps = {
+      mode: 'off' as const,
+      preferredMode: 'bilingual' as const,
+      topRatio: 0.72,
+      hasCachedTranslations: false,
       isCacheOnlyRestored: true,
       uncachedRestoredCount: 2,
+      pageUsage: createEmptyPageUsageSummary('https://example.com/article'),
+      usagePersistWarning: false,
+      activeModelLabel: 'gpt-5',
       onQuickToggle,
       onSelectMode,
+      onSelectTranslationStyle,
+      onToggleHighlightKeyPoints,
       onContinueLive,
       onRetranslate,
       onHideOnSite,
       onDragCommit,
-    });
+      onExpandChange,
+    };
+
+    const { rerender } = render(<FloatingDock {...dockProps} />);
 
     const toggleBtn = document.querySelector('.lr-dock-toggle') as HTMLButtonElement;
     // Synthetic untrusted fireEvent.click -> rejected
     fireEvent.click(toggleBtn);
     expect(onQuickToggle).not.toHaveBeenCalled();
+
+    // Synthetic untrusted expand -> rejected (F-014)
+    const expandBtn = screen.getByRole('button', { name: /展开/ });
+    fireEvent.click(expandBtn);
+    expect(onExpandChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     // Synthetic untrusted drag -> rejected
     fireEvent.pointerDown(toggleBtn, { clientY: 500 });
@@ -239,17 +259,84 @@ describe('FloatingDock', () => {
     fireEvent.pointerUp(window, { clientY: 300 });
     expect(onDragCommit).not.toHaveBeenCalled();
 
-    // Open panel and verify untrusted clicks on action buttons are rejected
-    fireEvent.click(screen.getByRole('button', { name: /展开/ }));
-    fireEvent.click(screen.getByRole('button', { name: '纯中文' }));
-    fireEvent.click(screen.getByRole('button', { name: '继续翻译剩余 2 段' }));
-    fireEvent.click(screen.getByRole('button', { name: '清本页缓存并重译' }));
-    fireEvent.click(screen.getByRole('button', { name: '本站隐藏' }));
+    // Mixed-trust drag: capture real window listeners installed by beginDrag and verify untrusted moves/ups are ignored while trusted moves/ups commit cleanly
+    const windowListeners = new Map<string, Set<EventListener>>();
+    const origAdd = window.addEventListener.bind(window);
+    const origRemove = window.removeEventListener.bind(window);
+    const addSpy = vi.spyOn(window, 'addEventListener').mockImplementation((type, listener, opts) => {
+      if (typeof listener === 'function') {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type)!.add(listener);
+      }
+      origAdd(type, listener, opts);
+    });
+    const removeSpy = vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener, opts) => {
+      if (typeof listener === 'function') {
+        windowListeners.get(type)?.delete(listener);
+      }
+      origRemove(type, listener, opts);
+    });
 
-    expect(onSelectMode).not.toHaveBeenCalled();
-    expect(onContinueLive).not.toHaveBeenCalled();
-    expect(onRetranslate).not.toHaveBeenCalled();
-    expect(onHideOnSite).not.toHaveBeenCalled();
+    try {
+      // Begin drag session, then enforce requireTrustedEvents=true for all subsequent move/up events
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={false} />);
+      fireEvent.pointerDown(toggleBtn, { button: 0, clientY: 700, pointerId: 1 });
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={true} />);
+
+      // Injected untrusted pointermove & pointerup MUST NOT move dock or commit ratio (F-014)
+      fireEvent.pointerMove(window, { clientY: 200 });
+      expect((document.querySelector('.lr-dock') as HTMLElement).style.top).toBe('72%');
+      fireEvent.pointerUp(window, { clientY: 200 });
+      expect(onDragCommit).not.toHaveBeenCalled();
+
+      // Trusted pointermove to 500px (-200px on 1000px viewport -> 0.52), then trusted pointerup commits 0.52 (never 0.22!)
+      act(() => {
+        for (const fn of [...(windowListeners.get('pointermove') ?? [])]) {
+          fn({ type: 'pointermove', clientY: 500, isTrusted: true } as unknown as Event);
+        }
+        for (const fn of [...(windowListeners.get('pointerup') ?? [])]) {
+          fn({ type: 'pointerup', clientY: 500, isTrusted: true } as unknown as Event);
+        }
+      });
+      expect(onDragCommit).toHaveBeenCalledTimes(1);
+      expect(onDragCommit.mock.calls[0][0]).toBeCloseTo(0.52, 2);
+
+      // Open panel cleanly, then re-enable requireTrustedEvents=true and verify untrusted Escape, outside click, and inner action clicks are ALL rejected (F-014)
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={false} />);
+      fireEvent.click(expandBtn);
+      expect(onExpandChange).toHaveBeenCalledWith(true);
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={true} />);
+      fireEvent.keyDown(window, { key: 'Escape' });
+      fireEvent.mouseDown(document.body);
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: '纯中文' }));
+      fireEvent.click(screen.getByRole('button', { name: '精简' }));
+      fireEvent.click(screen.getByRole('button', { name: '已开启' }));
+      fireEvent.click(screen.getByRole('button', { name: '继续翻译剩余 2 段' }));
+      fireEvent.click(screen.getByRole('button', { name: '清本页缓存并重译' }));
+      fireEvent.click(screen.getByRole('button', { name: '本站隐藏' }));
+
+      expect(onSelectMode).not.toHaveBeenCalled();
+      expect(onSelectTranslationStyle).not.toHaveBeenCalled();
+      expect(onToggleHighlightKeyPoints).not.toHaveBeenCalled();
+      expect(onContinueLive).not.toHaveBeenCalled();
+      expect(onRetranslate).not.toHaveBeenCalled();
+      expect(onHideOnSite).not.toHaveBeenCalled();
+
+      // Trusted Escape closes the panel cleanly
+      act(() => {
+        for (const fn of [...(windowListeners.get('keydown') ?? [])]) {
+          fn({ type: 'keydown', key: 'Escape', isTrusted: true } as unknown as Event);
+        }
+      });
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
 
     // Trusted nativeEvent / event is allowed, untrusted is rejected when requireTrustedEvents=true
     expect(isAllowedEvent({ isTrusted: true }, true)).toBe(true);
@@ -268,6 +355,64 @@ describe('FloatingDock', () => {
     fireEvent.click(permissiveToggles[permissiveToggles.length - 1]);
     expect(onQuickToggle).toHaveBeenCalledTimes(1);
     unmount();
+  });
+
+  it('shows 3-state cycle tooltips, concise 简 badge, and invokes onCycleMode, onSelectTranslationStyle, and onToggleHighlightKeyPoints', () => {
+    const onCycleMode = vi.fn();
+    const onSelectTranslationStyle = vi.fn();
+    const onToggleHighlightKeyPoints = vi.fn();
+
+    const { rerender } = renderDock({
+      mode: 'off',
+      translationStyle: 'concise',
+      highlightKeyPoints: true,
+      requireTrustedEvents: false,
+      onCycleMode,
+      onSelectTranslationStyle,
+      onToggleHighlightKeyPoints,
+    });
+
+    const toggleBtn = document.querySelector('.lr-dock-toggle') as HTMLButtonElement;
+    expect(toggleBtn.title).toContain('当前：原文 · 点击切换为双语');
+    expect(document.querySelector('.lr-dock-style-tag')).toBeNull();
+    fireEvent.click(toggleBtn);
+    expect(onCycleMode).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <FloatingDock
+        mode="bilingual"
+        preferredMode="bilingual"
+        translationStyle="concise"
+        highlightKeyPoints={true}
+        topRatio={0.72}
+        hasCachedTranslations={false}
+        isCacheOnlyRestored={false}
+        uncachedRestoredCount={0}
+        pageUsage={createEmptyPageUsageSummary()}
+        usagePersistWarning={false}
+        activeModelLabel="codex/gpt-6.2-sol"
+        requireTrustedEvents={false}
+        onCycleMode={onCycleMode}
+        onSelectMode={vi.fn()}
+        onSelectTranslationStyle={onSelectTranslationStyle}
+        onToggleHighlightKeyPoints={onToggleHighlightKeyPoints}
+        onContinueLive={vi.fn()}
+        onRetranslate={vi.fn()}
+        onHideOnSite={vi.fn()}
+        onDragCommit={vi.fn()}
+      />,
+    );
+    expect((document.querySelector('.lr-dock-toggle') as HTMLButtonElement).title).toContain(
+      '当前：双语 · 点击切换为纯中文',
+    );
+    expect(document.querySelector('.lr-dock-style-tag')?.textContent).toBe('简');
+
+    fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    fireEvent.click(screen.getByRole('button', { name: '标准' }));
+    expect(onSelectTranslationStyle).toHaveBeenCalledWith('standard');
+
+    fireEvent.click(screen.getByRole('button', { name: '已开启' }));
+    expect(onToggleHighlightKeyPoints).toHaveBeenCalledWith(false);
   });
 
   it('commits new topRatio on vertical drag (>6px) without toggling, and triggers onQuickToggle on short click (<=6px)', () => {
@@ -299,5 +444,154 @@ describe('FloatingDock', () => {
     expect(onDragCommit).toHaveBeenCalledTimes(1);
     expect(onDragCommit.mock.calls[0][0]).toBeCloseTo(0.5, 2);
     expect(onQuickToggle).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces trusted-event boundary for pointercancel, post-drag click suppression, and untrusted pointerdown before mouse fallback (F-003)', () => {
+    const onQuickToggle = vi.fn();
+    const onDragCommit = vi.fn();
+    const dockProps: FloatingDockProps = {
+      mode: 'off',
+      preferredMode: 'bilingual',
+      topRatio: 0.72,
+      hasCachedTranslations: false,
+      isCacheOnlyRestored: false,
+      uncachedRestoredCount: 0,
+      pageUsage: createEmptyPageUsageSummary('https://example.com/article'),
+      usagePersistWarning: false,
+      activeModelLabel: 'gpt-5',
+      requireTrustedEvents: true,
+      onQuickToggle,
+      onSelectMode: vi.fn(),
+      onContinueLive: vi.fn(),
+      onRetranslate: vi.fn(),
+      onHideOnSite: vi.fn(),
+      onDragCommit,
+      onExpandChange: vi.fn(),
+    };
+
+    const windowListeners = new Map<string, Set<EventListener>>();
+    const origAdd = window.addEventListener.bind(window);
+    const origRemove = window.removeEventListener.bind(window);
+    const addSpy = vi.spyOn(window, 'addEventListener').mockImplementation((type, listener, opts) => {
+      if (typeof listener === 'function') {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type)!.add(listener);
+      }
+      origAdd(type, listener, opts);
+    });
+    const removeSpy = vi.spyOn(window, 'removeEventListener').mockImplementation((type, listener, opts) => {
+      if (typeof listener === 'function') {
+        windowListeners.get(type)?.delete(listener);
+      }
+      origRemove(type, listener, opts);
+    });
+
+    try {
+      const { rerender } = render(<FloatingDock {...dockProps} requireTrustedEvents={false} />);
+      const toggleBtn = document.querySelector('.lr-dock-toggle') as HTMLButtonElement;
+      const dockEl = document.querySelector('.lr-dock') as HTMLElement;
+
+      // 1. Untrusted pointercancel during an active trusted drag MUST be ignored completely
+      fireEvent.pointerDown(toggleBtn, { button: 0, clientY: 700, pointerId: 1 });
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={true} />);
+
+      act(() => {
+        for (const fn of [...(windowListeners.get('pointermove') ?? [])]) {
+          fn({ type: 'pointermove', clientY: 600, isTrusted: true } as unknown as Event);
+        }
+      });
+      expect(dockEl.style.top).toBe('62%');
+      expect(dockEl.classList.contains('lr-dock--dragging')).toBe(true);
+
+      act(() => {
+        window.dispatchEvent(new Event('pointercancel'));
+        window.dispatchEvent(new MockPointerEvent('pointercancel'));
+      });
+      expect(dockEl.style.top).toBe('62%');
+      expect(dockEl.classList.contains('lr-dock--dragging')).toBe(true);
+      expect(windowListeners.get('pointermove')?.size ?? 0).toBeGreaterThan(0);
+      expect(windowListeners.get('pointerup')?.size ?? 0).toBeGreaterThan(0);
+      expect(windowListeners.get('pointercancel')?.size ?? 0).toBeGreaterThan(0);
+
+      // Subsequent trusted pointermove + pointerup still commits 0.52 and removes drag listeners
+      act(() => {
+        for (const fn of [...(windowListeners.get('pointermove') ?? [])]) {
+          fn({ type: 'pointermove', clientY: 500, isTrusted: true } as unknown as Event);
+        }
+        for (const fn of [...(windowListeners.get('pointerup') ?? [])]) {
+          fn({ type: 'pointerup', clientY: 500, isTrusted: true } as unknown as Event);
+        }
+      });
+      expect(onDragCommit).toHaveBeenCalledTimes(1);
+      expect(onDragCommit.mock.calls[0][0]).toBeCloseTo(0.52, 2);
+      expect(windowListeners.get('pointermove')?.size ?? 0).toBe(0);
+      expect(windowListeners.get('pointerup')?.size ?? 0).toBe(0);
+      expect(windowListeners.get('pointercancel')?.size ?? 0).toBe(0);
+
+      // 2. Untrusted click right after drag MUST NOT consume suppressNextClickRef
+      fireEvent.click(toggleBtn); // untrusted under requireTrustedEvents=true -> rejected, suppression stays armed
+      expect(onQuickToggle).toHaveBeenCalledTimes(0);
+
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={false} />);
+      fireEvent.click(toggleBtn); // genuine post-drag click -> suppressed by intact suppressNextClickRef
+      expect(onQuickToggle).toHaveBeenCalledTimes(0);
+
+      fireEvent.click(toggleBtn); // subsequent click -> suppression cleared, fires cleanly once
+      expect(onQuickToggle).toHaveBeenCalledTimes(1);
+
+      // 3. Trusted pointercancel cleans up drag (resets style.top to 72%, removes listeners) without committing
+      fireEvent.pointerDown(toggleBtn, { button: 0, clientY: 700, pointerId: 2 });
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={true} />);
+      act(() => {
+        for (const fn of [...(windowListeners.get('pointermove') ?? [])]) {
+          fn({ type: 'pointermove', clientY: 500, isTrusted: true } as unknown as Event);
+        }
+      });
+      expect(dockEl.style.top).toBe('52%');
+      expect(dockEl.classList.contains('lr-dock--dragging')).toBe(true);
+
+      act(() => {
+        for (const fn of [...(windowListeners.get('pointercancel') ?? [])]) {
+          fn({ type: 'pointercancel', isTrusted: true } as unknown as Event);
+        }
+      });
+      expect(dockEl.style.top).toBe('72%');
+      expect(dockEl.classList.contains('lr-dock--dragging')).toBe(false);
+      expect(windowListeners.get('pointermove')?.size ?? 0).toBe(0);
+      expect(windowListeners.get('pointerup')?.size ?? 0).toBe(0);
+      expect(windowListeners.get('pointercancel')?.size ?? 0).toBe(0);
+      expect(onDragCommit).toHaveBeenCalledTimes(1);
+
+      // 4. Untrusted pointerdown MUST NOT mutate state or block an immediate trusted mousedown fallback
+      fireEvent.pointerDown(toggleBtn, { button: 0, clientY: 700, pointerId: 3 });
+      expect(windowListeners.get('pointermove')?.size ?? 0).toBe(0);
+
+      // Untrusted mousedown under requireTrustedEvents=true is still independently rejected
+      fireEvent.mouseDown(toggleBtn, { button: 0, clientY: 700 });
+      expect(windowListeners.get('mousemove')?.size ?? 0).toBe(0);
+
+      // Immediately following trusted mousedown fallback (synchronously, zero timer flush) starts mouse drag cleanly
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={false} />);
+      fireEvent.mouseDown(toggleBtn, { button: 0, clientY: 700 });
+      expect(windowListeners.get('mousemove')?.size ?? 0).toBeGreaterThan(0);
+      expect(windowListeners.get('mouseup')?.size ?? 0).toBeGreaterThan(0);
+
+      rerender(<FloatingDock {...dockProps} requireTrustedEvents={true} />);
+      act(() => {
+        for (const fn of [...(windowListeners.get('mousemove') ?? [])]) {
+          fn({ type: 'mousemove', clientY: 500, isTrusted: true } as unknown as Event);
+        }
+        for (const fn of [...(windowListeners.get('mouseup') ?? [])]) {
+          fn({ type: 'mouseup', clientY: 500, isTrusted: true } as unknown as Event);
+        }
+      });
+      expect(onDragCommit).toHaveBeenCalledTimes(2);
+      expect(onDragCommit.mock.calls[1][0]).toBeCloseTo(0.52, 2);
+      expect(windowListeners.get('mousemove')?.size ?? 0).toBe(0);
+      expect(windowListeners.get('mouseup')?.size ?? 0).toBe(0);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
   });
 });

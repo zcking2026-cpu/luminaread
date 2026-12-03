@@ -446,12 +446,11 @@ describe('ContentApp controller', () => {
     });
     expect(onSetTranslationMode).not.toHaveBeenCalled();
 
+    // Untrusted expand click is also rejected under default trust enforcement (F-014)
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /展开/ }));
     });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '纯中文' }));
-    });
+    expect(screen.queryByRole('dialog', { name: /页面翻译与用量面板/ })).not.toBeInTheDocument();
     expect(onSetTranslationMode).not.toHaveBeenCalled();
     expect(sendMessageMock).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: 'SAVE_PAGE_TRANSLATION_STATE' }),
@@ -684,8 +683,19 @@ describe('ContentApp controller', () => {
     expect(sendMessageMock).toHaveBeenCalledWith({
       type: 'CLEAR_PAGE_TRANSLATION_CACHE',
       pageUrl: normalizePageUrl(window.location.href),
+      expectedPageUrl: normalizePageUrl(window.location.href),
+      translationStyle: 'standard',
+      expectedProviderFingerprint:
+        'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+      expectedProfileGeneration: 0,
     });
-    expect(onRetranslatePage).toHaveBeenCalledWith('chinese');
+    expect(onRetranslatePage).toHaveBeenCalledWith('chinese', {
+      expectedPageUrl: normalizePageUrl(window.location.href),
+      expectedProviderFingerprint:
+        'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+      translationStyle: 'standard',
+      expectedProfileGeneration: 0,
+    });
     expect(screen.getByText('中')).toBeInTheDocument();
 
     await act(async () => {
@@ -1104,5 +1114,565 @@ describe('ContentApp controller', () => {
 
     expect(postMessageMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).not.toBeInTheDocument();
+  });
+
+  it('cycles collapsed FloatingDock through off -> bilingual -> chinese -> off, enforces committed-first style authorization with freshness guard (F-003), and live-syncs highlights', async () => {
+    const onSetTranslationMode = vi.fn();
+    const onSetTranslationStyle = vi.fn();
+    const onSetHighlightKeyPoints = vi.fn();
+
+    let resolveStyleRpc!: (val: unknown) => void;
+    let styleRpcShouldFail = false;
+
+    sendMessageMock.mockImplementation((req: { type: string; style?: string; enabled?: boolean }) => {
+      if (req.type === 'GET_PAGE_USAGE') {
+        return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary() });
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+        return Promise.resolve({ ok: true, data: null });
+      }
+      if (req.type === 'GET_DUE_WORDS') {
+        return Promise.resolve({ ok: true, data: [] });
+      }
+      if (req.type === 'SET_TRANSLATION_STYLE') {
+        if (styleRpcShouldFail) {
+          return Promise.resolve({ ok: false, error: 'storage write failed' });
+        }
+        return new Promise((resolve) => {
+          resolveStyleRpc = resolve;
+        });
+      }
+      if (req.type === 'SET_HIGHLIGHT_KEY_POINTS') {
+        return Promise.resolve({
+          ok: true,
+          data: { ...DEFAULT_SETTINGS, highlightKeyPoints: Boolean(req.enabled) },
+        });
+      }
+      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+    });
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={DEFAULT_SETTINGS}
+          requireTrustedDockEvents={false}
+          onSetTranslationMode={onSetTranslationMode}
+          onSetTranslationStyle={onSetTranslationStyle}
+          onSetHighlightKeyPoints={onSetHighlightKeyPoints}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    // 1. Collapsed FloatingDock main button cycles off -> bilingual -> chinese -> off
+    const toggleBtn = document.querySelector('.lr-dock-toggle') as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+    });
+    expect(onSetTranslationMode).toHaveBeenLastCalledWith('bilingual');
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+    });
+    expect(onSetTranslationMode).toHaveBeenLastCalledWith('chinese');
+    await act(async () => {
+      fireEvent.click(toggleBtn);
+    });
+    expect(onSetTranslationMode).toHaveBeenLastCalledWith('off');
+
+    // Expand panel for style & highlight controls
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+
+    // 2. Highlight toggle updates translator immediately (0-token) and sends SET_HIGHLIGHT_KEY_POINTS
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '已开启' }));
+    });
+    expect(onSetHighlightKeyPoints).toHaveBeenCalledWith(false);
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'SET_HIGHLIGHT_KEY_POINTS',
+      enabled: false,
+    });
+
+    // 3. Failed SET_TRANSLATION_STYLE starts ZERO live translation (F-003)
+    styleRpcShouldFail = true;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '精简' }));
+    });
+    expect(onSetTranslationStyle).not.toHaveBeenCalled();
+
+    // 4. Newer conflicting storage generation (gen 3 standard) arriving BEFORE dock's gen 2 concise reply blocks stale live authorization (F-003)
+    styleRpcShouldFail = false;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '精简' }));
+    });
+    await act(async () => {
+      storageChangeListener?.(
+        {
+          luminaread_settings_v1: {
+            oldValue: DEFAULT_SETTINGS,
+            newValue: {
+              ...DEFAULT_SETTINGS,
+              translationStyle: 'standard',
+              profileGeneration: 3,
+            },
+          },
+        },
+        'local',
+      );
+    });
+    await act(async () => {
+      resolveStyleRpc({
+        ok: true,
+        data: { ...DEFAULT_SETTINGS, translationStyle: 'concise', profileGeneration: 2 },
+      });
+    });
+    expect(onSetTranslationStyle).not.toHaveBeenCalledWith('concise', {
+      allowLiveFromCacheOnly: true,
+    });
+
+    // 5. Matching storage event arriving BEFORE RPC reply still authorizes local live upgrade (F-003)
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '精简' }));
+    });
+    await act(async () => {
+      storageChangeListener?.(
+        {
+          luminaread_settings_v1: {
+            oldValue: { ...DEFAULT_SETTINGS, translationStyle: 'standard', profileGeneration: 3 },
+            newValue: { ...DEFAULT_SETTINGS, translationStyle: 'concise', profileGeneration: 4 },
+          },
+        },
+        'local',
+      );
+    });
+    expect(onSetTranslationStyle).toHaveBeenCalledWith('concise', {
+      allowLiveFromCacheOnly: false,
+    });
+    await act(async () => {
+      resolveStyleRpc({
+        ok: true,
+        data: { ...DEFAULT_SETTINGS, translationStyle: 'concise', profileGeneration: 4 },
+      });
+    });
+    expect(onSetTranslationStyle).toHaveBeenCalledWith('concise', {
+      allowLiveFromCacheOnly: true,
+    });
+  });
+
+  it('restarts pending zero-token auto-restore on RPC-first dock style commit, invokes onSetTranslationStyle once, and skips double-restore on matching storage event (F-004)', async () => {
+    const stateRequests: Array<{
+      translationStyle?: string;
+      pageUrl?: string;
+      resolve: (val: unknown) => void;
+    }> = [];
+
+    sendMessageMock.mockImplementation(
+      (req: { type: string; pageUrl?: string; translationStyle?: string; style?: string }) => {
+        if (req.type === 'GET_PAGE_USAGE') {
+          return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
+        }
+        if (req.type === 'GET_DUE_WORDS') {
+          return Promise.resolve({ ok: true, data: [] });
+        }
+        if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+          return new Promise((resolve) => {
+            stateRequests.push({
+              translationStyle: req.translationStyle,
+              pageUrl: req.pageUrl,
+              resolve,
+            });
+          });
+        }
+        if (req.type === 'SET_TRANSLATION_STYLE') {
+          const nextGen = req.style === 'concise' ? 2 : 3;
+          return Promise.resolve({
+            ok: true,
+            data: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: req.style === 'concise' ? 'concise' : 'standard',
+              profileGeneration: nextGen,
+            },
+          });
+        }
+        return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+      },
+    );
+
+    const onRestoreCachedMode = vi.fn();
+    const onSetTranslationStyle = vi.fn();
+    const onSetTranslationMode = vi.fn();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={{
+            ...DEFAULT_SETTINGS,
+            autoRestorePageTranslation: true,
+            translationStyle: 'standard',
+            profileGeneration: 1,
+          }}
+          requireTrustedDockEvents={false}
+          onSetTranslationMode={onSetTranslationMode}
+          onSetTranslationStyle={onSetTranslationStyle}
+          onRestoreCachedMode={onRestoreCachedMode}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    expect(stateRequests).toHaveLength(1);
+    expect(stateRequests[0].translationStyle).toBe('standard');
+    expect(screen.getByText('译')).toBeInTheDocument();
+
+    // Switch style in dock while initial 'standard' auto-restore lookup is still pending;
+    // SET_TRANSLATION_STYLE RPC resolves BEFORE chrome.storage.onChanged fires.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '精简' }));
+    });
+
+    expect(stateRequests).toHaveLength(2);
+    expect(stateRequests[1].translationStyle).toBe('concise');
+    expect(onSetTranslationStyle).toHaveBeenCalledTimes(1);
+    expect(onSetTranslationStyle).toHaveBeenCalledWith('concise', {
+      allowLiveFromCacheOnly: true,
+    });
+
+    // Stale first lookup ('standard', mode: 'bilingual') must be dropped
+    await act(async () => {
+      stateRequests[0].resolve({
+        ok: true,
+        data: {
+          pageUrl: normalizePageUrl(window.location.href),
+          pageTitle: 'Article',
+          mode: 'bilingual',
+          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          model: 'codex/gpt-6.2-sol',
+          cacheEpoch: 1,
+          cachedKeys: ['k1'],
+          pageOverrides: {},
+          updatedAt: 1000,
+          hasLiveCache: true,
+          liveCacheCount: 5,
+          matchesActiveProvider: true,
+        },
+      });
+    });
+    expect(onRestoreCachedMode).not.toHaveBeenCalled();
+    expect(screen.getByText('译')).toBeInTheDocument();
+
+    // Fresh concise lookup resolves -> restores 'chinese' at 0 LLM calls
+    await act(async () => {
+      stateRequests[1].resolve({
+        ok: true,
+        data: {
+          pageUrl: normalizePageUrl(window.location.href),
+          pageTitle: 'Article',
+          mode: 'chinese',
+          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          model: 'codex/gpt-6.2-sol',
+          cacheEpoch: 1,
+          cachedKeys: ['k2'],
+          pageOverrides: {},
+          updatedAt: 2000,
+          hasLiveCache: true,
+          liveCacheCount: 3,
+          matchesActiveProvider: true,
+        },
+      });
+    });
+    expect(onRestoreCachedMode).toHaveBeenCalledTimes(1);
+    expect(onRestoreCachedMode).toHaveBeenCalledWith('chinese');
+    expect(onSetTranslationMode).not.toHaveBeenCalled();
+    expect(screen.getByText('中')).toBeInTheDocument();
+
+    // Matching storage broadcast arriving AFTER RPC reply must not re-query, double-restore, or double-callback
+    await act(async () => {
+      storageChangeListener?.(
+        {
+          luminaread_settings_v1: {
+            oldValue: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: 'standard',
+              profileGeneration: 1,
+            },
+            newValue: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: 'concise',
+              profileGeneration: 2,
+            },
+          },
+        },
+        'local',
+      );
+    });
+
+    expect(stateRequests).toHaveLength(2);
+    expect(onRestoreCachedMode).toHaveBeenCalledTimes(1);
+    expect(onSetTranslationStyle).toHaveBeenCalledTimes(1);
+    expect(onSetTranslationMode).not.toHaveBeenCalled();
+
+    // Also verify SPA navigation + RPC-first commit where matching storage event arrives BEFORE restarted lookup resolves
+    window.history.pushState(null, '', '/article-next');
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(stateRequests).toHaveLength(3);
+    expect(stateRequests[2].translationStyle).toBe('concise');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '标准' }));
+    });
+    expect(stateRequests).toHaveLength(4);
+    expect(stateRequests[3].translationStyle).toBe('standard');
+    expect(onSetTranslationStyle).toHaveBeenCalledTimes(2);
+    expect(onSetTranslationStyle).toHaveBeenLastCalledWith('standard', {
+      allowLiveFromCacheOnly: true,
+    });
+
+    // Matching storage event arrives while restarted lookup #4 is still in flight
+    await act(async () => {
+      storageChangeListener?.(
+        {
+          luminaread_settings_v1: {
+            oldValue: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: 'concise',
+              profileGeneration: 2,
+            },
+            newValue: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: 'standard',
+              profileGeneration: 3,
+            },
+          },
+        },
+        'local',
+      );
+    });
+    expect(stateRequests).toHaveLength(4);
+    expect(onSetTranslationStyle).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      stateRequests[3].resolve({
+        ok: true,
+        data: {
+          pageUrl: normalizePageUrl(window.location.href),
+          pageTitle: 'Article Next',
+          mode: 'bilingual',
+          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          model: 'codex/gpt-6.2-sol',
+          cacheEpoch: 1,
+          cachedKeys: ['k3'],
+          pageOverrides: {},
+          updatedAt: 3000,
+          hasLiveCache: true,
+          liveCacheCount: 2,
+          matchesActiveProvider: true,
+        },
+      });
+    });
+    expect(onRestoreCachedMode).toHaveBeenCalledTimes(2);
+    expect(onRestoreCachedMode).toHaveBeenLastCalledWith('bilingual');
+    expect(screen.getByText('双')).toBeInTheDocument();
+  });
+
+  it('blocks auto-restore after explicit manual off during pending initial lookup even when profile or style later changes (F-004)', async () => {
+    const stateRequests: Array<{
+      translationStyle?: string;
+      resolve: (val: unknown) => void;
+    }> = [];
+
+    sendMessageMock.mockImplementation(
+      (req: { type: string; pageUrl?: string; translationStyle?: string; style?: string }) => {
+        if (req.type === 'GET_PAGE_USAGE') {
+          return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
+        }
+        if (req.type === 'GET_DUE_WORDS') {
+          return Promise.resolve({ ok: true, data: [] });
+        }
+        if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+          return new Promise((resolve) => {
+            stateRequests.push({
+              translationStyle: req.translationStyle,
+              resolve,
+            });
+          });
+        }
+        if (req.type === 'SET_TRANSLATION_STYLE') {
+          return Promise.resolve({
+            ok: true,
+            data: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: req.style === 'concise' ? 'concise' : 'standard',
+              profileGeneration: 2,
+            },
+          });
+        }
+        return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+      },
+    );
+
+    const onRestoreCachedMode = vi.fn();
+    const onSetTranslationMode = vi.fn();
+
+    let unmountFirst!: () => void;
+    await act(async () => {
+      const rendered = render(
+        <ContentApp
+          initialSettings={{
+            ...DEFAULT_SETTINGS,
+            autoRestorePageTranslation: true,
+            translationStyle: 'standard',
+            profileGeneration: 1,
+          }}
+          requireTrustedDockEvents={false}
+          onSetTranslationMode={onSetTranslationMode}
+          onRestoreCachedMode={onRestoreCachedMode}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+      unmountFirst = rendered.unmount;
+    });
+
+    expect(stateRequests).toHaveLength(1);
+
+    // 1. User explicitly clicks '原文' (off) in dock while initial lookup is pending
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '原文' }));
+    });
+    expect(onSetTranslationMode).toHaveBeenCalledWith('off');
+
+    // Subsequent profile/style change arrives via chrome.storage.onChanged
+    await act(async () => {
+      storageChangeListener?.(
+        {
+          luminaread_settings_v1: {
+            oldValue: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: 'standard',
+              profileGeneration: 1,
+            },
+            newValue: {
+              ...DEFAULT_SETTINGS,
+              autoRestorePageTranslation: true,
+              translationStyle: 'concise',
+              profileGeneration: 2,
+            },
+          },
+        },
+        'local',
+      );
+    });
+
+    // No replacement auto-restore lookup may start
+    expect(stateRequests).toHaveLength(1);
+
+    await act(async () => {
+      stateRequests[0].resolve({
+        ok: true,
+        data: {
+          pageUrl: normalizePageUrl(window.location.href),
+          pageTitle: 'Article',
+          mode: 'bilingual',
+          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          model: 'codex/gpt-6.2-sol',
+          cacheEpoch: 1,
+          cachedKeys: ['k1'],
+          pageOverrides: {},
+          updatedAt: 1000,
+          hasLiveCache: true,
+          liveCacheCount: 4,
+          matchesActiveProvider: true,
+        },
+      });
+    });
+
+    expect(onRestoreCachedMode).not.toHaveBeenCalled();
+    expect(screen.getByText('译')).toBeInTheDocument();
+    unmountFirst();
+
+    // 2. Also verify SET_TRANSLATION_MODE 'off' + dock style switch ('精简') never restarts or restores
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={{
+            ...DEFAULT_SETTINGS,
+            autoRestorePageTranslation: true,
+            translationStyle: 'standard',
+            profileGeneration: 1,
+          }}
+          requireTrustedDockEvents={false}
+          onSetTranslationMode={onSetTranslationMode}
+          onRestoreCachedMode={onRestoreCachedMode}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    expect(stateRequests).toHaveLength(2);
+
+    const setOffRes = vi.fn();
+    await act(async () => {
+      commandListener?.({ type: 'SET_TRANSLATION_MODE', mode: 'off' }, {}, setOffRes);
+    });
+    expect(setOffRes).toHaveBeenCalledWith({ ok: true, mode: 'off' });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '精简' }));
+    });
+
+    expect(stateRequests).toHaveLength(2);
+
+    await act(async () => {
+      stateRequests[1].resolve({
+        ok: true,
+        data: {
+          pageUrl: normalizePageUrl(window.location.href),
+          pageTitle: 'Article',
+          mode: 'chinese',
+          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          model: 'codex/gpt-6.2-sol',
+          cacheEpoch: 1,
+          cachedKeys: ['k2'],
+          pageOverrides: {},
+          updatedAt: 2000,
+          hasLiveCache: true,
+          liveCacheCount: 2,
+          matchesActiveProvider: true,
+        },
+      });
+    });
+
+    expect(onRestoreCachedMode).not.toHaveBeenCalled();
+    expect(screen.getByText('译')).toBeInTheDocument();
   });
 });

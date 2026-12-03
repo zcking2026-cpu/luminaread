@@ -1,6 +1,7 @@
 import { openDB, deleteDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { ReviewLog, SentenceEntry, WordEntry } from '../shared/types/models';
+import type { TranslationMarkupFormat, TranslationStyle } from '../shared/types/settings';
 import type { PricingStatus } from '../shared/utils/pricing';
 
 export const DB_NAME = 'luminaread-db';
@@ -14,6 +15,7 @@ export interface TranslationCacheEntry {
   providerFingerprint?: string;
   sourceText: string;
   translation: string;
+  markupFormat?: TranslationMarkupFormat;
   createdAt: number;
   lastUsedAt: number;
 }
@@ -24,6 +26,18 @@ export interface CacheMetaRecord {
   globalClearVersion: number;
   clearedEpochsByUrl?: Record<string, number>;
   evictedClearedEpochWatermark?: number;
+  clearedEpochsByUrlAndStyle?: Record<string, number>;
+  evictedClearedStyleEpochWatermark?: number;
+  activeProfileFingerprint?: string;
+  activeProfileGeneration?: number;
+}
+
+export interface StyleCacheBucket {
+  cacheEpoch: number;
+  cachedKeys: string[];
+  pageOverrides: Record<string, string>;
+  overrideMarkupFormats?: Record<string, TranslationMarkupFormat>;
+  updatedAt: number;
 }
 
 export interface PageTranslationState {
@@ -36,6 +50,7 @@ export interface PageTranslationState {
   migratedFromEpoch?: number;
   cachedKeys: string[];
   pageOverrides: Record<string, string>;
+  styleBuckets?: Partial<Record<TranslationStyle, StyleCacheBucket>>;
   updatedAt: number;
 }
 

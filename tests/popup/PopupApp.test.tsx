@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { PopupApp } from '../../src/popup/PopupApp';
 import { DEFAULT_SETTINGS } from '../../src/shared/types/settings';
 
@@ -8,6 +8,9 @@ describe('PopupApp', () => {
   let tabsQueryMock: ReturnType<typeof vi.fn>;
   let tabsSendMessageMock: ReturnType<typeof vi.fn>;
   let tabsCreateMock: ReturnType<typeof vi.fn>;
+  let storageListeners: Array<
+    (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void
+  >;
 
   beforeEach(() => {
     sendMessageMock = vi.fn(async (req: { type: string }) => {
@@ -59,9 +62,18 @@ describe('PopupApp', () => {
       uncachedRestoredCount: 0,
     });
     tabsCreateMock = vi.fn().mockResolvedValue({});
+    storageListeners = [];
 
     vi.stubGlobal('chrome', {
       runtime: { sendMessage: sendMessageMock },
+      storage: {
+        onChanged: {
+          addListener: vi.fn((fn) => storageListeners.push(fn)),
+          removeListener: vi.fn((fn) => {
+            storageListeners = storageListeners.filter((l) => l !== fn);
+          }),
+        },
+      },
       tabs: {
         query: tabsQueryMock,
         sendMessage: tabsSendMessageMock,
@@ -291,5 +303,120 @@ describe('PopupApp', () => {
       });
       expect(dockBtn).toHaveTextContent('显示中');
     });
+  });
+
+  it('exposes style & highlight controls and ensures inbound storage.onChanged beats a delayed unrelated dock-visibility RPC response (F-012)', async () => {
+    let resolveDelayedDockRpc!: (val: unknown) => void;
+    sendMessageMock.mockImplementation(async (req: { type: string; style?: string; enabled?: boolean }) => {
+      if (req.type === 'GET_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+      if (req.type === 'GET_STATS') {
+        return {
+          ok: true,
+          data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 },
+        };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return {
+          ok: true,
+          data: {
+            pageUrl: 'https://example.com/article',
+            pageTitle: '',
+            promptTokens: 0,
+            completionTokens: 0,
+            totalTokens: 0,
+            estimatedCostUsd: 0,
+            pricingStatus: 'none',
+            requestCount: 0,
+            cacheHitCount: 0,
+            savedEstimatedTokens: 0,
+            usageSource: 'none',
+            unknownOutcomeCount: 0,
+            lastModel: '',
+            lastUpdatedAt: 0,
+          },
+        };
+      }
+      if (req.type === 'SET_TRANSLATION_STYLE') {
+        return {
+          ok: true,
+          data: { ...DEFAULT_SETTINGS, translationStyle: req.style, profileGeneration: 1 },
+        };
+      }
+      if (req.type === 'SET_HIGHLIGHT_KEY_POINTS') {
+        return {
+          ok: true,
+          data: { ...DEFAULT_SETTINGS, highlightKeyPoints: Boolean(req.enabled) },
+        };
+      }
+      if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
+        return new Promise((resolve) => {
+          resolveDelayedDockRpc = resolve;
+        });
+      }
+      return { ok: true, data: DEFAULT_SETTINGS };
+    });
+
+    render(<PopupApp />);
+
+    const conciseBtn = await screen.findByRole('button', { name: '精简' });
+    fireEvent.click(conciseBtn);
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_TRANSLATION_STYLE',
+        style: 'concise',
+      });
+    });
+
+    const hlBtn = screen.getByRole('button', { name: /译文重点标记/ });
+    fireEvent.click(hlBtn);
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_HIGHLIGHT_KEY_POINTS',
+        enabled: false,
+      });
+    });
+
+    // Trigger an unrelated dock-visibility RPC whose reply is delayed
+    fireEvent.click(screen.getByRole('button', { name: /页面悬浮按钮/ }));
+    await waitFor(() => {
+      expect(typeof resolveDelayedDockRpc).toBe('function');
+    });
+
+    // External surface updates storage to concise + highlightKeyPoints: true BEFORE the delayed dock RPC returns
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            luminaread_settings_v1: {
+              oldValue: DEFAULT_SETTINGS,
+              newValue: {
+                ...DEFAULT_SETTINGS,
+                translationStyle: 'concise',
+                highlightKeyPoints: true,
+                profileGeneration: 2,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(screen.getByRole('button', { name: '精简' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: /译文重点标记/ })).toHaveTextContent('已开启');
+
+    // Now the stale dock RPC response (carrying old standard + highlightKeyPoints: false) arrives -> MUST NOT overwrite newer storage!
+    await act(async () => {
+      resolveDelayedDockRpc({
+        ok: true,
+        data: {
+          ...DEFAULT_SETTINGS,
+          translationStyle: 'standard',
+          highlightKeyPoints: false,
+          hiddenDockDomains: ['example.com'],
+        },
+      });
+    });
+    expect(screen.getByRole('button', { name: '精简' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: /译文重点标记/ })).toHaveTextContent('已开启');
   });
 });

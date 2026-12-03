@@ -234,6 +234,7 @@ describe('DialogBubble', () => {
         paragraph: sampleSnapshot.paragraph,
         sourceTitle: sampleSnapshot.sourceTitle,
         sourceUrl: sampleSnapshot.sourceUrl,
+        translationStyle: 'standard',
       });
       expect(screen.getByRole('button', { name: '快速翻译' })).toHaveClass('lr-chip-btn--active');
 
@@ -331,5 +332,77 @@ describe('DialogBubble', () => {
       });
     });
     expect(onUsageUpdated).toHaveBeenCalledWith({ usagePersisted: false });
+  });
+
+  it('forwards concise translationStyle, renders <mark class="lr-key-highlight"> safely, and strips markers on copy while preserving == operators (F-008)', async () => {
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: { fullProse: string }) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+
+    const openStream = vi.fn((_req, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      render(
+        <DialogBubble
+          snapshot={sampleSnapshot}
+          initialMode="translate"
+          autoSave={false}
+          translationStyle="concise"
+          highlightKeyPoints={false}
+          existingWord={null}
+          onClose={vi.fn()}
+          onOpenSettings={vi.fn()}
+          openStream={openStream}
+          onRemoveWordSense={vi.fn()}
+          onSaveWordSense={vi.fn()}
+          onSaveSentence={vi.fn()}
+          onDeleteSentence={vi.fn()}
+        />,
+      );
+
+      expect(openStream.mock.calls[0][0]).toMatchObject({
+        kind: 'QUICK_TRANSLATE',
+        translationStyle: 'concise',
+      });
+
+      act(() => {
+        activeHandlers!.onDone({
+          fullProse:
+            '核心：[[hl]]阻断 SSH 爆破[[/hl]]，当 a == b && c == d 时输出 \\[[hl]]raw\\[[/hl]]。',
+        });
+      });
+
+      const proseEl = document.querySelector('.lr-translate-card .lr-prose') as HTMLElement;
+      expect(proseEl.dataset.lrHighlights).toBe('off');
+      expect(proseEl.querySelector('mark.lr-key-highlight')?.textContent).toBe('阻断 SSH 爆破');
+      expect(proseEl.textContent).toBe(
+        '核心：阻断 SSH 爆破，当 a == b && c == d 时输出 [[hl]]raw[[/hl]]。',
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '复制译文' }));
+      });
+      expect(writeText).toHaveBeenCalledWith(
+        '核心：阻断 SSH 爆破，当 a == b && c == d 时输出 [[hl]]raw[[/hl]]。',
+      );
+    } finally {
+      if (originalClipboardDescriptor) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
   });
 });

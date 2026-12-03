@@ -835,4 +835,135 @@ describe('background router RPC', () => {
     expect(state?.providerFingerprint).toBe(makeProviderFingerprint(providerB));
     expect(await getTranslationCacheCount()).toBe(0);
   });
+
+  it('supports atomic SET_TRANSLATION_STYLE / SET_HIGHLIGHT_KEY_POINTS, increments profileGeneration, and fences delayed A->B->A clears & commits (F-003, F-004, F-005)', async () => {
+    const { commitBatchCache, prepareBatchTranslation } = await import(
+      '../../src/background/batch-cache'
+    );
+    const { getDb } = await import('../../src/storage/db');
+
+    const pageX = 'https://docs.example.com/page-x';
+    const pageY = 'https://docs.example.com/page-y';
+    const providerA = DEFAULT_SETTINGS.primaryProvider;
+    const baseFpA = makeProviderFingerprint(providerA);
+
+    // Toggle highlightKeyPoints does NOT bump profileGeneration
+    const hlRes = await handleRuntimeMessage({
+      type: 'SET_HIGHLIGHT_KEY_POINTS',
+      enabled: false,
+    });
+    expect(hlRes.ok).toBe(true);
+    if (hlRes.ok) {
+      const s = hlRes.data as typeof DEFAULT_SETTINGS;
+      expect(s.highlightKeyPoints).toBe(false);
+      expect(s.profileGeneration).toBe(0);
+    }
+
+    // Prepare batch at standard gen 0
+    const prepGen0 = await prepareBatchTranslation({
+      texts: ['Old generation paragraph'],
+      pageUrl: pageX,
+      provider: providerA,
+      translationStyle: 'standard',
+      bypassCache: false,
+    });
+    expect(prepGen0?.epochSnap?.startProfileGeneration).toBe(0);
+
+    // Switch standard (gen 0) -> concise (gen 1) -> standard (gen 2), simulating interrupted mirror on gen 1
+    const toConcise = await handleRuntimeMessage({
+      type: 'SET_TRANSLATION_STYLE',
+      style: 'concise',
+    });
+    expect(toConcise.ok).toBe(true);
+    if (toConcise.ok) {
+      expect((toConcise.data as typeof DEFAULT_SETTINGS).profileGeneration).toBe(1);
+    }
+
+    // Corrupt cacheMeta back to stale gen 0 to simulate crash before mirror update on B
+    const db = await getDb();
+    const meta = await db.get('cacheMeta', 'singleton');
+    if (meta) {
+      await db.put('cacheMeta', {
+        ...meta,
+        activeProfileGeneration: 0,
+        activeProfileFingerprint: baseFpA,
+      });
+    }
+
+    // Switch back concise -> standard (gen 2)
+    const backToStd = await handleRuntimeMessage({
+      type: 'SET_TRANSLATION_STYLE',
+      style: 'standard',
+    });
+    expect(backToStd.ok).toBe(true);
+    if (backToStd.ok) {
+      expect((backToStd.data as typeof DEFAULT_SETTINGS).profileGeneration).toBe(2);
+    }
+
+    // Obsolete gen 0 standard commit MUST be rejected even though style returned to standard (F-004 A->B->A)
+    await commitBatchCache({
+      pageUrl: pageX,
+      pageTitle: 'Page X',
+      provider: providerA,
+      translationStyle: 'standard',
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Old generation paragraph', translation: '过期代次译文' }],
+      bypassCache: false,
+      epochSnap: prepGen0!.epochSnap,
+    });
+    expect(await getTranslationCacheCount()).toBe(0);
+
+    // Delayed clear carrying old gen 0 MUST fail PROFILE_MISMATCH (F-005)
+    const staleClear = await handleRuntimeMessage(
+      {
+        type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+        pageUrl: pageX,
+        expectedPageUrl: pageX,
+        expectedProviderFingerprint: baseFpA,
+        translationStyle: 'standard',
+        expectedProfileGeneration: 0,
+      },
+      { tab: { url: pageX } } as chrome.runtime.MessageSender,
+    );
+    expect(staleClear.ok).toBe(false);
+    if (!staleClear.ok) {
+      expect(staleClear.code).toBe('PROFILE_MISMATCH');
+    }
+
+    // Delayed scoped clear from pageX arriving after tab navigated to pageY MUST fail PAGE_MISMATCH
+    const wrongPageClear = await handleRuntimeMessage(
+      {
+        type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+        pageUrl: pageX,
+        expectedPageUrl: pageX,
+        expectedProviderFingerprint: baseFpA,
+        translationStyle: 'standard',
+        expectedProfileGeneration: 2,
+      },
+      { tab: { url: pageY } } as chrome.runtime.MessageSender,
+    );
+    expect(wrongPageClear.ok).toBe(false);
+    if (!wrongPageClear.ok) {
+      expect(wrongPageClear.code).toBe('PAGE_MISMATCH');
+    }
+
+    // Stale SAVE_PAGE_TRANSLATION_STATE carrying old gen 0 is also rejected
+    const staleSave = await handleRuntimeMessage(
+      {
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        pageUrl: pageX,
+        expectedPageUrl: pageX,
+        pageTitle: 'Page X',
+        mode: 'bilingual',
+        expectedProviderFingerprint: baseFpA,
+        translationStyle: 'standard',
+        expectedProfileGeneration: 0,
+      },
+      { tab: { url: pageX } } as chrome.runtime.MessageSender,
+    );
+    expect(staleSave.ok).toBe(false);
+    if (!staleSave.ok) {
+      expect(staleSave.code).toBe('PROFILE_MISMATCH');
+    }
+  });
 });

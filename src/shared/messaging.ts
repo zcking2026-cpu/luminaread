@@ -1,4 +1,5 @@
 import type { UsageLogEntry } from '../storage/db';
+import type { TranslationMarkupFormat } from './types/settings';
 import type {
   RuntimeRequest,
   RuntimeResponse,
@@ -24,7 +25,12 @@ export async function sendBgMessage<T = unknown>(req: RuntimeRequest): Promise<T
 
 export interface BgStreamHandlers {
   onDelta: (prose: string) => void;
-  onBatchProgress?: (ev: { index: number; text: string; done: boolean }) => void;
+  onBatchProgress?: (ev: {
+    index: number;
+    text: string;
+    done: boolean;
+    markupFormat?: TranslationMarkupFormat;
+  }) => void;
   onDone: (payload: StreamDonePayload) => void;
   onError: (err: {
     message: string;
@@ -56,7 +62,12 @@ export const openBgStream: OpenStreamFn = (req, handlers) => {
     if (ev.type === 'DELTA') {
       handlers.onDelta(ev.prose);
     } else if (ev.type === 'BATCH_PROGRESS') {
-      handlers.onBatchProgress?.({ index: ev.index, text: ev.text, done: ev.done });
+      handlers.onBatchProgress?.({
+        index: ev.index,
+        text: ev.text,
+        done: ev.done,
+        markupFormat: ev.markupFormat,
+      });
     } else if (ev.type === 'DONE') {
       closed = true;
       handlers.onDone(ev.payload);

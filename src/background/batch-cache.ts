@@ -1,48 +1,73 @@
-import type { ProviderConfig } from '../shared/types/settings';
-import { makeProviderFingerprint } from '../shared/utils/url';
+import type {
+  ProviderConfig,
+  TranslationMarkupFormat,
+  TranslationStyle,
+} from '../shared/types/settings';
+import {
+  makeProviderFingerprint,
+  makeTranslationCacheProfile,
+  normalizePageUrl,
+} from '../shared/utils/url';
 import { getDb } from '../storage/db';
-import { loadSettings } from '../storage/settings-store';
+import { runSerializedProfileOp } from '../storage/settings-store';
 import {
   type CacheEpochSnapshot,
+  type ProviderKeyInfo,
   commitBatchTranslationsAtomic,
   getCacheEpochSnapshot,
   getPageScopedCachedTranslations,
+  reconcileActiveProfileMetaLocked,
 } from '../storage/page-state-repo';
 import {
   MAX_CACHE_ENTRIES,
-  makeCacheKey,
   normalizeSourceText,
+  resolveWriteCacheKey,
 } from '../storage/translation-cache-repo';
 import { computeSavedEstimatedTokens } from './usage-accounting';
 
 export interface PreparedBatchTranslation {
   epochSnap: CacheEpochSnapshot | null;
+  translationStyle: TranslationStyle;
   cachedMap: Record<number, string>;
+  markupFormats: Record<number, TranslationMarkupFormat | undefined>;
   hitKeys: string[];
   hitCount: number;
   savedEstimatedTokens: number;
   finalTranslations: string[];
+  finalMarkupFormats: Array<TranslationMarkupFormat | undefined>;
   missingIndices: number[];
   missingTexts: string[];
+  missingLegacyTexts?: Array<string | undefined>;
+  rejectedCode?: 'PAGE_MISMATCH' | 'PROFILE_MISMATCH';
+  rejectedError?: string;
 }
 
 /**
  * Fallback writer for un-attributed batch translations (empty pageUrl) that still
- * scopes translationCache entries by providerFingerprint, guards against globalClearVersion,
- * and enforces LRU eviction in one atomic transaction.
+ * scopes translationCache entries by collision-free cache profile, guards against
+ * globalClearVersion + activeProfileGeneration, and enforces LRU eviction in one atomic transaction.
  */
 export async function putProviderScopedCacheEntries(
-  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
-  entries: Array<{ sourceText: string; translation: string }>,
+  provider: ProviderKeyInfo,
+  entries: Array<{ sourceText: string; translation: string; legacyText?: string }>,
   startGlobalClearVersion: number,
   now: number = Date.now(),
+  options?: {
+    startProfileGeneration?: number;
+    markupFormat?: TranslationMarkupFormat;
+  },
 ): Promise<boolean> {
-  const activeFp = makeProviderFingerprint(provider);
+  const style: TranslationStyle = provider.translationStyle === 'concise' ? 'concise' : 'standard';
+  const profileFp = makeTranslationCacheProfile(provider, style);
   const modelName = provider.model.trim();
+  const entryMarkupFormat: TranslationMarkupFormat | undefined =
+    options?.markupFormat === undefined ? 'v1-hl' : options.markupFormat;
   const normalizedEntries = entries
     .map((e) => ({
+      rawSourceText: e.sourceText,
       sourceText: normalizeSourceText(e.sourceText),
       translation: e.translation.trim(),
+      legacyText: e.legacyText,
     }))
     .filter((e) => e.sourceText.length > 0 && e.translation.length > 0);
 
@@ -60,15 +85,36 @@ export async function putProviderScopedCacheEntries(
     return false;
   }
 
+  if (
+    options?.startProfileGeneration !== undefined &&
+    meta?.activeProfileGeneration !== undefined &&
+    meta.activeProfileGeneration !== options.startProfileGeneration
+  ) {
+    await tx.done;
+    return false;
+  }
+
+  if (meta?.activeProfileFingerprint && meta.activeProfileFingerprint !== profileFp) {
+    await tx.done;
+    return false;
+  }
+
   for (const item of normalizedEntries) {
-    const key = makeCacheKey(activeFp, item.sourceText);
+    const key = resolveWriteCacheKey({
+      profileFp,
+      normSourceText: item.sourceText,
+      rawSourceText: item.rawSourceText,
+      legacyText: item.legacyText,
+      style,
+    });
     const existing = await store.get(key);
     await store.put({
       key,
       model: modelName,
-      providerFingerprint: activeFp,
+      providerFingerprint: profileFp,
       sourceText: item.sourceText,
       translation: item.translation,
+      ...(entryMarkupFormat ? { markupFormat: entryMarkupFormat } : {}),
       createdAt: existing?.createdAt ?? now,
       lastUsedAt: now,
     });
@@ -90,79 +136,168 @@ export async function putProviderScopedCacheEntries(
 }
 
 /**
- * Snapshots cache epoch metadata (including globalClearVersion for unattributed batches)
- * and resolves page-scoped cached hits before LLM translation.
+ * Serialized preparation step (runs inside `runSerializedProfileOp`; model HTTP calls stay OUTSIDE):
+ * 1. Re-reads committed settings and reconciles cacheMeta monotonically.
+ * 2. Validates optional originating-intent expectations (`expectedPageUrl`, `expectedProviderFingerprint`,
+ *    `expectedProfileGeneration`, `translationStyle`) BEFORE admitting paid inference (`F-005`).
+ * 3. Captures epoch/generation snapshot and resolves page-scoped cache hits + markup provenance.
  */
 export async function prepareBatchTranslation(params: {
   texts: string[];
+  legacyTexts?: Array<string | undefined>;
   pageUrl: string;
   provider: ProviderConfig;
+  translationStyle?: TranslationStyle;
   bypassCache: boolean;
+  expectedPageUrl?: string;
+  expectedProviderFingerprint?: string;
+  expectedProfileGeneration?: number;
   signal?: AbortSignal;
 }): Promise<PreparedBatchTranslation | null> {
-  const epochSnap = await getCacheEpochSnapshot(params.pageUrl).catch(() => null);
-  if (params.signal?.aborted) return null;
-
-  let cachedMap: Record<number, string> = {};
-  let hitKeys: string[] = [];
-  let hitCount = 0;
-
-  if (!params.bypassCache) {
-    const lookup = await getPageScopedCachedTranslations({
-      pageUrl: params.pageUrl,
-      provider: params.provider,
-      texts: params.texts,
-      restrictToPageKeys: false,
-    }).catch(() => ({
-      translations: {} as Record<number, string>,
-      hitKeys: [] as string[],
-      hitCount: 0,
-      matchesActiveProvider: true,
-    }));
+  return runSerializedProfileOp(async () => {
     if (params.signal?.aborted) return null;
-    cachedMap = lookup.translations;
-    hitKeys = lookup.hitKeys;
-    hitCount = lookup.hitCount;
-  }
 
-  const savedEstimatedTokens = computeSavedEstimatedTokens(params.texts, cachedMap);
-  const finalTranslations: string[] = new Array(params.texts.length).fill('');
-  const missingIndices: number[] = [];
-  const missingTexts: string[] = [];
+    const reconciled = await reconcileActiveProfileMetaLocked().catch(() => null);
+    if (params.signal?.aborted) return null;
 
-  for (let i = 0; i < params.texts.length; i++) {
-    const cached = cachedMap[i];
-    if (cached) {
-      finalTranslations[i] = cached;
-    } else {
-      missingIndices.push(i);
-      missingTexts.push(params.texts[i]);
+    const resolvedStyle: TranslationStyle =
+      params.translationStyle ?? reconciled?.activeStyle ?? 'standard';
+    const hasScopedIntent =
+      params.expectedPageUrl !== undefined ||
+      params.expectedProviderFingerprint !== undefined ||
+      params.expectedProfileGeneration !== undefined;
+
+    if (hasScopedIntent) {
+      const makeRejectedResult = (
+        rejectedCode: 'PAGE_MISMATCH' | 'PROFILE_MISMATCH',
+        rejectedError: string,
+      ): PreparedBatchTranslation => ({
+        epochSnap: null,
+        translationStyle: resolvedStyle,
+        cachedMap: {},
+        markupFormats: {},
+        hitKeys: [],
+        hitCount: 0,
+        savedEstimatedTokens: 0,
+        finalTranslations: new Array(params.texts.length).fill(''),
+        finalMarkupFormats: new Array(params.texts.length).fill(undefined),
+        missingIndices: [],
+        missingTexts: [],
+        missingLegacyTexts: [],
+        rejectedCode,
+        rejectedError,
+      });
+
+      if (params.expectedPageUrl !== undefined) {
+        const expectedNorm = normalizePageUrl(params.expectedPageUrl);
+        const authoritativeNorm = normalizePageUrl(params.pageUrl);
+        if (!expectedNorm || expectedNorm !== authoritativeNorm) {
+          return makeRejectedResult('PAGE_MISMATCH', '当前页面已切换，请重试。');
+        }
+      }
+
+      if (!reconciled) {
+        return makeRejectedResult('PROFILE_MISMATCH', '当前翻译配置已变更，请重试。');
+      }
+
+      const styleMatches =
+        params.translationStyle === undefined ||
+        params.translationStyle === reconciled.activeStyle;
+      const providerMatches =
+        params.expectedProviderFingerprint === undefined ||
+        params.expectedProviderFingerprint === reconciled.activeBaseFp;
+      const genMatches =
+        params.expectedProfileGeneration === undefined ||
+        params.expectedProfileGeneration === reconciled.settings.profileGeneration;
+
+      if (!styleMatches || !providerMatches || !genMatches) {
+        return makeRejectedResult('PROFILE_MISMATCH', '当前翻译配置已变更，请重试。');
+      }
     }
-  }
 
-  return {
-    epochSnap,
-    cachedMap,
-    hitKeys,
-    hitCount,
-    savedEstimatedTokens,
-    finalTranslations,
-    missingIndices,
-    missingTexts,
-  };
+    const epochSnap = await getCacheEpochSnapshot(params.pageUrl, resolvedStyle).catch(() => null);
+    if (params.signal?.aborted) return null;
+
+    let cachedMap: Record<number, string> = {};
+    let markupFormats: Record<number, TranslationMarkupFormat | undefined> = {};
+    let hitKeys: string[] = [];
+    let hitCount = 0;
+
+    if (!params.bypassCache) {
+      const providerWithStyle: ProviderKeyInfo = {
+        ...params.provider,
+        translationStyle: resolvedStyle,
+      };
+      const lookup = await getPageScopedCachedTranslations({
+        pageUrl: params.pageUrl,
+        provider: providerWithStyle,
+        texts: params.texts,
+        legacyTexts: params.legacyTexts,
+        restrictToPageKeys: false,
+      }).catch(() => ({
+        translations: {} as Record<number, string>,
+        markupFormats: {} as Record<number, TranslationMarkupFormat | undefined>,
+        hitKeys: [] as string[],
+        hitCount: 0,
+        matchesActiveProvider: true,
+      }));
+      if (params.signal?.aborted) return null;
+      cachedMap = lookup.translations;
+      markupFormats = lookup.markupFormats;
+      hitKeys = lookup.hitKeys;
+      hitCount = lookup.hitCount;
+    }
+
+    const savedEstimatedTokens = computeSavedEstimatedTokens(params.texts, cachedMap);
+    const finalTranslations: string[] = new Array(params.texts.length).fill('');
+    const finalMarkupFormats: Array<TranslationMarkupFormat | undefined> = new Array(
+      params.texts.length,
+    ).fill(undefined);
+    const missingIndices: number[] = [];
+    const missingTexts: string[] = [];
+    const missingLegacyTexts: Array<string | undefined> = [];
+
+    for (let i = 0; i < params.texts.length; i++) {
+      const cached = cachedMap[i];
+      if (cached) {
+        finalTranslations[i] = cached;
+        finalMarkupFormats[i] = markupFormats[i];
+      } else {
+        missingIndices.push(i);
+        missingTexts.push(params.texts[i]);
+        missingLegacyTexts.push(params.legacyTexts?.[i]);
+      }
+    }
+
+    return {
+      epochSnap,
+      translationStyle: resolvedStyle,
+      cachedMap,
+      markupFormats,
+      hitKeys,
+      hitCount,
+      savedEstimatedTokens,
+      finalTranslations,
+      finalMarkupFormats,
+      missingIndices,
+      missingTexts,
+      missingLegacyTexts,
+    };
+  });
 }
 
 /**
- * Atomically commits mixed-hit keys and newly translated entries when epochSnap exists.
- * Refuses unguarded cache writes whenever epochSnap is missing (snapshot failed).
- * Guards both page-scoped and unattributed writes against globalClearVersion.
+ * Serialized final cache commit (`runSerializedProfileOp`):
+ * Re-reads committed settings, reconciles cacheMeta monotonically, verifies profile + generation,
+ * and commits atomically inside IDB. Refuses writes fail-closed whenever snapshot or settings read fails.
  */
 export async function commitBatchCache(params: {
   pageUrl: string;
   pageTitle: string;
   provider: ProviderConfig;
+  translationStyle?: TranslationStyle;
   hitKeys: string[];
-  newEntries: Array<{ sourceText: string; translation: string }>;
+  newEntries: Array<{ sourceText: string; translation: string; legacyText?: string }>;
   bypassCache: boolean;
   epochSnap: CacheEpochSnapshot | null;
 }): Promise<void> {
@@ -170,40 +305,58 @@ export async function commitBatchCache(params: {
     return;
   }
 
-  // Verify the provider selected for this batch is still the active translation provider
-  // so a stale pre-switch request can never migrate a page row back to an old provider.
-  // Fail closed if settings cannot be read.
-  const latestSettings = await loadSettings().catch(() => null);
-  if (!latestSettings) {
-    return;
-  }
-  const latestEffective =
-    latestSettings.fastTranslationProvider ?? latestSettings.primaryProvider;
-  if (makeProviderFingerprint(latestEffective) !== makeProviderFingerprint(params.provider)) {
-    return;
-  }
+  const style: TranslationStyle = params.translationStyle ?? 'standard';
+  const batchProfileFp = makeTranslationCacheProfile(params.provider, style);
+  const providerWithStyle: ProviderKeyInfo = {
+    ...params.provider,
+    translationStyle: style,
+  };
 
-  if (params.pageUrl) {
-    await commitBatchTranslationsAtomic({
-      pageUrl: params.pageUrl,
-      pageTitle: params.pageTitle,
-      provider: params.provider,
-      hitKeys: params.hitKeys,
-      newEntries: params.newEntries,
-      bypassCache: params.bypassCache,
-      startGlobalClearVersion: params.epochSnap.startGlobalClearVersion,
-      startNextEpoch: params.epochSnap.startNextEpoch,
-      startPageEpoch: params.epochSnap.startPageEpoch,
-      startProviderFingerprint: params.epochSnap.existingProviderFingerprint,
-    }).catch(() => {});
-    return;
-  }
+  await runSerializedProfileOp(async () => {
+    const reconciled = await reconcileActiveProfileMetaLocked().catch(() => null);
+    if (!reconciled) {
+      return;
+    }
 
-  if (params.newEntries.length > 0) {
-    await putProviderScopedCacheEntries(
-      params.provider,
-      params.newEntries,
-      params.epochSnap.startGlobalClearVersion,
-    ).catch(() => {});
-  }
+    if (
+      reconciled.activeProfileFp !== batchProfileFp ||
+      reconciled.activeProfileGeneration !== params.epochSnap!.startProfileGeneration
+    ) {
+      return;
+    }
+
+    if (params.pageUrl) {
+      await commitBatchTranslationsAtomic({
+        pageUrl: params.pageUrl,
+        pageTitle: params.pageTitle,
+        provider: providerWithStyle,
+        hitKeys: params.hitKeys,
+        newEntries: params.newEntries,
+        bypassCache: params.bypassCache,
+        startGlobalClearVersion: params.epochSnap!.startGlobalClearVersion,
+        startNextEpoch: params.epochSnap!.startNextEpoch,
+        startPageEpoch: params.epochSnap!.startPageEpoch,
+        startStyleEpoch: params.epochSnap!.startStyleEpoch,
+        startProfileGeneration: params.epochSnap!.startProfileGeneration,
+        startProviderFingerprint: params.epochSnap!.existingProviderFingerprint,
+        markupFormat: 'v1-hl',
+      }).catch(() => {});
+      return;
+    }
+
+    if (params.newEntries.length > 0) {
+      await putProviderScopedCacheEntries(
+        providerWithStyle,
+        params.newEntries,
+        params.epochSnap!.startGlobalClearVersion,
+        Date.now(),
+        {
+          startProfileGeneration: params.epochSnap!.startProfileGeneration,
+          markupFormat: 'v1-hl',
+        },
+      ).catch(() => {});
+    }
+  });
 }
+
+export { makeProviderFingerprint };

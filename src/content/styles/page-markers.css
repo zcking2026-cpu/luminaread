@@ -9,7 +9,20 @@
   border-left: 2px solid rgba(125, 166, 146, 0.55);
   background: transparent;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  white-space: pre-line;
+  overflow-wrap: break-word;
+  box-sizing: border-box;
+  max-width: 100%;
   user-select: text;
+}
+
+.lr-bilingual-block[data-lr-nested-card="true"]:not([data-lr-mode="chinese"]) {
+  margin: 0.75em 0 0 0;
+  padding: 0.65em 0 0 0.75em;
+  font-size: 0.96em;
+  grid-column: 1 / -1;
+  border-top: 1px solid rgba(148, 163, 184, 0.24);
+  border-left: 2px solid rgba(125, 166, 146, 0.68);
 }
 
 .lr-bilingual-block[data-lr-mode="bilingual"] {
@@ -77,6 +90,23 @@
   color: inherit;
 }
 
+.lr-bilingual-block mark.lr-key-highlight {
+  background: rgba(234, 179, 8, 0.22);
+  color: inherit;
+  border-bottom: 1.5px solid rgba(217, 155, 38, 0.55);
+  padding: 0.04em 0.22em;
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.lr-bilingual-block[data-lr-highlights="off"] mark.lr-key-highlight {
+  background: transparent;
+  border-bottom: none;
+  padding: 0;
+  border-radius: 0;
+}
+
 .lr-bilingual-block[data-lr-loading="true"] {
   opacity: 0.65;
   font-style: italic;
@@ -117,6 +147,8 @@
   font-weight: var(--lr-source-font-weight, inherit);
   line-height: var(--lr-source-line-height, 1.65);
   margin: 0;
+  padding: 0;
+  border: none;
 }
 
 .lr-encounter-mark {

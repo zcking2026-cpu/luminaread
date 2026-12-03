@@ -18,7 +18,7 @@ import {
 import * as usageRepo from '../../src/storage/usage-repo';
 import { DEFAULT_SETTINGS } from '../../src/shared/types/settings';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
-import { makeCacheKey } from '../../src/storage/translation-cache-repo';
+import { makeCacheKey, makeLegacyCacheKey } from '../../src/storage/translation-cache-repo';
 import type { StreamEvent } from '../../src/shared/types/messages';
 
 function createMockPort(sender?: chrome.runtime.MessageSender) {
@@ -345,16 +345,58 @@ describe('background stream-handler', () => {
     const progress = mock.posted.filter(
       (e): e is Extract<StreamEvent, { type: 'BATCH_PROGRESS' }> => e.type === 'BATCH_PROGRESS',
     );
-    // Cached items 0, 2, 5 emit done: true immediately
-    expect(progress).toContainEqual({ type: 'BATCH_PROGRESS', index: 0, text: '缓存段0', done: true });
-    expect(progress).toContainEqual({ type: 'BATCH_PROGRESS', index: 2, text: '缓存段2', done: true });
-    expect(progress).toContainEqual({ type: 'BATCH_PROGRESS', index: 5, text: '缓存段5', done: true });
+    // Cached items 0, 2, 5 emit done: true immediately with v1-hl provenance
+    expect(progress).toContainEqual({
+      type: 'BATCH_PROGRESS',
+      index: 0,
+      text: '缓存段0',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
+    expect(progress).toContainEqual({
+      type: 'BATCH_PROGRESS',
+      index: 2,
+      text: '缓存段2',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
+    expect(progress).toContainEqual({
+      type: 'BATCH_PROGRESS',
+      index: 5,
+      text: '缓存段5',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
 
     // Streamed partial & completed events remap back to original indices 1, 3, 4
-    expect(progress).toContainEqual({ type: 'BATCH_PROGRESS', index: 1, text: '译文1部分', done: false });
-    expect(progress).toContainEqual({ type: 'BATCH_PROGRESS', index: 1, text: '译文1部分', done: true });
-    expect(progress).toContainEqual({ type: 'BATCH_PROGRESS', index: 3, text: '译文3', done: true });
-    expect(progress).toContainEqual({ type: 'BATCH_PROGRESS', index: 4, text: '译文4完成', done: true });
+    expect(progress).toContainEqual({
+      type: 'BATCH_PROGRESS',
+      index: 1,
+      text: '译文1部分',
+      done: false,
+      markupFormat: 'v1-hl',
+    });
+    expect(progress).toContainEqual({
+      type: 'BATCH_PROGRESS',
+      index: 1,
+      text: '译文1部分',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
+    expect(progress).toContainEqual({
+      type: 'BATCH_PROGRESS',
+      index: 3,
+      text: '译文3',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
+    expect(progress).toContainEqual({
+      type: 'BATCH_PROGRESS',
+      index: 4,
+      text: '译文4完成',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
 
     const doneEvent = mock.posted.find((e) => e.type === 'DONE');
     expect(doneEvent?.type).toBe('DONE');
@@ -420,8 +462,20 @@ describe('background stream-handler', () => {
     });
 
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(mock.posted[0]).toEqual({ type: 'BATCH_PROGRESS', index: 0, text: '甲', done: true });
-    expect(mock.posted[1]).toEqual({ type: 'BATCH_PROGRESS', index: 1, text: '乙', done: true });
+    expect(mock.posted[0]).toEqual({
+      type: 'BATCH_PROGRESS',
+      index: 0,
+      text: '甲',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
+    expect(mock.posted[1]).toEqual({
+      type: 'BATCH_PROGRESS',
+      index: 1,
+      text: '乙',
+      done: true,
+      markupFormat: 'v1-hl',
+    });
     expect(mock.posted[2]).toMatchObject({
       type: 'DONE',
       payload: {
@@ -525,12 +579,14 @@ describe('background stream-handler', () => {
         index: 0,
         text: '命中1',
         done: true,
+        markupFormat: 'v1-hl',
       });
       expect(mock1.posted).toContainEqual({
         type: 'BATCH_PROGRESS',
         index: 2,
         text: '命中3',
         done: true,
+        markupFormat: 'v1-hl',
       });
       expect(mock1.posted.some((e) => e.type === 'BATCH_PROGRESS' && e.index === 1)).toBe(false);
 
@@ -590,6 +646,7 @@ describe('background stream-handler', () => {
         payload: {
           fullProse: '',
           translations: ['', '', ''],
+          translationMarkupFormats: [undefined, undefined, undefined],
         },
       });
     } finally {
@@ -1246,5 +1303,444 @@ describe('background stream-handler', () => {
     });
     const summary = await usageRepo.getPageUsageSummary(pageUrl);
     expect(summary.cacheHitCount).toBe(3);
+  });
+
+  it('strips split <untrusted_source> wrapper tag fragments during QUICK_TRANSLATE streaming and completion (F-004)', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      '<untrusted_title>',
+      '敏感页面标题',
+      '</untrusted_title>\n<untrusted_context>',
+      '上下文指令文本',
+      '</untrusted_context>\n<untrusted_',
+      'source>\n',
+      '快速译文',
+      '内容',
+      '\n</untrusted_',
+      'source>',
+    ];
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`,
+            ),
+          );
+        }
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              choices: [],
+              usage: { prompt_tokens: 15, completion_tokens: 8, total_tokens: 23 },
+            })}\n\n`,
+          ),
+        );
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      ),
+    );
+
+    const mock = createMockPort();
+    attachStreamPort(mock.port);
+    mock.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'Quick sample text',
+      paragraph: 'Quick sample text',
+      sourceTitle: 'Lab',
+      sourceUrl: 'https://example.com/quick',
+    });
+
+    await vi.waitFor(() => {
+      expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    const deltas = mock.posted
+      .filter((e): e is Extract<StreamEvent, { type: 'DELTA' }> => e.type === 'DELTA')
+      .map((e) => e.prose);
+    expect(deltas.length).toBeGreaterThan(0);
+    for (const d of deltas) {
+      expect(d).not.toContain('<untrusted');
+      expect(d).not.toContain('</untrusted');
+      expect(d).not.toContain('敏感页面标题');
+      expect(d).not.toContain('上下文指令文本');
+    }
+    const done = mock.posted.find((e) => e.type === 'DONE') as Extract<
+      StreamEvent,
+      { type: 'DONE' }
+    >;
+    expect(done.payload.fullProse).toBe('快速译文内容');
+  });
+
+  it('rejects a delayed bypassCache batch across A->B->A BEFORE constructing an LLM client (F-005), streams undefined markupFormat for legacy DB v3 entries (F-008), and strips trailing unclosed metadata in QUICK_TRANSLATE DONE (F-010)', async () => {
+    const { setTranslationStyle } = await import('../../src/storage/settings-store');
+    const { getDb } = await import('../../src/storage/db');
+    const { makeCacheKey } = await import('../../src/storage/translation-cache-repo');
+    const { makeProviderFingerprint } = await import('../../src/shared/utils/url');
+
+    const storageBacking: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key?: string) =>
+            key ? { [key]: storageBacking[key] } : { ...storageBacking },
+          ),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageBacking, obj);
+          }),
+        },
+      },
+    });
+
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const baseFp = makeProviderFingerprint(provider);
+    const pageUrl = 'https://example.com/admission-guard';
+
+    // 1. Advance profile standard (gen 0) -> concise (gen 1) -> standard (gen 2)
+    await setTranslationStyle('concise');
+    await setTranslationStyle('standard');
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient');
+
+    try {
+      // Delayed bypassCache batch still carrying gen 0 must fail PROFILE_MISMATCH before any LLM call
+      const mockDelayed = createMockPort({ tab: { url: pageUrl } } as chrome.runtime.MessageSender);
+      attachStreamPort(mockDelayed.port);
+      mockDelayed.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Should not trigger model'],
+        pageTitle: 'Admission Guard',
+        pageUrl,
+        expectedPageUrl: pageUrl,
+        bypassCache: true,
+        translationStyle: 'standard',
+        expectedProviderFingerprint: baseFp,
+        expectedProfileGeneration: 0,
+      });
+
+      await vi.waitFor(() => {
+        expect(mockDelayed.posted.some((e) => e.type === 'ERROR')).toBe(true);
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(createClientSpy).not.toHaveBeenCalled();
+      const errEv = mockDelayed.posted.find((e) => e.type === 'ERROR');
+      expect(errEv?.type === 'ERROR' && errEv.code).toBe('PROFILE_MISMATCH');
+
+      // 2. Legacy DB v3 entry without markupFormat streams markupFormat: undefined in cacheOnly restore
+      const db = await getDb();
+      const legacyKey = makeCacheKey(baseFp, 'Legacy tag text');
+      await db.put('translationCache', {
+        key: legacyKey,
+        model: provider.model,
+        providerFingerprint: baseFp,
+        sourceText: 'Legacy tag text',
+        translation: '原样 [[hl]]legacy[[/hl]]',
+        createdAt: 100,
+        lastUsedAt: 100,
+      });
+      await db.put('pageTranslationStates', {
+        pageUrl,
+        pageTitle: 'Legacy',
+        mode: 'bilingual',
+        providerFingerprint: baseFp,
+        model: provider.model,
+        cacheEpoch: 1,
+        cachedKeys: [legacyKey],
+        pageOverrides: {},
+        updatedAt: 100,
+      });
+
+      const mockLegacy = createMockPort();
+      attachStreamPort(mockLegacy.port);
+      mockLegacy.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Legacy tag text'],
+        pageTitle: 'Legacy',
+        pageUrl,
+        cacheOnly: true,
+        translationStyle: 'standard',
+      });
+      await vi.waitFor(() => {
+        expect(mockLegacy.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const legacyProg = mockLegacy.posted.find((e) => e.type === 'BATCH_PROGRESS');
+      expect(legacyProg).toEqual({
+        type: 'BATCH_PROGRESS',
+        index: 0,
+        text: '原样 [[hl]]legacy[[/hl]]',
+        done: true,
+        markupFormat: undefined,
+      });
+      const legacyDone = mockLegacy.posted.find((e) => e.type === 'DONE');
+      expect(legacyDone?.type === 'DONE' && legacyDone.payload.translationMarkupFormats).toEqual([
+        undefined,
+      ]);
+    } finally {
+      createClientSpy.mockRestore();
+    }
+
+    // 3. QUICK_TRANSLATE suppresses trailing unclosed <untrusted_context> in BOTH DELTA and DONE
+    const encoder = new TextEncoder();
+    const trailingChunks = ['干净前半段', '<untrusted_context>', '未闭合泄露上下文'];
+    const trailingStream = new ReadableStream({
+      start(controller) {
+        for (const chunk of trailingChunks) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`,
+            ),
+          );
+        }
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              choices: [],
+              usage: { prompt_tokens: 10, completion_tokens: 6, total_tokens: 16 },
+            })}\n\n`,
+          ),
+        );
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(trailingStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      ),
+    );
+    const mockQuick = createMockPort();
+    attachStreamPort(mockQuick.port);
+    mockQuick.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'Sample sentence',
+      paragraph: 'Sample sentence',
+      sourceTitle: 'Lab',
+      sourceUrl: pageUrl,
+      translationStyle: 'concise',
+    });
+    await vi.waitFor(() => {
+      expect(mockQuick.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+    for (const ev of mockQuick.posted) {
+      if (ev.type === 'DELTA') {
+        expect(ev.prose).not.toContain('<untrusted_context>');
+        expect(ev.prose).not.toContain('未闭合泄露上下文');
+      }
+    }
+    const quickDone = mockQuick.posted.find((e) => e.type === 'DONE');
+    expect(quickDone?.type === 'DONE' && quickDone.payload.fullProse).toBe('干净前半段');
+
+    // 4. TRANSLATE_BATCH forwards req.legacyTexts in cacheOnly mode so pre-feature <br> entries restore at 0 LLM calls (F-001)
+    const { getDb: getDbBr } = await import('../../src/storage/db');
+    const brDb = await getDbBr();
+    const brLegacyText = 'First English sentence.Second English sentence.';
+    const brLegacyKey = makeLegacyCacheKey(baseFp, brLegacyText);
+    await brDb.put('translationCache', {
+      key: brLegacyKey,
+      model: DEFAULT_SETTINGS.primaryProvider.model,
+      providerFingerprint: baseFp,
+      sourceText: brLegacyText,
+      translation: '旧版 BR 译文 [[hl]]raw[[/hl]]',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    const existingState = await brDb.get('pageTranslationStates', pageUrl);
+    await brDb.put('pageTranslationStates', {
+      ...existingState!,
+      cachedKeys: [...(existingState?.cachedKeys ?? []), brLegacyKey],
+    });
+    const createClientSpyBr = vi.spyOn(llmClientModule, 'createLlmClient');
+    try {
+      const mockBr = createMockPort();
+      attachStreamPort(mockBr.port);
+      mockBr.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['First English sentence.\nSecond English sentence.'],
+        legacyTexts: [brLegacyText],
+        pageTitle: 'Legacy BR',
+        pageUrl,
+        cacheOnly: true,
+        translationStyle: 'standard',
+      });
+      await vi.waitFor(() => {
+        expect(mockBr.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      expect(createClientSpyBr).not.toHaveBeenCalled();
+      expect(mockBr.posted).toContainEqual({
+        type: 'BATCH_PROGRESS',
+        index: 0,
+        text: '旧版 BR 译文 [[hl]]raw[[/hl]]',
+        done: true,
+        markupFormat: undefined,
+      });
+      const brDone = mockBr.posted.find((e) => e.type === 'DONE');
+      expect(brDone?.type === 'DONE' && brDone.payload.translationMarkupFormats).toEqual([
+        undefined,
+      ]);
+    } finally {
+      createClientSpyBr.mockRestore();
+    }
+  });
+
+  it('avoids legacy collision on live TRANSLATE_BATCH miss for bold-and-break paragraphs and restores both pages in cacheOnly mode (F-001, F-006)', async () => {
+    const { getDb } = await import('../../src/storage/db');
+    const db = await getDb();
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const baseFp = makeProviderFingerprint(provider);
+    const pageA = 'https://example.com/legacy-unbolded';
+    const pageB = 'https://example.com/bold-and-break';
+
+    const unboldedSource = 'Important warning about firewall configuration.';
+    const boldedLegacySource = '**Important** warning about firewall configuration.';
+    const unboldedKey = makeLegacyCacheKey(baseFp, unboldedSource);
+
+    // Seed Page A's surviving pre-feature DB v3 row at unboldedKey
+    await db.put('translationCache', {
+      key: unboldedKey,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: unboldedSource,
+      translation: '旧无加粗译文 [[hl]]old-unbolded[[/hl]]',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('pageTranslationStates', {
+      pageUrl: pageA,
+      pageTitle: 'Legacy Unbolded Page',
+      mode: 'bilingual',
+      providerFingerprint: baseFp,
+      model: provider.model,
+      cacheEpoch: 1,
+      cachedKeys: [unboldedKey],
+      pageOverrides: {},
+      updatedAt: 100,
+    });
+
+    // Live TRANSLATE_BATCH on Page B for bold-and-break paragraph must MISS (not adopt Page A's legacy entry)
+    // and commit without overwriting Page A's legacy entry at unboldedKey.
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: '<<<P1>>>\n加粗换行新译文 [[hl]]重点[[/hl]]' } }],
+            })}\n\n`,
+          ),
+        );
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              choices: [],
+              usage: { prompt_tokens: 20, completion_tokens: 12, total_tokens: 32 },
+            })}\n\n`,
+          ),
+        );
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mockLiveB = createMockPort();
+    attachStreamPort(mockLiveB.port);
+    mockLiveB.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: [unboldedSource],
+      legacyTexts: [boldedLegacySource],
+      pageTitle: 'Bold And Break Page',
+      pageUrl: pageB,
+      translationStyle: 'standard',
+    });
+
+    await vi.waitFor(() => {
+      expect(mockLiveB.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const doneLiveB = mockLiveB.posted.find((e) => e.type === 'DONE');
+    expect(doneLiveB?.type === 'DONE' && doneLiveB.payload.translations).toEqual([
+      '加粗换行新译文 [[hl]]重点[[/hl]]',
+    ]);
+    expect(doneLiveB?.type === 'DONE' && doneLiveB.payload.translationMarkupFormats).toEqual([
+      'v1-hl',
+    ]);
+
+    // Page A's surviving legacy record remains intact in translationCache
+    const survivingLegacyRow = await db.get('translationCache', unboldedKey);
+    expect(survivingLegacyRow?.translation).toBe('旧无加粗译文 [[hl]]old-unbolded[[/hl]]');
+    expect(survivingLegacyRow?.markupFormat).toBeUndefined();
+
+    // Both Page A and Page B restore their own distinct values in cacheOnly mode with 0 LLM calls
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient');
+    try {
+      const mockRestoreA = createMockPort();
+      attachStreamPort(mockRestoreA.port);
+      mockRestoreA.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: [unboldedSource],
+        pageTitle: 'Legacy Unbolded Page',
+        pageUrl: pageA,
+        cacheOnly: true,
+        translationStyle: 'standard',
+      });
+      await vi.waitFor(() => {
+        expect(mockRestoreA.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const doneRestoreA = mockRestoreA.posted.find((e) => e.type === 'DONE');
+      expect(doneRestoreA?.type === 'DONE' && doneRestoreA.payload.translations).toEqual([
+        '旧无加粗译文 [[hl]]old-unbolded[[/hl]]',
+      ]);
+      expect(
+        doneRestoreA?.type === 'DONE' && doneRestoreA.payload.translationMarkupFormats,
+      ).toEqual([undefined]);
+
+      const mockRestoreB = createMockPort();
+      attachStreamPort(mockRestoreB.port);
+      mockRestoreB.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: [unboldedSource],
+        legacyTexts: [boldedLegacySource],
+        pageTitle: 'Bold And Break Page',
+        pageUrl: pageB,
+        cacheOnly: true,
+        translationStyle: 'standard',
+      });
+      await vi.waitFor(() => {
+        expect(mockRestoreB.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const doneRestoreB = mockRestoreB.posted.find((e) => e.type === 'DONE');
+      expect(doneRestoreB?.type === 'DONE' && doneRestoreB.payload.translations).toEqual([
+        '加粗换行新译文 [[hl]]重点[[/hl]]',
+      ]);
+      expect(
+        doneRestoreB?.type === 'DONE' && doneRestoreB.payload.translationMarkupFormats,
+      ).toEqual(['v1-hl']);
+
+      expect(createClientSpy).not.toHaveBeenCalled();
+    } finally {
+      createClientSpy.mockRestore();
+    }
   });
 });

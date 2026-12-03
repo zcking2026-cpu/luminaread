@@ -8,7 +8,12 @@ import type {
   WordSense,
   Distractor,
 } from './models';
-import type { ProviderConfig, Settings } from './settings';
+import type {
+  ProviderConfig,
+  Settings,
+  TranslationMarkupFormat,
+  TranslationStyle,
+} from './settings';
 import type { PuzzleType, SentencePuzzle } from './puzzle';
 import type { UsageLogEntry } from '../../storage/db';
 
@@ -84,16 +89,32 @@ export type RuntimeRequest =
       pageTitle: string;
       pageUrl?: string;
       bypassCache?: boolean;
+      translationStyle?: TranslationStyle;
     }
   | { type: 'OPEN_STUDY_TAB'; hash?: 'puzzle' | 'notebook' | 'settings' }
-  | { type: 'GET_PAGE_TRANSLATION_STATE'; pageUrl: string }
+  | {
+      type: 'GET_PAGE_TRANSLATION_STATE';
+      pageUrl: string;
+      translationStyle?: TranslationStyle;
+    }
   | {
       type: 'SAVE_PAGE_TRANSLATION_STATE';
       pageUrl: string;
+      expectedPageUrl?: string;
       pageTitle: string;
       mode: PageTranslationMode;
+      translationStyle?: TranslationStyle;
+      expectedProviderFingerprint?: string;
+      expectedProfileGeneration?: number;
     }
-  | { type: 'CLEAR_PAGE_TRANSLATION_CACHE'; pageUrl: string }
+  | {
+      type: 'CLEAR_PAGE_TRANSLATION_CACHE';
+      pageUrl: string;
+      expectedPageUrl?: string;
+      translationStyle?: TranslationStyle;
+      expectedProviderFingerprint?: string;
+      expectedProfileGeneration?: number;
+    }
   | { type: 'CLEAR_ALL_TRANSLATION_CACHE' }
   | { type: 'GET_TRANSLATION_CACHE_STATS' }
   | { type: 'GET_PAGE_USAGE'; pageUrl: string }
@@ -101,7 +122,9 @@ export type RuntimeRequest =
   | { type: 'CLEAR_USAGE_LOGS' }
   | { type: 'SET_DOCK_DOMAIN_HIDDEN'; domain: string; hidden: boolean }
   | { type: 'SET_FLOATING_DOCK_TOP_RATIO'; ratio: number }
-  | { type: 'SET_SHOW_FLOATING_DOCK'; show: boolean };
+  | { type: 'SET_SHOW_FLOATING_DOCK'; show: boolean }
+  | { type: 'SET_TRANSLATION_STYLE'; style: TranslationStyle }
+  | { type: 'SET_HIGHLIGHT_KEY_POINTS'; enabled: boolean };
 
 export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }
@@ -172,10 +195,15 @@ export type StreamRequest =
   | {
       kind: 'TRANSLATE_BATCH';
       texts: string[];
+      legacyTexts?: Array<string | undefined>;
       pageTitle: string;
       pageUrl?: string;
+      expectedPageUrl?: string;
       cacheOnly?: boolean;
       bypassCache?: boolean;
+      translationStyle?: TranslationStyle;
+      expectedProviderFingerprint?: string;
+      expectedProfileGeneration?: number;
     }
   | {
       kind: 'QUICK_TRANSLATE';
@@ -183,6 +211,7 @@ export type StreamRequest =
       paragraph: string;
       sourceTitle: string;
       sourceUrl?: string;
+      translationStyle?: TranslationStyle;
     };
 
 export interface StreamDonePayload {
@@ -191,6 +220,7 @@ export interface StreamDonePayload {
   structuredSentence?: ParsedSentencePayload | null;
   puzzle?: SentencePuzzle | null;
   translations?: string[];
+  translationMarkupFormats?: Array<TranslationMarkupFormat | undefined>;
   savedWord?: WordEntry;
   savedSense?: WordSense;
   savedSentence?: SentenceEntry;
@@ -202,7 +232,13 @@ export interface StreamDonePayload {
 
 export type StreamEvent =
   | { type: 'DELTA'; prose: string }
-  | { type: 'BATCH_PROGRESS'; index: number; text: string; done: boolean }
+  | {
+      type: 'BATCH_PROGRESS';
+      index: number;
+      text: string;
+      done: boolean;
+      markupFormat?: TranslationMarkupFormat;
+    }
   | { type: 'DONE'; payload: StreamDonePayload }
   | {
       type: 'ERROR';

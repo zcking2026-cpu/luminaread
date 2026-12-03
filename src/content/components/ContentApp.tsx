@@ -2,13 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { openBgStream, sendBgMessage } from '../../shared/messaging';
 import type { ContentCommand, PageStateResponse, PageTranslationMode } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
-import type { Settings } from '../../shared/types/settings';
+import type { Settings, TranslationStyle } from '../../shared/types/settings';
 import { selectDueSense } from '../../shared/utils/mastery';
 import { classifySelection, normalizeLemma } from '../../shared/utils/text';
-import { makeProviderFingerprint, normalizePageUrl } from '../../shared/utils/url';
+import {
+  makeProviderFingerprint,
+  makeTranslationCacheProfile,
+  normalizePageUrl,
+} from '../../shared/utils/url';
 import type { PageTranslationStateSnapshot } from '../../storage/page-state-repo';
 import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../storage/usage-repo';
-import type { BatchUsageCallbackPayload } from '../bilingual-translator';
+import type {
+  BatchUsageCallbackPayload,
+  ForcedRetranslateIntent,
+} from '../bilingual-translator';
 import { captureSelectionSnapshot, type SelectionSnapshot } from '../selection';
 import type { WordMarkClickPayload } from '../word-scanner';
 import { DialogBubble, type BubbleMode } from './DialogBubble';
@@ -25,9 +32,17 @@ export interface ContentAppProps {
   onSetTranslationMode?: (mode: PageTranslationMode) => void;
   getTranslationMode?: () => PageTranslationMode;
   onSetBilingualStyle?: (style: Settings['bilingualStyle']) => void;
+  onSetTranslationStyle?: (
+    style: TranslationStyle,
+    options?: { allowLiveFromCacheOnly?: boolean },
+  ) => void;
+  onSetHighlightKeyPoints?: (enabled: boolean) => void;
   onRestoreCachedMode?: (mode: 'bilingual' | 'chinese') => void;
   onContinueLiveTranslation?: () => void;
-  onRetranslatePage?: (mode: 'bilingual' | 'chinese') => void;
+  onRetranslatePage?: (
+    mode: 'bilingual' | 'chinese',
+    intent?: ForcedRetranslateIntent,
+  ) => void;
   onClearMemoryCache?: () => void;
   onResetForNavigation?: () => void;
   getRestoreState?: () => { isCacheOnlyRestored: boolean; uncachedCount: number };
@@ -76,6 +91,8 @@ export function ContentApp({
   onSetTranslationMode,
   getTranslationMode,
   onSetBilingualStyle,
+  onSetTranslationStyle,
+  onSetHighlightKeyPoints,
   onRestoreCachedMode,
   onContinueLiveTranslation,
   onRetranslatePage,
@@ -96,6 +113,11 @@ export function ContentApp({
   const activePageUrlRef = useRef<string>(normalizePageUrl(window.location.href));
   const pageGenerationRef = useRef<number>(0);
   const intentSeqRef = useRef<number>(0);
+  const pendingAutoRestoreBaselineIntentRef = useRef<number | null>(null);
+  const settingsSyncVersionRef = useRef<number>(0);
+  const profileVersionRef = useRef<number>(0);
+  const autoRestorePendingRef = useRef<boolean>(false);
+  const localStyleSeqRef = useRef<number>(0);
   const settingsRef = useRef<Settings>(settings);
   const translationModeRef = useRef<PageTranslationMode>(translationMode);
   const offRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -143,6 +165,12 @@ export function ContentApp({
     setTranslationMode(nextMode);
   }, []);
 
+  const bumpUserModeIntent = useCallback(() => {
+    intentSeqRef.current += 1;
+    autoRestorePendingRef.current = false;
+    pendingAutoRestoreBaselineIntentRef.current = null;
+  }, []);
+
   const refreshPageUsage = useCallback(
     async (
       targetUrl: string = activePageUrlRef.current,
@@ -168,55 +196,84 @@ export function ContentApp({
     [],
   );
 
-  const loadPageStateAndUsage = useCallback(async (targetUrl: string) => {
-    const startGen = pageGenerationRef.current;
-    const startIntent = intentSeqRef.current;
-    if (!targetUrl) return;
-
-    void sendBgMessage<PageUsageSummary>({
-      type: 'GET_PAGE_USAGE',
-      pageUrl: targetUrl,
-    })
-      .then((summary) => {
-        if (
-          pageGenerationRef.current === startGen &&
-          normalizePageUrl(window.location.href) === targetUrl &&
-          isValidPageUsageSummary(summary)
-        ) {
-          setPageUsage(summary);
+  const loadPageStateAndUsage = useCallback(
+    async (targetUrl: string, options?: { baselineIntentVersion?: number }) => {
+      const startGen = pageGenerationRef.current;
+      const isFreshPageLookup = options?.baselineIntentVersion === undefined;
+      const baselineIntent = options?.baselineIntentVersion ?? intentSeqRef.current;
+      const startProfileVersion = profileVersionRef.current;
+      const capturedStyle = settingsRef.current.translationStyle;
+      if (!targetUrl) {
+        if (isFreshPageLookup) {
+          autoRestorePendingRef.current = false;
+          pendingAutoRestoreBaselineIntentRef.current = null;
         }
+        return;
+      }
+      if (isFreshPageLookup) {
+        pendingAutoRestoreBaselineIntentRef.current = baselineIntent;
+      }
+      autoRestorePendingRef.current = true;
+
+      void sendBgMessage<PageUsageSummary>({
+        type: 'GET_PAGE_USAGE',
+        pageUrl: targetUrl,
       })
-      .catch(() => {});
+        .then((summary) => {
+          if (
+            pageGenerationRef.current === startGen &&
+            normalizePageUrl(window.location.href) === targetUrl &&
+            isValidPageUsageSummary(summary)
+          ) {
+            setPageUsage(summary);
+          }
+        })
+        .catch(() => {});
 
-    void sendBgMessage<PageTranslationStateSnapshot | null>({
-      type: 'GET_PAGE_TRANSLATION_STATE',
-      pageUrl: targetUrl,
-    })
-      .then((state) => {
-        if (
-          pageGenerationRef.current !== startGen ||
-          normalizePageUrl(window.location.href) !== targetUrl
-        ) {
-          return;
-        }
-        const validState = isValidPageStateSnapshot(state) ? state : null;
-        setHasCachedTranslations(Boolean(validState?.hasLiveCache));
-
-        if (
-          intentSeqRef.current === startIntent &&
-          settingsRef.current.autoRestorePageTranslation &&
-          validState &&
-          validState.mode !== 'off' &&
-          validState.matchesActiveProvider &&
-          validState.hasLiveCache
-        ) {
-          onRestoreCachedMode?.(validState.mode);
-          commitTranslationMode(validState.mode);
-          commitRestoreCounts(true, 0);
-        }
+      void sendBgMessage<PageTranslationStateSnapshot | null>({
+        type: 'GET_PAGE_TRANSLATION_STATE',
+        pageUrl: targetUrl,
+        translationStyle: capturedStyle,
       })
-      .catch(() => {});
-  }, [commitRestoreCounts, commitTranslationMode, onRestoreCachedMode]);
+        .then((state) => {
+          if (
+            pageGenerationRef.current !== startGen ||
+            normalizePageUrl(window.location.href) !== targetUrl ||
+            profileVersionRef.current !== startProfileVersion
+          ) {
+            return;
+          }
+          autoRestorePendingRef.current = false;
+          pendingAutoRestoreBaselineIntentRef.current = null;
+          const validState = isValidPageStateSnapshot(state) ? state : null;
+          setHasCachedTranslations(Boolean(validState?.hasLiveCache));
+
+          if (
+            intentSeqRef.current === baselineIntent &&
+            settingsRef.current.autoRestorePageTranslation &&
+            validState &&
+            validState.mode !== 'off' &&
+            validState.matchesActiveProvider &&
+            validState.hasLiveCache
+          ) {
+            onRestoreCachedMode?.(validState.mode);
+            commitTranslationMode(validState.mode);
+            commitRestoreCounts(true, 0);
+          }
+        })
+        .catch(() => {
+          if (
+            pageGenerationRef.current === startGen &&
+            normalizePageUrl(window.location.href) === targetUrl &&
+            profileVersionRef.current === startProfileVersion
+          ) {
+            autoRestorePendingRef.current = false;
+            pendingAutoRestoreBaselineIntentRef.current = null;
+          }
+        });
+    },
+    [commitRestoreCounts, commitTranslationMode, onRestoreCachedMode],
+  );
 
   const syncPageUrlIfChanged = useCallback((): boolean => {
     const nextUrl = normalizePageUrl(window.location.href);
@@ -229,7 +286,7 @@ export function ContentApp({
 
     activePageUrlRef.current = nextUrl;
     pageGenerationRef.current += 1;
-    intentSeqRef.current += 1;
+    bumpUserModeIntent();
 
     onResetForNavigation?.();
     commitTranslationMode('off');
@@ -243,7 +300,13 @@ export function ContentApp({
 
     void loadPageStateAndUsage(nextUrl);
     return true;
-  }, [commitRestoreCounts, commitTranslationMode, loadPageStateAndUsage, onResetForNavigation]);
+  }, [
+    bumpUserModeIntent,
+    commitRestoreCounts,
+    commitTranslationMode,
+    loadPageStateAndUsage,
+    onResetForNavigation,
+  ]);
 
   const handleUsageUpdated = useCallback(
     (info?: { usagePersisted?: boolean; hadError?: boolean; fromPageTranslation?: boolean }) => {
@@ -351,47 +414,88 @@ export function ContentApp({
     };
   }, [syncPageUrlIfChanged]);
 
-  // Keep settings live-synced across open tabs via chrome.storage.onChanged
-  useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
-
-    const onStorageChange = (
-      changes: Record<string, chrome.storage.StorageChange>,
-      areaName: string,
-    ) => {
-      if (areaName !== 'local') return;
-      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
-      if (!rawNew || typeof rawNew !== 'object') return;
+  const applyIncomingSettingsSnapshot = useCallback(
+    (
+      rawNext: Partial<Settings>,
+      source: 'storage' | 'rpc',
+      options?: { expectedSyncVersion?: number; skipStyleCallback?: boolean },
+    ): boolean => {
+      if (source === 'rpc') {
+        if (
+          options?.expectedSyncVersion !== undefined &&
+          settingsSyncVersionRef.current !== options.expectedSyncVersion
+        ) {
+          return false;
+        }
+        if (
+          typeof rawNext.profileGeneration === 'number' &&
+          rawNext.profileGeneration < settingsRef.current.profileGeneration
+        ) {
+          return false;
+        }
+      }
 
       const prev = settingsRef.current;
       const next: Settings = {
         ...prev,
-        ...rawNew,
-        primaryProvider: rawNew.primaryProvider
-          ? { ...prev.primaryProvider, ...rawNew.primaryProvider }
+        ...rawNext,
+        primaryProvider: rawNext.primaryProvider
+          ? { ...prev.primaryProvider, ...rawNext.primaryProvider }
           : prev.primaryProvider,
         fastTranslationProvider:
-          rawNew.fastTranslationProvider === undefined
+          rawNext.fastTranslationProvider === undefined
             ? prev.fastTranslationProvider
-            : rawNew.fastTranslationProvider,
-        mutedDomains: Array.isArray(rawNew.mutedDomains)
-          ? rawNew.mutedDomains
+            : rawNext.fastTranslationProvider,
+        mutedDomains: Array.isArray(rawNext.mutedDomains)
+          ? rawNext.mutedDomains
           : prev.mutedDomains,
-        hiddenDockDomains: Array.isArray(rawNew.hiddenDockDomains)
-          ? rawNew.hiddenDockDomains
+        hiddenDockDomains: Array.isArray(rawNext.hiddenDockDomains)
+          ? rawNext.hiddenDockDomains
           : prev.hiddenDockDomains,
+        translationStyle:
+          rawNext.translationStyle === 'concise' || rawNext.translationStyle === 'standard'
+            ? rawNext.translationStyle
+            : prev.translationStyle,
+        highlightKeyPoints:
+          typeof rawNext.highlightKeyPoints === 'boolean'
+            ? rawNext.highlightKeyPoints
+            : prev.highlightKeyPoints,
+        profileGeneration:
+          typeof rawNext.profileGeneration === 'number' &&
+          Number.isFinite(rawNext.profileGeneration)
+            ? Math.max(prev.profileGeneration, Math.floor(rawNext.profileGeneration))
+            : prev.profileGeneration,
       };
-
-      commitSettings(next);
 
       const prevProvider = prev.fastTranslationProvider ?? prev.primaryProvider;
       const nextProvider = next.fastTranslationProvider ?? next.primaryProvider;
-      if (makeProviderFingerprint(prevProvider) !== makeProviderFingerprint(nextProvider)) {
-        onClearMemoryCache?.();
+      const providerChanged =
+        makeProviderFingerprint(prevProvider) !== makeProviderFingerprint(nextProvider);
+      const styleChanged = next.translationStyle !== prev.translationStyle;
+      const profileChanged =
+        providerChanged ||
+        styleChanged ||
+        makeTranslationCacheProfile(prevProvider, prev.translationStyle) !==
+          makeTranslationCacheProfile(nextProvider, next.translationStyle) ||
+        next.profileGeneration !== prev.profileGeneration;
+
+      if (profileChanged) {
+        profileVersionRef.current += 1;
       }
 
+      commitSettings(next);
+
+      if (providerChanged) {
+        onClearMemoryCache?.();
+      }
       if (next.bilingualStyle !== prev.bilingualStyle) {
         onSetBilingualStyle?.(next.bilingualStyle);
+      }
+      if (next.highlightKeyPoints !== prev.highlightKeyPoints) {
+        onSetHighlightKeyPoints?.(next.highlightKeyPoints);
+      }
+      if (styleChanged && !options?.skipStyleCallback) {
+        onSetTranslationStyle?.(next.translationStyle, { allowLiveFromCacheOnly: false });
       }
       if (!next.showSelectionTrigger) {
         setSelectionTrigger(null);
@@ -405,11 +509,52 @@ export function ContentApp({
       if (dndChanged) {
         void refreshWordScan(next);
       }
+
+      const baselineIntent = pendingAutoRestoreBaselineIntentRef.current;
+      if (
+        profileChanged &&
+        autoRestorePendingRef.current &&
+        translationModeRef.current === 'off' &&
+        activePageUrlRef.current &&
+        baselineIntent !== null &&
+        intentSeqRef.current === baselineIntent
+      ) {
+        void loadPageStateAndUsage(activePageUrlRef.current, {
+          baselineIntentVersion: baselineIntent,
+        });
+      }
+
+      return true;
+    },
+    [
+      commitSettings,
+      loadPageStateAndUsage,
+      onClearMemoryCache,
+      onSetBilingualStyle,
+      onSetHighlightKeyPoints,
+      onSetTranslationStyle,
+      refreshWordScan,
+    ],
+  );
+
+  // Keep settings live-synced across open tabs via chrome.storage.onChanged
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
+
+    const onStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'local') return;
+      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
+      if (!rawNew || typeof rawNew !== 'object') return;
+      settingsSyncVersionRef.current += 1;
+      applyIncomingSettingsSnapshot(rawNew, 'storage');
     };
 
     chrome.storage.onChanged.addListener(onStorageChange);
     return () => chrome.storage.onChanged.removeListener(onStorageChange);
-  }, [commitSettings, onClearMemoryCache, onSetBilingualStyle, refreshWordScan]);
+  }, [applyIncomingSettingsSnapshot]);
 
   // Register click handler for subtle word encounter underlines
   useEffect(() => {
@@ -523,7 +668,7 @@ export function ContentApp({
   const applyTranslationMode = useCallback(
     (nextMode: PageTranslationMode) => {
       syncPageUrlIfChanged();
-      intentSeqRef.current += 1;
+      bumpUserModeIntent();
 
       if (onSetTranslationMode) {
         onSetTranslationMode(nextMode);
@@ -575,6 +720,7 @@ export function ContentApp({
       }
     },
     [
+      bumpUserModeIntent,
       commitRestoreCounts,
       commitSettings,
       commitTranslationMode,
@@ -586,36 +732,154 @@ export function ContentApp({
     ],
   );
 
-  const handleQuickToggle = useCallback(() => {
-    const preferred = settingsRef.current.preferredTranslationMode ?? 'bilingual';
+  const handleCycleTranslationMode = useCallback(() => {
+    syncPageUrlIfChanged();
+    const cur = translationModeRef.current;
     const nextMode: PageTranslationMode =
-      translationModeRef.current === 'off' ? preferred : 'off';
+      cur === 'off' ? 'bilingual' : cur === 'bilingual' ? 'chinese' : 'off';
     applyTranslationMode(nextMode);
-  }, [applyTranslationMode]);
+  }, [applyTranslationMode, syncPageUrlIfChanged]);
+
+  const handleSelectTranslationStyle = useCallback(
+    async (nextStyle: TranslationStyle) => {
+      syncPageUrlIfChanged();
+      const startGen = pageGenerationRef.current;
+      const startUrl = activePageUrlRef.current;
+      const reqSyncVersion = settingsSyncVersionRef.current;
+      const seq = (localStyleSeqRef.current += 1);
+
+      let committed: Settings;
+      try {
+        committed = await sendBgMessage<Settings>({
+          type: 'SET_TRANSLATION_STYLE',
+          style: nextStyle,
+        });
+      } catch {
+        // Never start an uncommitted live session when settings persistence fails (F-003)
+        return;
+      }
+
+      if (
+        syncPageUrlIfChanged() ||
+        pageGenerationRef.current !== startGen ||
+        activePageUrlRef.current !== startUrl ||
+        localStyleSeqRef.current !== seq ||
+        !committed ||
+        typeof committed !== 'object'
+      ) {
+        return;
+      }
+
+      const committedStyle: TranslationStyle =
+        committed.translationStyle === 'concise' ? 'concise' : 'standard';
+      const committedGen =
+        typeof committed.profileGeneration === 'number' && Number.isFinite(committed.profileGeneration)
+          ? Math.floor(committed.profileGeneration)
+          : settingsRef.current.profileGeneration;
+      const currentGen = settingsRef.current.profileGeneration;
+      const storageUnchanged = settingsSyncVersionRef.current === reqSyncVersion;
+      const matchesObservedCurrent =
+        currentGen === committedGen && settingsRef.current.translationStyle === committedStyle;
+
+      // Apply freshness guard to BOTH settings assignment AND live authorization (F-003):
+      // A newer conflicting storage generation (e.g. gen 3 arriving before gen 2 dock reply) blocks stale live upgrade.
+      if (committedGen < currentGen || (!storageUnchanged && !matchesObservedCurrent)) {
+        return;
+      }
+
+      if (storageUnchanged) {
+        const applied = applyIncomingSettingsSnapshot(
+          {
+            ...committed,
+            translationStyle: committedStyle,
+            profileGeneration: committedGen,
+          },
+          'rpc',
+          {
+            expectedSyncVersion: reqSyncVersion,
+            skipStyleCallback: true,
+          },
+        );
+        if (!applied) {
+          return;
+        }
+      }
+
+      // Direct local dock authorization upgrades a cache-only tab to live independently of style equality
+      onSetTranslationStyle?.(committedStyle, { allowLiveFromCacheOnly: true });
+      if (translationModeRef.current !== 'off') {
+        commitRestoreCounts(false, 0);
+      }
+    },
+    [
+      applyIncomingSettingsSnapshot,
+      commitRestoreCounts,
+      onSetTranslationStyle,
+      syncPageUrlIfChanged,
+    ],
+  );
+
+  const handleToggleHighlightKeyPoints = useCallback(
+    (enabled: boolean) => {
+      const nextEnabled = Boolean(enabled);
+      commitSettings({ ...settingsRef.current, highlightKeyPoints: nextEnabled });
+      onSetHighlightKeyPoints?.(nextEnabled);
+      const reqSyncVersion = settingsSyncVersionRef.current;
+      void sendBgMessage<Settings>({
+        type: 'SET_HIGHLIGHT_KEY_POINTS',
+        enabled: nextEnabled,
+      })
+        .then((updated) => {
+          if (
+            updated &&
+            typeof updated === 'object' &&
+            typeof updated.highlightKeyPoints === 'boolean' &&
+            settingsSyncVersionRef.current === reqSyncVersion
+          ) {
+            commitSettings({
+              ...settingsRef.current,
+              highlightKeyPoints: updated.highlightKeyPoints,
+            });
+          }
+        })
+        .catch(() => {});
+    },
+    [commitSettings, onSetHighlightKeyPoints],
+  );
 
   const handleContinueLive = useCallback(() => {
     syncPageUrlIfChanged();
     if (translationModeRef.current === 'off') return;
-    intentSeqRef.current += 1;
+    bumpUserModeIntent();
     onContinueLiveTranslation?.();
     commitRestoreCounts(false, 0);
-  }, [commitRestoreCounts, onContinueLiveTranslation, syncPageUrlIfChanged]);
+  }, [bumpUserModeIntent, commitRestoreCounts, onContinueLiveTranslation, syncPageUrlIfChanged]);
 
   const handleRetranslate = useCallback(async () => {
     syncPageUrlIfChanged();
-    intentSeqRef.current += 1;
+    bumpUserModeIntent();
     const startGen = pageGenerationRef.current;
     const startIntent = intentSeqRef.current;
+    const startProfileVersion = profileVersionRef.current;
     const targetUrl = activePageUrlRef.current;
+    const capturedStyle = settingsRef.current.translationStyle;
+    const capturedProvider =
+      settingsRef.current.fastTranslationProvider ?? settingsRef.current.primaryProvider;
+    const capturedBaseProviderFp = makeProviderFingerprint(capturedProvider);
+    const capturedProfileGeneration = settingsRef.current.profileGeneration;
 
     if (targetUrl) {
       try {
         await sendBgMessage({
           type: 'CLEAR_PAGE_TRANSLATION_CACHE',
           pageUrl: targetUrl,
+          expectedPageUrl: targetUrl,
+          translationStyle: capturedStyle,
+          expectedProviderFingerprint: capturedBaseProviderFp,
+          expectedProfileGeneration: capturedProfileGeneration,
         });
       } catch {
-        // Do not start paid retranslation when durable cache clear failed
+        // Do not start paid retranslation when durable cache clear failed or aborted (F-005)
         if (
           !syncPageUrlIfChanged() &&
           pageGenerationRef.current === startGen &&
@@ -631,6 +895,8 @@ export function ContentApp({
       syncPageUrlIfChanged() ||
       pageGenerationRef.current !== startGen ||
       intentSeqRef.current !== startIntent ||
+      profileVersionRef.current !== startProfileVersion ||
+      settingsRef.current.profileGeneration !== capturedProfileGeneration ||
       activePageUrlRef.current !== targetUrl
     ) {
       return;
@@ -641,7 +907,14 @@ export function ContentApp({
         ? settingsRef.current.preferredTranslationMode
         : translationModeRef.current;
 
-    onRetranslatePage?.(targetMode);
+    const forcedIntent: ForcedRetranslateIntent = {
+      expectedPageUrl: targetUrl || undefined,
+      expectedProviderFingerprint: capturedBaseProviderFp,
+      translationStyle: capturedStyle,
+      expectedProfileGeneration: capturedProfileGeneration,
+    };
+
+    onRetranslatePage?.(targetMode, forcedIntent);
     commitTranslationMode(targetMode);
     commitRestoreCounts(false, 0);
     setHasCachedTranslations(false);
@@ -650,12 +923,23 @@ export function ContentApp({
       void sendBgMessage({
         type: 'SAVE_PAGE_TRANSLATION_STATE',
         pageUrl: targetUrl,
+        expectedPageUrl: targetUrl,
         pageTitle: document.title || '',
         mode: targetMode,
+        translationStyle: capturedStyle,
+        expectedProviderFingerprint: capturedBaseProviderFp,
+        expectedProfileGeneration: capturedProfileGeneration,
       }).catch(() => {});
       void refreshPageUsage(targetUrl, startGen);
     }
-  }, [commitRestoreCounts, commitTranslationMode, onRetranslatePage, refreshPageUsage, syncPageUrlIfChanged]);
+  }, [
+    bumpUserModeIntent,
+    commitRestoreCounts,
+    commitTranslationMode,
+    onRetranslatePage,
+    refreshPageUsage,
+    syncPageUrlIfChanged,
+  ]);
 
   const handleHideDockOnSite = useCallback(() => {
     if (!normalizedDomain) return;
@@ -753,7 +1037,7 @@ export function ContentApp({
           sendResponse({ ok: false, error: 'PAGE_CHANGED' });
           return false;
         }
-        intentSeqRef.current += 1;
+        bumpUserModeIntent();
         onContinueLiveTranslation?.();
         commitRestoreCounts(false, 0);
         sendResponse({ ok: true });
@@ -787,12 +1071,25 @@ export function ContentApp({
       }
 
       if (msg.type === 'REFRESH_WORD_SCAN') {
-        void sendBgMessage<Settings>({ type: 'GET_SETTINGS' }).then((latest) => {
-          commitSettings(latest);
-          onSetBilingualStyle?.(latest.bilingualStyle);
-          void refreshWordScan(latest);
-          sendResponse({ ok: true });
-        });
+        const reqSyncVersion = settingsSyncVersionRef.current;
+        void sendBgMessage<Settings>({ type: 'GET_SETTINGS' })
+          .then((latest) => {
+            if (latest && typeof latest === 'object') {
+              const applied = applyIncomingSettingsSnapshot(latest, 'rpc', {
+                expectedSyncVersion: reqSyncVersion,
+              });
+              if (applied) {
+                onSetBilingualStyle?.(latest.bilingualStyle);
+                void refreshWordScan(latest);
+              } else {
+                void refreshWordScan(settingsRef.current);
+              }
+            }
+            sendResponse({ ok: true });
+          })
+          .catch(() => {
+            sendResponse({ ok: false });
+          });
         return true;
       }
 
@@ -802,9 +1099,10 @@ export function ContentApp({
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, [
+    applyIncomingSettingsSnapshot,
     applyTranslationMode,
+    bumpUserModeIntent,
     commitRestoreCounts,
-    commitSettings,
     currentDomain,
     getRestoreState,
     onContinueLiveTranslation,
@@ -828,6 +1126,8 @@ export function ContentApp({
         <FloatingDock
           mode={translationMode}
           preferredMode={settings.preferredTranslationMode}
+          translationStyle={settings.translationStyle}
+          highlightKeyPoints={settings.highlightKeyPoints}
           topRatio={settings.floatingDockTopRatio}
           hasCachedTranslations={hasCachedTranslations}
           isCacheOnlyRestored={isCacheOnlyRestored}
@@ -836,8 +1136,10 @@ export function ContentApp({
           usagePersistWarning={usagePersistWarning}
           activeModelLabel={activeModelLabel}
           requireTrustedEvents={requireTrustedDockEvents}
-          onQuickToggle={handleQuickToggle}
+          onCycleMode={handleCycleTranslationMode}
           onSelectMode={applyTranslationMode}
+          onSelectTranslationStyle={(style) => void handleSelectTranslationStyle(style)}
+          onToggleHighlightKeyPoints={handleToggleHighlightKeyPoints}
           onContinueLive={handleContinueLive}
           onRetranslate={() => void handleRetranslate()}
           onHideOnSite={handleHideDockOnSite}
@@ -859,6 +1161,8 @@ export function ContentApp({
           snapshot={dialogState.snapshot}
           initialMode={dialogState.mode}
           autoSave={settings.autoSaveLookups}
+          translationStyle={settings.translationStyle}
+          highlightKeyPoints={settings.highlightKeyPoints}
           existingWord={dialogState.existingWord}
           onClose={() => {
             setDialogState(null);

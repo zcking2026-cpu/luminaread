@@ -8,6 +8,11 @@ import type {
   UpsertWordSenseInput,
 } from '../../shared/types/messages';
 import type { FollowUpMessage, SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
+import type { TranslationStyle } from '../../shared/types/settings';
+import {
+  parseSafeInlineMarkup,
+  stripSafeInlineMarkup,
+} from '../../shared/utils/inline-markup';
 import type { SelectionSnapshot } from '../selection';
 import { normalizePageUrl } from '../../shared/utils/url';
 import { SentenceCard } from './SentenceCard';
@@ -19,6 +24,8 @@ export interface DialogBubbleProps {
   snapshot: SelectionSnapshot;
   initialMode: BubbleMode;
   autoSave: boolean;
+  translationStyle?: TranslationStyle;
+  highlightKeyPoints?: boolean;
   existingWord: WordEntry | null;
   onClose: () => void;
   onOpenSettings: () => void;
@@ -51,10 +58,29 @@ function computeInitialPos(rect: SelectionSnapshot['rect']) {
   return { left, top };
 }
 
+function renderSafeTranslationMarkup(text: string, streaming: boolean): React.ReactNode[] {
+  const tokens = parseSafeInlineMarkup(text, { enableHighlights: true, streaming });
+  return tokens.map((token, idx) => {
+    if (token.type === 'text') {
+      return <React.Fragment key={idx}>{token.value}</React.Fragment>;
+    }
+    if (token.type === 'bold') {
+      return <strong key={idx}>{token.value}</strong>;
+    }
+    return (
+      <mark key={idx} className="lr-key-highlight">
+        {token.bold ? <strong>{token.value}</strong> : token.value}
+      </mark>
+    );
+  });
+}
+
 export function DialogBubble({
   snapshot,
   initialMode,
   autoSave,
+  translationStyle = 'standard',
+  highlightKeyPoints = true,
   existingWord,
   onClose,
   onOpenSettings,
@@ -162,6 +188,7 @@ export function DialogBubble({
               paragraph: snapshot.paragraph,
               sourceTitle: snapshot.sourceTitle,
               sourceUrl: snapshot.sourceUrl,
+              translationStyle,
             };
 
     activeStreamRef.current = openStream(req, {
@@ -337,7 +364,11 @@ export function DialogBubble({
   const handleCopyTranslation = async () => {
     if (!prose || !navigator.clipboard?.writeText) return;
     try {
-      await navigator.clipboard.writeText(prose);
+      const plainText =
+        mode === 'translate'
+          ? stripSafeInlineMarkup(prose, { enableHighlights: true })
+          : prose;
+      await navigator.clipboard.writeText(plainText);
       setCopied(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => {
@@ -546,7 +577,12 @@ export function DialogBubble({
                 {copied ? '已复制' : '复制译文'}
               </button>
             </div>
-            <div className="lr-prose">{prose}</div>
+            <div
+              className="lr-prose"
+              data-lr-highlights={highlightKeyPoints ? 'on' : 'off'}
+            >
+              {renderSafeTranslationMarkup(prose, streaming)}
+            </div>
           </div>
         )}
 

@@ -29,6 +29,40 @@ export function isEnglishText(text: string): boolean {
   return latinMatches.length / letterTotal >= 0.45;
 }
 
+const PURE_URL_OR_PATH_REGEX =
+  /^(?:https?:\/\/\S+|\/[\w./:-]+|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|[\d:./\-+,\s]+)$/i;
+
+export function isTranslatableProseText(
+  text: string,
+  options?: { minChars?: number; minLatin?: number },
+): boolean {
+  const trimmed = text.trim();
+  const minChars = options?.minChars ?? 8;
+  const minLatin = options?.minLatin ?? 6;
+  if (trimmed.length < minChars) return false;
+  if (PURE_URL_OR_PATH_REGEX.test(trimmed)) return false;
+
+  const latinMatches = trimmed.match(/[A-Za-z]/g) ?? [];
+  if (latinMatches.length < minLatin) return false;
+
+  const cjkMatches = trimmed.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? [];
+  const letterTotal = latinMatches.length + cjkMatches.length;
+  if (letterTotal === 0) return false;
+  if (latinMatches.length / letterTotal < 0.45) return false;
+
+  if (latinMatches.length < 12) {
+    const words = trimmed.match(/[A-Za-z]{2,}/g) ?? [];
+    const hasTwoWords = words.length >= 2;
+    const hasSubstantiveWordWithPunct =
+      words.some((w) => w.length >= 6) && /[.!?:,;'"()-]/.test(trimmed);
+    if (!hasTwoWords && !hasSubstantiveWordWithPunct) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function truncateContextAround(
   paragraph: string,
   target: string,

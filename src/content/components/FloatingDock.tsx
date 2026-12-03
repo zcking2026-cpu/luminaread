@@ -1,12 +1,15 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PageTranslationMode } from '../../shared/types/messages';
+import type { TranslationStyle } from '../../shared/types/settings';
 import { formatPricingCostLabel, formatTokenCount } from '../../shared/utils/pricing';
 import type { PageUsageSummary } from '../../storage/usage-repo';
 
 export interface FloatingDockProps {
   mode: PageTranslationMode;
   preferredMode: 'bilingual' | 'chinese';
+  translationStyle?: TranslationStyle;
+  highlightKeyPoints?: boolean;
   topRatio: number;
   hasCachedTranslations: boolean;
   isCacheOnlyRestored: boolean;
@@ -15,8 +18,11 @@ export interface FloatingDockProps {
   usagePersistWarning: boolean;
   activeModelLabel: string;
   requireTrustedEvents?: boolean;
-  onQuickToggle: () => void;
+  onCycleMode?: () => void;
+  onQuickToggle?: () => void;
   onSelectMode: (mode: PageTranslationMode) => void;
+  onSelectTranslationStyle?: (style: TranslationStyle) => void;
+  onToggleHighlightKeyPoints?: (enabled: boolean) => void;
   onContinueLive: () => void;
   onRetranslate: () => void;
   onHideOnSite: () => void;
@@ -53,6 +59,18 @@ function getModeBadge(mode: PageTranslationMode): string {
   }
 }
 
+function getCycleToggleTitle(mode: PageTranslationMode): string {
+  switch (mode) {
+    case 'bilingual':
+      return '当前：双语 · 点击切换为纯中文（可上下拖动）';
+    case 'chinese':
+      return '当前：纯中文 · 点击恢复原文（可上下拖动）';
+    case 'off':
+    default:
+      return '当前：原文 · 点击切换为双语（可上下拖动）';
+  }
+}
+
 function getUsageSourceLabel(source: PageUsageSummary['usageSource']): string | null {
   switch (source) {
     case 'api':
@@ -69,7 +87,9 @@ function getUsageSourceLabel(source: PageUsageSummary['usageSource']): string | 
 
 export function FloatingDock({
   mode,
-  preferredMode,
+  preferredMode: _preferredMode,
+  translationStyle = 'standard',
+  highlightKeyPoints = true,
   topRatio,
   hasCachedTranslations,
   isCacheOnlyRestored,
@@ -78,8 +98,11 @@ export function FloatingDock({
   usagePersistWarning,
   activeModelLabel,
   requireTrustedEvents = true,
+  onCycleMode,
   onQuickToggle,
   onSelectMode,
+  onSelectTranslationStyle,
+  onToggleHighlightKeyPoints,
   onContinueLive,
   onRetranslate,
   onHideOnSite,
@@ -91,10 +114,10 @@ export function FloatingDock({
   const [isDragging, setIsDragging] = useState(false);
 
   const dockRef = useRef<HTMLDivElement | null>(null);
+  const requireTrustedEventsRef = useRef(requireTrustedEvents);
+  requireTrustedEventsRef.current = requireTrustedEvents;
   const suppressNextClickRef = useRef(false);
   const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pointerRejectedRef = useRef(false);
-  const pointerRejectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const dragStateRef = useRef<{
     kind: 'pointer' | 'mouse';
@@ -119,18 +142,17 @@ export function FloatingDock({
     return () => {
       dragCleanupRef.current?.();
       if (suppressTimerRef.current) clearTimeout(suppressTimerRef.current);
-      if (pointerRejectTimerRef.current) clearTimeout(pointerRejectTimerRef.current);
     };
   }, []);
 
-  // Close expanded popover on Escape or outside click (works across Closed Shadow DOM)
+  // Close expanded popover on trusted Escape or trusted outside click (works across Closed Shadow DOM)
   useEffect(() => {
     if (!expanded) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setExpandedWithNotify(false);
-      }
+      if (e.key !== 'Escape') return;
+      if (!isAllowedEvent(e, requireTrustedEvents)) return;
+      setExpandedWithNotify(false);
     };
 
     const rootNode = dockRef.current?.getRootNode();
@@ -138,6 +160,7 @@ export function FloatingDock({
       typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot ? rootNode.host : null;
 
     const handleOutsideEvent = (e: MouseEvent, isRootListener: boolean) => {
+      if (!isAllowedEvent(e, requireTrustedEvents)) return;
       const dockEl = dockRef.current;
       if (!dockEl) return;
       const path = e.composedPath ? e.composedPath() : [];
@@ -166,7 +189,7 @@ export function FloatingDock({
         rootNode.removeEventListener('mousedown', onRootMouseDown);
       }
     };
-  }, [expanded, setExpandedWithNotify]);
+  }, [expanded, requireTrustedEvents, setExpandedWithNotify]);
 
   const beginDrag = (kind: 'pointer' | 'mouse', startY: number) => {
     dragCleanupRef.current?.();
@@ -188,6 +211,8 @@ export function FloatingDock({
     const upEventName = kind === 'pointer' ? 'pointerup' : 'mouseup';
 
     const onMove = (moveEvent: Event) => {
+      // Enforce trust before updating live drag position so untrusted moves cannot poison ratio (F-014)
+      if (!isAllowedEvent(moveEvent, requireTrustedEventsRef.current)) return;
       const state = dragStateRef.current;
       if (!state) return;
       const clientY = (moveEvent as MouseEvent).clientY;
@@ -206,6 +231,9 @@ export function FloatingDock({
     };
 
     const onEnd = (endEvent: Event) => {
+      if (!isAllowedEvent(endEvent, requireTrustedEventsRef.current)) {
+        return;
+      }
       const state = dragStateRef.current;
       dragStateRef.current = null;
       cleanup();
@@ -219,7 +247,7 @@ export function FloatingDock({
         suppressTimerRef.current = null;
       }, 0);
 
-      if (isAllowedEvent(endEvent, requireTrustedEvents)) {
+      if (endEvent.type !== 'pointercancel') {
         onDragCommit(state.currentRatio);
       }
     };
@@ -243,16 +271,7 @@ export function FloatingDock({
 
   const handleTogglePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0) return;
-    if (!isAllowedEvent(e, requireTrustedEvents)) {
-      pointerRejectedRef.current = true;
-      if (pointerRejectTimerRef.current) clearTimeout(pointerRejectTimerRef.current);
-      pointerRejectTimerRef.current = setTimeout(() => {
-        pointerRejectedRef.current = false;
-        pointerRejectTimerRef.current = null;
-      }, 0);
-      return;
-    }
-    pointerRejectedRef.current = false;
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
     if (!Number.isFinite(e.clientY)) return;
     if (typeof e.currentTarget.setPointerCapture === 'function') {
       try {
@@ -266,13 +285,14 @@ export function FloatingDock({
 
   const handleToggleMouseDown = (e: React.MouseEvent<HTMLButtonElement>) => {
     if (e.button !== 0) return;
-    if (dragStateRef.current || pointerRejectedRef.current) return;
+    if (dragStateRef.current) return;
     if (!isAllowedEvent(e, requireTrustedEvents)) return;
     if (!Number.isFinite(e.clientY)) return;
     beginDrag('mouse', e.clientY);
   };
 
   const handleToggleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
     e.stopPropagation();
     if (suppressNextClickRef.current) {
       suppressNextClickRef.current = false;
@@ -282,12 +302,16 @@ export function FloatingDock({
       }
       return;
     }
-    if (!isAllowedEvent(e, requireTrustedEvents)) return;
-    onQuickToggle();
+    if (onCycleMode) {
+      onCycleMode();
+    } else {
+      onQuickToggle?.();
+    }
   };
 
   const handleExpandClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
     setExpandedWithNotify(!expanded);
   };
 
@@ -298,6 +322,21 @@ export function FloatingDock({
     e.stopPropagation();
     if (!isAllowedEvent(e, requireTrustedEvents)) return;
     onSelectMode(targetMode);
+  };
+
+  const handleSelectStyle = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    style: TranslationStyle,
+  ) => {
+    e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
+    onSelectTranslationStyle?.(style);
+  };
+
+  const handleToggleHighlights = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
+    onToggleHighlightKeyPoints?.(!highlightKeyPoints);
   };
 
   const handleContinueClick = (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -321,10 +360,7 @@ export function FloatingDock({
   const sourceLabel = getUsageSourceLabel(pageUsage.usageSource);
   const costLabel = formatPricingCostLabel(pageUsage.estimatedCostUsd, pageUsage.pricingStatus);
   const flipUp = effectiveTopRatio > 0.65;
-  const toggleTitle =
-    mode === 'off'
-      ? `点击开启${preferredMode === 'chinese' ? '纯中文' : '双语'}翻译（可上下拖动）`
-      : '点击恢复原文（可上下拖动）';
+  const toggleTitle = getCycleToggleTitle(mode);
 
   return (
     <div
@@ -332,6 +368,7 @@ export function FloatingDock({
       className={`lr-dock ${isDragging ? 'lr-dock--dragging' : ''}`}
       style={{ top: `${Math.round(effectiveTopRatio * 100)}%` }}
       data-mode={mode}
+      data-style={translationStyle}
       data-expanded={expanded ? 'true' : 'false'}
     >
       <div className="lr-dock-tab">
@@ -345,6 +382,11 @@ export function FloatingDock({
           onClick={handleToggleClick}
         >
           <span className="lr-dock-badge">{getModeBadge(mode)}</span>
+          {mode !== 'off' && translationStyle === 'concise' && (
+            <span className="lr-dock-style-tag" title="当前为精简易懂版">
+              简
+            </span>
+          )}
           {hasCachedTranslations && (
             <span className="lr-dock-cache-dot" title="本页已有缓存译文" aria-hidden="true" />
           )}
@@ -401,6 +443,45 @@ export function FloatingDock({
                 </button>
               );
             })}
+          </div>
+
+          <div className="lr-dock-pref-row">
+            <span className="lr-dock-pref-label">译文风格</span>
+            <div className="lr-dock-mini-seg" role="group" aria-label="译文风格切换">
+              {(
+                [
+                  { value: 'standard', label: '标准' },
+                  { value: 'concise', label: '精简' },
+                ] as const
+              ).map((item) => {
+                const active = translationStyle === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    className={`lr-dock-mini-btn ${active ? 'lr-dock-mini-btn--active' : ''}`}
+                    aria-pressed={active}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => handleSelectStyle(e, item.value)}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="lr-dock-pref-row">
+            <span className="lr-dock-pref-label">重点标记</span>
+            <button
+              type="button"
+              className={`lr-dock-hl-btn ${highlightKeyPoints ? 'lr-dock-hl-btn--on' : ''}`}
+              aria-pressed={highlightKeyPoints}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleToggleHighlights}
+            >
+              {highlightKeyPoints ? '已开启' : '已关闭'}
+            </button>
           </div>
 
           {isCacheOnlyRestored && uncachedRestoredCount > 0 && (

@@ -1,9 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { sendBgMessage } from '../shared/messaging';
 import type { PageStateResponse, PageTranslationMode } from '../shared/types/messages';
-import { DEFAULT_SETTINGS, type Settings } from '../shared/types/settings';
+import {
+  DEFAULT_SETTINGS,
+  type Settings,
+  type TranslationStyle,
+} from '../shared/types/settings';
 import { formatPricingCostLabel, formatTokenCount } from '../shared/utils/pricing';
 import { createEmptyPageUsageSummary, type PageUsageSummary } from '../storage/usage-repo';
+
+const SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
 
 interface Stats {
   wordCount: number;
@@ -26,6 +32,7 @@ function isRestrictedUrl(url?: string): boolean {
 
 export function PopupApp() {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const settingsVersionRef = useRef<number>(0);
   const [stats, setStats] = useState<Stats>({
     wordCount: 0,
     senseCount: 0,
@@ -42,14 +49,63 @@ export function PopupApp() {
   const [pageUsage, setPageUsage] = useState<PageUsageSummary>(() => createEmptyPageUsageSummary());
   const [shortcuts, setShortcuts] = useState<Array<{ name: string; shortcut: string }>>([]);
 
+  const applyGuardedSettingsResponse = useCallback((next: Settings, reqVersion: number) => {
+    if (settingsVersionRef.current !== reqVersion) return;
+    setSettings(next);
+  }, []);
+
+  // Subscribe to chrome.storage.onChanged BEFORE firing the initial GET_SETTINGS load (F-012)
   useEffect(() => {
+    const handleStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'local') return;
+      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
+      if (!rawNew || typeof rawNew !== 'object') return;
+      settingsVersionRef.current += 1;
+      setSettings((prev) => ({
+        ...prev,
+        ...rawNew,
+        primaryProvider: rawNew.primaryProvider
+          ? { ...prev.primaryProvider, ...rawNew.primaryProvider }
+          : prev.primaryProvider,
+        fastTranslationProvider:
+          rawNew.fastTranslationProvider === undefined
+            ? prev.fastTranslationProvider
+            : rawNew.fastTranslationProvider,
+        mutedDomains: Array.isArray(rawNew.mutedDomains)
+          ? rawNew.mutedDomains
+          : prev.mutedDomains,
+        hiddenDockDomains: Array.isArray(rawNew.hiddenDockDomains)
+          ? rawNew.hiddenDockDomains
+          : prev.hiddenDockDomains,
+        translationStyle:
+          rawNew.translationStyle === 'concise' || rawNew.translationStyle === 'standard'
+            ? rawNew.translationStyle
+            : prev.translationStyle,
+        highlightKeyPoints:
+          typeof rawNew.highlightKeyPoints === 'boolean'
+            ? rawNew.highlightKeyPoints
+            : prev.highlightKeyPoints,
+      }));
+    };
+
+    const hasStorageEvents =
+      typeof chrome !== 'undefined' && Boolean(chrome.storage?.onChanged?.addListener);
+    if (hasStorageEvents) {
+      chrome.storage.onChanged.addListener(handleStorageChange);
+    }
+
+    const mountSettingsVersion = settingsVersionRef.current;
+
     void (async () => {
       try {
         const [loadedSettings, loadedStats] = await Promise.all([
           sendBgMessage<Settings>({ type: 'GET_SETTINGS' }),
           sendBgMessage<Stats>({ type: 'GET_STATS' }),
         ]);
-        setSettings(loadedSettings);
+        applyGuardedSettingsResponse(loadedSettings, mountSettingsVersion);
         setStats(loadedStats);
       } catch {
         // ignore
@@ -122,7 +178,13 @@ export function PopupApp() {
         }
       }
     })();
-  }, []);
+
+    return () => {
+      if (hasStorageEvents) {
+        chrome.storage.onChanged.removeListener(handleStorageChange);
+      }
+    };
+  }, [applyGuardedSettingsResponse]);
 
   const isDomainMuted = domain ? settings.mutedDomains.includes(domain) : false;
   const isDockDomainHidden = domain ? settings.hiddenDockDomains.includes(domain) : false;
@@ -143,15 +205,42 @@ export function PopupApp() {
     }
 
     if (mode === 'bilingual' || mode === 'chinese') {
+      const reqVersion = settingsVersionRef.current;
       try {
         const next = await sendBgMessage<Settings>({
           type: 'SAVE_SETTINGS',
           patch: { preferredTranslationMode: mode },
         });
-        setSettings(next);
+        applyGuardedSettingsResponse(next, reqVersion);
       } catch {
         // Ignore transient background wake errors
       }
+    }
+  };
+
+  const handleSelectTranslationStyle = async (style: TranslationStyle) => {
+    const reqVersion = settingsVersionRef.current;
+    try {
+      const next = await sendBgMessage<Settings>({
+        type: 'SET_TRANSLATION_STYLE',
+        style,
+      });
+      applyGuardedSettingsResponse(next, reqVersion);
+    } catch {
+      // Ignore transient background wake errors
+    }
+  };
+
+  const handleToggleHighlightKeyPoints = async () => {
+    const reqVersion = settingsVersionRef.current;
+    try {
+      const next = await sendBgMessage<Settings>({
+        type: 'SET_HIGHLIGHT_KEY_POINTS',
+        enabled: !settings.highlightKeyPoints,
+      });
+      applyGuardedSettingsResponse(next, reqVersion);
+    } catch {
+      // Ignore transient background wake errors
     }
   };
 
@@ -172,13 +261,14 @@ export function PopupApp() {
   };
 
   const handleToggleFloatingDock = async () => {
+    const reqVersion = settingsVersionRef.current;
     try {
       if (!settings.showFloatingDock) {
         const next = await sendBgMessage<Settings>({
           type: 'SET_SHOW_FLOATING_DOCK',
           show: true,
         });
-        setSettings(next);
+        applyGuardedSettingsResponse(next, reqVersion);
         return;
       }
       if (!domain) return;
@@ -187,7 +277,7 @@ export function PopupApp() {
         domain,
         hidden: !isDockDomainHidden,
       });
-      setSettings(next);
+      applyGuardedSettingsResponse(next, reqVersion);
     } catch {
       // Ignore transient background wake errors
     }
@@ -195,6 +285,7 @@ export function PopupApp() {
 
   const handleToggleDomainMute = async () => {
     if (!domain) return;
+    const reqVersion = settingsVersionRef.current;
     const nextMuted = isDomainMuted
       ? settings.mutedDomains.filter((d) => d !== domain)
       : [...settings.mutedDomains, domain];
@@ -202,18 +293,19 @@ export function PopupApp() {
       type: 'SAVE_SETTINGS',
       patch: { mutedDomains: nextMuted },
     });
-    setSettings(next);
+    applyGuardedSettingsResponse(next, reqVersion);
     if (activeTabId && !restricted) {
       await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
     }
   };
 
   const handleToggleGlobalDnd = async () => {
+    const reqVersion = settingsVersionRef.current;
     const next = await sendBgMessage<Settings>({
       type: 'SAVE_SETTINGS',
       patch: { globalDoNotDisturb: !settings.globalDoNotDisturb },
     });
-    setSettings(next);
+    applyGuardedSettingsResponse(next, reqVersion);
     if (activeTabId && !restricted) {
       await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
     }
@@ -270,6 +362,43 @@ export function PopupApp() {
               })}
             </div>
           </div>
+
+          <div className="popup-pref-row">
+            <span>译文风格</span>
+            <div className="popup-mini-seg" role="group" aria-label="译文风格">
+              {(
+                [
+                  { style: 'standard', label: '标准' },
+                  { style: 'concise', label: '精简' },
+                ] as const
+              ).map((item) => {
+                const active = settings.translationStyle === item.style;
+                return (
+                  <button
+                    key={item.style}
+                    type="button"
+                    className={`popup-mini-btn ${active ? 'popup-mini-btn--active' : ''}`}
+                    aria-pressed={active}
+                    onClick={() => void handleSelectTranslationStyle(item.style)}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className={`popup-toggle ${settings.highlightKeyPoints ? 'popup-toggle--on' : ''}`}
+            aria-pressed={settings.highlightKeyPoints}
+            onClick={() => void handleToggleHighlightKeyPoints()}
+          >
+            <span>译文重点标记</span>
+            <span className="popup-toggle-meta">
+              {settings.highlightKeyPoints ? '已开启' : '已关闭'}
+            </span>
+          </button>
 
           {isCacheOnlyRestored && uncachedRestoredCount > 0 && (
             <button

@@ -14,6 +14,8 @@ export interface ProviderConfig {
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type BilingualStyle = 'subtle' | 'bordered';
+export type TranslationStyle = 'standard' | 'concise';
+export type TranslationMarkupFormat = 'v1-hl';
 
 export interface Settings {
   primaryProvider: ProviderConfig;
@@ -25,6 +27,9 @@ export interface Settings {
   theme: ThemePreference;
   bilingualStyle: BilingualStyle;
   preferredTranslationMode: 'bilingual' | 'chinese';
+  translationStyle: TranslationStyle;
+  highlightKeyPoints: boolean;
+  profileGeneration: number;
   showFloatingDock: boolean;
   hiddenDockDomains: string[];
   floatingDockTopRatio: number;
@@ -164,6 +169,9 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
   bilingualStyle: 'subtle',
   preferredTranslationMode: 'bilingual',
+  translationStyle: 'standard',
+  highlightKeyPoints: true,
+  profileGeneration: 0,
   showFloatingDock: true,
   hiddenDockDomains: [],
   floatingDockTopRatio: 0.72,

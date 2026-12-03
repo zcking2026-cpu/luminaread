@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { BilingualTranslator, type BatchTranslateOptions } from '../../src/content/bilingual-translator';
+import { getDb, resetDbForTest } from '../../src/storage/db';
+import { getPageScopedCachedTranslations } from '../../src/storage/page-state-repo';
+import { makeCacheKey, makeLegacyCacheKey, makeModernCacheKey } from '../../src/storage/translation-cache-repo';
+import { makeProviderFingerprint } from '../../src/shared/utils/url';
 
 describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
   let observers: Array<{ callback: IntersectionObserverCallback; elements: Element[] }> = [];
@@ -204,7 +209,8 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
         <h5 id="h5-short">Q1</h5>
         <h6 id="h6-mix">测试说明 Lab</h6>
         <div id="leaf-div">This TryHackMe leaf div explains Linux file permissions directly.</div>
-        <div id="short-div">Short leaf div text.</div>
+        <div id="short-en-div">Short leaf div text.</div>
+        <div id="badge-div">v2.1 OK</div>
         <div id="btn-div"><button>Start AttackBox Virtual Machine Now</button></div>
         <div id="wrap-div">
           <p id="wrap-p">Paragraph inside a wrapper div should be translated instead of the wrapper.</p>
@@ -217,12 +223,12 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     translator.setMode('chinese');
 
     const observedIds = observers[0].elements.map((el) => el.id);
-    expect(observedIds).toEqual(['h1-en', 'h2-obj', 'h3-how', 'leaf-div', 'wrap-p']);
+    expect(observedIds).toEqual(['h1-en', 'h2-obj', 'h3-how', 'leaf-div', 'short-en-div', 'wrap-p']);
     expect(observedIds).not.toContain('nav-h2');
     expect(observedIds).not.toContain('h4-zh');
     expect(observedIds).not.toContain('h5-short');
     expect(observedIds).not.toContain('h6-mix');
-    expect(observedIds).not.toContain('short-div');
+    expect(observedIds).not.toContain('badge-div');
     expect(observedIds).not.toContain('btn-div');
     expect(observedIds).not.toContain('wrap-div');
 
@@ -1466,5 +1472,1584 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     expect(translator.getMode()).toBe('off');
 
     translator.destroy();
+  });
+
+  it('nests bilingual block inside styled pre-wrap chat cards, preserves multi-line breaks, and re-translates when typewriter text grows', async () => {
+    const cssPath = resolve(__dirname, '../../src/content/styles/page-markers.css');
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toContain('white-space: pre-line');
+
+    document.body.innerHTML = `
+      <div class="chat-row" style="display: flex; flex-direction: row;">
+        <div class="avatar">AI</div>
+        <div class="bubble-col" style="display: flex; flex-direction: column;">
+          <div id="chat-bubble" style="background-color: rgb(30, 41, 59); border-radius: 8px; padding: 16px; white-space: pre-wrap; font-size: 15px;">Firewall log received. Analysing:\n\n- The log shows an inbound connection attempt to port 22 (SSH).\n- The connection was blocked by UFW.</div>
+        </div>
+      </div>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) =>
+      texts.map((t) =>
+        t.includes('Log analysed')
+          ? '已收到防火墙日志。\n\n- 发现 SSH 连接尝试。\n- 已被 UFW 阻止。\n\n日志分析完成。'
+          : '已收到防火墙日志。\n\n- 发现 SSH 连接尝试。\n- 已被 UFW 阻止。',
+      ),
+    );
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.enable();
+
+    const bubble = document.getElementById('chat-bubble')!;
+    expect(observers[0].elements).toContain(bubble);
+
+    observers[0].callback(
+      [{ target: bubble, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(1);
+      expect(bubble.querySelector(':scope > .lr-bilingual-block')).not.toBeNull();
+    });
+
+    // Multi-line formatting must be preserved in extracted source text (not flattened into one line)
+    const firstSent = translateBatch.mock.calls[0][0][0];
+    expect(firstSent).toContain('Firewall log received. Analysing:\n\n- The log shows');
+    expect(firstSent).toContain('\n- The connection was blocked by UFW.');
+
+    // Translation block MUST be nested INSIDE the styled card div, NOT placed outside as a sibling
+    expect(bubble.nextElementSibling).toBeNull();
+    const injected = bubble.querySelector(':scope > .lr-bilingual-block') as HTMLElement;
+    expect(injected.dataset.lrNestedCard).toBe('true');
+    expect(injected.textContent).toContain('\n- 发现 SSH 连接尝试。');
+
+    // Simulate chat typewriter appending remaining lines into the same bubble text node
+    const textNode = bubble.firstChild as Text;
+    textNode.data += '\n\nLog analysed. Step 1 complete. Now paste the suspicious email.';
+
+    await vi.waitFor(
+      () => {
+        expect(translateBatch).toHaveBeenCalledTimes(2);
+        expect(injected.textContent).toContain('日志分析完成。');
+      },
+      { timeout: 1800 },
+    );
+
+    // Switching to chinese mode hides only original text inside the card, preserving the rounded dark card frame
+    translator.setMode('chinese');
+    expect(bubble.dataset.lrHiddenNested).toBe('true');
+    expect(bubble.dataset.lrHiddenSource).toBeUndefined();
+
+    // Verify real mounted stylesheet rules apply pre-line & nested card styles
+    const styleEl = document.createElement('style');
+    styleEl.textContent = css;
+    document.head.appendChild(styleEl);
+    try {
+      expect(getComputedStyle(injected).whiteSpace).toBe('pre-line');
+      expect(getComputedStyle(injected).margin).toBe('0px');
+    } finally {
+      styleEl.remove();
+    }
+
+    // F-001: Replacing card children via textContent detaches nested block; update MUST re-attach a live block inside card
+    translator.setMode('bilingual');
+    bubble.textContent =
+      'Firewall log received. Analysing:\n\n- Replacement text via textContent after full re-render.';
+    expect(injected.isConnected).toBe(false);
+
+    await vi.waitFor(
+      () => {
+        const reattached = bubble.querySelector(':scope > .lr-bilingual-block') as HTMLElement | null;
+        expect(reattached).not.toBeNull();
+        expect(reattached?.isConnected).toBe(true);
+        expect(reattached?.dataset.lrLoading).toBe('false');
+      },
+      { timeout: 1800 },
+    );
+
+    translator.destroy();
+  });
+
+  it('preserves <br> breaks inside bold spans (F-006), isolates unrelated characterData counters (F-007), defers offscreen updates (F-009), and handles overlapping revisions & cacheOnly updates (F-008, F-010)', async () => {
+    // 1) F-006: Bold span with <br> preserves line break instead of collapsing into single line
+    document.body.innerHTML = `
+      <div id="unrelated-counter">0</div>
+      <div id="bold-card" style="background-color: rgb(20, 20, 30); padding: 12px; white-space: pre-wrap;"><strong>Line A<br/>Line B</strong> followed by more English details for translation.</div>
+      <div id="offscreen-card" style="background-color: rgb(20, 20, 30); padding: 12px; white-space: pre-wrap;">Offscreen card initial English text before user scrolls away.</div>
+    `;
+
+    const boldCard = document.getElementById('bold-card')!;
+    const offscreenCard = document.getElementById('offscreen-card')!;
+    const counter = document.getElementById('unrelated-counter')!;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.enable();
+
+    observers[0].callback(
+      [boldCard, offscreenCard].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(translateBatch).toHaveBeenCalledTimes(1);
+    });
+    expect(translateBatch.mock.calls[0][0][0]).toContain('Line A\nLine B');
+
+    // 2) F-007: Rapidly ticking unrelated counter must NOT starve boldCard's 450ms refresh timer
+    const counterTimer = setInterval(() => {
+      counter.firstChild!.nodeValue = String(Number(counter.firstChild!.nodeValue) + 1);
+    }, 80);
+
+    try {
+      boldCard.appendChild(document.createTextNode('\nAppended line while counter ticks.'));
+      await vi.waitFor(
+        () => {
+          expect(translateBatch).toHaveBeenCalledTimes(2);
+        },
+        { timeout: 1400 },
+      );
+    } finally {
+      clearInterval(counterTimer);
+    }
+
+    // 3) F-009: Move offscreenCard out of viewport -> mutating it MUST NOT trigger an immediate LLM call
+    offscreenCard.getBoundingClientRect = () =>
+      ({ top: 4000, bottom: 4100, left: 0, right: 300, width: 300, height: 100 } as DOMRect);
+    (offscreenCard.firstChild as Text).data =
+      'Offscreen card updated while scrolled far away from viewport.';
+
+    await new Promise((r) => setTimeout(r, 600));
+    expect(translateBatch).toHaveBeenCalledTimes(2);
+    expect(observers[0].elements).toContain(offscreenCard);
+
+    translator.destroy();
+
+    // 4) F-008: Overlapping streaming batches A (v1) and B (v2) — settling A after B must NOT re-queue v2
+    document.body.innerHTML = `
+      <article>
+        <p id="rev-p">Revision one English paragraph before live update arrives.</p>
+        <p id="other-p">Companion paragraph keeping batch A open while revision two runs.</p>
+      </article>
+    `;
+    const revP = document.getElementById('rev-p')!;
+    const otherP = document.getElementById('other-p')!;
+    let resolveA!: (v: string[]) => void;
+    let progressA!: (idx: number, text: string, done: boolean) => void;
+    let streamCalls = 0;
+
+    const translateBatchStream = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (idx: number, text: string, done: boolean) => void,
+      ) => {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          progressA = onProgress;
+          return new Promise<string[]>((resolve) => {
+            resolveA = resolve;
+          });
+        }
+        onProgress(0, '第二版最新译文', true);
+        return Promise.resolve(texts.map(() => '第二版最新译文'));
+      },
+    );
+
+    const revTranslator = new BilingualTranslator({ translateBatchStream, style: 'subtle' });
+    revTranslator.enable();
+    const revObs = observers[observers.length - 1];
+    revObs.callback(
+      [revP, otherP].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(streamCalls).toBe(1);
+    });
+    // Batch A finishes section 0 (revP) while section 1 (otherP) keeps batch A open
+    progressA(0, '第一版旧译文', true);
+    // Source updates to v2 -> Batch B runs and finishes v2 BEFORE Batch A settles
+    (revP.firstChild as Text).data = 'Revision two English paragraph translated by newer batch B.';
+    await vi.waitFor(
+      () => {
+        expect(streamCalls).toBe(2);
+        expect(revP.nextElementSibling?.textContent).toBe('第二版最新译文');
+      },
+      { timeout: 1400 },
+    );
+
+    // Now older Batch A settles -> MUST NOT clobber v2 or trigger a 3rd request!
+    resolveA(['第一版旧译文', '伴随段落译文']);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(streamCalls).toBe(2);
+    expect(revP.nextElementSibling?.textContent).toBe('第二版最新译文');
+    expect((revP.nextElementSibling as HTMLElement).dataset.lrLoading).toBe('false');
+    revTranslator.destroy();
+
+    // 5) F-010: In cacheOnly chinese mode, mutating restored source unhides it with 0 LLM calls, and continueLiveTranslation translates it
+    document.body.innerHTML = `
+      <article>
+        <p id="co-p">Cached original paragraph restored silently from local storage.</p>
+      </article>
+    `;
+    const coP = document.getElementById('co-p')!;
+    const cacheOnlyMock = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (idx: number, text: string, done: boolean) => void,
+        options?: BatchTranslateOptions,
+      ) => {
+        if (options?.cacheOnly) {
+          onProgress(0, '旧缓存中文译文', true);
+          return Promise.resolve(['旧缓存中文译文']);
+        }
+        onProgress(0, '更新后的实时中文译文', true);
+        return Promise.resolve(texts.map(() => '更新后的实时中文译文'));
+      },
+    );
+
+    const coTranslator = new BilingualTranslator({ translateBatchStream: cacheOnlyMock, style: 'subtle' });
+    coTranslator.restoreCachedMode('chinese');
+    const coObs = observers[observers.length - 1];
+    coObs.callback(
+      [{ target: coP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(coP.dataset.lrHiddenSource).toBe('true');
+    });
+    expect(cacheOnlyMock).toHaveBeenCalledTimes(1);
+
+    // Source updates while still in cacheOnly restore mode -> 0 extra requests, source is unhidden, uncachedCount becomes 1
+    (coP.firstChild as Text).data =
+      'Cached original paragraph updated with new English sentence appended.';
+    await vi.waitFor(
+      () => {
+        expect(coP.dataset.lrHiddenSource).toBeUndefined();
+        expect(coTranslator.getRestoreState()).toEqual({ isCacheOnlyRestored: true, uncachedCount: 1 });
+      },
+      { timeout: 1400 },
+    );
+    expect(cacheOnlyMock).toHaveBeenCalledTimes(1);
+
+    // Continuing live translation translates the updated paragraph immediately
+    coTranslator.continueLiveTranslation();
+    const contObs = observers[observers.length - 1];
+    contObs.callback(
+      [{ target: coP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(cacheOnlyMock).toHaveBeenCalledTimes(2);
+      expect(coP.nextElementSibling?.textContent).toBe('更新后的实时中文译文');
+      expect(coP.dataset.lrHiddenSource).toBe('true');
+    });
+
+    coTranslator.destroy();
+  });
+
+  it('handles queued offscreen scroll (F-009), in-flight cacheOnly source mutation (F-010), dynamic contenteditable transition (F-013), and single-column grid styled cards (F-015)', async () => {
+    // 1) F-015: Single-column styled grid card nests translation inside the card
+    document.body.innerHTML = `
+      <div class="wrapper">
+        <div id="grid-card" style="display: grid; grid-template-columns: 1fr; background-color: rgb(30, 41, 59); padding: 14px; white-space: pre-wrap;">Single column styled grid card message with enough English text.</div>
+        <p id="editable-later">Paragraph that will become contenteditable after initial translation.</p>
+      </div>
+    `;
+    const gridCard = document.getElementById('grid-card')!;
+    const editableLater = document.getElementById('editable-later')!;
+
+    const batchMock1 = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const t1 = new BilingualTranslator({ translateBatch: batchMock1, style: 'subtle' });
+    t1.enable();
+    observers[observers.length - 1].callback(
+      [gridCard, editableLater].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(batchMock1).toHaveBeenCalledTimes(1);
+      expect(gridCard.querySelector(':scope > .lr-bilingual-block')).not.toBeNull();
+    });
+    expect(gridCard.nextElementSibling).toBe(editableLater);
+    expect((gridCard.querySelector(':scope > .lr-bilingual-block') as HTMLElement).dataset.lrNestedCard).toBe('true');
+
+    // 2) F-013: Turning a previously translated paragraph into contenteditable immediately removes translation & stops sending edits
+    editableLater.setAttribute('contenteditable', 'true');
+    (editableLater.firstChild as Text).data = 'User typed sensitive secret draft inside inline editor.';
+    await new Promise((r) => setTimeout(r, 600));
+    expect(batchMock1).toHaveBeenCalledTimes(1);
+    expect(editableLater.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(false);
+    t1.destroy();
+
+    // 3) F-009: Scroll element out of viewport AFTER it enters pendingSet while batch slots are occupied -> drainQueue skips offscreen dispatch
+    document.body.innerHTML = `
+      <article>
+        <p id="slot-1">First paragraph occupying batch slot one while refresh queues.</p>
+        <p id="slot-2">Second paragraph occupying batch slot two while refresh queues.</p>
+        <p id="scroll-away">Third paragraph updated while visible then scrolled offscreen before dispatch.</p>
+      </article>
+    `;
+    const slot1 = document.getElementById('slot-1')!;
+    const slot2 = document.getElementById('slot-2')!;
+    const scrollAway = document.getElementById('scroll-away')!;
+    const resolvers: Array<(v: string[]) => void> = [];
+    const batchMock2 = vi.fn(
+      () =>
+        new Promise<string[]>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+
+    const t2 = new BilingualTranslator({
+      translateBatch: batchMock2,
+      style: 'subtle',
+      batchSize: 1,
+      maxConcurrent: 2,
+    });
+    t2.enable();
+    observers[observers.length - 1].callback(
+      [slot1, slot2, scrollAway].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(batchMock2).toHaveBeenCalledTimes(2);
+    });
+    // Now scrollAway is waiting in pendingSet while both slots are occupied; scroll it offscreen before slots free
+    scrollAway.getBoundingClientRect = () =>
+      ({ top: 5000, bottom: 5100, left: 0, right: 300, width: 300, height: 100 } as DOMRect);
+    resolvers[0](['槽位1译文']);
+    resolvers[1](['槽位2译文']);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(batchMock2).toHaveBeenCalledTimes(2);
+    t2.destroy();
+
+    // 4) F-010: Source mutates WHILE cacheOnly restore request is in-flight -> late cache hit for rev A must NOT hide rev B
+    document.body.innerHTML = `
+      <article>
+        <p id="race-co">Revision A original English paragraph in cache-only restore.</p>
+      </article>
+    `;
+    const raceCo = document.getElementById('race-co')!;
+    let resolveCacheOnly!: (v: string[]) => void;
+    let progressCacheOnly!: (idx: number, text: string, done: boolean) => void;
+    const coStreamMock = vi.fn(
+      (
+        _texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (idx: number, text: string, done: boolean) => void,
+      ) => {
+        progressCacheOnly = onProgress;
+        return new Promise<string[]>((resolve) => {
+          resolveCacheOnly = resolve;
+        });
+      },
+    );
+
+    const t3 = new BilingualTranslator({ translateBatchStream: coStreamMock, style: 'subtle' });
+    t3.restoreCachedMode('chinese');
+    observers[observers.length - 1].callback(
+      [{ target: raceCo, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(coStreamMock).toHaveBeenCalledTimes(1);
+    });
+
+    // Mutate to revision B BEFORE the in-flight cache-only lookup for revision A settles
+    (raceCo.firstChild as Text).data = 'Revision B updated English paragraph while cacheOnly is in flight.';
+    await new Promise((r) => setTimeout(r, 520));
+
+    // Late cache hit for revision A arrives -> must NOT render A or hide B; uncachedCount must become 1!
+    progressCacheOnly(0, 'A版本过期缓存', true);
+    resolveCacheOnly(['A版本过期缓存']);
+
+    await vi.waitFor(() => {
+      expect(t3.getRestoreState()).toEqual({ isCacheOnlyRestored: true, uncachedCount: 1 });
+    });
+    expect(raceCo.dataset.lrHiddenSource).toBeUndefined();
+    expect(raceCo.nextElementSibling).toBeNull();
+    t3.destroy();
+  });
+
+  it('expands coverage to aside/form/summary/dt/figcaption/legend/label/short prose/inline-button leaf div while preserving main-less pages and filtering promo widgets (F-006)', () => {
+    // 1. Main-less page with two 45-char direct <body> paragraphs retains BOTH blocks
+    document.body.innerHTML = `
+      <p id="plain-1">Firewall log received for internal host scan.</p>
+      <p id="plain-2">Source IP matches known Tor exit relay nodes.</p>
+    `;
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const mainless = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    mainless.enable();
+    expect(observers[observers.length - 1].elements.map((e) => e.id)).toEqual([
+      'plain-1',
+      'plain-2',
+    ]);
+    mainless.destroy();
+
+    // 2. Dominant <main> page keeps <main>, keeps single short semantic panels (<aside>, <form>),
+    //    covers summary/dt/figcaption/legend/label/short-prose/inline-button leaf div, and skips generic promo widget
+    document.body.innerHTML = `
+      <main>
+        <p id="m1">First substantial main article paragraph explaining SSH hardening steps and UFW rules in detail.</p>
+        <p id="m2">Second substantial main article paragraph detailing Tor exit node triage and firewall log analysis.</p>
+        <p id="short-p">Log analysed.</p>
+        <div id="glossary-div">Check the <button type="button">UFW</button> rule before proceeding.</div>
+        <details><summary id="sum-plain">Show Hint</summary></details>
+        <details><summary id="sum-wrap"><h2 id="sum-h2">Overview</h2></summary></details>
+        <dl><dt id="dt-1">Port 22</dt><dd id="dd-1">Default SSH port.</dd></dl>
+        <figure><figcaption id="figcap-1">Firewall block event screenshot.</figcaption></figure>
+      </main>
+      <aside>
+        <h3 id="aside-q2">Question 2</h3>
+      </aside>
+      <form id="lab-form">
+        <fieldset>
+          <legend id="form-legend">Incident Triage</legend>
+          <label id="form-label" for="ans-input">What port was blocked?</label>
+          <input id="ans-input" type="text" />
+          <p id="form-submit-p">Click to verify answer <button>Submit</button></p>
+        </fieldset>
+      </form>
+      <div class="promo-widget">
+        <p id="promo-p">Short unrelated widget copy.</p>
+      </div>
+    `;
+
+    const domTranslator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    domTranslator.enable();
+    const ids = observers[observers.length - 1].elements.map((e) => e.id);
+    expect(ids).toContain('m1');
+    expect(ids).toContain('m2');
+    expect(ids).toContain('short-p');
+    expect(ids).toContain('glossary-div');
+    expect(ids).toContain('sum-plain');
+    expect(ids).toContain('sum-h2');
+    expect(ids).not.toContain('sum-wrap');
+    expect(ids).toContain('dt-1');
+    expect(ids).toContain('dd-1');
+    expect(ids).toContain('figcap-1');
+    expect(ids).toContain('aside-q2');
+    expect(ids).toContain('form-legend');
+    expect(ids).toContain('form-label');
+    expect(ids).not.toContain('form-submit-p');
+    expect(ids).not.toContain('promo-p');
+    domTranslator.destroy();
+  });
+
+  it('preserves phrasing nesting and native activation for summary, summary>h2, legend, and label in both modes (F-013)', async () => {
+    document.body.innerHTML = `
+      <details id="det-1"><summary id="sum-1">Show Hint</summary><p>Secret</p></details>
+      <details id="det-2"><summary id="sum-2"><h2 id="sum-h2">Overview</h2></summary><p>Body</p></details>
+      <form>
+        <fieldset>
+          <legend id="leg-1">Security Check</legend>
+          <label id="lbl-1" for="target-cb">Enable firewall logging</label>
+          <input id="target-cb" type="checkbox" />
+        </fieldset>
+      </form>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('bilingual');
+
+    const det1 = document.getElementById('det-1') as HTMLDetailsElement;
+    const det2 = document.getElementById('det-2') as HTMLDetailsElement;
+    const sum1 = document.getElementById('sum-1')!;
+    const sum2 = document.getElementById('sum-2')!;
+    const sumH2 = document.getElementById('sum-h2')!;
+    const leg1 = document.getElementById('leg-1')!;
+    const lbl1 = document.getElementById('lbl-1')!;
+    const cb = document.getElementById('target-cb') as HTMLInputElement;
+    const targets = [sum1, sumH2, leg1, lbl1];
+
+    observers[observers.length - 1].callback(
+      targets.map((target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block').length).toBe(4);
+    });
+
+    const sum1Events: Array<{ defaultPrevented: boolean; targetInsideSummary: boolean }> = [];
+    const sum2Events: Array<{ defaultPrevented: boolean; targetInsideSummary: boolean }> = [];
+    sum1.addEventListener('click', (e) => {
+      sum1Events.push({
+        defaultPrevented: e.defaultPrevented,
+        targetInsideSummary: e.target instanceof Node && sum1.contains(e.target),
+      });
+    });
+    sum2.addEventListener('click', (e) => {
+      sum2Events.push({
+        defaultPrevented: e.defaultPrevented,
+        targetInsideSummary: e.target instanceof Node && sum2.contains(e.target),
+      });
+    });
+
+    // 1. Bilingual mode: valid phrasing <span> inside all 4 targets, zero <div> inside <summary>/<legend>/<label>
+    for (const el of targets) {
+      const block = el.querySelector('.lr-bilingual-block') as HTMLElement;
+      expect(block).not.toBeNull();
+      expect(block.tagName).toBe('SPAN');
+      expect(block.dataset.lrMode).toBe('bilingual');
+    }
+    expect(sum1.querySelector('div')).toBeNull();
+    expect(sum2.querySelector('div')).toBeNull();
+    expect(leg1.querySelector('div')).toBeNull();
+    expect(lbl1.querySelector('div')).toBeNull();
+
+    // Native label activation toggles checkbox false -> true
+    expect(cb.checked).toBe(false);
+    (lbl1.querySelector('.lr-bilingual-block') as HTMLElement).click();
+    expect(cb.checked).toBe(true);
+
+    // Native summary & summary>h2 activation bubbles cleanly and toggles details.open false -> true
+    expect(det1.open).toBe(false);
+    expect(det2.open).toBe(false);
+    (sum1.querySelector('.lr-bilingual-block') as HTMLElement).click();
+    (sumH2.querySelector('.lr-bilingual-block') as HTMLElement).click();
+    expect(sum1Events).toEqual([{ defaultPrevented: false, targetInsideSummary: true }]);
+    expect(sum2Events).toEqual([{ defaultPrevented: false, targetInsideSummary: true }]);
+    expect(det1.open).toBe(true);
+    expect(det2.open).toBe(true);
+
+    // 2. Switch to Chinese mode on the same translator: all 4 targets update to data-lr-mode="chinese" and keep valid phrasing <span>
+    translator.setMode('chinese');
+
+    for (const el of targets) {
+      const block = el.querySelector('.lr-bilingual-block') as HTMLElement;
+      expect(block).not.toBeNull();
+      expect(block.tagName).toBe('SPAN');
+      expect(block.dataset.lrMode).toBe('chinese');
+    }
+    expect(sum1.querySelector('div')).toBeNull();
+    expect(sum2.querySelector('div')).toBeNull();
+    expect(leg1.querySelector('div')).toBeNull();
+    expect(lbl1.querySelector('div')).toBeNull();
+
+    // Native label activation toggles checkbox true -> false
+    (lbl1.querySelector('.lr-bilingual-block') as HTMLElement).click();
+    expect(cb.checked).toBe(false);
+
+    // Native summary & summary>h2 activation bubbles cleanly and toggles details.open true -> false
+    (sum1.querySelector('.lr-bilingual-block') as HTMLElement).click();
+    (sumH2.querySelector('.lr-bilingual-block') as HTMLElement).click();
+    expect(sum1Events).toHaveLength(2);
+    expect(sum1Events[1]).toEqual({ defaultPrevented: false, targetInsideSummary: true });
+    expect(sum2Events).toHaveLength(2);
+    expect(sum2Events[1]).toEqual({ defaultPrevented: false, targetInsideSummary: true });
+    expect(det1.open).toBe(false);
+    expect(det2.open).toBe(false);
+
+    translator.destroy();
+  });
+
+  it('routes descendant control attribute mutations bidirectionally and keeps inline buttons operable in Chinese mode even with unchanged text (F-007)', async () => {
+    document.body.innerHTML = `
+      <form id="f1"></form>
+      <p id="p-explicit">Check the <button id="btn-explicit" type="button">SSH</button> configuration carefully.</p>
+      <p id="p-omitted">Review the <button id="btn-omitted">UFW</button> rule before restarting.</p>
+      <p id="p-initially-submit">Confirm action <button id="btn-submit" type="submit">Apply</button> after checking logs.</p>
+      <p id="p-icon-toggle">Plain technical explanation that receives an empty icon button dynamically.</p>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const pExplicit = document.getElementById('p-explicit')!;
+    const pOmitted = document.getElementById('p-omitted')!;
+    const pInitiallySubmit = document.getElementById('p-initially-submit')!;
+    const pIconToggle = document.getElementById('p-icon-toggle')!;
+
+    const obs = observers[observers.length - 1];
+    expect(obs.elements).toContain(pExplicit);
+    expect(obs.elements).toContain(pOmitted);
+    expect(obs.elements).not.toContain(pInitiallySubmit);
+    expect(obs.elements).toContain(pIconToggle);
+
+    obs.callback(
+      [pExplicit, pOmitted, pIconToggle].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(pIconToggle.dataset.lrHiddenSource).toBe('true');
+    });
+    // Inline non-submit buttons keep bilingual fallback in Chinese mode so they stay clickable!
+    expect(pExplicit.dataset.lrHiddenSource).toBeUndefined();
+    expect((pExplicit.nextElementSibling as HTMLElement).dataset.lrMode).toBe('bilingual');
+    expect(pOmitted.dataset.lrHiddenSource).toBeUndefined();
+
+    // 1. Explicit type="button" stays eligible & operable even after gaining form="f1"
+    const btnExplicit = document.getElementById('btn-explicit')!;
+    btnExplicit.setAttribute('form', 'f1');
+    await new Promise((r) => setTimeout(r, 550));
+    expect(pExplicit.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+
+    // 2. Omitted-type button gaining form="f1" becomes form-associated submit -> routes to ancestor <p> and removes translation!
+    const btnOmitted = document.getElementById('btn-omitted')!;
+    btnOmitted.setAttribute('form', 'f1');
+    await vi.waitFor(
+      () => {
+        expect(pOmitted.nextElementSibling?.classList.contains('lr-bilingual-block')).toBeFalsy();
+      },
+      { timeout: 1200 },
+    );
+
+    // 3. Explicit type="button" mutated to type="submit" -> routes to ancestor <p> and removes translation!
+    btnExplicit.setAttribute('type', 'submit');
+    await vi.waitFor(
+      () => {
+        expect(pExplicit.nextElementSibling?.classList.contains('lr-bilingual-block')).toBeFalsy();
+      },
+      { timeout: 1200 },
+    );
+
+    // 4. Ineligible -> eligible: mutating <button type="submit"> to type="button" discovers pInitiallySubmit!
+    document.getElementById('btn-submit')!.setAttribute('type', 'button');
+    await vi.waitFor(
+      () => {
+        expect(obs.elements).toContain(pInitiallySubmit);
+      },
+      { timeout: 800 },
+    );
+
+    // 5. Adding an empty icon button (prose text UNCHANGED!) to Chinese-mode pIconToggle immediately switches it to bilingual!
+    const iconBtn = document.createElement('button');
+    iconBtn.type = 'button';
+    iconBtn.setAttribute('aria-label', 'Glossary');
+    pIconToggle.appendChild(iconBtn);
+    await vi.waitFor(
+      () => {
+        expect(pIconToggle.dataset.lrHiddenSource).toBeUndefined();
+        expect((pIconToggle.nextElementSibling as HTMLElement).dataset.lrMode).toBe('bilingual');
+      },
+      { timeout: 1200 },
+    );
+
+    // Removing the icon button switches it back to Chinese mode with zero extra LLM calls
+    iconBtn.remove();
+    await vi.waitFor(
+      () => {
+        expect(pIconToggle.dataset.lrHiddenSource).toBe('true');
+      },
+      { timeout: 1200 },
+    );
+    translator.destroy();
+  });
+
+  it('renders <mark class="lr-key-highlight"> safely, toggles highlights at 0 LLM calls, preserves legacy [[hl]] provenance across memory cache reuse (F-008), and keeps passive cache-only style switches at 0 LLM calls (F-003, F-005)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="hl-p">Firewall blocked inbound SSH brute force from Tor exit node.</p>
+        <p id="legacy-1">Repeated legacy paragraph text for provenance check.</p>
+        <p id="legacy-2">Repeated legacy paragraph text for provenance check.</p>
+      </article>
+    `;
+    const hlP = document.getElementById('hl-p')!;
+    const legacy1 = document.getElementById('legacy-1')!;
+    const legacy2 = document.getElementById('legacy-2')!;
+
+    const receivedOpts: Array<{
+      cacheOnly?: boolean;
+      bypassCache?: boolean;
+      translationStyle?: string;
+      expectedPageUrl?: string;
+      expectedProviderFingerprint?: string;
+      expectedProfileGeneration?: number;
+    }> = [];
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (
+          idx: number,
+          text: string,
+          done: boolean,
+          markupFormat?: 'v1-hl',
+        ) => void,
+        options?: {
+          cacheOnly?: boolean;
+          bypassCache?: boolean;
+          translationStyle?: 'standard' | 'concise';
+          expectedPageUrl?: string;
+          expectedProviderFingerprint?: string;
+          expectedProfileGeneration?: number;
+        },
+      ) => {
+        receivedOpts.push({ ...(options ?? {}) });
+        const out: string[] = [];
+        const formats: Array<'v1-hl' | undefined> = [];
+        texts.forEach((t, i) => {
+          if (t.includes('legacy')) {
+            const val = '旧缓存字面量 [[hl]]保留原样[[/hl]]';
+            out.push(val);
+            formats.push(undefined);
+            onProgress(i, val, true, undefined);
+          } else {
+            const val =
+              options?.translationStyle === 'concise'
+                ? '精简：[[hl]]已拦截 SSH 爆破[[/hl]]'
+                : '防火墙拦截了 [[hl]]SSH 爆破[[/hl]]（来自 Tor 节点）。';
+            out.push(val);
+            formats.push('v1-hl');
+            onProgress(i, val, true, 'v1-hl');
+          }
+        });
+        return { translations: out, markupFormats: formats };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      translationStyle: 'standard',
+      highlightKeyPoints: true,
+      getPageUrl: () => 'https://example.com/lab',
+    });
+    translator.restoreCachedMode('bilingual');
+
+    // First observe hlP & legacy1
+    observers[observers.length - 1].callback(
+      [hlP, legacy1].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(hlP.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(legacy1.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+    });
+
+    // hlP renders safe <mark class="lr-key-highlight">
+    const hlBlock = hlP.nextElementSibling as HTMLElement;
+    expect(hlBlock.dataset.lrHighlights).toBe('on');
+    expect(hlBlock.querySelector('mark.lr-key-highlight')?.textContent).toBe('SSH 爆破');
+
+    // Toggle highlights OFF -> pure data-attribute toggle, 0 extra calls!
+    const callsBeforeToggle = translateBatchStream.mock.calls.length;
+    translator.setHighlightKeyPoints(false);
+    expect(hlBlock.dataset.lrHighlights).toBe('off');
+    expect(translateBatchStream.mock.calls.length).toBe(callsBeforeToggle);
+
+    // Legacy provenance preserved on BOTH legacy1 (first cache hit) AND legacy2 (in-memory Map cache hit!)
+    const legacy1Block = legacy1.nextElementSibling as HTMLElement;
+    expect(legacy1Block.querySelector('mark')).toBeNull();
+    expect(legacy1Block.textContent).toBe('旧缓存字面量 [[hl]]保留原样[[/hl]]');
+
+    observers[observers.length - 1].callback(
+      [{ target: legacy2, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    const legacy2Block = legacy2.nextElementSibling as HTMLElement;
+    expect(legacy2Block.querySelector('mark')).toBeNull();
+    expect(legacy2Block.textContent).toBe('旧缓存字面量 [[hl]]保留原样[[/hl]]');
+
+    // Passive external style change on cache-only tab MUST stay cacheOnly: true (0 LLM calls!)
+    translator.setTranslationStyle('concise', { allowLiveFromCacheOnly: false });
+    expect(translator.getRestoreState().isCacheOnlyRestored).toBe(true);
+    observers[observers.length - 1].callback(
+      [{ target: hlP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(receivedOpts.some((o) => o.cacheOnly === true && o.translationStyle === 'concise')).toBe(
+        true,
+      );
+    });
+
+    // Local dock authorization upgrades even when style already equals 'concise'
+    translator.setTranslationStyle('concise', { allowLiveFromCacheOnly: true });
+    expect(translator.getRestoreState().isCacheOnlyRestored).toBe(false);
+
+    // Forced retranslate forwards captured intent (F-005)
+    translator.retranslateCurrentPage('bilingual', {
+      expectedPageUrl: 'https://example.com/lab',
+      expectedProviderFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+      translationStyle: 'concise',
+      expectedProfileGeneration: 4,
+    });
+    observers[observers.length - 1].callback(
+      [{ target: hlP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(
+        receivedOpts.some(
+          (o) =>
+            o.bypassCache === true &&
+            o.translationStyle === 'concise' &&
+            o.expectedProfileGeneration === 4 &&
+            o.expectedPageUrl === 'https://example.com/lab',
+        ),
+      ).toBe(true);
+    });
+
+    translator.destroy();
+  });
+
+  it('handles named CSS grid lines (F-015), hidden-source viewport rect via sibling (F-009), preserved bypass on offscreen defer (F-016), and A->empty->A recovery (F-017/F-011)', async () => {
+    document.body.innerHTML = `
+      <div id="named-grid-card" style="display: grid; grid-template-columns: [main-start] 1fr [main-end]; background: rgb(30,41,59); padding: 12px; border-radius: 8px;">
+        Firewall log received for internal device 10.0.0.5 on port 22.
+      </div>
+      <p id="viewport-p">First Chinese-mode paragraph whose hidden source measures sibling rect.</p>
+      <p id="offscreen-bypass-p">Offscreen paragraph deferred during forced retranslation must keep bypass flag.</p>
+      <p id="empty-recover-p">Paragraph A that becomes empty during in-flight batch and later recovers.</p>
+    `;
+
+    const namedGridCard = document.getElementById('named-grid-card')!;
+    const viewportP = document.getElementById('viewport-p')!;
+    const offscreenBypassP = document.getElementById('offscreen-bypass-p')!;
+    const emptyRecoverP = document.getElementById('empty-recover-p')!;
+
+    let resolveEmptyBatch!: (v: string[]) => void;
+    const callOptions: Array<{ bypassCache?: boolean; texts: string[] }> = [];
+    const translateBatch = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        opts?: { bypassCache?: boolean },
+      ) => {
+        callOptions.push({ bypassCache: opts?.bypassCache, texts: [...texts] });
+        if (texts.some((t) => t.includes('Paragraph A')) && !resolveEmptyBatch) {
+          return new Promise<string[]>((resolve) => {
+            resolveEmptyBatch = resolve;
+          });
+        }
+        return Promise.resolve(texts.map((t) => `译：${t}`));
+      },
+    );
+
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    // F-015: named single-column grid card nests inside rather than treating "[main-start] 1fr [main-end]" as 3 columns
+    observers[observers.length - 1].callback(
+      [namedGridCard, viewportP].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(namedGridCard.querySelector('.lr-bilingual-block')).not.toBeNull();
+      expect(viewportP.dataset.lrHiddenSource).toBe('true');
+    });
+
+    // F-009: Even though hidden source returns 0-rect, sibling block is in viewport so text update re-translates immediately
+    viewportP.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 } as DOMRect);
+    const viewportSibling = viewportP.nextElementSibling as HTMLElement;
+    viewportSibling.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 140, left: 0, right: 400, width: 400, height: 40 } as DOMRect);
+    viewportP.textContent = 'Updated Chinese-mode paragraph text while source is display none.';
+    await vi.waitFor(
+      () => {
+        expect(callOptions.some((c) => c.texts.some((t) => t.includes('Updated Chinese-mode')))).toBe(
+          true,
+        );
+      },
+      { timeout: 1200 },
+    );
+
+    // F-017 + F-011: Start live batch for emptyRecoverP, empty it mid-flight -> placeholder removed & tracking cleared -> restore identical text A -> re-translates!
+    const originalA = emptyRecoverP.textContent!;
+    observers[observers.length - 1].callback(
+      [{ target: emptyRecoverP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(typeof resolveEmptyBatch).toBe('function');
+    });
+    emptyRecoverP.textContent = '';
+    resolveEmptyBatch(['旧A译文']);
+    await vi.waitFor(() => {
+      expect(emptyRecoverP.nextElementSibling?.classList.contains('lr-bilingual-block')).toBeFalsy();
+    });
+
+    // Wait past debounce so empty state settles completely, then restore identical text A -> MUST be re-observed and rendered!
+    await new Promise((r) => setTimeout(r, 520));
+    emptyRecoverP.textContent = originalA;
+    await vi.waitFor(
+      () => {
+        expect(observers[observers.length - 1].elements).toContain(emptyRecoverP);
+      },
+      { timeout: 1000 },
+    );
+    observers[observers.length - 1].callback(
+      [{ target: emptyRecoverP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(
+      () => {
+        const block = emptyRecoverP.nextElementSibling as HTMLElement | null;
+        expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+        expect(block?.textContent).toBe('旧A译文');
+      },
+      { timeout: 1400 },
+    );
+
+    // F-016: Forced retranslation defers offscreen block while preserving bypassElements so scrolling it into view still uses bypassCache: true
+    offscreenBypassP.getBoundingClientRect = () =>
+      ({ top: 4000, bottom: 4100, left: 0, right: 300, width: 300, height: 100 } as DOMRect);
+    translator.retranslateCurrentPage('bilingual');
+    const reObs = observers[observers.length - 1];
+    reObs.callback(
+      [{ target: offscreenBypassP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    expect(
+      callOptions.some((c) => c.texts.some((t) => t.includes('Offscreen paragraph deferred'))),
+    ).toBe(false);
+
+    // Now scroll into viewport -> MUST still send bypassCache: true!
+    offscreenBypassP.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 150, left: 0, right: 300, width: 300, height: 50 } as DOMRect);
+    reObs.callback(
+      [{ target: offscreenBypassP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(
+        callOptions.some(
+          (c) =>
+            c.bypassCache === true &&
+            c.texts.some((t) => t.includes('Offscreen paragraph deferred')),
+        ),
+      ).toBe(true);
+    });
+
+    translator.destroy();
+  });
+
+  it('restores pre-feature DB v3 cache entries and overrides for HTML <br> and <strong><br></strong> paragraphs in cache-only mode with zero LLM calls (F-001)', async () => {
+    // Independent pre-feature (main) FNV1a + DJB2 key generator — never imports new repo helpers
+    const legacyHashKey = (profile: string, legacyText: string): string => {
+      const m = profile.trim();
+      const t = legacyText.replace(/\s+/g, ' ').trim();
+      let h1 = 0x811c9dc5;
+      const s1 = `${m}\0${t}`;
+      for (let i = 0; i < s1.length; i++) {
+        h1 ^= s1.charCodeAt(i);
+        h1 = Math.imul(h1, 0x01000193);
+      }
+      let h2 = 5381;
+      const s2 = `${t}\0${m}`;
+      for (let i = 0; i < s2.length; i++) {
+        h2 = (Math.imul(h2, 33) ^ s2.charCodeAt(i)) >>> 0;
+      }
+      return `${m}:${t.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+    };
+
+    await resetDbForTest();
+    const pageUrl = 'https://example.com/br-legacy-upgrade';
+    const provider = {
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      model: 'codex/gpt-6.2-sol',
+    };
+    const baseFp = makeProviderFingerprint(provider);
+
+    // Exact strings main's extractor produced for the DOM below (<br> ignored as empty; <strong> wrapped even with <br>)
+    const mainBrPlain = 'First English sentence.Second English sentence.';
+    const mainSpacePlain = 'First English sentence. Second English sentence.';
+    const mainBrBold = '**ImportantNotice** about firewall configuration and port safety.';
+    const mainBrOverride = 'Alpha warning line.Beta detail line.';
+    const mainSpaceOverride = 'Alpha warning line. Beta detail line.';
+    const mainOnlySpaceCached = 'Only space cached. Second sentence.';
+    const mainSingleLineNew = 'Fresh single line sentence.Second distinct line.';
+
+    const keyBrPlain = legacyHashKey(baseFp, mainBrPlain);
+    const keySpacePlain = legacyHashKey(baseFp, mainSpacePlain);
+    const keyBrBold = legacyHashKey(baseFp, mainBrBold);
+    const keyBrOverride = legacyHashKey(baseFp, mainBrOverride);
+    const keySpaceOverride = legacyHashKey(baseFp, mainSpaceOverride);
+    const keyOnlySpaceCached = legacyHashKey(baseFp, mainOnlySpaceCached);
+    const keyNewSingleLine = legacyHashKey(baseFp, mainSingleLineNew);
+
+    const db = await getDb();
+    await db.put('translationCache', {
+      key: keySpacePlain,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: mainSpacePlain,
+      translation: '空格分隔旧译文',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('translationCache', {
+      key: keyBrPlain,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: mainBrPlain,
+      translation: '旧版换行译文 [[hl]]legacy[[/hl]]',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('translationCache', {
+      key: keyBrBold,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: mainBrBold,
+      translation: '**重要通知** 关于防火墙配置与端口安全。',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('translationCache', {
+      key: keyOnlySpaceCached,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: mainOnlySpaceCached,
+      translation: '仅有空格旧缓存，不应被 br 段落误用',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    // Post-feature 'v1-hl' single-line entry must NEVER falsely satisfy a distinct <br> paragraph
+    await db.put('translationCache', {
+      key: keyNewSingleLine,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: mainSingleLineNew,
+      translation: '新单行条目不应误命中',
+      markupFormat: 'v1-hl',
+      createdAt: 200,
+      lastUsedAt: 200,
+    });
+    await db.put('pageTranslationStates', {
+      pageUrl,
+      pageTitle: 'Legacy BR Page',
+      mode: 'bilingual',
+      providerFingerprint: baseFp,
+      model: provider.model,
+      cacheEpoch: 1,
+      cachedKeys: [
+        keySpacePlain,
+        keyBrPlain,
+        keyBrBold,
+        keySpaceOverride,
+        keyBrOverride,
+        keyOnlySpaceCached,
+        keyNewSingleLine,
+      ],
+      pageOverrides: {
+        [keySpaceOverride]: '空格覆盖旧译文',
+        [keyBrOverride]: '旧版覆盖译文 [[hl]]override[[/hl]]',
+        [keyOnlySpaceCached]: '仅有空格覆盖旧译文，不应被 br 段落误用',
+      },
+      updatedAt: 100,
+    });
+
+    document.body.innerHTML = `
+      <article>
+        <p id="space-plain">First English sentence. Second English sentence.</p>
+        <p id="br-plain">First English sentence.<br>Second English sentence.</p>
+        <p id="br-bold"><strong>Important<br>Notice</strong> about firewall configuration and port safety.</p>
+        <p id="space-override">Alpha warning line. Beta detail line.</p>
+        <p id="br-override">Alpha warning line.<br>Beta detail line.</p>
+        <p id="br-only-space-miss">Only space cached.<br>Second sentence.</p>
+        <p id="br-new-miss">Fresh single line sentence.<br>Second distinct line.</p>
+      </article>
+    `;
+
+    const liveLlmCalls = vi.fn();
+    const seenBatchOptions: Array<BatchTranslateOptions | undefined> = [];
+    const restoreStates: Array<{ isCacheOnlyRestored: boolean; uncachedCount: number }> = [];
+    const translator = new BilingualTranslator({
+      style: 'subtle',
+      translationStyle: 'standard',
+      highlightKeyPoints: true,
+      getPageUrl: () => pageUrl,
+      onRestoreStateChange: (s) => restoreStates.push(s),
+      translateBatchStream: async (texts, _title, _signal, onProgress, options) => {
+        seenBatchOptions.push(options);
+        if (!options?.cacheOnly) {
+          liveLlmCalls(texts);
+        }
+        const lookup = await getPageScopedCachedTranslations({
+          pageUrl,
+          provider: { ...provider, translationStyle: options?.translationStyle ?? 'standard' },
+          texts,
+          legacyTexts: options?.legacyTexts,
+          restrictToPageKeys: true,
+        });
+        const finalTranslations = texts.map((_, i) => lookup.translations[i] ?? '');
+        const finalMarkupFormats = texts.map((_, i) => lookup.markupFormats[i]);
+        for (let i = 0; i < texts.length; i++) {
+          if (finalTranslations[i]) {
+            onProgress(i, finalTranslations[i], true, finalMarkupFormats[i]);
+          }
+        }
+        return {
+          translations: finalTranslations,
+          markupFormats: finalMarkupFormats,
+        };
+      },
+    });
+
+    translator.restoreCachedMode('bilingual');
+    const targets = [
+      'space-plain',
+      'br-plain',
+      'br-bold',
+      'space-override',
+      'br-override',
+      'br-only-space-miss',
+      'br-new-miss',
+    ].map((id) => document.getElementById(id)!);
+    observers[observers.length - 1].callback(
+      targets.map((target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block').length).toBe(5);
+    });
+
+    expect(seenBatchOptions.length).toBeGreaterThan(0);
+    expect(seenBatchOptions.every((o) => o?.cacheOnly === true)).toBe(true);
+    expect(liveLlmCalls).not.toHaveBeenCalled();
+
+    // 1. Both space-separated AND <br>-separated global entries restore their OWN distinct legacy translations (never cross-contaminating!)
+    const spacePlainBlock = document.getElementById('space-plain')!.nextElementSibling as HTMLElement;
+    expect(spacePlainBlock.textContent).toBe('空格分隔旧译文');
+    const brPlainBlock = document.getElementById('br-plain')!.nextElementSibling as HTMLElement;
+    expect(brPlainBlock.textContent).toBe('旧版换行译文 [[hl]]legacy[[/hl]]');
+    expect(brPlainBlock.querySelector('mark.lr-key-highlight')).toBeNull();
+
+    // 2. <strong><br></strong> paragraph hit via exact pre-feature bold legacy key
+    const brBoldBlock = document.getElementById('br-bold')!.nextElementSibling as HTMLElement;
+    expect(brBoldBlock.querySelector('strong')?.textContent).toBe('重要通知');
+    expect(brBoldBlock.textContent).toBe('重要通知 关于防火墙配置与端口安全。');
+
+    // 3. Both space-separated AND <br>-separated pageOverrides restore their OWN distinct overrides
+    const spaceOverrideBlock = document.getElementById('space-override')!.nextElementSibling as HTMLElement;
+    expect(spaceOverrideBlock.textContent).toBe('空格覆盖旧译文');
+    const brOverrideBlock = document.getElementById('br-override')!.nextElementSibling as HTMLElement;
+    expect(brOverrideBlock.textContent).toBe('旧版覆盖译文 [[hl]]override[[/hl]]');
+    expect(brOverrideBlock.querySelector('mark.lr-key-highlight')).toBeNull();
+
+    // 4. Uncached <br> paragraph MUST NOT steal a distinct space-separated legacy entry/override,
+    //    and MUST NOT hit a post-feature 'v1-hl' single-line entry
+    expect(
+      document.getElementById('br-only-space-miss')!.nextElementSibling?.classList.contains('lr-bilingual-block'),
+    ).toBe(false);
+    expect(document.getElementById('br-new-miss')!.nextElementSibling).toBeNull();
+    expect(restoreStates[restoreStates.length - 1]).toEqual({
+      isCacheOnlyRestored: true,
+      uncachedCount: 2,
+    });
+
+    translator.destroy();
+    await resetDbForTest();
+  });
+
+  it('isolates in-memory legacy cache entries by exact legacy identity across <br> vs pre-line siblings and detects legacy-only DOM mutations (F-002)', async () => {
+    await resetDbForTest();
+    const pageUrl = 'https://example.com/legacy-identity-isolation';
+    const provider = {
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      model: 'codex/gpt-6.2-sol',
+    };
+    const baseFp = makeProviderFingerprint(provider);
+    const brLegacyText = 'First English sentence.Second English sentence.';
+    const preLegacyText = 'First English sentence. Second English sentence.';
+    const keyBr = makeLegacyCacheKey(baseFp, brLegacyText);
+    const keyPre = makeLegacyCacheKey(baseFp, preLegacyText);
+
+    const db = await getDb();
+    await db.put('translationCache', {
+      key: keyBr,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: brLegacyText,
+      translation: '旧版 BR 译文 [[hl]]br-legacy[[/hl]]',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('translationCache', {
+      key: keyPre,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: preLegacyText,
+      translation: '旧版 pre-line 译文 [[hl]]pre-legacy[[/hl]]',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('pageTranslationStates', {
+      pageUrl,
+      pageTitle: 'Legacy Identity Isolation',
+      mode: 'bilingual',
+      providerFingerprint: baseFp,
+      model: provider.model,
+      cacheEpoch: 1,
+      cachedKeys: [keyBr, keyPre],
+      pageOverrides: {},
+      updatedAt: 100,
+    });
+
+    // 1. Staggered viewport fixture: #br-1, #pre-1, #br-2 share identical modern text
+    //    "First English sentence.\nSecond English sentence." with distinct legacy identities.
+    document.body.innerHTML = `
+      <article>
+        <p id="br-1">First English sentence.<br>Second English sentence.</p>
+        <div id="pre-1" style="white-space: pre-line">${'First English sentence.\nSecond English sentence.'}</div>
+        <p id="br-2">First English sentence.<br>Second English sentence.</p>
+      </article>
+    `;
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (
+          idx: number,
+          text: string,
+          done: boolean,
+          markupFormat?: 'v1-hl',
+        ) => void,
+        options?: BatchTranslateOptions,
+      ) => {
+        const lookup = await getPageScopedCachedTranslations({
+          pageUrl,
+          provider: { ...provider, translationStyle: options?.translationStyle ?? 'standard' },
+          texts,
+          legacyTexts: options?.legacyTexts,
+          restrictToPageKeys: true,
+        });
+        const finalTranslations = texts.map((_, i) => lookup.translations[i] ?? '');
+        const finalMarkupFormats = texts.map((_, i) => lookup.markupFormats[i]);
+        for (let i = 0; i < texts.length; i++) {
+          if (finalTranslations[i]) {
+            onProgress(i, finalTranslations[i], true, finalMarkupFormats[i]);
+          }
+        }
+        return {
+          translations: finalTranslations,
+          markupFormats: finalMarkupFormats,
+        };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      translationStyle: 'standard',
+      highlightKeyPoints: true,
+      getPageUrl: () => pageUrl,
+    });
+    translator.restoreCachedMode('bilingual');
+
+    const br1 = document.getElementById('br-1')!;
+    const pre1 = document.getElementById('pre-1')!;
+    const br2 = document.getElementById('br-2')!;
+    const obs = observers[observers.length - 1];
+
+    // Intersect #br-1 first -> renders #br-1 legacy value
+    obs.callback(
+      [{ target: br1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(br1.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(1);
+    const br1Block = br1.nextElementSibling as HTMLElement;
+    expect(br1Block.textContent).toBe('旧版 BR 译文 [[hl]]br-legacy[[/hl]]');
+    expect(br1Block.querySelectorAll('mark.lr-key-highlight')).toHaveLength(0);
+
+    // Intersect #pre-1 next -> must NOT reuse #br-1 memory entry; queries DB for pre-line legacy value
+    obs.callback(
+      [{ target: pre1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      const pre1Block = pre1.querySelector(':scope > .lr-bilingual-block') as HTMLElement | null;
+      expect(pre1Block?.dataset.lrLoading).toBe('false');
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
+    const pre1Block = pre1.querySelector(':scope > .lr-bilingual-block') as HTMLElement;
+    expect(pre1Block.textContent).toBe('旧版 pre-line 译文 [[hl]]pre-legacy[[/hl]]');
+    expect(pre1Block.querySelectorAll('mark.lr-key-highlight')).toHaveLength(0);
+
+    // Intersect #br-2 next -> hits memory cache for exact #br-1 legacy identity with ZERO extra calls
+    obs.callback(
+      [{ target: br2, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(br2.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
+    const br2Block = br2.nextElementSibling as HTMLElement;
+    expect(br2Block.textContent).toBe('旧版 BR 译文 [[hl]]br-legacy[[/hl]]');
+    expect(br2Block.querySelectorAll('mark.lr-key-highlight')).toHaveLength(0);
+
+    translator.destroy();
+
+    // 2. DOM mutation altering ONLY legacy identity (<br> replaced with '\n' under white-space: pre-line
+    //    while modern text remains "First English sentence.\nSecond English sentence.")
+    document.body.innerHTML = `
+      <article>
+        <p id="br-1" style="white-space: pre-line">First English sentence.<br>Second English sentence.</p>
+      </article>
+    `;
+    const mutBr1 = document.getElementById('br-1')!;
+    translateBatchStream.mockClear();
+
+    const mutTranslator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      translationStyle: 'standard',
+      highlightKeyPoints: true,
+      getPageUrl: () => pageUrl,
+    });
+    mutTranslator.enable();
+
+    const mutObs = observers[observers.length - 1];
+    mutObs.callback(
+      [{ target: mutBr1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      const block = mutBr1.querySelector(':scope > .lr-bilingual-block') as HTMLElement | null;
+      expect(block?.dataset.lrLoading).toBe('false');
+      expect(block?.textContent).toBe('旧版 BR 译文 [[hl]]br-legacy[[/hl]]');
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(1);
+
+    // Mutate only legacy identity: replace <br> with a newline text node under white-space: pre-line
+    const brEl = mutBr1.querySelector('br')!;
+    mutBr1.replaceChild(document.createTextNode('\n'), brEl);
+
+    await vi.waitFor(
+      () => {
+        const block = mutBr1.querySelector(':scope > .lr-bilingual-block') as HTMLElement | null;
+        expect(block?.textContent).toBe('旧版 pre-line 译文 [[hl]]pre-legacy[[/hl]]');
+      },
+      { timeout: 1500 },
+    );
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
+    expect(mutBr1.querySelectorAll('mark.lr-key-highlight')).toHaveLength(0);
+
+    mutTranslator.destroy();
+    await resetDbForTest();
+  });
+
+  it('keeps bilingual fallback in Chinese mode when a block contains a nested short <label> so it remains visible and clickable (F-003)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p-nested-lbl">Choose the appropriate response. <label id="short-lbl" for="answer-cb">No</label></p>
+        <input id="answer-cb" type="checkbox" />
+      </article>
+    `;
+
+    const pNestedLbl = document.getElementById('p-nested-lbl')!;
+    const shortLbl = document.getElementById('short-lbl') as HTMLLabelElement;
+    const answerCb = document.getElementById('answer-cb') as HTMLInputElement;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    expect(obs.elements.map((el) => el.id)).toEqual(['p-nested-lbl']);
+
+    obs.callback(
+      [{ target: pNestedLbl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      const block = pNestedLbl.nextElementSibling as HTMLElement | null;
+      expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(block?.dataset.lrLoading).toBe('false');
+    });
+
+    expect(pNestedLbl.dataset.lrHiddenSource).toBeUndefined();
+    expect(pNestedLbl.dataset.lrHiddenNested).toBeUndefined();
+    expect((pNestedLbl.nextElementSibling as HTMLElement).dataset.lrMode).toBe('bilingual');
+    expect(answerCb.checked).toBe(false);
+    shortLbl.click();
+    expect(answerCb.checked).toBe(true);
+
+    translator.destroy();
+  });
+
+  it('prevents a namespaced modern v1-hl memory entry from shadowing a competing exact legacy DB entry with identical modern text (F-002)', async () => {
+    await resetDbForTest();
+    const pageUrl = 'https://example.com/modern-vs-legacy-memory-isolation';
+    const provider = {
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      model: 'codex/gpt-6.2-sol',
+    };
+    const baseFp = makeProviderFingerprint(provider);
+    const sharedText = 'Important warning about firewall configuration.';
+    const modernKey = makeModernCacheKey(baseFp, sharedText);
+    const legacyKey = makeCacheKey(baseFp, sharedText);
+
+    const db = await getDb();
+    await db.put('translationCache', {
+      key: modernKey,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: sharedText,
+      translation: '加粗换行现代译文 [[hl]]重点[[/hl]]',
+      markupFormat: 'v1-hl',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('translationCache', {
+      key: legacyKey,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: sharedText,
+      translation: '旧版无加粗译文 [[hl]]legacy[[/hl]]',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('pageTranslationStates', {
+      pageUrl,
+      pageTitle: 'Modern vs Legacy Memory Isolation',
+      mode: 'bilingual',
+      providerFingerprint: baseFp,
+      model: provider.model,
+      cacheEpoch: 1,
+      cachedKeys: [modernKey, legacyKey],
+      pageOverrides: {},
+      updatedAt: 100,
+    });
+
+    document.body.innerHTML = `
+      <article>
+        <p id="bold-br-1"><strong><br>Important</strong> warning about firewall configuration.</p>
+        <p id="plain-legacy-1">Important warning about firewall configuration.</p>
+        <p id="bold-br-2"><strong><br>Important</strong> warning about firewall configuration.</p>
+      </article>
+    `;
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (
+          idx: number,
+          text: string,
+          done: boolean,
+          markupFormat?: 'v1-hl',
+        ) => void,
+        options?: BatchTranslateOptions,
+      ) => {
+        const lookup = await getPageScopedCachedTranslations({
+          pageUrl,
+          provider: { ...provider, translationStyle: options?.translationStyle ?? 'standard' },
+          texts,
+          legacyTexts: options?.legacyTexts,
+          restrictToPageKeys: true,
+        });
+        const finalTranslations = texts.map((_, i) => lookup.translations[i] ?? '');
+        const finalMarkupFormats = texts.map((_, i) => lookup.markupFormats[i]);
+        for (let i = 0; i < texts.length; i++) {
+          if (finalTranslations[i]) {
+            onProgress(i, finalTranslations[i], true, finalMarkupFormats[i]);
+          }
+        }
+        return {
+          translations: finalTranslations,
+          markupFormats: finalMarkupFormats,
+        };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      translationStyle: 'standard',
+      highlightKeyPoints: true,
+      getPageUrl: () => pageUrl,
+    });
+    translator.restoreCachedMode('bilingual');
+
+    const boldBr1 = document.getElementById('bold-br-1')!;
+    const plainLegacy1 = document.getElementById('plain-legacy-1')!;
+    const boldBr2 = document.getElementById('bold-br-2')!;
+    const obs = observers[observers.length - 1];
+
+    // 1. Intersect #bold-br-1 first -> fetches modern 'v1-hl' entry from DB
+    obs.callback(
+      [{ target: boldBr1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      const block = boldBr1.nextElementSibling as HTMLElement | null;
+      expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(block?.dataset.lrLoading).toBe('false');
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(1);
+    const boldBr1Block = boldBr1.nextElementSibling as HTMLElement;
+    expect(boldBr1Block.textContent).toBe('加粗换行现代译文 重点');
+    const boldBr1Marks = boldBr1Block.querySelectorAll('mark.lr-key-highlight');
+    expect(boldBr1Marks).toHaveLength(1);
+    expect(boldBr1Marks[0]?.textContent).toBe('重点');
+
+    // 2. Intersect #plain-legacy-1 second -> MUST NOT reuse #bold-br-1's modern memory entry;
+    //    queries DB and renders literal legacy translation with zero <mark> highlights
+    obs.callback(
+      [{ target: plainLegacy1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      const block = plainLegacy1.nextElementSibling as HTMLElement | null;
+      expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(block?.dataset.lrLoading).toBe('false');
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
+    const plainLegacy1Block = plainLegacy1.nextElementSibling as HTMLElement;
+    expect(plainLegacy1Block.textContent).toBe('旧版无加粗译文 [[hl]]legacy[[/hl]]');
+    expect(plainLegacy1Block.querySelectorAll('mark.lr-key-highlight')).toHaveLength(0);
+
+    // 3. Intersect #bold-br-2 third -> DOES reuse #bold-br-1's modern memory entry at 0 extra DB lookups
+    obs.callback(
+      [{ target: boldBr2, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      const block = boldBr2.nextElementSibling as HTMLElement | null;
+      expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(block?.dataset.lrLoading).toBe('false');
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
+    const boldBr2Block = boldBr2.nextElementSibling as HTMLElement;
+    expect(boldBr2Block.textContent).toBe('加粗换行现代译文 重点');
+    const boldBr2Marks = boldBr2Block.querySelectorAll('mark.lr-key-highlight');
+    expect(boldBr2Marks).toHaveLength(1);
+    expect(boldBr2Marks[0]?.textContent).toBe('重点');
+
+    translator.destroy();
+    await resetDbForTest();
   });
 });

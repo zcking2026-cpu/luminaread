@@ -51,10 +51,14 @@ describe('translation-cache-repo (IndexedDB LRU cache)', () => {
     expect(existingWord?.lemma).toBe('restraint');
   });
 
-  it('produces deterministic keys with whitespace normalization and isolates by model', async () => {
+  it('produces deterministic keys with whitespace normalization, preserves line-break distinction, and isolates by model', async () => {
     expect(MAX_CACHE_ENTRIES).toBe(2000);
-    expect(makeCacheKey('model-a', 'Hello   world\n\t!')).toBe(
+    expect(makeCacheKey('model-a', 'Hello   world\t!')).toBe(
       makeCacheKey(' model-a ', '  Hello world ! '),
+    );
+    // F-012: Multi-line pre-wrap text must NOT collide with a previously cached flattened single-line entry
+    expect(makeCacheKey('model-a', 'First paragraph.\nLine two.')).not.toBe(
+      makeCacheKey('model-a', 'First paragraph. Line two.'),
     );
     expect(makeCacheKey('model-a', 'Hello world')).not.toBe(
       makeCacheKey('model-b', 'Hello world'),
@@ -63,19 +67,20 @@ describe('translation-cache-repo (IndexedDB LRU cache)', () => {
     expect(await getCachedTranslations('model-a', [])).toEqual({});
 
     await putCachedTranslations('model-a', [
-      { sourceText: '  First   paragraph.\nLine two.  ', translation: '第一段。第二行。' },
+      { sourceText: '  First   paragraph.\nLine two.  ', translation: '第一段。\n第二行。' },
       { sourceText: '   ', translation: '不应写入' },
       { sourceText: 'Valid source', translation: '   ' },
     ]);
 
     const hitA = await getCachedTranslations('model-a', [
+      'First paragraph.\nLine two.',
       'First paragraph. Line two.',
       'Valid source',
       'Missing',
     ]);
-    expect(hitA).toEqual({ 0: '第一段。第二行。' });
+    expect(hitA).toEqual({ 0: '第一段。\n第二行。' });
 
-    const hitB = await getCachedTranslations('model-b', ['First paragraph. Line two.']);
+    const hitB = await getCachedTranslations('model-b', ['First paragraph.\nLine two.']);
     expect(hitB).toEqual({});
   });
 
@@ -117,5 +122,68 @@ describe('translation-cache-repo (IndexedDB LRU cache)', () => {
       2: '丙',
       3: '丁',
     });
+  });
+
+  it('hits pre-feature DB v3 multi-line entries via legacy space-collapsed keys without adopting new single-line writes (F-001)', async () => {
+    const computeIndependentLegacyKey = (model: string, rawText: string): string => {
+      const normModel = model.trim();
+      const legacyNorm = rawText.replace(/\s+/g, ' ').trim();
+      let h1 = 0x811c9dc5;
+      const input1 = `${normModel}\0${legacyNorm}`;
+      for (let i = 0; i < input1.length; i++) {
+        h1 ^= input1.charCodeAt(i);
+        h1 = Math.imul(h1, 0x01000193);
+      }
+      let h2 = 5381;
+      const input2 = `${legacyNorm}\0${normModel}`;
+      for (let i = 0; i < input2.length; i++) {
+        h2 = (Math.imul(h2, 33) ^ input2.charCodeAt(i)) >>> 0;
+      }
+      return `${normModel}:${legacyNorm.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+    };
+
+    const db = await getDb();
+    const legacyMultiLine = 'Alpha line\nBeta line';
+    const legacyCollapsed = 'Alpha line Beta line';
+    const legacyKey = computeIndependentLegacyKey('model-legacy', legacyMultiLine);
+
+    // Seed pre-feature DB v3 record directly (space-collapsed sourceText, markupFormat omitted)
+    await db.put('translationCache', {
+      key: legacyKey,
+      model: 'model-legacy',
+      sourceText: legacyCollapsed,
+      translation: '旧多行缓存译文',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+
+    const legacyHit = await getCachedTranslations('model-legacy', [legacyMultiLine], 500);
+    expect(legacyHit).toEqual({ 0: '旧多行缓存译文' });
+    const touchedLegacy = await db.get('translationCache', legacyKey);
+    expect(touchedLegacy?.lastUsedAt).toBe(500);
+    expect(touchedLegacy?.markupFormat).toBeUndefined();
+
+    // A NEW single-line entry written via putCachedTranslations carries markupFormat='v1-hl'
+    // and MUST NOT satisfy a lookup for a distinct multi-line string.
+    await putCachedTranslations(
+      'model-new',
+      [{ sourceText: 'Alpha line Beta line', translation: '新单行译文' }],
+      MAX_CACHE_ENTRIES,
+      600,
+    );
+
+    const falseMultiLineLookup = await getCachedTranslations(
+      'model-new',
+      ['Alpha line\nBeta line'],
+      700,
+    );
+    expect(falseMultiLineLookup).toEqual({});
+
+    const exactSingleLineLookup = await getCachedTranslations(
+      'model-new',
+      ['Alpha line Beta line'],
+      800,
+    );
+    expect(exactSingleLineLookup).toEqual({ 0: '新单行译文' });
   });
 });

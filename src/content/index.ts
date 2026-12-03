@@ -1,11 +1,12 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { openBgStream, sendBgMessage } from '../shared/messaging';
+import { sendBgMessage } from '../shared/messaging';
 import { DEFAULT_SETTINGS, type Settings } from '../shared/types/settings';
 import { BilingualTranslator, type BatchUsageCallbackPayload } from './bilingual-translator';
 import { ContentApp } from './components/ContentApp';
 import pageMarkersCss from './styles/page-markers.css?inline';
 import shadowCss from './styles/shadow.css?inline';
+import { createTranslateBatchStreamBridge } from './translate-batch-bridge';
 import { WordScanner } from './word-scanner';
 
 const ROOT_ID = 'luminaread-root';
@@ -38,63 +39,18 @@ async function bootstrap(): Promise<void> {
 
   const translator = new BilingualTranslator({
     style: initialSettings.bilingualStyle,
+    translationStyle: initialSettings.translationStyle,
+    highlightKeyPoints: initialSettings.highlightKeyPoints,
     getPageUrl: () => window.location.href,
     onRestoreStateChange: (state) => {
       translatorCallbacks?.onRestoreStateChange(state);
     },
-    translateBatchStream: (texts, pageTitle, signal, onProgress, options) =>
-      new Promise<string[]>((resolve, reject) => {
-        if (signal.aborted) {
-          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-          return;
-        }
-        let settled = false;
-        let handle: { abort: () => void } | null = null;
-        const onAbort = () => {
-          if (settled) return;
-          settled = true;
-          handle?.abort();
-          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-        handle = openBgStream(
-          {
-            kind: 'TRANSLATE_BATCH',
-            texts,
-            pageTitle,
-            pageUrl: options?.pageUrl ?? window.location.href,
-            ...(options?.cacheOnly ? { cacheOnly: true } : {}),
-            ...(options?.bypassCache ? { bypassCache: true } : {}),
-          },
-          {
-            onDelta() {},
-            onBatchProgress(ev) {
-              if (settled || signal.aborted) return;
-              onProgress(ev.index, ev.text, ev.done);
-            },
-            onDone(payload) {
-              if (settled) return;
-              settled = true;
-              signal.removeEventListener('abort', onAbort);
-              translatorCallbacks?.onBatchSettled({
-                usagePersisted: payload.usagePersisted,
-                hadError: false,
-              });
-              resolve(payload.translations ?? []);
-            },
-            onError(err) {
-              if (settled) return;
-              settled = true;
-              signal.removeEventListener('abort', onAbort);
-              translatorCallbacks?.onBatchSettled({
-                usagePersisted: err.usagePersisted,
-                hadError: true,
-              });
-              reject(new Error(err.message));
-            },
-          },
-        );
-      }),
+    translateBatchStream: createTranslateBatchStreamBridge({
+      getPageUrl: () => window.location.href,
+      onBatchSettled: (info) => {
+        translatorCallbacks?.onBatchSettled(info);
+      },
+    }),
   });
 
   const scanner = new WordScanner();
@@ -119,9 +75,11 @@ async function bootstrap(): Promise<void> {
       onSetTranslationMode: (mode) => translator.setMode(mode),
       getTranslationMode: () => translator.getMode(),
       onSetBilingualStyle: (style) => translator.setStyle(style),
+      onSetTranslationStyle: (style, opts) => translator.setTranslationStyle(style, opts),
+      onSetHighlightKeyPoints: (enabled) => translator.setHighlightKeyPoints(enabled),
       onRestoreCachedMode: (mode) => translator.restoreCachedMode(mode),
       onContinueLiveTranslation: () => translator.continueLiveTranslation(),
-      onRetranslatePage: (mode) => translator.retranslateCurrentPage(mode),
+      onRetranslatePage: (mode, intent) => translator.retranslateCurrentPage(mode, intent),
       onClearMemoryCache: () => translator.clearMemoryCache(),
       onResetForNavigation: () => translator.resetForNavigation(),
       getRestoreState: () => translator.getRestoreState(),

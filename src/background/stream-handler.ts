@@ -10,7 +10,12 @@ import {
 } from '../llm/prompts';
 import { LlmError } from '../llm/types';
 import type { StreamEvent, StreamRequest } from '../shared/types/messages';
-import type { ProviderConfig, Settings } from '../shared/types/settings';
+import type {
+  ProviderConfig,
+  Settings,
+  TranslationMarkupFormat,
+  TranslationStyle,
+} from '../shared/types/settings';
 import {
   finalizeSectionedTranslationStream,
   parseSectionedTranslationStream,
@@ -18,6 +23,7 @@ import {
   parseSentencePuzzle,
   parseWordAnalysis,
   splitStreamOutput,
+  stripQuickTranslateWrappers,
 } from '../shared/utils/stream-parser';
 import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
 import { getPageScopedCachedTranslations } from '../storage/page-state-repo';
@@ -408,9 +414,12 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         if (req.kind === 'TRANSLATE_BATCH') {
           const translationProvider =
             settings.fastTranslationProvider ?? settings.primaryProvider;
+          const requestedStyle: TranslationStyle =
+            req.translationStyle ?? settings.translationStyle;
           activeKind = 'TRANSLATE_BATCH';
           activeProvider = translationProvider;
-          activePageUrl = resolveStreamPageUrl(req.pageUrl);
+          const strictPageBinding = req.expectedPageUrl !== undefined;
+          activePageUrl = resolveAuthoritativePageUrl(req.pageUrl, sender, strictPageBinding);
           activePageTitle = req.pageTitle;
           const pageUrl = activePageUrl;
 
@@ -418,11 +427,13 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           if (req.cacheOnly) {
             const lookup = await getPageScopedCachedTranslations({
               pageUrl,
-              provider: translationProvider,
+              provider: { ...translationProvider, translationStyle: requestedStyle },
               texts: req.texts,
+              legacyTexts: req.legacyTexts,
               restrictToPageKeys: true,
             }).catch(() => ({
               translations: {} as Record<number, string>,
+              markupFormats: {} as Record<number, TranslationMarkupFormat | undefined>,
               hitKeys: [] as string[],
               hitCount: 0,
               matchesActiveProvider: false,
@@ -431,15 +442,21 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             if (signal.aborted || disconnected) return;
 
             const finalTranslations: string[] = new Array(req.texts.length).fill('');
+            const finalMarkupFormats: Array<TranslationMarkupFormat | undefined> = new Array(
+              req.texts.length,
+            ).fill(undefined);
             for (let i = 0; i < req.texts.length; i++) {
               const cached = lookup.translations[i];
               if (cached) {
+                const fmt = lookup.markupFormats[i];
                 finalTranslations[i] = cached;
+                finalMarkupFormats[i] = fmt;
                 safePost({
                   type: 'BATCH_PROGRESS',
                   index: i,
                   text: cached,
                   done: true,
+                  markupFormat: fmt,
                 });
               }
             }
@@ -472,6 +489,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               payload: {
                 fullProse: '',
                 translations: finalTranslations,
+                translationMarkupFormats: finalMarkupFormats,
                 ...(usage !== undefined ? { usage, usagePersisted } : {}),
               },
             });
@@ -481,22 +499,40 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           // Branch B: Live / forced retranslate
           const prepared = await prepareBatchTranslation({
             texts: req.texts,
+            legacyTexts: req.legacyTexts,
             pageUrl,
             provider: translationProvider,
+            translationStyle: req.translationStyle,
             bypassCache: Boolean(req.bypassCache),
+            expectedPageUrl: req.expectedPageUrl,
+            expectedProviderFingerprint: req.expectedProviderFingerprint,
+            expectedProfileGeneration: req.expectedProfileGeneration,
             signal,
           });
           if (!prepared || signal.aborted || disconnected) return;
 
+          if (prepared.rejectedCode) {
+            safePost({
+              type: 'ERROR',
+              code: prepared.rejectedCode,
+              error: prepared.rejectedError ?? '当前翻译配置已变更，请重试。',
+            });
+            return;
+          }
+
           const {
             epochSnap,
+            translationStyle,
             cachedMap,
+            markupFormats,
             hitKeys,
             hitCount,
             savedEstimatedTokens,
             finalTranslations,
+            finalMarkupFormats,
             missingIndices,
             missingTexts,
+            missingLegacyTexts,
           } = prepared;
 
           activeCacheHitCount = hitCount;
@@ -510,6 +546,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
                 index: i,
                 text: cached,
                 done: true,
+                markupFormat: markupFormats[i],
               });
             }
           }
@@ -520,6 +557,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
                 pageUrl,
                 pageTitle: req.pageTitle,
                 provider: translationProvider,
+                translationStyle,
                 hitKeys,
                 newEntries: [],
                 bypassCache: false,
@@ -546,6 +584,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               payload: {
                 fullProse: '',
                 translations: finalTranslations,
+                translationMarkupFormats: finalMarkupFormats,
                 usage: persisted.entry,
                 usagePersisted: persisted.persisted,
               },
@@ -559,7 +598,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           let raw = '';
 
           const { text: fullRaw, usage } = await translationClient.streamChatWithUsage(
-            buildSectionedBatchMessages(missingTexts, req.pageTitle),
+            buildSectionedBatchMessages(missingTexts, req.pageTitle, translationStyle),
             {
               signal,
               temperature: 0.2,
@@ -573,11 +612,13 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
                     emittedCompleted.add(localIdx);
                     const origIdx = missingIndices[localIdx];
                     finalTranslations[origIdx] = text;
+                    finalMarkupFormats[origIdx] = 'v1-hl';
                     safePost({
                       type: 'BATCH_PROGRESS',
                       index: origIdx,
                       text,
                       done: true,
+                      markupFormat: 'v1-hl',
                     });
                   }
                 }
@@ -591,6 +632,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
                       index: missingIndices[parsed.partial.index],
                       text: parsed.partial.text,
                       done: false,
+                      markupFormat: 'v1-hl',
                     });
                   }
                 }
@@ -599,14 +641,24 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           );
 
           const finalMap = finalizeSectionedTranslationStream(fullRaw, missingTexts.length);
-          const newlyTranslated: Array<{ sourceText: string; translation: string }> = [];
+          const newlyTranslated: Array<{
+            sourceText: string;
+            translation: string;
+            legacyText?: string;
+          }> = [];
 
           for (let localIdx = 0; localIdx < missingTexts.length; localIdx++) {
             const text = finalMap[localIdx];
             if (!text) continue;
             const origIdx = missingIndices[localIdx];
             finalTranslations[origIdx] = text;
-            newlyTranslated.push({ sourceText: missingTexts[localIdx], translation: text });
+            finalMarkupFormats[origIdx] = 'v1-hl';
+            const legacyText = missingLegacyTexts?.[localIdx] ?? req.legacyTexts?.[origIdx];
+            newlyTranslated.push({
+              sourceText: missingTexts[localIdx],
+              translation: text,
+              ...(legacyText !== undefined ? { legacyText } : {}),
+            });
             if (!emittedCompleted.has(localIdx)) {
               emittedCompleted.add(localIdx);
               safePost({
@@ -614,6 +666,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
                 index: origIdx,
                 text,
                 done: true,
+                markupFormat: 'v1-hl',
               });
             }
           }
@@ -636,6 +689,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
               pageUrl,
               pageTitle: req.pageTitle,
               provider: translationProvider,
+              translationStyle,
               hitKeys,
               newEntries: newlyTranslated,
               bypassCache: Boolean(req.bypassCache),
@@ -650,6 +704,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             payload: {
               fullProse: fullRaw,
               translations: finalTranslations,
+              translationMarkupFormats: finalMarkupFormats,
               usage: persisted.entry,
               usagePersisted: persisted.persisted,
             },
@@ -660,6 +715,8 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
         if (req.kind === 'QUICK_TRANSLATE') {
           const translationProvider =
             settings.fastTranslationProvider ?? settings.primaryProvider;
+          const translationStyle: TranslationStyle =
+            req.translationStyle ?? settings.translationStyle;
           activeKind = 'QUICK_TRANSLATE';
           activeProvider = translationProvider;
           activePageUrl = resolveStreamPageUrl(req.sourceUrl);
@@ -670,17 +727,24 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
             text: req.text,
             paragraph: req.paragraph,
             sourceTitle: req.sourceTitle,
+            translationStyle,
           });
           let full = '';
+          let lastEmittedQuick = '';
           const { usage } = await translationClient.streamChatWithUsage(messages, {
             signal,
             temperature: 0.2,
             onDelta: (delta) => {
               full += delta;
-              safePost({ type: 'DELTA', prose: full });
+              const nextProse = stripQuickTranslateWrappers(full, { streaming: true });
+              if (nextProse && nextProse !== lastEmittedQuick) {
+                lastEmittedQuick = nextProse;
+                safePost({ type: 'DELTA', prose: nextProse });
+              }
             },
           });
 
+          const cleanedProse = stripQuickTranslateWrappers(full, { streaming: false });
           const persisted = await persistUsage({
             pageUrl: activePageUrl,
             pageTitle: activePageTitle,
@@ -696,7 +760,7 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           safePost({
             type: 'DONE',
             payload: {
-              fullProse: full,
+              fullProse: cleanedProse,
               usage: persisted.entry,
               usagePersisted: persisted.persisted,
             },
