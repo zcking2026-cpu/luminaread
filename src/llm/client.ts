@@ -1,4 +1,37 @@
 import type { ProviderConfig } from '../shared/types/settings';
+import {
+  estimateMessagesTokens,
+  estimateTextTokens,
+  isLocalOrLanBaseUrl,
+} from '../shared/utils/pricing';
+import {
+  LLM_DIAGNOSTIC_TIMEOUT_MS,
+  LLM_STREAM_TIMEOUT_MS,
+} from '../shared/validation/limits';
+import { validateLlmBaseUrl } from '../shared/validation/url-security';
+import { anthropicAdapter } from './adapters/anthropic';
+import { geminiAdapter } from './adapters/gemini';
+import { openAiCompatibleAdapter } from './adapters/openai-compatible';
+import { resolveModelCapabilities } from './capabilities';
+import {
+  DEFAULT_LLM_CONNECT_TIMEOUT_MS,
+  DEFAULT_LLM_IDLE_TIMEOUT_MS,
+  isResilientFailure,
+  runWithResilience,
+} from './resilience';
+import {
+  LlmError,
+  type LlmChatResult,
+  type LlmFinishReason,
+  type LlmMessage,
+  type LlmModelCapabilities,
+  type LlmProviderAdapter,
+  type ModelInfo,
+  type RawUsage,
+  type StreamOptions,
+  type TokenUsage,
+  type TokenUsageBreakdown,
+} from './types';
 
 export type EndpointUseGuard = (
   baseUrl: string,
@@ -22,28 +55,6 @@ async function acquireRegisteredEndpointUse(
   if (!guard) return NOOP_RELEASE;
   return guard(baseUrl, stripOriginHeader);
 }
-import {
-  estimateMessagesTokens,
-  estimateTextTokens,
-  isLocalOrLanBaseUrl,
-} from '../shared/utils/pricing';
-import {
-  LLM_DIAGNOSTIC_TIMEOUT_MS,
-  LLM_STREAM_TIMEOUT_MS,
-} from '../shared/validation/limits';
-import { validateLlmBaseUrl } from '../shared/validation/url-security';
-import { openAiCompatibleAdapter } from './adapters/openai-compatible';
-import { geminiAdapter } from './adapters/gemini';
-import { anthropicAdapter } from './adapters/anthropic';
-import {
-  LlmError,
-  type LlmAdapter,
-  type LlmMessage,
-  type ModelInfo,
-  type RawUsage,
-  type StreamOptions,
-  type TokenUsage,
-} from './types';
 
 function toNonNegativeInt(value: unknown): number | undefined {
   if (
@@ -57,6 +68,29 @@ function toNonNegativeInt(value: unknown): number | undefined {
   return value === 0 ? 0 : value;
 }
 
+export function extractUsageBreakdown(raw: RawUsage | null): TokenUsageBreakdown | undefined {
+  if (!raw) return undefined;
+  const cachedInputTokens =
+    toNonNegativeInt(raw.cachedInputTokens) ?? toNonNegativeInt(raw.cacheReadInputTokens);
+  const cacheCreationInputTokens = toNonNegativeInt(raw.cacheCreationInputTokens);
+  const reasoningTokens =
+    toNonNegativeInt(raw.reasoningTokens) ?? toNonNegativeInt(raw.thinkingTokens);
+
+  if (
+    cachedInputTokens === undefined &&
+    cacheCreationInputTokens === undefined &&
+    reasoningTokens === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+  };
+}
+
 export function normalizeUsage(
   raw: RawUsage | null,
   messages: LlmMessage[],
@@ -66,12 +100,16 @@ export function normalizeUsage(
   const estCompletion = estimateTextTokens(text);
 
   const basePrompt = toNonNegativeInt(raw?.promptTokens);
+  // Anthropic reports cache_creation / cache_read separately from input_tokens (additive).
+  // OpenAI & Gemini report cachedInputTokens as an inclusive subset of promptTokens (non-additive).
   const cacheCreation = toNonNegativeInt(raw?.cacheCreationInputTokens) ?? 0;
   const cacheRead = toNonNegativeInt(raw?.cacheReadInputTokens) ?? 0;
   const rawPrompt =
     basePrompt !== undefined ? basePrompt + cacheCreation + cacheRead : undefined;
 
   const baseCompletion = toNonNegativeInt(raw?.completionTokens);
+  // Gemini reports thoughtsTokenCount separately from candidatesTokenCount (additive).
+  // OpenAI reports reasoningTokens as an inclusive subset of completionTokens (non-additive).
   const thinking = toNonNegativeInt(raw?.thinkingTokens) ?? 0;
   const rawCompletion =
     baseCompletion !== undefined ? baseCompletion + thinking : undefined;
@@ -113,7 +151,7 @@ export function normalizeUsage(
   };
 }
 
-function getAdapter(config: ProviderConfig): LlmAdapter {
+function getAdapter(config: ProviderConfig): LlmProviderAdapter {
   switch (config.type) {
     case 'gemini':
       return geminiAdapter;
@@ -159,53 +197,6 @@ async function assertHostPermission(originPattern: string): Promise<void> {
   }
 }
 
-interface TimedAbortScope {
-  signal: AbortSignal;
-  didTimeout: () => boolean;
-  cleanup: () => void;
-}
-
-function createTimedAbortScope(
-  externalSignal: AbortSignal | undefined,
-  timeoutMs: number,
-): TimedAbortScope {
-  const controller = new AbortController();
-  let timedOut = false;
-
-  const onExternalAbort = () => {
-    controller.abort(externalSignal?.reason);
-  };
-
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort(externalSignal.reason);
-    } else {
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-  }
-
-  const timer =
-    !controller.signal.aborted && timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          controller.abort(new LlmError('TIMEOUT', '模型请求超时，请检查网络或稍后重试。'));
-        }, timeoutMs)
-      : null;
-
-  return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    cleanup: () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-      }
-      if (externalSignal) {
-        externalSignal.removeEventListener('abort', onExternalAbort);
-      }
-    },
-  };
-}
-
 function classifyError(err: unknown, config: ProviderConfig, didTimeout = false): LlmError {
   if (err instanceof LlmError) return err;
 
@@ -222,6 +213,7 @@ function classifyError(err: unknown, config: ProviderConfig, didTimeout = false)
   }
 
   const status = (err as { status?: number } | undefined)?.status;
+  const retryAfterMs = (err as { retryAfterMs?: number } | undefined)?.retryAfterMs;
   const rawMessage = err instanceof Error ? err.message : String(err);
 
   if (status === 401) {
@@ -238,17 +230,21 @@ function classifyError(err: unknown, config: ProviderConfig, didTimeout = false)
     return new LlmError('AUTH_ERROR', '接口拒绝访问（403），请检查密钥权限或模型名称。', 403);
   }
   if (status === 429) {
-    return new LlmError('RATE_LIMIT', '请求频率受限（429），稍等片刻再试。', 429);
+    return new LlmError('RATE_LIMIT', '请求频率受限（429），稍等片刻再试。', 429, undefined, {
+      retryAfterMs,
+    });
   }
   if (status && status >= 400) {
     return new LlmError(
       'PROVIDER_ERROR',
       `模型服务返回错误（HTTP ${status}）：${rawMessage.slice(0, 180)}`,
       status,
+      undefined,
+      { retryAfterMs },
     );
   }
 
-  if (err instanceof TypeError || /fetch|network|ECONNREFUSED/i.test(rawMessage)) {
+  if (err instanceof TypeError || /fetch|network|ECONNREFUSED|ENOTFOUND/i.test(rawMessage)) {
     const hint = isLocalOrLanBaseUrl(config.baseUrl)
       ? '无法连接本地模型服务，请确认 Magpie / 本地接口已启动且端口地址正确。'
       : '网络连接失败，请检查接口地址与网络代理设置。';
@@ -260,47 +256,152 @@ function classifyError(err: unknown, config: ProviderConfig, didTimeout = false)
 
 export function createLlmClient(config: ProviderConfig) {
   const adapter = getAdapter(config);
+  const capabilities: LlmModelCapabilities = resolveModelCapabilities(config);
 
-  async function streamChatWithUsage(
+  async function executeRequest(
+    mode: 'stream' | 'complete',
     messages: LlmMessage[],
     options: StreamOptions = {},
-  ): Promise<{ text: string; usage: TokenUsage }> {
+  ): Promise<LlmChatResult> {
     const urlCheck = validateConfig(config);
     await assertHostPermission(urlCheck.originPattern);
 
-    let responseAccepted = false;
+    const effectiveCaps = options.capabilities ?? capabilities;
+    const totalTimeoutMs = options.timeoutMs ?? LLM_STREAM_TIMEOUT_MS;
+    const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_LLM_CONNECT_TIMEOUT_MS;
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_LLM_IDLE_TIMEOUT_MS;
+
     let accumulatedText = '';
+    let accumulatedThinking = '';
     let capturedRawUsage: RawUsage | null = null;
+    let finishReason: LlmFinishReason = 'unknown';
+
     const releaseEndpointUse = await acquireRegisteredEndpointUse(
       urlCheck.normalizedBaseUrl,
       Boolean(config.stripOriginHeader),
     );
-    const timeoutMs = options.timeoutMs ?? LLM_STREAM_TIMEOUT_MS;
-    const abortScope = createTimedAbortScope(options.signal, timeoutMs);
 
     try {
-      const text = await adapter.streamChat(config, messages, {
-        ...options,
-        signal: abortScope.signal,
-        onResponseAccepted: () => {
-          responseAccepted = true;
-          options.onResponseAccepted?.();
-        },
-        onDelta: (delta) => {
-          accumulatedText += delta;
-          options.onDelta?.(delta);
-        },
-        onUsage: (usage) => {
-          capturedRawUsage = usage;
-          options.onUsage?.(usage);
+      const result = await runWithResilience<{ text: string; thinking: string; finishReason: LlmFinishReason }>({
+        externalSignal: options.signal,
+        totalTimeoutMs,
+        connectTimeoutMs,
+        maxRetries: options.maxRetries,
+        retryBudgetMs: options.retryBudgetMs,
+        isIdempotentMethod: false,
+        hasIdempotencyKey: Boolean(options.idempotencyKey?.trim()),
+        execute: async (attemptCtx) => {
+          accumulatedText = '';
+          accumulatedThinking = '';
+          capturedRawUsage = null;
+          finishReason = 'unknown';
+
+          const handleUsage = (usage: RawUsage) => {
+            capturedRawUsage = usage;
+            options.onUsage?.(usage);
+            options.onEvent?.({ type: 'usage', usage });
+          };
+          const handleThinking = (chunk: string) => {
+            if (!chunk) return;
+            accumulatedThinking += chunk;
+            options.onThinking?.(chunk);
+            options.onEvent?.({ type: 'thinking', text: chunk });
+          };
+          const handleFinish = (reason: LlmFinishReason) => {
+            finishReason = reason;
+            options.onFinish?.(reason);
+            options.onEvent?.({ type: 'finish', reason });
+          };
+          const handleResponseAccepted = () => {
+            attemptCtx.markResponseAccepted();
+            options.onResponseAccepted?.();
+          };
+
+          if (mode === 'complete' && adapter.chat) {
+            const chatRes = await adapter.chat(config, messages, {
+              ...options,
+              signal: attemptCtx.signal,
+              idleTimeoutMs,
+              capabilities: effectiveCaps,
+              onResponseAccepted: handleResponseAccepted,
+              onUsage: handleUsage,
+              onThinking: handleThinking,
+              onFinish: handleFinish,
+            });
+            if (chatRes.usage && !capturedRawUsage) {
+              handleUsage(chatRes.usage);
+            }
+            if (chatRes.thinking && !accumulatedThinking) {
+              handleThinking(chatRes.thinking);
+            }
+            const resolvedFinish =
+              chatRes.finishReason !== 'unknown'
+                ? chatRes.finishReason
+                : finishReason !== 'unknown'
+                  ? finishReason
+                  : 'stop';
+            if (finishReason === 'unknown') {
+              handleFinish(resolvedFinish);
+            }
+            return {
+              text: chatRes.text,
+              thinking: accumulatedThinking || chatRes.thinking || '',
+              finishReason: resolvedFinish,
+            };
+          }
+
+          const text = await adapter.streamChat(config, messages, {
+            ...options,
+            signal: attemptCtx.signal,
+            idleTimeoutMs,
+            capabilities: effectiveCaps,
+            onResponseAccepted: handleResponseAccepted,
+            onDelta: (delta) => {
+              accumulatedText += delta;
+              options.onDelta?.(delta);
+              options.onEvent?.({ type: 'delta', text: delta });
+            },
+            onThinking: handleThinking,
+            onUsage: handleUsage,
+            onFinish: handleFinish,
+          });
+          const resolvedFinish = finishReason !== 'unknown' ? finishReason : 'stop';
+          if (finishReason === 'unknown') {
+            handleFinish(resolvedFinish);
+          }
+          return {
+            text,
+            thinking: accumulatedThinking,
+            finishReason: resolvedFinish,
+          };
         },
       });
+
+      const finalText = result.text || accumulatedText;
+      const usage = normalizeUsage(capturedRawUsage, messages, finalText);
+      const usageBreakdown = extractUsageBreakdown(capturedRawUsage);
       return {
-        text,
-        usage: normalizeUsage(capturedRawUsage, messages, text || accumulatedText),
+        text: finalText,
+        ...(result.thinking ? { thinking: result.thinking } : {}),
+        usage,
+        ...(usageBreakdown ? { usageBreakdown } : {}),
+        finishReason: result.finishReason,
       };
     } catch (err) {
-      const classified = classifyError(err, config, abortScope.didTimeout());
+      const resilient = isResilientFailure(err) ? err : null;
+      const rawErr = resilient ? resilient.error : err;
+      const timedOut = resilient ? resilient.timedOut : false;
+      const responseAccepted = resilient ? resilient.responseAccepted : false;
+      const outcome = resilient ? resilient.outcome : 'confirmed_unexecuted';
+
+      const classified = classifyError(rawErr, config, timedOut);
+      options.onEvent?.({
+        type: 'error',
+        code: classified.code,
+        message: classified.message,
+        ...(classified.status !== undefined ? { status: classified.status } : {}),
+      });
+
       if (responseAccepted) {
         let partialUsage: TokenUsage;
         if (accumulatedText.length > 0 || capturedRawUsage !== null) {
@@ -315,24 +416,65 @@ export function createLlmClient(config: ProviderConfig) {
             unknownOutcome: true,
           };
         }
-        throw new LlmError(classified.code, classified.message, classified.status, partialUsage);
+        throw new LlmError(classified.code, classified.message, classified.status, partialUsage, {
+          unknownOutcome: partialUsage.unknownOutcome,
+          cause: rawErr,
+        });
       }
+
+      if (outcome === 'unknown_outcome') {
+        const estPrompt = estimateMessagesTokens(messages);
+        const partialUsage: TokenUsage = {
+          promptTokens: estPrompt,
+          completionTokens: 0,
+          totalTokens: estPrompt,
+          source: 'estimated',
+          unknownOutcome: true,
+        };
+        const hint = classified.message.includes('未自动重发')
+          ? classified.message
+          : `${classified.message}（上游执行状态未知，已避免自动重发以防重复计费，请手动重试）`;
+        throw new LlmError(classified.code, hint, classified.status, partialUsage, {
+          unknownOutcome: true,
+          cause: rawErr,
+        });
+      }
+
       throw classified;
     } finally {
       releaseEndpointUse();
-      abortScope.cleanup();
     }
+  }
+
+  async function stream(messages: LlmMessage[], options: StreamOptions = {}): Promise<LlmChatResult> {
+    return executeRequest('stream', messages, options);
+  }
+
+  async function complete(
+    messages: LlmMessage[],
+    options: Omit<StreamOptions, 'onDelta'> = {},
+  ): Promise<LlmChatResult> {
+    return executeRequest('complete', messages, options);
+  }
+
+  async function streamChatWithUsage(
+    messages: LlmMessage[],
+    options: StreamOptions = {},
+  ): Promise<{ text: string; usage: TokenUsage }> {
+    const { text, usage } = await stream(messages, options);
+    return { text, usage };
   }
 
   async function chatWithUsage(
     messages: LlmMessage[],
     options: Omit<StreamOptions, 'onDelta'> = {},
   ): Promise<{ text: string; usage: TokenUsage }> {
-    return streamChatWithUsage(messages, options);
+    const { text, usage } = await complete(messages, options);
+    return { text, usage };
   }
 
   async function streamChat(messages: LlmMessage[], options: StreamOptions = {}): Promise<string> {
-    const { text } = await streamChatWithUsage(messages, options);
+    const { text } = await stream(messages, options);
     return text;
   }
 
@@ -340,7 +482,8 @@ export function createLlmClient(config: ProviderConfig) {
     messages: LlmMessage[],
     options: Omit<StreamOptions, 'onDelta'> = {},
   ): Promise<string> {
-    return streamChat(messages, options);
+    const { text } = await complete(messages, options);
+    return text;
   }
 
   async function testConnection(
@@ -348,10 +491,12 @@ export function createLlmClient(config: ProviderConfig) {
   ): Promise<{ ok: true; latencyMs: number; usage: TokenUsage }> {
     validateConfig(config);
     const start = Date.now();
-    const { usage } = await streamChatWithUsage([{ role: 'user', content: 'Reply with OK.' }], {
+    const { usage } = await complete([{ role: 'user', content: 'Reply with OK.' }], {
       signal,
       temperature: 0,
+      maxTokens: 16,
       timeoutMs: LLM_DIAGNOSTIC_TIMEOUT_MS,
+      maxRetries: 0,
     });
     return { ok: true, latencyMs: Date.now() - start, usage };
   }
@@ -373,16 +518,31 @@ export function createLlmClient(config: ProviderConfig) {
       urlCheck.normalizedBaseUrl,
       Boolean(config.stripOriginHeader),
     );
-    const abortScope = createTimedAbortScope(signal, LLM_DIAGNOSTIC_TIMEOUT_MS);
     try {
-      return await adapter.listModels(config, abortScope.signal);
+      return await runWithResilience<ModelInfo[]>({
+        externalSignal: signal,
+        totalTimeoutMs: LLM_DIAGNOSTIC_TIMEOUT_MS,
+        connectTimeoutMs: DEFAULT_LLM_CONNECT_TIMEOUT_MS,
+        isIdempotentMethod: true,
+        execute: async (attemptCtx) => adapter.listModels!(config, attemptCtx.signal),
+      });
     } catch (err) {
-      throw classifyError(err, config, abortScope.didTimeout());
+      const resilient = isResilientFailure(err) ? err : null;
+      throw classifyError(resilient ? resilient.error : err, config, resilient?.timedOut ?? false);
     } finally {
       releaseEndpointUse();
-      abortScope.cleanup();
     }
   }
 
-  return { streamChat, chat, streamChatWithUsage, chatWithUsage, testConnection, listModels };
+  return {
+    capabilities,
+    stream,
+    complete,
+    streamChat,
+    chat,
+    streamChatWithUsage,
+    chatWithUsage,
+    testConnection,
+    listModels,
+  };
 }

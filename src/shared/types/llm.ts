@@ -3,10 +3,26 @@ export interface LlmMessage {
   content: string;
 }
 
+export type LlmFinishReason =
+  | 'stop'
+  | 'length'
+  | 'content_filter'
+  | 'error'
+  | 'aborted'
+  | 'unknown';
+
+export interface TokenUsageBreakdown {
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  reasoningTokens?: number;
+}
+
 export interface RawUsage {
   promptTokens?: number;
   completionTokens?: number;
   thinkingTokens?: number;
+  reasoningTokens?: number;
+  cachedInputTokens?: number;
   cacheCreationInputTokens?: number;
   cacheReadInputTokens?: number;
   totalTokens?: number;
@@ -32,6 +48,31 @@ export type LlmErrorCode =
   | 'TIMEOUT'
   | 'ABORTED'
   | 'PROVIDER_ERROR';
+
+export interface LlmModelCapabilities {
+  supportsTemperature: boolean;
+  supportsStreaming: boolean;
+  supportsStreamUsageOptions: boolean;
+  supportsThinking: boolean;
+  maxOutputTokens: number;
+  supportsSystemRole: boolean;
+  supportsListModels: boolean;
+}
+
+export type LlmStreamEvent =
+  | { type: 'delta'; text: string }
+  | { type: 'thinking'; text: string }
+  | { type: 'usage'; usage: RawUsage }
+  | { type: 'finish'; reason: LlmFinishReason }
+  | { type: 'error'; code: LlmErrorCode; message: string; status?: number };
+
+export interface LlmChatResult {
+  text: string;
+  thinking?: string;
+  usage: TokenUsage;
+  usageBreakdown?: TokenUsageBreakdown;
+  finishReason: LlmFinishReason;
+}
 
 export interface ModelInfo {
   id: string;

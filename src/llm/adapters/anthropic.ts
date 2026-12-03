@@ -1,10 +1,22 @@
 import type { ProviderConfig } from '../../shared/types/settings';
 import { resolveAndValidateLlmEndpoint } from '../../shared/validation/url-security';
-import { assertSafeStreamBytes, readBoundedErrorBody } from '../http-safety';
+import { resolveModelCapabilities } from '../capabilities';
 import {
+  MAX_JSON_RESPONSE_BYTES,
+  MAX_STREAM_RESPONSE_BYTES,
+  readBoundedErrorBody,
+  readBoundedText,
+} from '../http-safety';
+import { parseRetryAfterMs } from '../resilience';
+import { readSseStream } from '../sse-reader';
+import {
+  createHttpStatusError,
   LlmError,
-  type LlmAdapter,
+  type LlmAdapterChatResult,
+  type LlmFinishReason,
   type LlmMessage,
+  type LlmProviderAdapter,
+  type ModelInfo,
   type RawUsage,
   type StreamOptions,
 } from '../types';
@@ -14,6 +26,47 @@ interface AnthropicUsagePayload {
   cache_creation_input_tokens?: number;
   cache_read_input_tokens?: number;
   output_tokens?: number;
+}
+
+interface AnthropicErrorPayload {
+  type?: string;
+  message?: string;
+}
+
+interface AnthropicContentBlock {
+  type?: string;
+  text?: string;
+  thinking?: string;
+}
+
+interface AnthropicDeltaPayload {
+  type?: string;
+  text?: string;
+  thinking?: string;
+  stop_reason?: string | null;
+}
+
+interface AnthropicSsePayload {
+  type?: string;
+  delta?: AnthropicDeltaPayload;
+  message?: {
+    usage?: AnthropicUsagePayload | null;
+  };
+  usage?: AnthropicUsagePayload | null;
+  error?: AnthropicErrorPayload;
+}
+
+interface AnthropicMessageResponse {
+  type?: string;
+  content?: AnthropicContentBlock[];
+  stop_reason?: string | null;
+  usage?: AnthropicUsagePayload | null;
+  error?: AnthropicErrorPayload;
+}
+
+interface AnthropicChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
 }
 
 function mergeAnthropicUsage(
@@ -41,7 +94,267 @@ function mergeAnthropicUsage(
   return updated;
 }
 
-export const anthropicAdapter: LlmAdapter = {
+function mapAnthropicStopReason(
+  stopReason: string | null | undefined,
+): LlmFinishReason | undefined {
+  switch (stopReason) {
+    case 'end_turn':
+    case 'stop_sequence':
+      return 'stop';
+    case 'max_tokens':
+      return 'length';
+    case 'refusal':
+      return 'content_filter';
+    default:
+      return undefined;
+  }
+}
+
+function createAnthropicPayloadError(error?: AnthropicErrorPayload): LlmError {
+  const errorType = error?.type;
+  const message = error?.message || errorType || 'Anthropic stream error';
+  switch (errorType) {
+    case 'overloaded_error':
+      return new LlmError('PROVIDER_ERROR', message, 529);
+    case 'rate_limit_error':
+      return new LlmError('RATE_LIMIT', message, 429);
+    case 'authentication_error':
+      return new LlmError('AUTH_ERROR', message, 401);
+    case 'permission_error':
+      return new LlmError('AUTH_ERROR', message, 403);
+    default:
+      return new LlmError('PROVIDER_ERROR', message);
+  }
+}
+
+function buildAnthropicHeaders(
+  config: ProviderConfig,
+  includeContentType: boolean,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+  };
+  if (includeContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const apiKey = config.apiKey?.trim();
+  if (apiKey) {
+    headers['x-api-key'] = apiKey;
+  }
+  return headers;
+}
+
+function normalizeAnthropicMessages(messages: LlmMessage[]): {
+  systemMsg: string;
+  chatMessages: AnthropicChatMessage[];
+} {
+  const systemParts: string[] = [];
+  const chatMessages: AnthropicChatMessage[] = [];
+
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      systemParts.push(msg.content);
+      continue;
+    }
+    const role: 'user' | 'assistant' = msg.role === 'assistant' ? 'assistant' : 'user';
+    const prev = chatMessages[chatMessages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content = `${prev.content}\n\n${msg.content}`;
+    } else {
+      chatMessages.push({ role, content: msg.content });
+    }
+  }
+
+  if (chatMessages.length > 0 && chatMessages[0].role === 'assistant') {
+    chatMessages.unshift({ role: 'user', content: 'Continue.' });
+  }
+
+  return {
+    systemMsg: systemParts.join('\n\n'),
+    chatMessages,
+  };
+}
+
+function buildAnthropicRequestBody(
+  config: ProviderConfig,
+  messages: LlmMessage[],
+  options: Omit<StreamOptions, 'onDelta'>,
+  stream: boolean,
+): string {
+  const capabilities = options.capabilities ?? resolveModelCapabilities(config);
+  const maxTokens =
+    typeof options.maxTokens === 'number' &&
+    Number.isFinite(options.maxTokens) &&
+    options.maxTokens > 0
+      ? Math.floor(options.maxTokens)
+      : capabilities.maxOutputTokens;
+  const { systemMsg, chatMessages } = normalizeAnthropicMessages(messages);
+
+  const payload: Record<string, unknown> = {
+    model: config.model.trim(),
+    max_tokens: maxTokens,
+    stream,
+    messages: chatMessages,
+  };
+  if (capabilities.supportsTemperature) {
+    payload.temperature = options.temperature ?? 0.3;
+  }
+  if (systemMsg) {
+    payload.system = systemMsg;
+  }
+  return JSON.stringify(payload);
+}
+
+async function buildHttpError(res: Response): Promise<Error> {
+  const errBody = await readBoundedErrorBody(res);
+  const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? undefined;
+  return createHttpStatusError(errBody || `HTTP ${res.status}`, res.status, retryAfterMs);
+}
+
+async function parseAnthropicSseResponse(
+  res: Response,
+  options: Omit<StreamOptions, 'onDelta'>,
+  onDelta?: StreamOptions['onDelta'],
+): Promise<LlmAdapterChatResult> {
+  let full = '';
+  let thinking = '';
+  const runningUsage: RawUsage = {};
+  let hasUsage = false;
+  let finishReason: LlmFinishReason = 'unknown';
+
+  await readSseStream(res, {
+    signal: options.signal,
+    idleTimeoutMs: options.idleTimeoutMs,
+    maxBytes: MAX_STREAM_RESPONSE_BYTES,
+    onFrame: (frame) => {
+      const payload = frame.data.trim();
+      if (!payload) return;
+      let parsed: AnthropicSsePayload;
+      try {
+        parsed = JSON.parse(payload) as AnthropicSsePayload;
+      } catch {
+        // Ignore keepalive / non-JSON frames
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object') return;
+
+      if (parsed.type === 'error' || (frame.event === 'error' && parsed.error)) {
+        throw createAnthropicPayloadError(parsed.error);
+      }
+
+      if (parsed.type === 'message_start') {
+        if (mergeAnthropicUsage(runningUsage, parsed.message?.usage)) {
+          hasUsage = true;
+          options.onUsage?.({ ...runningUsage });
+        }
+        return;
+      }
+
+      if (parsed.type === 'content_block_delta') {
+        const delta = parsed.delta;
+        if (!delta) return;
+        if (delta.type === 'thinking_delta') {
+          if (typeof delta.thinking === 'string' && delta.thinking.length > 0) {
+            thinking += delta.thinking;
+            options.onThinking?.(delta.thinking);
+          }
+          return;
+        }
+        if (
+          (delta.type === undefined || delta.type === 'text_delta') &&
+          typeof delta.text === 'string' &&
+          delta.text.length > 0
+        ) {
+          full += delta.text;
+          onDelta?.(delta.text);
+        }
+        return;
+      }
+
+      if (parsed.type === 'message_delta') {
+        if (mergeAnthropicUsage(runningUsage, parsed.usage)) {
+          hasUsage = true;
+          options.onUsage?.({ ...runningUsage });
+        }
+        const mapped = mapAnthropicStopReason(parsed.delta?.stop_reason);
+        if (mapped) {
+          finishReason = mapped;
+          options.onFinish?.(mapped);
+        }
+      }
+    },
+  });
+
+  return {
+    text: full,
+    ...(thinking ? { thinking } : {}),
+    finishReason,
+    ...(hasUsage ? { usage: { ...runningUsage } } : {}),
+  };
+}
+
+async function parseAnthropicJsonResponse(
+  res: Response,
+  options: Omit<StreamOptions, 'onDelta'>,
+  onDelta?: StreamOptions['onDelta'],
+): Promise<LlmAdapterChatResult> {
+  const jsonText = await readBoundedText(res, MAX_JSON_RESPONSE_BYTES);
+  let data: AnthropicMessageResponse;
+  try {
+    data = JSON.parse(jsonText) as AnthropicMessageResponse;
+  } catch {
+    throw new LlmError('PROVIDER_ERROR', 'Anthropic 返回了无效的 JSON 响应。');
+  }
+  if (!data || typeof data !== 'object') {
+    throw new LlmError('PROVIDER_ERROR', 'Anthropic 返回了无效的 JSON 响应。');
+  }
+  if (data.type === 'error') {
+    throw createAnthropicPayloadError(data.error);
+  }
+
+  let text = '';
+  let thinking = '';
+  if (Array.isArray(data.content)) {
+    for (const block of data.content) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'thinking' && typeof block.thinking === 'string') {
+        thinking += block.thinking;
+      } else if (block.type === 'text' && typeof block.text === 'string') {
+        text += block.text;
+      }
+    }
+  }
+
+  if (thinking) {
+    options.onThinking?.(thinking);
+  }
+  if (text && onDelta) {
+    onDelta(text);
+  }
+
+  const usage: RawUsage = {};
+  const hasUsage = mergeAnthropicUsage(usage, data.usage);
+  if (hasUsage) {
+    options.onUsage?.({ ...usage });
+  }
+
+  const mappedFinish = mapAnthropicStopReason(data.stop_reason);
+  if (mappedFinish) {
+    options.onFinish?.(mappedFinish);
+  }
+
+  return {
+    text,
+    ...(thinking ? { thinking } : {}),
+    finishReason: mappedFinish ?? 'unknown',
+    ...(hasUsage ? { usage } : {}),
+  };
+}
+
+export const anthropicAdapter = {
+  id: 'anthropic' as const,
+
   async streamChat(
     config: ProviderConfig,
     messages: LlmMessage[],
@@ -51,142 +364,98 @@ export const anthropicAdapter: LlmAdapter = {
     if (!resolved.ok) {
       throw new LlmError('INVALID_URL', resolved.error);
     }
-    const endpoint = resolved.endpointUrl;
 
-    const systemMsg = messages
-      .filter((m) => m.role === 'system')
-      .map((m) => m.content)
-      .join('\n\n');
-    const chatMessages = messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'anthropic-version': '2023-06-01',
-    };
-    if (config.apiKey.trim()) {
-      headers['x-api-key'] = config.apiKey.trim();
-    }
-
-    const res = await fetch(endpoint, {
+    const res = await fetch(resolved.endpointUrl, {
       method: 'POST',
-      headers,
+      headers: buildAnthropicHeaders(config, true),
       signal: options.signal,
       redirect: 'error',
-      body: JSON.stringify({
-        model: config.model.trim(),
-        max_tokens: 4096,
-        temperature: options.temperature ?? 0.3,
-        stream: true,
-        ...(systemMsg ? { system: systemMsg } : {}),
-        messages: chatMessages,
-      }),
+      body: buildAnthropicRequestBody(config, messages, options, true),
     });
 
     if (!res.ok) {
-      const errBody = await readBoundedErrorBody(res);
-      const err = new Error(errBody || `HTTP ${res.status}`);
-      (err as Error & { status?: number }).status = res.status;
-      throw err;
+      throw await buildHttpError(res);
     }
 
     options.onResponseAccepted?.();
 
-    let full = '';
-    if (!res.body) return full;
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let totalBytes = 0;
-    const runningUsage: RawUsage = {};
-    let streamError: Error | null = null;
-
-    const handleLine = (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) return;
-      const payload = trimmed.slice(5).trim();
-      if (!payload) return;
-      let parsed: {
-        type?: string;
-        delta?: { type?: string; text?: string };
-        message?: { usage?: AnthropicUsagePayload | null };
-        usage?: AnthropicUsagePayload | null;
-        error?: { type?: string; message?: string };
-      };
-      try {
-        parsed = JSON.parse(payload);
-      } catch {
-        // Ignore keepalive frames
-        return;
-      }
-      if (parsed.type === 'error') {
-        const msg =
-          parsed.error?.message ||
-          parsed.error?.type ||
-          'Anthropic stream error';
-        streamError = new Error(msg);
-        return;
-      }
-      if (parsed.type === 'message_start') {
-        if (mergeAnthropicUsage(runningUsage, parsed.message?.usage)) {
-          options.onUsage?.({ ...runningUsage });
-        }
-        return;
-      }
-      if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
-        full += parsed.delta.text;
-        options.onDelta?.(parsed.delta.text);
-        return;
-      }
-      if (parsed.type === 'message_delta') {
-        if (mergeAnthropicUsage(runningUsage, parsed.usage)) {
-          options.onUsage?.({ ...runningUsage });
-        }
-      }
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          try {
-            assertSafeStreamBytes(totalBytes);
-          } catch (err) {
-            await reader.cancel().catch(() => {});
-            throw err;
-          }
-          buffer += decoder.decode(value, { stream: true });
-        }
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() ?? '';
-        for (const line of lines) {
-          handleLine(line);
-          if (streamError) {
-            await reader.cancel().catch(() => {});
-            throw streamError;
-          }
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer) {
-        for (const line of buffer.split(/\r?\n/)) {
-          handleLine(line);
-          if (streamError) {
-            throw streamError;
-          }
-        }
-      }
-    } finally {
-      reader.releaseLock();
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const result = await parseAnthropicJsonResponse(res, options, options.onDelta);
+      return result.text;
     }
 
-    return full;
+    const result = await parseAnthropicSseResponse(res, options, options.onDelta);
+    return result.text;
   },
-};
+
+  async chat(
+    config: ProviderConfig,
+    messages: LlmMessage[],
+    options: Omit<StreamOptions, 'onDelta'>,
+  ): Promise<LlmAdapterChatResult> {
+    const resolved = resolveAndValidateLlmEndpoint(config.baseUrl, '/messages');
+    if (!resolved.ok) {
+      throw new LlmError('INVALID_URL', resolved.error);
+    }
+
+    const res = await fetch(resolved.endpointUrl, {
+      method: 'POST',
+      headers: buildAnthropicHeaders(config, true),
+      signal: options.signal,
+      redirect: 'error',
+      body: buildAnthropicRequestBody(config, messages, options, false),
+    });
+
+    if (!res.ok) {
+      throw await buildHttpError(res);
+    }
+
+    options.onResponseAccepted?.();
+
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('text/event-stream')) {
+      return parseAnthropicSseResponse(res, options);
+    }
+    return parseAnthropicJsonResponse(res, options);
+  },
+
+  async listModels(config: ProviderConfig, signal?: AbortSignal): Promise<ModelInfo[]> {
+    const resolved = resolveAndValidateLlmEndpoint(config.baseUrl, '/models');
+    if (!resolved.ok) {
+      throw new LlmError('INVALID_URL', resolved.error);
+    }
+
+    const res = await fetch(resolved.endpointUrl, {
+      method: 'GET',
+      headers: buildAnthropicHeaders(config, false),
+      signal,
+      redirect: 'error',
+    });
+
+    if (!res.ok) {
+      throw await buildHttpError(res);
+    }
+
+    const jsonText = await readBoundedText(res, MAX_JSON_RESPONSE_BYTES);
+    let json: { data?: Array<{ id?: unknown; display_name?: unknown }> };
+    try {
+      json = JSON.parse(jsonText) as {
+        data?: Array<{ id?: unknown; display_name?: unknown }>;
+      };
+    } catch {
+      throw new LlmError('PROVIDER_ERROR', 'Anthropic 模型列表响应不是有效的 JSON。');
+    }
+
+    if (!Array.isArray(json?.data)) return [];
+    const models: ModelInfo[] = [];
+    for (const item of json.data) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id) continue;
+      const label = typeof item.display_name === 'string' ? item.display_name.trim() : '';
+      models.push(label ? { id, label } : { id });
+    }
+    return models;
+  },
+} satisfies LlmProviderAdapter;

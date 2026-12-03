@@ -101,8 +101,13 @@ describe('LLM client error classification and validation', () => {
       code: 'FORBIDDEN_ORIGIN',
     });
 
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('too many', { status: 429 })));
-    await expect(createLlmClient(localMagpie).chat([{ role: 'user', content: 'hi' }])).rejects.toMatchObject({
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() => Promise.resolve(new Response('too many', { status: 429 }))),
+    );
+    await expect(
+      createLlmClient(localMagpie).chat([{ role: 'user', content: 'hi' }], { maxRetries: 0 }),
+    ).rejects.toMatchObject({
       code: 'RATE_LIMIT',
     });
 
@@ -421,11 +426,13 @@ describe('LLM client usage normalization and partialUsage', () => {
 
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValueOnce(new Response('rate limited', { status: 429 })),
+      vi
+        .fn()
+        .mockImplementation(() => Promise.resolve(new Response('rate limited', { status: 429 }))),
     );
     let caught429: unknown;
     try {
-      await createLlmClient(localMagpie).streamChatWithUsage(messages);
+      await createLlmClient(localMagpie).streamChatWithUsage(messages, { maxRetries: 0 });
     } catch (err) {
       caught429 = err;
     }

@@ -1,3 +1,4 @@
+import type { TokenUsageBreakdown } from '../types/llm';
 import type {
   ModelPrice,
   PageUsagePricingStatus,
@@ -10,21 +11,62 @@ import { makeProviderFingerprint } from './url';
 export type { ModelPrice, PageUsagePricingStatus, PricingStatus, ResolvedModelPrice };
 
 export const BUILTIN_MODEL_PRICING: Readonly<Record<string, ModelPrice>> = {
-  'gpt-4o-mini': { inputPerMillionUsd: 0.15, outputPerMillionUsd: 0.6 },
-  'gpt-4o': { inputPerMillionUsd: 2.5, outputPerMillionUsd: 10.0 },
-  'gpt-4.1-mini': { inputPerMillionUsd: 0.4, outputPerMillionUsd: 1.6 },
-  'gpt-4.1-nano': { inputPerMillionUsd: 0.1, outputPerMillionUsd: 0.4 },
-  'gpt-4.1': { inputPerMillionUsd: 2.0, outputPerMillionUsd: 8.0 },
-  'deepseek-chat': { inputPerMillionUsd: 0.27, outputPerMillionUsd: 1.1 },
-  'deepseek-v3': { inputPerMillionUsd: 0.27, outputPerMillionUsd: 1.1 },
-  'deepseek-reasoner': { inputPerMillionUsd: 0.55, outputPerMillionUsd: 2.19 },
-  'deepseek-r1': { inputPerMillionUsd: 0.55, outputPerMillionUsd: 2.19 },
-  'gemini-2.5-flash': { inputPerMillionUsd: 0.15, outputPerMillionUsd: 0.6 },
-  'gemini-2.5-pro': { inputPerMillionUsd: 1.25, outputPerMillionUsd: 10.0 },
-  'claude-3-5-sonnet': { inputPerMillionUsd: 3.0, outputPerMillionUsd: 15.0 },
-  'claude-sonnet-4': { inputPerMillionUsd: 3.0, outputPerMillionUsd: 15.0 },
-  'claude-3-5-haiku': { inputPerMillionUsd: 0.8, outputPerMillionUsd: 4.0 },
-  'claude-haiku-4': { inputPerMillionUsd: 0.8, outputPerMillionUsd: 4.0 },
+  'gpt-4o-mini': { inputPerMillionUsd: 0.15, outputPerMillionUsd: 0.6, cachedInputPerMillionUsd: 0.075 },
+  'gpt-4o': { inputPerMillionUsd: 2.5, outputPerMillionUsd: 10.0, cachedInputPerMillionUsd: 1.25 },
+  'gpt-4.1-mini': { inputPerMillionUsd: 0.4, outputPerMillionUsd: 1.6, cachedInputPerMillionUsd: 0.1 },
+  'gpt-4.1-nano': { inputPerMillionUsd: 0.1, outputPerMillionUsd: 0.4, cachedInputPerMillionUsd: 0.025 },
+  'gpt-4.1': { inputPerMillionUsd: 2.0, outputPerMillionUsd: 8.0, cachedInputPerMillionUsd: 0.5 },
+  'deepseek-chat': { inputPerMillionUsd: 0.27, outputPerMillionUsd: 1.1, cachedInputPerMillionUsd: 0.07 },
+  'deepseek-v3': { inputPerMillionUsd: 0.27, outputPerMillionUsd: 1.1, cachedInputPerMillionUsd: 0.07 },
+  'deepseek-reasoner': {
+    inputPerMillionUsd: 0.55,
+    outputPerMillionUsd: 2.19,
+    cachedInputPerMillionUsd: 0.14,
+    reasoningPerMillionUsd: 2.19,
+  },
+  'deepseek-r1': {
+    inputPerMillionUsd: 0.55,
+    outputPerMillionUsd: 2.19,
+    cachedInputPerMillionUsd: 0.14,
+    reasoningPerMillionUsd: 2.19,
+  },
+  'gemini-2.5-flash': {
+    inputPerMillionUsd: 0.15,
+    outputPerMillionUsd: 0.6,
+    cachedInputPerMillionUsd: 0.0375,
+    reasoningPerMillionUsd: 0.6,
+  },
+  'gemini-2.5-pro': {
+    inputPerMillionUsd: 1.25,
+    outputPerMillionUsd: 10.0,
+    cachedInputPerMillionUsd: 0.3125,
+    reasoningPerMillionUsd: 10.0,
+  },
+  'claude-3-5-sonnet': {
+    inputPerMillionUsd: 3.0,
+    outputPerMillionUsd: 15.0,
+    cachedInputPerMillionUsd: 0.3,
+    cacheCreationPerMillionUsd: 3.75,
+  },
+  'claude-sonnet-4': {
+    inputPerMillionUsd: 3.0,
+    outputPerMillionUsd: 15.0,
+    cachedInputPerMillionUsd: 0.3,
+    cacheCreationPerMillionUsd: 3.75,
+    reasoningPerMillionUsd: 15.0,
+  },
+  'claude-3-5-haiku': {
+    inputPerMillionUsd: 0.8,
+    outputPerMillionUsd: 4.0,
+    cachedInputPerMillionUsd: 0.08,
+    cacheCreationPerMillionUsd: 1.0,
+  },
+  'claude-haiku-4': {
+    inputPerMillionUsd: 0.8,
+    outputPerMillionUsd: 4.0,
+    cachedInputPerMillionUsd: 0.08,
+    cacheCreationPerMillionUsd: 1.0,
+  },
   'moonshot-v1-8k': { inputPerMillionUsd: 1.65, outputPerMillionUsd: 1.65 },
   'qwen2.5-72b-instruct': { inputPerMillionUsd: 0.4, outputPerMillionUsd: 1.2 },
 };
@@ -71,6 +113,10 @@ export function isLocalOrLanBaseUrl(rawUrl: string): boolean {
   }
 }
 
+function isOptionalNonNegativeNumber(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+}
+
 export function isValidModelPrice(price: unknown): price is ModelPrice {
   if (typeof price !== 'object' || price === null) return false;
   const candidate = price as Partial<ModelPrice>;
@@ -80,7 +126,10 @@ export function isValidModelPrice(price: unknown): price is ModelPrice {
     candidate.inputPerMillionUsd >= 0 &&
     typeof candidate.outputPerMillionUsd === 'number' &&
     Number.isFinite(candidate.outputPerMillionUsd) &&
-    candidate.outputPerMillionUsd >= 0
+    candidate.outputPerMillionUsd >= 0 &&
+    isOptionalNonNegativeNumber(candidate.cachedInputPerMillionUsd) &&
+    isOptionalNonNegativeNumber(candidate.cacheCreationPerMillionUsd) &&
+    isOptionalNonNegativeNumber(candidate.reasoningPerMillionUsd)
   );
 }
 
@@ -129,7 +178,35 @@ function matchBuiltinModelPrice(model: string): ModelPrice | null {
   return null;
 }
 
-export function resolveModelPrice(
+function toBaseResolvedPrice(price: ModelPrice, pricingStatus: PricingStatus): ResolvedModelPrice {
+  return {
+    inputPerMillionUsd: price.inputPerMillionUsd,
+    outputPerMillionUsd: price.outputPerMillionUsd,
+    pricingStatus,
+  };
+}
+
+function toDetailedResolvedPrice(
+  price: ModelPrice,
+  pricingStatus: PricingStatus,
+): ResolvedModelPrice {
+  return {
+    inputPerMillionUsd: price.inputPerMillionUsd,
+    outputPerMillionUsd: price.outputPerMillionUsd,
+    ...(price.cachedInputPerMillionUsd !== undefined
+      ? { cachedInputPerMillionUsd: price.cachedInputPerMillionUsd }
+      : {}),
+    ...(price.cacheCreationPerMillionUsd !== undefined
+      ? { cacheCreationPerMillionUsd: price.cacheCreationPerMillionUsd }
+      : {}),
+    ...(price.reasoningPerMillionUsd !== undefined
+      ? { reasoningPerMillionUsd: price.reasoningPerMillionUsd }
+      : {}),
+    pricingStatus,
+  };
+}
+
+export function resolveDetailedModelPrice(
   provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
   customPricing?: Record<string, ModelPrice>,
 ): ResolvedModelPrice {
@@ -138,22 +215,14 @@ export function resolveModelPrice(
     if (Object.prototype.hasOwnProperty.call(customPricing, fingerprint)) {
       const fpPrice = customPricing[fingerprint];
       if (isValidModelPrice(fpPrice)) {
-        return {
-          inputPerMillionUsd: fpPrice.inputPerMillionUsd,
-          outputPerMillionUsd: fpPrice.outputPerMillionUsd,
-          pricingStatus: 'priced',
-        };
+        return toDetailedResolvedPrice(fpPrice, 'priced');
       }
     } else {
       const legacyKey = provider.model.trim();
       if (legacyKey && Object.prototype.hasOwnProperty.call(customPricing, legacyKey)) {
         const legacyPrice = customPricing[legacyKey];
         if (isValidModelPrice(legacyPrice)) {
-          return {
-            inputPerMillionUsd: legacyPrice.inputPerMillionUsd,
-            outputPerMillionUsd: legacyPrice.outputPerMillionUsd,
-            pricingStatus: 'priced',
-          };
+          return toDetailedResolvedPrice(legacyPrice, 'priced');
         }
       }
     }
@@ -169,11 +238,7 @@ export function resolveModelPrice(
 
   const builtin = matchBuiltinModelPrice(provider.model);
   if (builtin) {
-    return {
-      inputPerMillionUsd: builtin.inputPerMillionUsd,
-      outputPerMillionUsd: builtin.outputPerMillionUsd,
-      pricingStatus: 'priced',
-    };
+    return toDetailedResolvedPrice(builtin, 'priced');
   }
 
   return {
@@ -183,15 +248,56 @@ export function resolveModelPrice(
   };
 }
 
+export function resolveModelPrice(
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
+  customPricing?: Record<string, ModelPrice>,
+): ResolvedModelPrice {
+  const detailed = resolveDetailedModelPrice(provider, customPricing);
+  return toBaseResolvedPrice(detailed, detailed.pricingStatus);
+}
+
+function clampNonNegative(value: number | undefined, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(value, max);
+}
+
 export function calculateUsageCostUsd(
   promptTokens: number,
   completionTokens: number,
   price: ModelPrice,
+  breakdown?: TokenUsageBreakdown,
 ): number {
   const safePrompt = Number.isFinite(promptTokens) ? Math.max(0, promptTokens) : 0;
   const safeCompletion = Number.isFinite(completionTokens) ? Math.max(0, completionTokens) : 0;
+
+  if (!breakdown) {
+    return (
+      (safePrompt * price.inputPerMillionUsd + safeCompletion * price.outputPerMillionUsd) /
+      1_000_000
+    );
+  }
+
+  const cachedInput = clampNonNegative(breakdown.cachedInputTokens, safePrompt);
+  const cacheCreation = clampNonNegative(
+    breakdown.cacheCreationInputTokens,
+    Math.max(0, safePrompt - cachedInput),
+  );
+  const uncachedInput = Math.max(0, safePrompt - cachedInput - cacheCreation);
+
+  const reasoning = clampNonNegative(breakdown.reasoningTokens, safeCompletion);
+  const regularOutput = Math.max(0, safeCompletion - reasoning);
+
+  const cachedRate = price.cachedInputPerMillionUsd ?? price.inputPerMillionUsd;
+  const cacheCreationRate = price.cacheCreationPerMillionUsd ?? price.inputPerMillionUsd;
+  const reasoningRate = price.reasoningPerMillionUsd ?? price.outputPerMillionUsd;
+
   return (
-    (safePrompt * price.inputPerMillionUsd + safeCompletion * price.outputPerMillionUsd) / 1_000_000
+    (uncachedInput * price.inputPerMillionUsd +
+      cachedInput * cachedRate +
+      cacheCreation * cacheCreationRate +
+      regularOutput * price.outputPerMillionUsd +
+      reasoning * reasoningRate) /
+    1_000_000
   );
 }
 

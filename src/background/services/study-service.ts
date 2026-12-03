@@ -1,4 +1,4 @@
-import { createLlmClient } from '../../llm/client';
+import { createLlmClient, extractUsageBreakdown } from '../../llm/client';
 import {
   buildFollowUpMessages,
   buildImitationFeedbackMessages,
@@ -6,6 +6,7 @@ import {
   buildSentencePuzzleMessages,
   buildWordContextMessages,
 } from '../../llm/prompts';
+import type { LlmFinishReason, RawUsage } from '../../llm/types';
 import type {
   RuntimeRequest,
   RuntimeResponse,
@@ -103,6 +104,10 @@ export async function handleStudyMessage(
   return { ok: true, data: true };
 }
 
+function isTruncatedFinish(reason: LlmFinishReason): boolean {
+  return reason === 'length' || reason === 'content_filter';
+}
+
 function createSplitProseEmitter(safePost: StreamSessionContext['safePost']): (chunk: string) => void {
   let rawAccumulated = '';
   let lastEmittedProse = '';
@@ -146,11 +151,22 @@ export async function handleStudyStream(
         paragraph: req.paragraph,
         sourceTitle: req.sourceTitle,
       });
+      let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
       const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.3,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
+        },
         onDelta: createSplitProseEmitter(session.safePost),
       });
+
+      const { prose, structured } = parseWordAnalysis(fullRaw, req.word);
+      const isTruncated = isTruncatedFinish(finishReason);
 
       // Persist completed inference before notebook autosave so autosave errors never drop spent usage
       const persisted = await persistUsage({
@@ -160,11 +176,12 @@ export async function handleStudyStream(
         customPricing: pub.customModelPricing,
         kind: 'WORD_LOOKUP',
         usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+        ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedUsageInfo)) return;
 
-      const { prose, structured } = parseWordAnalysis(fullRaw, req.word);
       const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
 
       let savedWord;
@@ -258,11 +275,22 @@ export async function handleStudyStream(
         paragraph: req.paragraph,
         sourceTitle: req.sourceTitle,
       });
+      let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
       const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.3,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
+        },
         onDelta: createSplitProseEmitter(session.safePost),
       });
+
+      const { prose, structured } = parseSentenceAnalysis(fullRaw);
+      const isTruncated = isTruncatedFinish(finishReason);
 
       const persisted = await persistUsage({
         pageUrl,
@@ -271,11 +299,12 @@ export async function handleStudyStream(
         customPricing: pub.customModelPricing,
         kind: 'SENTENCE_DISSECT',
         usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+        ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedUsageInfo)) return;
 
-      const { prose, structured } = parseSentenceAnalysis(fullRaw);
       const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
 
       let savedSentence;
@@ -359,9 +388,13 @@ export async function handleStudyStream(
         question: req.question,
       });
       let full = '';
+      let rawUsage: RawUsage | null = null;
       const { usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.4,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
         onDelta: (delta) => {
           full += delta;
           session.safePost({ type: 'DELTA', prose: full });
@@ -375,6 +408,7 @@ export async function handleStudyStream(
         customPricing: pub.customModelPricing,
         kind: 'FOLLOW_UP',
         usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedUsageInfo)) return;
@@ -419,9 +453,13 @@ export async function handleStudyStream(
 
       const primaryClient = createLlmClient(primaryProvider);
       const messages = buildSentencePuzzleMessages(req.sentence, req.puzzleType);
-      const { text: raw, usage } = await primaryClient.streamChatWithUsage(messages, {
+      let rawUsage: RawUsage | null = null;
+      const { text: raw, usage } = await primaryClient.chatWithUsage(messages, {
         signal,
         temperature: 0.45,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
       });
       const puzzle = parseSentencePuzzle(raw, req.sentence.id);
       if (!puzzle) {
@@ -432,6 +470,7 @@ export async function handleStudyStream(
           customPricing: pub.customModelPricing,
           kind: 'GENERATE_PUZZLE',
           usage,
+          usageBreakdown: extractUsageBreakdown(rawUsage),
           partialOrFailed: true,
         });
         const persistedInfo = session.setSettledUsage(persisted);
@@ -453,6 +492,7 @@ export async function handleStudyStream(
         customPricing: pub.customModelPricing,
         kind: 'GENERATE_PUZZLE',
         usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
       });
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
@@ -486,9 +526,13 @@ export async function handleStudyStream(
       const primaryClient = createLlmClient(primaryProvider);
       const messages = buildImitationFeedbackMessages(req.sentence, req.userImitation);
       let full = '';
+      let rawUsage: RawUsage | null = null;
       const { usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.4,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
         onDelta: (delta) => {
           full += delta;
           session.safePost({ type: 'DELTA', prose: full });
@@ -502,6 +546,7 @@ export async function handleStudyStream(
         customPricing: pub.customModelPricing,
         kind: 'IMITATION_FEEDBACK',
         usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
       });
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;

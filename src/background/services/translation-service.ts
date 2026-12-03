@@ -1,6 +1,12 @@
-import { createLlmClient } from '../../llm/client';
+import { createLlmClient, extractUsageBreakdown } from '../../llm/client';
 import { buildQuickTranslateMessages, buildSectionedBatchMessages } from '../../llm/prompts';
-import { LlmError, type TokenUsage } from '../../llm/types';
+import {
+  LlmError,
+  type LlmFinishReason,
+  type RawUsage,
+  type TokenUsage,
+  type TokenUsageBreakdown,
+} from '../../llm/types';
 import { AppError } from '../../shared/errors';
 import type {
   ContentPageTranslationStateView,
@@ -17,8 +23,8 @@ import type {
 } from '../../shared/types/settings';
 import type { UsageLogEntry } from '../../shared/types/usage';
 import {
+  createSectionedTranslationParser,
   finalizeSectionedTranslationStream,
-  parseSectionedTranslationStream,
   stripQuickTranslateWrappers,
 } from '../../shared/utils/stream-parser';
 import { makeProviderFingerprint, normalizePageUrl } from '../../shared/utils/url';
@@ -69,6 +75,10 @@ export type TranslationRuntimeRequest = Extract<
       | 'GET_TRANSLATION_CACHE_STATS';
   }
 >;
+
+function isTruncatedFinish(reason: LlmFinishReason): boolean {
+  return reason === 'length' || reason === 'content_filter';
+}
 
 const PROFILE_MISMATCH_ERROR = {
   ok: false,
@@ -233,9 +243,11 @@ async function handleTranslateBatchRpc(
     return staleBeforeLlm;
   }
   const providerOrigin = new URL(provider.baseUrl).origin;
-  const { raw, usage } = await defaultTaskManager.runManagedTask<{
+  const { raw, usage, usageBreakdown, finishReason } = await defaultTaskManager.runManagedTask<{
     raw: string;
     usage: TokenUsage;
+    usageBreakdown?: TokenUsageBreakdown;
+    finishReason: LlmFinishReason;
   }>(
     {
       kind: 'batch',
@@ -259,6 +271,8 @@ async function handleTranslateBatchRpc(
         prepared.missingIndices,
         prepared.cachedMap,
       );
+      let capturedRawUsage: RawUsage | null = null;
+      let capturedFinish: LlmFinishReason = 'unknown';
       try {
         const res = await client.chatWithUsage(
           buildSectionedBatchMessages(
@@ -267,9 +281,23 @@ async function handleTranslateBatchRpc(
             prepared.translationStyle,
             effectiveContextBefore,
           ),
-          { temperature: 0.2, signal: task.signal },
+          {
+            temperature: 0.2,
+            signal: task.signal,
+            onUsage: (u) => {
+              capturedRawUsage = u;
+            },
+            onFinish: (reason) => {
+              capturedFinish = reason;
+            },
+          },
         );
-        return { raw: res.text, usage: res.usage };
+        return {
+          raw: res.text,
+          usage: res.usage,
+          usageBreakdown: extractUsageBreakdown(capturedRawUsage),
+          finishReason: capturedFinish,
+        };
       } catch (err) {
         if (err instanceof LlmError && err.partialUsage) {
           await persistUsage({
@@ -279,6 +307,7 @@ async function handleTranslateBatchRpc(
             customPricing: pub.customModelPricing,
             kind: 'TRANSLATE_BATCH',
             usage: err.partialUsage,
+            usageBreakdown: extractUsageBreakdown(capturedRawUsage),
             cacheHitCount: prepared.hitCount,
             savedEstimatedTokens: prepared.savedEstimatedTokens,
             partialOrFailed: true,
@@ -301,7 +330,14 @@ async function handleTranslateBatchRpc(
     },
   );
 
-  const finalMap = finalizeSectionedTranslationStream(raw, prepared.missingTexts.length);
+  const isTruncated = isTruncatedFinish(finishReason);
+  const finalMap = isTruncated
+    ? (() => {
+        const parser = createSectionedTranslationParser(prepared.missingTexts.length);
+        parser.push(raw);
+        return parser.finalize({ truncated: true });
+      })()
+    : finalizeSectionedTranslationStream(raw, prepared.missingTexts.length);
   const newlyTranslated: Array<{ sourceText: string; translation: string }> = [];
 
   for (let localIdx = 0; localIdx < prepared.missingTexts.length; localIdx++) {
@@ -318,8 +354,10 @@ async function handleTranslateBatchRpc(
     customPricing: pub.customModelPricing,
     kind: 'TRANSLATE_BATCH',
     usage,
+    usageBreakdown,
     cacheHitCount: prepared.hitCount,
     savedEstimatedTokens: prepared.savedEstimatedTokens,
+    ...(isTruncated ? { partialOrFailed: true } : {}),
   });
 
   await commitBatchCache({
@@ -695,7 +733,10 @@ export async function handleTranslateBatchStream(
   const translationClient = createLlmClient(translationProvider);
   const emittedCompleted = new Set<number>();
   const lastPartialByLocal = new Map<number, string>();
-  let raw = '';
+  const sectionParser = createSectionedTranslationParser(missingTexts.length);
+  let capturedRawUsage: RawUsage | null = null;
+  let finishReason: LlmFinishReason = 'unknown';
+  let sawDelta = false;
   const effectiveContextBefore = buildEffectiveBatchContext(
     req.contextBefore,
     req.texts,
@@ -713,21 +754,27 @@ export async function handleTranslateBatchStream(
     {
       signal,
       temperature: 0.2,
+      onUsage: (u) => {
+        capturedRawUsage = u;
+      },
+      onFinish: (reason) => {
+        finishReason = reason;
+      },
       onDelta: (chunk) => {
-        raw += chunk;
-        const parsed = parseSectionedTranslationStream(raw, missingTexts.length);
+        sawDelta = true;
+        const parsed = sectionParser.push(chunk);
 
-        for (const [localKey, text] of Object.entries(parsed.completed)) {
-          const localIdx = Number(localKey);
+        for (const item of parsed.newlyCompleted) {
+          const localIdx = item.index;
           if (!emittedCompleted.has(localIdx)) {
             emittedCompleted.add(localIdx);
             const origIdx = missingIndices[localIdx];
-            finalTranslations[origIdx] = text;
+            finalTranslations[origIdx] = item.text;
             finalMarkupFormats[origIdx] = 'v1-hl';
             session.safePost({
               type: 'BATCH_PROGRESS',
               index: origIdx,
-              text,
+              text: item.text,
               done: true,
               markupFormat: 'v1-hl',
             });
@@ -751,7 +798,11 @@ export async function handleTranslateBatchStream(
     },
   );
 
-  const finalMap = finalizeSectionedTranslationStream(fullRaw, missingTexts.length);
+  if (!sawDelta && fullRaw) {
+    sectionParser.push(fullRaw);
+  }
+  const isTruncated = isTruncatedFinish(finishReason);
+  const finalMap = sectionParser.finalize({ truncated: isTruncated });
   const newlyTranslated: Array<{
     sourceText: string;
     translation: string;
@@ -790,8 +841,10 @@ export async function handleTranslateBatchStream(
     customPricing: pub.customModelPricing,
     kind: 'TRANSLATE_BATCH',
     usage,
+    usageBreakdown: extractUsageBreakdown(capturedRawUsage),
     cacheHitCount: hitCount,
     savedEstimatedTokens,
+    ...(isTruncated ? { partialOrFailed: true } : {}),
   });
   const persistedInfo = session.setSettledUsage(persisted);
   if (session.abortEarly(persistedInfo)) return;
@@ -853,9 +906,13 @@ export async function handleQuickTranslateStream(
   });
   let full = '';
   let lastEmittedQuick = '';
+  let capturedRawUsage: RawUsage | null = null;
   const { usage } = await translationClient.streamChatWithUsage(messages, {
     signal: session.signal,
     temperature: 0.2,
+    onUsage: (u) => {
+      capturedRawUsage = u;
+    },
     onDelta: (delta) => {
       full += delta;
       const nextProse = stripQuickTranslateWrappers(full, { streaming: true });
@@ -874,6 +931,7 @@ export async function handleQuickTranslateStream(
     customPricing: pub.customModelPricing,
     kind: 'QUICK_TRANSLATE',
     usage,
+    usageBreakdown: extractUsageBreakdown(capturedRawUsage),
   });
   const persistedInfo = session.setSettledUsage(persisted);
   if (session.abortEarly(persistedInfo)) return;

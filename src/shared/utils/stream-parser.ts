@@ -1,11 +1,15 @@
 import type { ParsedSentencePayload, ParsedWordPayload } from '../types/messages';
-import type { ClauseNode, Distractor, SentenceExample, SentencePattern } from '../types/models';
-import type { PuzzleOption, PuzzleType, SentencePuzzle } from '../types/puzzle';
-import { normalizeLemma } from './text';
+import type { SentencePuzzle } from '../types/puzzle';
+import {
+  validateBatchTranslationsArray,
+  validateSentenceAnalysisOutput,
+  validateSentencePuzzleOutput,
+  validateWordAnalysisOutput,
+} from '../validation/llm-output-schemas';
 
 export const META_DELIMITER = '<<<LUMINAREAD_JSON>>>';
 export const SECTION_MARKER_PREFIX = '<<<P';
-export const SECTION_MARKER_REGEX = /<<<P(\d+)>>>/g;
+export const SECTION_MARKER_REGEX = /^[ \t]*<<<P(\d+)>>>[ \t]*/gm;
 
 export function splitStreamOutput(raw: string): { prose: string; jsonText: string | null } {
   const exactIdx = raw.indexOf(META_DELIMITER);
@@ -73,55 +77,9 @@ export function parseWordAnalysis(
   }
 
   const parsed = extractJsonObject(jsonText);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { prose, structured: null };
-  }
-
-  const obj = parsed as Record<string, unknown>;
-  const contextMeaning = typeof obj.contextMeaning === 'string' ? obj.contextMeaning.trim() : '';
-  if (!contextMeaning) {
-    return { prose, structured: null };
-  }
-
-  const lemma = normalizeLemma(
-    typeof obj.lemma === 'string' && obj.lemma.trim() ? obj.lemma : fallbackWord,
-  );
-  const displayWord =
-    typeof obj.displayWord === 'string' && obj.displayWord.trim()
-      ? obj.displayWord.trim()
-      : lemma || fallbackWord.trim();
-
-  const inflections = Array.isArray(obj.inflections)
-    ? obj.inflections.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-    : [];
-
-  const otherSenses = Array.isArray(obj.otherSenses)
-    ? obj.otherSenses.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-    : [];
-
-  const distractors: Distractor[] = Array.isArray(obj.distractors)
-    ? obj.distractors
-        .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
-        .map((d) => ({
-          meaning: typeof d.meaning === 'string' ? d.meaning.trim() : '',
-          distinctionNote: typeof d.distinctionNote === 'string' ? d.distinctionNote.trim() : '',
-        }))
-        .filter((d) => d.meaning.length > 0)
-    : [];
-
   return {
     prose,
-    structured: {
-      lemma,
-      displayWord,
-      inflections,
-      phonetic: typeof obj.phonetic === 'string' ? obj.phonetic.trim() : undefined,
-      partOfSpeech: typeof obj.partOfSpeech === 'string' ? obj.partOfSpeech.trim() : undefined,
-      contextMeaning,
-      nuanceNote: typeof obj.nuanceNote === 'string' ? obj.nuanceNote.trim() : '',
-      otherSenses,
-      distractors,
-    },
+    structured: validateWordAnalysisOutput(parsed, fallbackWord),
   };
 }
 
@@ -134,80 +92,9 @@ export function parseSentenceAnalysis(
   }
 
   const parsed = extractJsonObject(jsonText);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { prose, structured: null };
-  }
-
-  const obj = parsed as Record<string, unknown>;
-  const translation = typeof obj.translation === 'string' ? obj.translation.trim() : '';
-  const rawDissection =
-    typeof obj.dissection === 'object' && obj.dissection !== null
-      ? (obj.dissection as Record<string, unknown>)
-      : {};
-  const rawExtensions =
-    typeof obj.extensions === 'object' && obj.extensions !== null
-      ? (obj.extensions as Record<string, unknown>)
-      : {};
-
-  const coreTrunk =
-    typeof rawDissection.coreTrunk === 'string' ? rawDissection.coreTrunk.trim() : '';
-  if (!translation && !coreTrunk) {
-    return { prose, structured: null };
-  }
-
-  const clauses: ClauseNode[] = Array.isArray(rawDissection.clauses)
-    ? rawDissection.clauses
-        .filter((c): c is Record<string, unknown> => typeof c === 'object' && c !== null)
-        .map((c) => ({
-          text: typeof c.text === 'string' ? c.text.trim() : '',
-          role: typeof c.role === 'string' ? c.role.trim() : '',
-          explanation: typeof c.explanation === 'string' ? c.explanation.trim() : '',
-        }))
-        .filter((c) => c.text || c.explanation)
-    : [];
-
-  const grammarPoints = Array.isArray(rawDissection.grammarPoints)
-    ? rawDissection.grammarPoints.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
-    : [];
-
-  const patterns: SentencePattern[] = Array.isArray(rawExtensions.patterns)
-    ? rawExtensions.patterns
-        .filter((p): p is Record<string, unknown> => typeof p === 'object' && p !== null)
-        .map((p) => ({
-          template: typeof p.template === 'string' ? p.template.trim() : '',
-          explanation: typeof p.explanation === 'string' ? p.explanation.trim() : '',
-        }))
-        .filter((p) => p.template.length > 0)
-    : [];
-
-  const examples: SentenceExample[] = Array.isArray(rawExtensions.examples)
-    ? rawExtensions.examples
-        .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null)
-        .map((e) => ({
-          en: typeof e.en === 'string' ? e.en.trim() : '',
-          zh: typeof e.zh === 'string' ? e.zh.trim() : '',
-        }))
-        .filter((e) => e.en.length > 0)
-    : [];
-
   return {
     prose,
-    structured: {
-      translation,
-      dissection: {
-        coreTrunk,
-        clauses,
-        grammarPoints,
-      },
-      extensions: {
-        patterns,
-        examples,
-        nuanceNote:
-          typeof rawExtensions.nuanceNote === 'string'
-            ? rawExtensions.nuanceNote.trim()
-            : undefined,
-      },
-    },
+    structured: validateSentenceAnalysisOutput(parsed),
   };
 }
 
@@ -217,7 +104,7 @@ function parseTopLevelJsonArray(text: string): unknown[] | null {
     return null;
   }
   try {
-    const parsed = JSON.parse(cleaned);
+    const parsed: unknown = JSON.parse(cleaned);
     return Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
@@ -232,13 +119,8 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
   // Only treat as JSON array when the response itself is a top-level JSON array,
   // never plucking an incidental "[1, 2]" array embedded inside translated prose (F-014).
   const parsedArray = parseTopLevelJsonArray(unwrapped);
-  if (parsedArray) {
-    const items = parsedArray.map((item) =>
-      typeof item === 'string' ? item.trim() : String(item ?? ''),
-    );
-    if (items.length > 0) {
-      return items.slice(0, expectedCount);
-    }
+  if (parsedArray !== null) {
+    return validateBatchTranslationsArray(parsedArray, expectedCount) ?? [];
   }
 
   // Single-section response without <<<P1>>>: NEVER split on newlines and truncate bullets 2..N.
@@ -339,6 +221,15 @@ function stripOuterCodeFences(raw: string): string {
 
 const OPENING_WRAPPER_TAGS = ['<untrusted_source>', '<untrusted_title>', '<untrusted_context>'];
 const CLOSING_WRAPPER_TAGS = ['</untrusted_source>', '</untrusted_title>', '</untrusted_context>'];
+const ALL_WRAPPER_TAGS = [...OPENING_WRAPPER_TAGS, ...CLOSING_WRAPPER_TAGS];
+const MAX_CLOSING_WRAPPER_TAG_LEN = Math.max(...CLOSING_WRAPPER_TAGS.map((t) => t.length));
+const MAX_OPENING_WRAPPER_TAG_LEN = Math.max(...OPENING_WRAPPER_TAGS.map((t) => t.length));
+const MAX_FENCE_HEADER_LEN = 64;
+
+const CLOSE_TITLE_REGEX = /<\/untrusted_title>/i;
+const CLOSE_CONTEXT_REGEX = /<\/untrusted_context>/i;
+const CLOSE_TITLE_LEN = '</untrusted_title>'.length;
+const CLOSE_CONTEXT_LEN = '</untrusted_context>'.length;
 
 function stripTrailingPartialTag(text: string, tags: string[]): string {
   const lower = text.toLowerCase();
@@ -360,10 +251,15 @@ function isLeadingPartialTagPrefix(text: string, tags: string[]): boolean {
 }
 
 function stripSectionWrappers(body: string): string {
-  return body
-    .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
-    .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '')
-    .trim();
+  let out = body;
+  let prev = '';
+  while (out !== prev) {
+    prev = out;
+    out = out
+      .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
+      .replace(/(?:\r?\n)?\s*<\/untrusted_source>\s*$/i, '');
+  }
+  return out.trim();
 }
 
 export function stripOuterWrappers(raw: string): string {
@@ -379,8 +275,6 @@ export function stripOuterWrappers(raw: string): string {
   }
   return out;
 }
-
-const ALL_WRAPPER_TAGS = [...OPENING_WRAPPER_TAGS, ...CLOSING_WRAPPER_TAGS];
 
 export function stripQuickTranslateWrappers(
   raw: string,
@@ -408,11 +302,15 @@ export function stripQuickTranslateWrappers(
     out = out.slice(0, unclosedMetaMatch.index);
   }
 
-  if (isLeadingPartialTagPrefix(out, OPENING_WRAPPER_TAGS)) {
-    return '';
+  // 3. Only suppress incomplete partial tag prefixes while streaming so final prose/code
+  // legitimately ending in "<u" or "</" is never truncated.
+  if (streaming) {
+    if (isLeadingPartialTagPrefix(out, OPENING_WRAPPER_TAGS)) {
+      return '';
+    }
+    out = stripTrailingPartialTag(out, ALL_WRAPPER_TAGS);
   }
 
-  out = stripTrailingPartialTag(out, ALL_WRAPPER_TAGS);
   // Strip any stray outer <untrusted_source> that was revealed after removing leading metadata
   out = out
     .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
@@ -425,6 +323,668 @@ export function stripStreamingOuterWrappers(raw: string): string {
   return stripQuickTranslateWrappers(raw, { streaming: true });
 }
 
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 32 || // ' '
+    code === 9 || // '\t'
+    code === 10 || // '\n'
+    code === 13 || // '\r'
+    code === 12 || // '\f'
+    code === 11 || // '\v'
+    code === 160 || // NBSP
+    code === 0xfeff // BOM
+  );
+}
+
+function trimTrailingWhitespaceEnd(text: string, end: number): number {
+  let cursor = end;
+  while (cursor > 0 && isWhitespaceCode(text.charCodeAt(cursor - 1))) {
+    cursor -= 1;
+  }
+  return cursor;
+}
+
+function isDigitChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return code >= 48 && code <= 57;
+}
+
+function isFenceLangChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 || // '_'
+    code === 45 // '-'
+  );
+}
+
+function createSectionMarkerRegex(): RegExp {
+  return new RegExp(SECTION_MARKER_REGEX.source, SECTION_MARKER_REGEX.flags);
+}
+
+export interface SectionedTranslationPushResult {
+  completed: Record<number, string>;
+  newlyCompleted: Array<{ index: number; text: string }>;
+  partial?: { index: number; text: string };
+}
+
+export interface SectionedTranslationFinalizeOptions {
+  truncated?: boolean;
+}
+
+const LINE_STATE = {
+  WS: 0,
+  LT1: 1,
+  LT2: 2,
+  LT3: 3,
+  P: 4,
+  DIGITS: 5,
+  GT1: 6,
+  GT2: 7,
+  AFTER_MARKER_WS: 8,
+  BODY: 9,
+} as const;
+
+type LineState = (typeof LINE_STATE)[keyof typeof LINE_STATE];
+
+const MAX_SAFE_MARKER_ACCUM = Math.floor(Number.MAX_SAFE_INTEGER / 10);
+
+type PreambleStage =
+  | 'leading_ws_or_fence'
+  | 'leading_wrappers'
+  | 'skip_until_close_title'
+  | 'skip_until_close_context'
+  | 'scanning';
+
+/**
+ * Incremental O(N) streaming parser for line-anchored `<<<Pk>>>` sectioned batch translations.
+ * Processes each pushed chunk in O(chunk.length) amortized time without re-scanning previous chunks.
+ */
+export class SectionedTranslationStreamParser {
+  private readonly expectedCount: number;
+  private readonly seenIndices = new Set<number>();
+  private readonly completed: Record<number, string> = {};
+  private activeIndex: number | null = null;
+  private foundValidMarker = false;
+  private fallbackRawChunks: string[] = [];
+
+  // Preamble state (leading code fence and outer <untrusted_*> wrappers)
+  private preambleStage: PreambleStage = 'leading_ws_or_fence';
+  private hasLeadingFence = false;
+  private fenceBuf = '';
+  private fenceSawTrailingSpace = false;
+  private fenceSawCr = false;
+  private preambleTagBuf = '';
+  private closeTagTail = '';
+
+  // Line-anchored marker state machine
+  private lineState: LineState = LINE_STATE.WS;
+  private pendingLine = '';
+  private markerNum = 0;
+
+  // Active section incremental text state
+  private activeLeadingState: 'checking' | 'resolved' = 'checking';
+  private activeLeadingBuf = '';
+  private activeCleanText = '';
+
+  constructor(expectedCount: number) {
+    this.expectedCount =
+      Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
+  }
+
+  push(chunk: string): SectionedTranslationPushResult {
+    if (this.expectedCount <= 0) {
+      return { completed: {}, newlyCompleted: [] };
+    }
+
+    const newlyCompleted: Array<{ index: number; text: string }> = [];
+    if (chunk.length > 0) {
+      if (!this.foundValidMarker) {
+        this.fallbackRawChunks.push(chunk);
+      }
+      this.consumeChunk(chunk, newlyCompleted);
+    }
+
+    const partialText = this.getPartialText();
+    if (this.activeIndex !== null && partialText) {
+      return {
+        completed: { ...this.completed },
+        newlyCompleted,
+        partial: { index: this.activeIndex, text: partialText },
+      };
+    }
+
+    return {
+      completed: { ...this.completed },
+      newlyCompleted,
+    };
+  }
+
+  finalize(options?: SectionedTranslationFinalizeOptions): Record<number, string> {
+    if (this.expectedCount <= 0) {
+      return {};
+    }
+
+    if (options?.truncated === true) {
+      // Truncated/aborted streams only emit sections explicitly closed by a subsequent valid marker.
+      return { ...this.completed };
+    }
+
+    if (!this.foundValidMarker) {
+      return finalizeSectionedTranslationStream(this.fallbackRawChunks.join(''), this.expectedCount);
+    }
+
+    const result: Record<number, string> = { ...this.completed };
+    if (this.activeIndex !== null) {
+      let rawActive = this.activeLeadingBuf + this.activeCleanText + this.pendingLine;
+      if (this.hasLeadingFence) {
+        rawActive = rawActive.replace(/\s*```\s*$/, '');
+      }
+      const body = stripSectionWrappers(rawActive);
+      if (body) {
+        result[this.activeIndex] = body;
+      }
+    }
+
+    return result;
+  }
+
+  private consumeChunk(
+    chunk: string,
+    newlyCompleted: Array<{ index: number; text: string }>,
+  ): void {
+    let pos = 0;
+
+    while (pos < chunk.length) {
+      if (this.preambleStage === 'scanning') {
+        this.feedSectionText(chunk, pos, newlyCompleted);
+        return;
+      }
+
+      if (this.preambleStage === 'leading_ws_or_fence') {
+        pos = this.consumeLeadingWsOrFence(chunk, pos, newlyCompleted);
+        continue;
+      }
+
+      if (this.preambleStage === 'leading_wrappers') {
+        pos = this.consumeLeadingWrappers(chunk, pos, newlyCompleted);
+        continue;
+      }
+
+      if (this.preambleStage === 'skip_until_close_title') {
+        pos = this.consumeUntilCloseTag(chunk, pos, CLOSE_TITLE_REGEX, CLOSE_TITLE_LEN);
+        continue;
+      }
+
+      if (this.preambleStage === 'skip_until_close_context') {
+        pos = this.consumeUntilCloseTag(chunk, pos, CLOSE_CONTEXT_REGEX, CLOSE_CONTEXT_LEN);
+      }
+    }
+  }
+
+  private consumeLeadingWsOrFence(
+    chunk: string,
+    startPos: number,
+    newlyCompleted: Array<{ index: number; text: string }>,
+  ): number {
+    let pos = startPos;
+
+    while (pos < chunk.length) {
+      const ch = chunk[pos];
+      if (this.fenceBuf.length === 0) {
+        if (isWhitespaceCode(ch.charCodeAt(0))) {
+          pos += 1;
+          continue;
+        }
+        if (ch === '`') {
+          this.fenceBuf = '`';
+          pos += 1;
+          continue;
+        }
+        this.hasLeadingFence = false;
+        this.preambleStage = 'leading_wrappers';
+        return pos;
+      }
+
+      if (this.fenceBuf.length < 3) {
+        if (ch === '`') {
+          this.fenceBuf += '`';
+          pos += 1;
+          continue;
+        }
+        const replay = this.fenceBuf;
+        this.fenceBuf = '';
+        this.hasLeadingFence = false;
+        this.preambleStage = 'scanning';
+        this.feedSectionText(replay, 0, newlyCompleted);
+        return pos;
+      }
+
+      // Already saw "```"; waiting for optional lang tag, horizontal ws, optional \r, and \n
+      if (ch === '\n') {
+        this.hasLeadingFence = true;
+        this.fenceBuf = '';
+        this.fenceSawTrailingSpace = false;
+        this.fenceSawCr = false;
+        this.preambleStage = 'leading_wrappers';
+        return pos + 1;
+      }
+
+      if (!this.fenceSawCr && !this.fenceSawTrailingSpace && isFenceLangChar(ch)) {
+        if (this.fenceBuf.length < MAX_FENCE_HEADER_LEN) {
+          this.fenceBuf += ch;
+          pos += 1;
+          continue;
+        }
+      } else if (!this.fenceSawCr && (ch === ' ' || ch === '\t')) {
+        if (this.fenceBuf.length < MAX_FENCE_HEADER_LEN) {
+          this.fenceSawTrailingSpace = true;
+          this.fenceBuf += ch;
+          pos += 1;
+          continue;
+        }
+      } else if (!this.fenceSawCr && ch === '\r') {
+        if (this.fenceBuf.length < MAX_FENCE_HEADER_LEN) {
+          this.fenceSawCr = true;
+          this.fenceBuf += ch;
+          pos += 1;
+          continue;
+        }
+      }
+
+      // Not a valid fence header line; replay buffered characters into section scanner.
+      const replay = this.fenceBuf;
+      this.fenceBuf = '';
+      this.fenceSawTrailingSpace = false;
+      this.fenceSawCr = false;
+      this.hasLeadingFence = false;
+      this.preambleStage = 'scanning';
+      this.feedSectionText(replay, 0, newlyCompleted);
+      return pos;
+    }
+
+    return pos;
+  }
+
+  private consumeLeadingWrappers(
+    chunk: string,
+    startPos: number,
+    newlyCompleted: Array<{ index: number; text: string }>,
+  ): number {
+    let pos = startPos;
+
+    while (pos < chunk.length) {
+      const ch = chunk[pos];
+
+      if (this.preambleTagBuf.length === 0) {
+        if (isWhitespaceCode(ch.charCodeAt(0))) {
+          pos += 1;
+          continue;
+        }
+        if (ch === '<') {
+          this.preambleTagBuf = '<';
+          pos += 1;
+          continue;
+        }
+        this.preambleStage = 'scanning';
+        return pos;
+      }
+
+      this.preambleTagBuf += ch;
+      pos += 1;
+
+      const lower = this.preambleTagBuf.toLowerCase();
+      if (lower === '<untrusted_source>') {
+        this.preambleTagBuf = '';
+        continue;
+      }
+      if (lower === '<untrusted_title>') {
+        this.preambleTagBuf = '';
+        this.closeTagTail = '';
+        this.preambleStage = 'skip_until_close_title';
+        return pos;
+      }
+      if (lower === '<untrusted_context>') {
+        this.preambleTagBuf = '';
+        this.closeTagTail = '';
+        this.preambleStage = 'skip_until_close_context';
+        return pos;
+      }
+
+      if (
+        lower.length < MAX_OPENING_WRAPPER_TAG_LEN &&
+        OPENING_WRAPPER_TAGS.some((tag) => tag.startsWith(lower))
+      ) {
+        continue;
+      }
+
+      // Not a leading wrapper tag; replay accumulated prefix into section scanner at line start.
+      const replay = this.preambleTagBuf;
+      this.preambleTagBuf = '';
+      this.preambleStage = 'scanning';
+      this.feedSectionText(replay, 0, newlyCompleted);
+      return pos;
+    }
+
+    return pos;
+  }
+
+  private consumeUntilCloseTag(
+    chunk: string,
+    startPos: number,
+    closeTagRegex: RegExp,
+    closeTagLen: number,
+  ): number {
+    const slice = startPos === 0 ? chunk : chunk.slice(startPos);
+    const combined = this.closeTagTail + slice;
+    const match = closeTagRegex.exec(combined);
+    if (match) {
+      const consumedInSlice = match.index + match[0].length - this.closeTagTail.length;
+      this.closeTagTail = '';
+      this.preambleStage = 'leading_wrappers';
+      return startPos + consumedInSlice;
+    }
+    const keepLen = closeTagLen - 1;
+    this.closeTagTail = combined.length > keepLen ? combined.slice(combined.length - keepLen) : combined;
+    return chunk.length;
+  }
+
+  private feedSectionText(
+    text: string,
+    startPos: number,
+    newlyCompleted: Array<{ index: number; text: string }>,
+  ): void {
+    let pos = startPos;
+    const len = text.length;
+
+    while (pos < len) {
+      if (this.lineState === LINE_STATE.BODY) {
+        const nlIdx = text.indexOf('\n', pos);
+        if (nlIdx === -1) {
+          this.appendActiveText(pos === 0 ? text : text.slice(pos));
+          return;
+        }
+        this.appendActiveText(text.slice(pos, nlIdx + 1));
+        pos = nlIdx + 1;
+        this.lineState = LINE_STATE.WS;
+        continue;
+      }
+
+      const ch = text[pos];
+
+      if (this.lineState === LINE_STATE.AFTER_MARKER_WS) {
+        if (ch === ' ' || ch === '\t') {
+          pos += 1;
+          continue;
+        }
+        if (ch === '\n') {
+          this.appendActiveText('\n');
+          this.lineState = LINE_STATE.WS;
+          pos += 1;
+          continue;
+        }
+        this.lineState = LINE_STATE.BODY;
+        continue;
+      }
+
+      if (this.lineState === LINE_STATE.WS) {
+        if (ch === ' ' || ch === '\t') {
+          this.pendingLine += ch;
+          pos += 1;
+          continue;
+        }
+        if (ch === '<') {
+          this.pendingLine += '<';
+          this.lineState = LINE_STATE.LT1;
+          pos += 1;
+          continue;
+        }
+        if (ch === '\n') {
+          this.appendActiveText(this.pendingLine + '\n');
+          this.pendingLine = '';
+          pos += 1;
+          continue;
+        }
+        if (this.pendingLine) {
+          this.appendActiveText(this.pendingLine);
+          this.pendingLine = '';
+        }
+        this.lineState = LINE_STATE.BODY;
+        continue;
+      }
+
+      if (this.lineState === LINE_STATE.LT1) {
+        if (ch === '<') {
+          this.pendingLine += '<';
+          this.lineState = LINE_STATE.LT2;
+          pos += 1;
+          continue;
+        }
+        this.flushPendingLineAsBody(ch === '\n');
+        if (ch === '\n') pos += 1;
+        continue;
+      }
+
+      if (this.lineState === LINE_STATE.LT2) {
+        if (ch === '<') {
+          this.pendingLine += '<';
+          this.lineState = LINE_STATE.LT3;
+          pos += 1;
+          continue;
+        }
+        this.flushPendingLineAsBody(ch === '\n');
+        if (ch === '\n') pos += 1;
+        continue;
+      }
+
+      if (this.lineState === LINE_STATE.LT3) {
+        if (ch === 'P') {
+          this.pendingLine += 'P';
+          this.lineState = LINE_STATE.P;
+          pos += 1;
+          continue;
+        }
+        this.flushPendingLineAsBody(ch === '\n');
+        if (ch === '\n') pos += 1;
+        continue;
+      }
+
+      if (this.lineState === LINE_STATE.P) {
+        if (isDigitChar(ch)) {
+          this.pendingLine += ch;
+          this.markerNum = ch.charCodeAt(0) - 48;
+          this.lineState = LINE_STATE.DIGITS;
+          pos += 1;
+          continue;
+        }
+        this.flushPendingLineAsBody(ch === '\n');
+        if (ch === '\n') pos += 1;
+        continue;
+      }
+
+      if (this.lineState === LINE_STATE.DIGITS) {
+        if (isDigitChar(ch)) {
+          this.pendingLine += ch;
+          if (this.markerNum <= this.expectedCount && this.markerNum < MAX_SAFE_MARKER_ACCUM) {
+            this.markerNum = this.markerNum * 10 + (ch.charCodeAt(0) - 48);
+          }
+          pos += 1;
+          continue;
+        }
+        if (ch === '>') {
+          this.pendingLine += '>';
+          this.lineState = LINE_STATE.GT1;
+          pos += 1;
+          continue;
+        }
+        this.markerNum = 0;
+        this.flushPendingLineAsBody(ch === '\n');
+        if (ch === '\n') pos += 1;
+        continue;
+      }
+
+      if (this.lineState === LINE_STATE.GT1) {
+        if (ch === '>') {
+          this.pendingLine += '>';
+          this.lineState = LINE_STATE.GT2;
+          pos += 1;
+          continue;
+        }
+        this.markerNum = 0;
+        this.flushPendingLineAsBody(ch === '\n');
+        if (ch === '\n') pos += 1;
+        continue;
+      }
+
+      // LINE_STATE.GT2
+      if (ch === '>') {
+        const idx = this.markerNum - 1;
+        this.pendingLine = '';
+        this.markerNum = 0;
+        this.handleMarker(idx, newlyCompleted);
+        this.lineState = LINE_STATE.AFTER_MARKER_WS;
+        pos += 1;
+        continue;
+      }
+      this.markerNum = 0;
+      this.flushPendingLineAsBody(ch === '\n');
+      if (ch === '\n') pos += 1;
+    }
+  }
+
+  private flushPendingLineAsBody(isNewline: boolean): void {
+    if (isNewline) {
+      this.appendActiveText(this.pendingLine + '\n');
+      this.pendingLine = '';
+      this.lineState = LINE_STATE.WS;
+    } else {
+      if (this.pendingLine) {
+        this.appendActiveText(this.pendingLine);
+        this.pendingLine = '';
+      }
+      this.lineState = LINE_STATE.BODY;
+    }
+  }
+
+  private handleMarker(
+    idx: number,
+    newlyCompleted: Array<{ index: number; text: string }>,
+  ): void {
+    // Close any currently open active section first.
+    if (this.activeIndex !== null) {
+      const rawBody = this.activeLeadingBuf + this.activeCleanText;
+      const body = stripSectionWrappers(rawBody);
+      if (body) {
+        this.completed[this.activeIndex] = body;
+        newlyCompleted.push({ index: this.activeIndex, text: body });
+      }
+      this.activeIndex = null;
+      this.activeLeadingState = 'checking';
+      this.activeLeadingBuf = '';
+      this.activeCleanText = '';
+    }
+
+    if (idx < 0 || idx >= this.expectedCount) {
+      return;
+    }
+
+    if (!this.foundValidMarker) {
+      this.foundValidMarker = true;
+      this.fallbackRawChunks = [];
+    }
+
+    // First-seen wins: ignore duplicate markers so injected duplicates never overwrite
+    // or populate an earlier blank section.
+    if (this.seenIndices.has(idx)) {
+      return;
+    }
+
+    this.seenIndices.add(idx);
+    this.activeIndex = idx;
+    this.activeLeadingState = 'checking';
+    this.activeLeadingBuf = '';
+    this.activeCleanText = '';
+  }
+
+  private appendActiveText(text: string): void {
+    if (this.activeIndex === null || text.length === 0) {
+      return;
+    }
+    if (this.activeLeadingState === 'resolved') {
+      this.activeCleanText += text;
+      return;
+    }
+    this.activeLeadingBuf += text;
+    this.resolveActiveLeadingBuf();
+  }
+
+  private resolveActiveLeadingBuf(): void {
+    while (this.activeLeadingState === 'checking') {
+      const trimmed = this.activeLeadingBuf.trimStart();
+      if (!trimmed) {
+        this.activeLeadingBuf = '';
+        return;
+      }
+      const openMatch = trimmed.match(/^<untrusted_source>/i);
+      if (openMatch) {
+        this.activeLeadingBuf = trimmed.slice(openMatch[0].length);
+        continue;
+      }
+      if (isLeadingPartialTagPrefix(trimmed, OPENING_WRAPPER_TAGS)) {
+        this.activeLeadingBuf = trimmed;
+        return;
+      }
+      this.activeCleanText = trimmed;
+      this.activeLeadingBuf = '';
+      this.activeLeadingState = 'resolved';
+      return;
+    }
+  }
+
+  private getPartialText(): string {
+    if (this.activeIndex === null || this.activeLeadingState !== 'resolved') {
+      return '';
+    }
+
+    const text = this.activeCleanText;
+    let end = trimTrailingWhitespaceEnd(text, text.length);
+    if (end === 0) {
+      return '';
+    }
+
+    while (end > 0) {
+      let changed = false;
+      if (this.hasLeadingFence && end >= 3 && text.slice(end - 3, end) === '```') {
+        end = trimTrailingWhitespaceEnd(text, end - 3);
+        changed = true;
+        continue;
+      }
+      const windowStart = Math.max(0, end - MAX_CLOSING_WRAPPER_TAG_LEN);
+      const tail = text.slice(windowStart, end);
+      const strippedTail = stripTrailingPartialTag(tail, CLOSING_WRAPPER_TAGS);
+      if (strippedTail.length < tail.length) {
+        const cut = tail.length - strippedTail.length;
+        end = trimTrailingWhitespaceEnd(text, end - cut);
+        changed = true;
+      }
+      if (!changed) break;
+    }
+
+    if (end === 0) {
+      return '';
+    }
+    return end === text.length ? text : text.slice(0, end);
+  }
+}
+
+export function createSectionedTranslationParser(
+  expectedCount: number,
+): SectionedTranslationStreamParser {
+  return new SectionedTranslationStreamParser(expectedCount);
+}
+
 export function parseSectionedTranslationStream(
   raw: string,
   expectedCount: number,
@@ -432,7 +992,7 @@ export function parseSectionedTranslationStream(
   if (expectedCount <= 0) return { completed: {} };
 
   const cleaned = stripOuterWrappers(raw);
-  const matches = Array.from(cleaned.matchAll(new RegExp(SECTION_MARKER_REGEX.source, 'g')));
+  const matches = Array.from(cleaned.matchAll(createSectionMarkerRegex()));
   if (matches.length === 0) {
     return { completed: {} };
   }
@@ -463,15 +1023,17 @@ export function parseSectionedTranslationStream(
       seenIndices.add(idx);
       let tail = cleaned
         .slice(start)
-        .replace(/^\s*<untrusted_source>\s*(?:\r?\n)?/i, '')
+        .replace(/^(?:\s*<untrusted_source>\s*(?:\r?\n)?)+/i, '')
         .trimStart();
       if (isLeadingPartialTagPrefix(tail, OPENING_WRAPPER_TAGS)) {
         return { completed };
       }
-      tail = stripTrailingPartialTag(
-        tail.replace(/<{1,3}(?:P\d*>*)?$/, ''),
-        CLOSING_WRAPPER_TAGS,
-      ).trimEnd();
+      tail = tail.replace(/(?:^|\r?\n)[ \t]*<{1,3}(?:P\d*>*)?$/, '').trimEnd();
+      let prevTail = '';
+      while (tail !== prevTail) {
+        prevTail = tail;
+        tail = stripTrailingPartialTag(tail, CLOSING_WRAPPER_TAGS).trimEnd();
+      }
       if (tail) {
         return { completed, partial: { index: idx, text: tail } };
       }
@@ -488,7 +1050,7 @@ export function finalizeSectionedTranslationStream(
   if (expectedCount <= 0) return {};
 
   const cleaned = stripOuterWrappers(raw).trim();
-  const matches = Array.from(cleaned.matchAll(new RegExp(SECTION_MARKER_REGEX.source, 'g')));
+  const matches = Array.from(cleaned.matchAll(createSectionMarkerRegex()));
   const result: Record<number, string> = {};
   const seenIndices = new Set<number>();
   let foundValidMarker = false;
@@ -525,56 +1087,5 @@ export function finalizeSectionedTranslationStream(
 
 export function parseSentencePuzzle(raw: string, sentenceId: string): SentencePuzzle | null {
   const parsed = extractJsonObject(raw);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return null;
-  }
-  const obj = parsed as Record<string, unknown>;
-  const typeVal = obj.type;
-  const type: PuzzleType =
-    typeVal === 'structure' || typeVal === 'nuance' || typeVal === 'pivot'
-      ? typeVal
-      : 'structure';
-
-  const prompt = typeof obj.prompt === 'string' ? obj.prompt.trim() : '';
-  const displaySentence =
-    typeof obj.displaySentence === 'string' ? obj.displaySentence.trim() : '';
-  const correctOptionId =
-    typeof obj.correctOptionId === 'string' ? obj.correctOptionId.trim() : '';
-  const walkthrough = typeof obj.walkthrough === 'string' ? obj.walkthrough.trim() : '';
-
-  const options: PuzzleOption[] = Array.isArray(obj.options)
-    ? obj.options
-        .filter((o): o is Record<string, unknown> => typeof o === 'object' && o !== null)
-        .map((o, idx) => ({
-          id: typeof o.id === 'string' && o.id.trim() ? o.id.trim() : String.fromCharCode(97 + idx),
-          label: typeof o.label === 'string' ? o.label.trim() : '',
-          explanation: typeof o.explanation === 'string' ? o.explanation.trim() : '',
-        }))
-        .filter((o) => o.label.length > 0)
-    : [];
-
-  if (!prompt || options.length < 2 || !options.some((o) => o.id === correctOptionId)) {
-    return null;
-  }
-
-  const rawHints = Array.isArray(obj.hints)
-    ? obj.hints.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
-    : [];
-  const hints: [string, string, string] = [
-    rawHints[0] ?? '先试着剥离修饰成分，找找全句的核心谓语动词。',
-    rawHints[1] ?? '对照句子的逻辑连接词，判断各部分之间的因果、转折或修饰关系。',
-    rawHints[2] ?? (walkthrough || '再细读一次各选项对逻辑主干的表述差异。'),
-  ];
-
-  return {
-    puzzleId: `puz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    sentenceId,
-    type,
-    prompt,
-    displaySentence,
-    options,
-    correctOptionId,
-    hints,
-    walkthrough: walkthrough || hints[2],
-  };
+  return validateSentencePuzzleOutput(parsed, sentenceId);
 }
