@@ -2,9 +2,10 @@ import { createLlmClient } from '../../llm/client';
 import { LlmError } from '../../llm/types';
 import type { RuntimeRequest, RuntimeResponse } from '../../shared/types/messages';
 import type { ProviderConfig, PublicSettings } from '../../shared/types/settings';
+import { LLM_DIAGNOSTIC_TIMEOUT_MS } from '../../shared/validation/limits';
 import { loadPublicSettings, resolveDiagnosticProviderConfig } from '../../storage/settings-store';
 import { ensureDnrReady, withTemporaryOriginStripRule } from '../dnr';
-import { defaultTaskManager } from '../tasks/task-manager';
+import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from '../tasks/task-manager';
 import {
   type AuthorizedSenderContext,
   FORBIDDEN_RESPONSE,
@@ -60,10 +61,17 @@ async function runDiagnosticWithTaskSlot<T>(
       kind: 'diagnostic',
       tabId: ctx.kind === 'study' ? ctx.tabId : undefined,
       origin: providerOrigin,
+      timeoutMs: LLM_DIAGNOSTIC_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS,
     },
     async (task) => {
       await ensureDnrReady(loadPublicSettings);
+      if (task.signal.aborted) {
+        throw new LlmError('ABORTED', '连接诊断任务已取消。');
+      }
       return withTemporaryOriginStripRule(provider, async () => {
+        if (task.signal.aborted) {
+          throw new LlmError('ABORTED', '连接诊断任务已取消。');
+        }
         const client = createLlmClient(provider);
         return fn(client, task.signal);
       });

@@ -9,8 +9,10 @@ import {
 } from '../../src/background/trust';
 import * as llmClientModule from '../../src/llm/client';
 import * as pageStateRepo from '../../src/storage/page-state-repo';
-import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { getConcurrencySnapshot, resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
+import { TASK_DEADLINE_GRACE_MS } from '../../src/background/tasks/task-manager';
+import { LLM_DIAGNOSTIC_TIMEOUT_MS } from '../../src/shared/validation/limits';
 import {
   commitBatchTranslationsAtomic,
   getCacheEpochSnapshot,
@@ -1213,6 +1215,69 @@ describe('background router RPC', () => {
       expect((await getPageUsageSummary(pageUrl)).requestCount).toBe(0);
     } finally {
       createClientSpy.mockRestore();
+    }
+  });
+
+  it('settles TEST_CONNECTION with TASK_TIMEOUT and releases its slot when pre-transport DNR work stalls', async () => {
+    vi.useFakeTimers();
+    const updateDynamicRules = vi.fn(() => new Promise<void>(() => {}));
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (k: string) => ({ [k]: store[k] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => Object.assign(store, obj)),
+          remove: vi.fn(async () => {}),
+          setAccessLevel: vi.fn(async () => {}),
+        },
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn(async () => []),
+        updateDynamicRules,
+      },
+      permissions: {
+        contains: vi.fn(async () => true),
+        getAll: vi.fn(async () => ({ origins: ['http://127.0.0.1/*'] })),
+      },
+    });
+
+    try {
+      const resPromise = handleRuntimeMessage(
+        {
+          type: 'TEST_CONNECTION',
+          provider: {
+            id: 'local-magpie',
+            name: 'Local',
+            type: 'openai-compatible',
+            baseUrl: 'http://127.0.0.1:3425/v1',
+            model: 'codex/gpt-6.2-sol',
+            stripOriginHeader: true,
+          },
+          slot: 'primary',
+          apiKeyAction: { mode: 'keep' },
+        },
+        defaultStudySender,
+      );
+
+      // Flush microtasks until diagnostic slot is acquired and stalled inside ensureDnrReady
+      for (let i = 0; i < 20; i += 1) {
+        await Promise.resolve();
+      }
+      expect(getConcurrencySnapshot().diagnosticActive).toBe(1);
+      expect(getConcurrencySnapshot().globalActive).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(LLM_DIAGNOSTIC_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS + 10);
+
+      const res = await resPromise;
+      expect(res).toMatchObject({ ok: false, code: 'TASK_TIMEOUT' });
+      expect(getConcurrencySnapshot().diagnosticActive).toBe(0);
+      expect(getConcurrencySnapshot().globalActive).toBe(0);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

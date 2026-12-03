@@ -1,6 +1,7 @@
 import { createLlmClient } from '../../llm/client';
 import { buildQuickTranslateMessages, buildSectionedBatchMessages } from '../../llm/prompts';
 import { LlmError, type TokenUsage } from '../../llm/types';
+import { AppError } from '../../shared/errors';
 import type {
   ContentPageTranslationStateView,
   RuntimeRequest,
@@ -21,6 +22,7 @@ import {
   stripQuickTranslateWrappers,
 } from '../../shared/utils/stream-parser';
 import { makeProviderFingerprint, normalizePageUrl } from '../../shared/utils/url';
+import { LLM_STREAM_TIMEOUT_MS } from '../../shared/validation/limits';
 import {
   clearAllTranslationCache,
   clearPageTranslationCache,
@@ -39,7 +41,7 @@ import {
 import { commitBatchCache, prepareBatchTranslation } from '../batch-cache';
 import { buildEffectiveBatchContext } from '../batch-context';
 import { ensureDnrReady } from '../dnr';
-import { defaultTaskManager } from '../tasks/task-manager';
+import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from '../tasks/task-manager';
 import { resolveAuthoritativePageUrl, verifyContentPageBinding } from '../trust';
 import {
   computeSavedEstimatedTokens,
@@ -226,7 +228,6 @@ async function handleTranslateBatchRpc(
     return { ok: true, data: prepared.finalTranslations };
   }
 
-  await ensureDnrReady(loadPublicSettings);
   const staleBeforeLlm = await requireContentDocCurrent(ctx);
   if (staleBeforeLlm) {
     return staleBeforeLlm;
@@ -240,8 +241,17 @@ async function handleTranslateBatchRpc(
       kind: 'batch',
       tabId: ctx.kind === 'content' || ctx.kind === 'study' ? ctx.tabId : undefined,
       origin: providerOrigin,
+      timeoutMs: LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS,
     },
     async (task) => {
+      await ensureDnrReady(loadPublicSettings);
+      const staleAfterDnr = await requireContentDocCurrent(ctx);
+      if (staleAfterDnr && !staleAfterDnr.ok) {
+        throw new AppError('STALE_DOCUMENT', staleAfterDnr.error);
+      }
+      if (task.signal.aborted) {
+        throw new LlmError('ABORTED', '翻译任务已取消。');
+      }
       const client = createLlmClient(provider);
       const effectiveContextBefore = buildEffectiveBatchContext(
         message.contextBefore,
@@ -676,6 +686,7 @@ export async function handleTranslateBatchStream(
   }
 
   await ensureDnrReady(loadPublicSettings);
+  if (session.abortEarly()) return;
   if (!(await ensureStreamDocCurrent(session))) return;
   if (!session.acquireStreamSlot(translationProvider)) return;
 
@@ -829,6 +840,7 @@ export async function handleQuickTranslateStream(
   session.setUsageMeta({ provider: translationProvider });
 
   await ensureDnrReady(loadPublicSettings);
+  if (session.abortEarly()) return;
   if (!(await ensureStreamDocCurrent(session))) return;
   if (!session.acquireStreamSlot(translationProvider)) return;
 

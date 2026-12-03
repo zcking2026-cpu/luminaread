@@ -2,6 +2,7 @@ import { LlmError } from '../llm/types';
 import type { StreamEvent, StreamRequest } from '../shared/types/messages';
 import type { ProviderConfig, Settings } from '../shared/types/settings';
 import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
+import { LLM_STREAM_TIMEOUT_MS } from '../shared/validation/limits';
 import { validateStreamRequest } from '../shared/validation/runtime-schemas';
 import { resolveRuntimeProviderConfig } from '../storage/settings-store';
 import type {
@@ -9,7 +10,7 @@ import type {
   StreamUsageMetaPatch,
   UsageSettledInfo,
 } from './services/page-scope';
-import { defaultTaskManager } from './tasks/task-manager';
+import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from './tasks/task-manager';
 import { classifySender, resolveAuthoritativePageUrl } from './trust';
 import { persistUsage, ZERO_API_USAGE } from './usage-accounting';
 
@@ -152,6 +153,39 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         safePost(event);
       };
 
+      const streamDeadlineMs = LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS;
+      let preSlotTimeoutId: ReturnType<typeof setTimeout> | undefined;
+      const clearPreSlotTimeout = (): void => {
+        if (preSlotTimeoutId !== undefined) {
+          clearTimeout(preSlotTimeoutId);
+          preSlotTimeoutId = undefined;
+        }
+      };
+      const emitDeadlineTimeout = (message = '后台任务执行超时，请稍后重试。'): void => {
+        if (
+          !disconnected &&
+          !myRequestState.callerCancelled &&
+          activeRequestState?.token === myRequestToken
+        ) {
+          emitTerminal({
+            type: 'ERROR',
+            code: 'TASK_TIMEOUT',
+            error: message,
+          });
+        }
+      };
+
+      preSlotTimeoutId = setTimeout(() => {
+        preSlotTimeoutId = undefined;
+        try {
+          currentController.abort();
+        } catch {
+          // Ignore abort listener exceptions
+        }
+        emitDeadlineTimeout();
+      }, streamDeadlineMs);
+      signal.addEventListener('abort', clearPreSlotTimeout, { once: true });
+
       const emitExternalCancelIfNeeded = (usageInfo?: UsageSettledInfo): void => {
         if (
           !disconnected &&
@@ -179,12 +213,24 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
 
       const acquireStreamSlot = (provider: ProviderConfig): boolean => {
         if (abortEarly()) return false;
+        clearPreSlotTimeout();
         const providerOrigin = new URL(provider.baseUrl).origin;
+        let acquiredRelease: (() => void) | null = null;
         const acquired = defaultTaskManager.acquireTask({
           kind: 'stream',
           tabId: senderTabId,
           origin: providerOrigin,
           controller: currentController,
+          timeoutMs: streamDeadlineMs,
+          onTimeout: (timeoutErr) => {
+            if (reqState.mySlotRelease === acquiredRelease) {
+              reqState.mySlotRelease = null;
+            }
+            if (slotRelease === acquiredRelease) {
+              slotRelease = null;
+            }
+            emitDeadlineTimeout(timeoutErr.message);
+          },
         });
         if (!acquired.ok) {
           emitTerminal({
@@ -194,6 +240,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
           });
           return false;
         }
+        acquiredRelease = acquired.task.release;
         reqState.mySlotRelease = acquired.task.release;
         if (activeRequestState?.token === myRequestToken) {
           slotRelease = acquired.task.release;
@@ -332,6 +379,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
           ...(usageInfo ? usageInfo : {}),
         });
       } finally {
+        clearPreSlotTimeout();
         if (activeRequestState?.token === myRequestToken) {
           activeRequestState = null;
         }

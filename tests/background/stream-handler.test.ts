@@ -4,8 +4,10 @@ import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { attachStreamPort } from '../../src/background/stream-handler';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
 import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
-import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { getConcurrencySnapshot, resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
+import { TASK_DEADLINE_GRACE_MS } from '../../src/background/tasks/task-manager';
+import { LLM_STREAM_TIMEOUT_MS } from '../../src/shared/validation/limits';
 import * as llmClientModule from '../../src/llm/client';
 import { META_DELIMITER } from '../../src/shared/utils/stream-parser';
 import { listSentences } from '../../src/storage/sentence-repo';
@@ -1877,6 +1879,95 @@ describe('background stream-handler', () => {
       expect(capturedMessages[1].content).not.toContain('<<<P2>>>');
     } finally {
       createClientSpy.mockRestore();
+    }
+  });
+
+  it('emits terminal TASK_TIMEOUT when pre-transport DNR work stalls and frees slot when in-slot stream stalls', async () => {
+    vi.useFakeTimers();
+    const updateDynamicRules = vi.fn(() => new Promise<void>(() => {}));
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (k: string) => ({ [k]: store[k] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => Object.assign(store, obj)),
+          remove: vi.fn(async () => {}),
+          setAccessLevel: vi.fn(async () => {}),
+        },
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn(async () => []),
+        updateDynamicRules,
+      },
+      permissions: {
+        contains: vi.fn(async () => true),
+        getAll: vi.fn(async () => ({ origins: ['http://127.0.0.1/*'] })),
+      },
+    });
+
+    try {
+      // Case 1: Pre-transport stall inside ensureDnrReady settles with TASK_TIMEOUT
+      const preStallPort = createMockPort();
+      attachStreamPort(preStallPort.port);
+      preStallPort.emitMessage({
+        kind: 'WORD_LOOKUP',
+        word: 'restraint',
+        sentence: 'Its strength lies in its restraint.',
+        paragraph: 'Its strength lies in its restraint.',
+        sourceUrl: 'https://example.com/essay',
+        sourceTitle: 'On Restraint',
+      });
+
+      for (let i = 0; i < 20; i += 1) {
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS + 10);
+
+      expect(preStallPort.posted.find((e) => e.type === 'ERROR')).toMatchObject({
+        type: 'ERROR',
+        code: 'TASK_TIMEOUT',
+      });
+      expect(getConcurrencySnapshot().globalActive).toBe(0);
+
+      // Case 2: In-slot stall (client ignores AbortSignal) emits TASK_TIMEOUT and immediately frees the slot
+      resetDnrStateForTest();
+      updateDynamicRules.mockImplementation(async () => {});
+      const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockReturnValue({
+        streamChatWithUsage: vi.fn(() => new Promise(() => {})),
+      } as unknown as ReturnType<typeof llmClientModule.createLlmClient>);
+      try {
+        const slotStallPort = createMockPort();
+        attachStreamPort(slotStallPort.port);
+        slotStallPort.emitMessage({
+          kind: 'WORD_LOOKUP',
+          word: 'clarity',
+          sentence: 'Clarity requires patience.',
+          paragraph: 'Clarity requires patience.',
+          sourceUrl: 'https://example.com/clarity',
+          sourceTitle: 'On Clarity',
+        });
+
+        for (let i = 0; i < 30; i += 1) {
+          await Promise.resolve();
+        }
+        expect(getConcurrencySnapshot().globalActive).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS + 10);
+
+        expect(slotStallPort.posted.find((e) => e.type === 'ERROR')).toMatchObject({
+          type: 'ERROR',
+          code: 'TASK_TIMEOUT',
+        });
+        expect(getConcurrencySnapshot().globalActive).toBe(0);
+      } finally {
+        createClientSpy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

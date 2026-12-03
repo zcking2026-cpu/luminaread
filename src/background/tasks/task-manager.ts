@@ -7,12 +7,15 @@ import {
 
 export type TaskKind = 'stream' | 'batch' | 'diagnostic';
 
+export const TASK_DEADLINE_GRACE_MS = 2_000;
+
 export interface AcquireTaskParams {
   kind: TaskKind;
   tabId?: number;
   origin?: string;
   controller?: AbortController;
   timeoutMs?: number;
+  onTimeout?: (err: AppError) => void;
 }
 
 export interface ManagedTaskHandle {
@@ -103,7 +106,7 @@ export class TaskManager {
   }
 
   acquireTask(params: AcquireTaskParams): AcquireTaskResult {
-    return this.acquireTaskInternal(params);
+    return this.acquireTaskInternal(params, params.onTimeout);
   }
 
   private acquireTaskInternal(
@@ -192,6 +195,11 @@ export class TaskManager {
         if (settled) return;
         settled = true;
         taskHandle?.release();
+        try {
+          params.onTimeout?.(timeoutErr);
+        } catch {
+          // Ignore caller hook errors so timeout rejection always settles
+        }
         reject(timeoutErr);
       };
 
