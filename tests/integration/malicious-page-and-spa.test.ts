@@ -1434,6 +1434,183 @@ describe('Phase 5 integration: malicious webpage security & large SPA dynamic DO
       });
     });
 
+    it('prunes tracked sources and subtrees moved directly into preexisting hidden #luminaread-root or UI decoys without any unrelated article mutation (F-002)', async () => {
+      document.body.innerHTML = `
+        <div id="luminaread-root" hidden></div>
+        <div class="lr-bilingual-block" hidden id="decoy-ui-block"></div>
+        <div data-lr-ui="true" hidden id="decoy-data-ui"></div>
+        <main>
+          <article id="decoy-reparent-article">
+            <h2 id="decoy-h2">Article Heading For Decoy Reparenting</h2>
+            <p id="decoy-direct-p">Direct paragraph moved into preexisting hidden luminaread-root decoy.</p>
+            <div id="decoy-subtree-wrap">
+              <p id="decoy-subtree-p">Subtree paragraph moved inside wrapper into hidden decoy.</p>
+              <p id="decoy-subtree-observed">Unrendered observed paragraph moved inside wrapper into hidden decoy.</p>
+            </div>
+            <p id="decoy-block-p">Paragraph moved into preexisting hidden lr-bilingual-block decoy.</p>
+            <p id="decoy-data-ui-p">Paragraph moved into preexisting hidden data-lr-ui decoy.</p>
+            <p id="decoy-trim-p">Visible prefix stays here. <span id="decoy-trim-secret">Removed inline clause.</span></p>
+            <p id="decoy-after-p">Final visible paragraph checking contextBefore isolation after decoy moves.</p>
+          </article>
+        </main>
+      `;
+
+      const capturedBatches: Array<{ texts: string[]; contextBefore?: string }> = [];
+      const translateBatch = vi.fn(
+        async (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          options?: BatchTranslateOptions,
+        ) => {
+          capturedBatches.push({ texts: [...texts], contextBefore: options?.contextBefore });
+          return texts.map((t) => {
+            if (t.includes('Direct paragraph moved')) {
+              return '直接移入隐藏decoy的旧译文_MUST_VANISH';
+            }
+            if (t.includes('Subtree paragraph moved')) {
+              return '子树移入隐藏decoy的旧译文_MUST_VANISH';
+            }
+            if (t.includes('lr-bilingual-block decoy')) {
+              return '移入块decoy的旧译文_MUST_VANISH';
+            }
+            if (t.includes('data-lr-ui decoy')) {
+              return '移入属性decoy的旧译文_MUST_VANISH';
+            }
+            return `译文：${t}`;
+          });
+        },
+      );
+
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+      translator.setMode('chinese');
+
+      const decoyRoot = document.getElementById('luminaread-root')!;
+      const decoyUiBlock = document.getElementById('decoy-ui-block')!;
+      const decoyDataUi = document.getElementById('decoy-data-ui')!;
+      const article = document.getElementById('decoy-reparent-article')!;
+      const decoyH2 = document.getElementById('decoy-h2')!;
+      const directP = document.getElementById('decoy-direct-p')!;
+      const subtreeWrap = document.getElementById('decoy-subtree-wrap')!;
+      const subtreeP = document.getElementById('decoy-subtree-p')!;
+      const subtreeObserved = document.getElementById('decoy-subtree-observed')!;
+      const blockDecoyP = document.getElementById('decoy-block-p')!;
+      const dataUiP = document.getElementById('decoy-data-ui-p')!;
+      const trimP = document.getElementById('decoy-trim-p')!;
+      const trimSecret = document.getElementById('decoy-trim-secret')!;
+      const afterP = document.getElementById('decoy-after-p')!;
+
+      expect(ioRecords).toHaveLength(1);
+      expect(ioRecords[0].elements.has(subtreeObserved)).toBe(true);
+
+      // Translate initial set (leave subtreeObserved only in observedSet, and afterP unrendered)
+      triggerVisible(ioRecords[0], [decoyH2, directP, subtreeP, blockDecoyP, dataUiP, trimP]);
+
+      await vi.waitFor(() => {
+        expect((decoyH2.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe('false');
+        expect((directP.nextElementSibling as HTMLElement | null)?.textContent).toBe(
+          '直接移入隐藏decoy的旧译文_MUST_VANISH',
+        );
+        expect((subtreeP.nextElementSibling as HTMLElement | null)?.textContent).toBe(
+          '子树移入隐藏decoy的旧译文_MUST_VANISH',
+        );
+        expect((blockDecoyP.nextElementSibling as HTMLElement | null)?.textContent).toBe(
+          '移入块decoy的旧译文_MUST_VANISH',
+        );
+        expect((dataUiP.nextElementSibling as HTMLElement | null)?.textContent).toBe(
+          '移入属性decoy的旧译文_MUST_VANISH',
+        );
+        expect((trimP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe('false');
+      });
+      expect(directP.dataset.lrHiddenSource).toBe('true');
+      expect(subtreeP.dataset.lrHiddenSource).toBe('true');
+      expect(article.querySelectorAll('.lr-bilingual-block')).toHaveLength(6);
+
+      // 1) Move ONLY directP into preexisting hidden #luminaread-root decoy (zero other article mutations)
+      const directSiblingBlock = directP.nextElementSibling as HTMLElement;
+      expect(directSiblingBlock.className).toBe('lr-bilingual-block');
+      decoyRoot.appendChild(directP);
+
+      await flushMicrotasks();
+      await vi.waitFor(() => {
+        expect(directSiblingBlock.isConnected).toBe(false);
+        expect(article.querySelectorAll('.lr-bilingual-block')).toHaveLength(5);
+        expect(directP.dataset.lrHiddenSource).toBeUndefined();
+        expect(ioRecords[0].elements.has(directP)).toBe(false);
+      });
+      expect(decoyRoot.contains(directP)).toBe(true);
+      expect(decoyRoot.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+
+      // 2) Move container subtreeWrap (holding translated subtreeP + observed-only subtreeObserved) into #luminaread-root decoy
+      const subtreeSiblingBlock = subtreeP.nextElementSibling as HTMLElement;
+      decoyRoot.appendChild(subtreeWrap);
+
+      await flushMicrotasks();
+      await vi.waitFor(() => {
+        expect(subtreeSiblingBlock.isConnected).toBe(false);
+        expect(subtreeWrap.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+        expect(subtreeP.dataset.lrHiddenSource).toBeUndefined();
+        expect(ioRecords[0].elements.has(subtreeP)).toBe(false);
+        expect(ioRecords[0].elements.has(subtreeObserved)).toBe(false);
+      });
+
+      // 3) Move blockDecoyP into preexisting hidden .lr-bilingual-block decoy and dataUiP into [data-lr-ui] hidden decoy
+      const blockDecoySibling = blockDecoyP.nextElementSibling as HTMLElement;
+      const dataUiSibling = dataUiP.nextElementSibling as HTMLElement;
+      decoyUiBlock.appendChild(blockDecoyP);
+      decoyDataUi.appendChild(dataUiP);
+
+      await flushMicrotasks();
+      await vi.waitFor(() => {
+        expect(blockDecoySibling.isConnected).toBe(false);
+        expect(dataUiSibling.isConnected).toBe(false);
+        expect(blockDecoyP.dataset.lrHiddenSource).toBeUndefined();
+        expect(dataUiP.dataset.lrHiddenSource).toBeUndefined();
+        expect(article.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+      });
+
+      // 4) Move an inline child span out of active trimP into #luminaread-root decoy -> trimP updates translation
+      decoyRoot.appendChild(trimSecret);
+      await vi.waitFor(
+        () => {
+          const trimBlock = trimP.nextElementSibling as HTMLElement | null;
+          expect(trimBlock?.dataset.lrLoading).toBe('false');
+          expect(trimBlock?.textContent).toBe('译文：Visible prefix stays here.');
+        },
+        { timeout: 1_500 },
+      );
+
+      // 5) Trigger trailing afterP and verify contextBefore excludes every pruned decoy source and its old translation
+      triggerVisible(ioRecords[0], [afterP]);
+      await vi.waitFor(() => {
+        const afterBlock = afterP.nextElementSibling as HTMLElement | null;
+        expect(afterBlock?.dataset.lrLoading).toBe('false');
+      });
+
+      const afterBatch = capturedBatches.find((b) =>
+        b.texts.some((t) => t.includes('Final visible paragraph')),
+      );
+      expect(afterBatch).toBeDefined();
+      expect(afterBatch?.contextBefore).toContain('[Heading] Article Heading For Decoy Reparenting');
+      expect(afterBatch?.contextBefore).not.toContain('Direct paragraph moved');
+      expect(afterBatch?.contextBefore).not.toContain('直接移入隐藏decoy的旧译文_MUST_VANISH');
+      expect(afterBatch?.contextBefore).not.toContain('Subtree paragraph moved');
+      expect(afterBatch?.contextBefore).not.toContain('子树移入隐藏decoy的旧译文_MUST_VANISH');
+      expect(afterBatch?.contextBefore).not.toContain('lr-bilingual-block decoy');
+      expect(afterBatch?.contextBefore).not.toContain('data-lr-ui decoy');
+
+      // 6) Return directP back into article -> cleanly rediscovered because tracking was completely cleared
+      article.appendChild(directP);
+      await vi.waitFor(
+        () => {
+          expect(ioRecords[0].elements.has(directP)).toBe(true);
+        },
+        { timeout: 1_200 },
+      );
+    });
+
     it('preserves pre-existing host-owned #luminaread-root and #luminaread-page-markers-style decoy nodes across mount and teardown (F-003)', async () => {
       const EXT_ID = 'luminaread-decoy-test-ext';
       type MsgListener = (

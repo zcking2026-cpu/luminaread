@@ -3,6 +3,7 @@ import { createLlmClient } from '../../src/llm/client';
 import { resetStreamOptionsDowngradeCacheForTest } from '../../src/llm/adapters/openai-compatible';
 import { LlmError, type LlmFinishReason, type LlmStreamEvent } from '../../src/llm/types';
 import { estimateMessagesTokens, estimateTextTokens } from '../../src/shared/utils/pricing';
+import { MAX_STREAM_RESPONSE_BYTES } from '../../src/shared/validation/limits';
 import type { ProviderConfig } from '../../src/shared/types/settings';
 
 function makeSseResponse(chunks: string[], status = 200): Response {
@@ -995,5 +996,128 @@ describe('LLM client usage normalization and partialUsage', () => {
     expect(gemRes.text).toBe('Other stop');
     expect(gemRes.finishReason).toBe('unknown');
     expect(gemRes.usage.unknownOutcome).toBeUndefined();
+  });
+
+  it('preserves partialUsage, usageBreakdown, and accurate unknownOutcome when RESPONSE_TOO_LARGE aborts a paid stream (F-009)', async () => {
+    const messages = [{ role: 'user' as const, content: 'Translate this long passage.' }];
+    const expPrompt = estimateMessagesTokens(messages);
+    const makeOversizedSse = (prefixFrames: string[]): Response => {
+      const encoder = new TextEncoder();
+      const chunkSize = 256 * 1024;
+      const overflowingChunks = Math.ceil(MAX_STREAM_RESPONSE_BYTES / chunkSize) + 2;
+      const filler = new Uint8Array(chunkSize).fill(65); // 'A'
+      let prefixSent = false;
+      let sentChunks = 0;
+
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!prefixSent) {
+            prefixSent = true;
+            for (const frame of prefixFrames) {
+              controller.enqueue(encoder.encode(frame));
+            }
+            return;
+          }
+          if (sentChunks < overflowingChunks) {
+            sentChunks += 1;
+            controller.enqueue(filler);
+          } else {
+            controller.close();
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    // 1) Byte cap hit AFTER emitting delta & eager usage (unconfirmed terminal) -> preserves usage + breakdown + unknownOutcome: true
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeOversizedSse([
+          'data: {"candidates":[{"content":{"parts":[{"text":"Partial gemini"}]}}],"usageMetadata":{"promptTokenCount":90,"cachedContentTokenCount":45,"candidatesTokenCount":6,"thoughtsTokenCount":14,"totalTokenCount":110}}\n\n',
+        ]),
+      ),
+    );
+
+    let caughtUnconfirmedMid: unknown;
+    try {
+      await createLlmClient(geminiConfig).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtUnconfirmedMid = err;
+    }
+    expect(caughtUnconfirmedMid).toBeInstanceOf(LlmError);
+    expect((caughtUnconfirmedMid as LlmError).code).toBe('RESPONSE_TOO_LARGE');
+    expect((caughtUnconfirmedMid as LlmError).unknownOutcome).toBe(true);
+    expect((caughtUnconfirmedMid as LlmError).partialUsage).toEqual({
+      promptTokens: 90,
+      completionTokens: 20,
+      totalTokens: 110,
+      source: 'api',
+      unknownOutcome: true,
+    });
+    expect((caughtUnconfirmedMid as LlmError).usageBreakdown).toEqual({
+      cachedInputTokens: 45,
+      reasoningTokens: 14,
+    });
+
+    // 2) Byte cap hit AFTER provider already confirmed terminal -> preserves usage + breakdown WITHOUT unknownOutcome
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeOversizedSse([
+          'data: {"candidates":[{"content":{"parts":[{"text":"Confirmed gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":70,"cachedContentTokenCount":30,"candidatesTokenCount":8,"thoughtsTokenCount":12,"totalTokenCount":90}}\n\n',
+        ]),
+      ),
+    );
+
+    let caughtConfirmedMid: unknown;
+    try {
+      await createLlmClient(geminiConfig).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtConfirmedMid = err;
+    }
+    expect(caughtConfirmedMid).toBeInstanceOf(LlmError);
+    expect((caughtConfirmedMid as LlmError).code).toBe('RESPONSE_TOO_LARGE');
+    expect((caughtConfirmedMid as LlmError).unknownOutcome).toBeUndefined();
+    expect((caughtConfirmedMid as LlmError).partialUsage).toEqual({
+      promptTokens: 70,
+      completionTokens: 20,
+      totalTokens: 90,
+      source: 'api',
+    });
+    expect((caughtConfirmedMid as LlmError).usageBreakdown).toEqual({
+      cachedInputTokens: 30,
+      reasoningTokens: 12,
+    });
+
+    // 3) Byte cap hit BEFORE any complete SSE frame yields text or usage -> attaches prompt-only partialUsage + unknownOutcome: true
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeOversizedSse(['data: {"choices":[{"delta":{"content":"no-frame-delimiter-yet']),
+      ),
+    );
+
+    let caughtBeforeFrame: unknown;
+    try {
+      await createLlmClient(localMagpie).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtBeforeFrame = err;
+    }
+    expect(caughtBeforeFrame).toBeInstanceOf(LlmError);
+    expect((caughtBeforeFrame as LlmError).code).toBe('RESPONSE_TOO_LARGE');
+    expect((caughtBeforeFrame as LlmError).unknownOutcome).toBe(true);
+    expect((caughtBeforeFrame as LlmError).usageBreakdown).toBeUndefined();
+    expect((caughtBeforeFrame as LlmError).partialUsage).toEqual({
+      promptTokens: expPrompt,
+      completionTokens: 0,
+      totalTokens: expPrompt,
+      source: 'estimated',
+      unknownOutcome: true,
+    });
   });
 });

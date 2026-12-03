@@ -1831,7 +1831,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
           `Expected luminaread-site-content registered for ${pageOriginPattern}, got ${JSON.stringify(registeredAfterEnable)}`,
         );
 
-        const autoAttachUrl = `${pageUrl}?autoattach=1`;
+        const autoAttachUrl = `http://127.0.0.1:${servers.pagePort}/article-autoattach?autoattach=1`;
         const autoAttachPage = await openTrackedTarget(cdp, autoAttachUrl, { activate: true });
         await waitForCondition(
           async () => {
@@ -1894,6 +1894,9 @@ async function runScenario2GrantedRuntime(browser, servers) {
           const exceptions = [];
 
           try {
+            const beforeTargets = await cdp.send('Target.getTargets');
+            const existingTargetIds = new Set(beforeTargets.targetInfos.map((t) => t.targetId));
+
             if (attemptMode === 'action_popup') {
               const openPopupAttempt = await evalInSession(
                 cdp,
@@ -1921,6 +1924,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
                   const targets = await cdp.send('Target.getTargets');
                   return targets.targetInfos.find(
                     (t) =>
+                      !existingTargetIds.has(t.targetId) &&
                       typeof t.url === 'string' &&
                       (t.url === popupUrl || t.url.startsWith(`${popupUrl}?`) || t.url.startsWith(`${popupUrl}#`)),
                   );
@@ -1962,6 +1966,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
                   const targets = await cdp.send('Target.getTargets');
                   return targets.targetInfos.find(
                     (t) =>
+                      !existingTargetIds.has(t.targetId) &&
                       t.type === 'page' &&
                       typeof t.url === 'string' &&
                       (t.url === popupUrl || t.url.startsWith(`${popupUrl}?`) || t.url.startsWith(`${popupUrl}#`)),
@@ -2025,6 +2030,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
               },
             );
 
+            let lastUiSnap = null;
             await waitForCondition(
               async () => {
                 if (sessionClosed) throw new Error('popup target closed before PopupApp ready');
@@ -2044,12 +2050,16 @@ async function runScenario2GrantedRuntime(browser, servers) {
                     return {
                       hasShell: Boolean(shell),
                       hasRestrictedNotice: Boolean(notice),
+                      noticeText: notice?.textContent?.trim() || null,
                       hasOffActive: offBtn?.getAttribute('aria-pressed') === 'true',
+                      bilingualPressed: bilingualBtn?.getAttribute('aria-pressed') ?? null,
                       hasBilingualEnabled: Boolean(bilingualBtn && !bilingualBtn.disabled),
                       siteAutoAttachPressed: siteToggleBtn?.getAttribute('aria-pressed') === 'true',
+                      siteToggleText: siteToggleBtn?.textContent?.trim() || null,
                     };
                   })()`,
                 );
+                lastUiSnap = uiSnap;
                 return uiSnap.hasShell &&
                   !uiSnap.hasRestrictedNotice &&
                   uiSnap.hasOffActive &&
@@ -2063,7 +2073,9 @@ async function runScenario2GrantedRuntime(browser, servers) {
                 intervalMs: 120,
                 description: `packaged PopupApp ready with non-restricted auto-attached article tab and enabled bilingual button (${attemptMode})`,
               },
-            );
+            ).catch((err) => {
+              throw new Error(`${err.message} | lastUiSnap=${JSON.stringify(lastUiSnap)}`);
+            });
 
             const clicked = await evalInSession(
               cdp,
@@ -2129,13 +2141,22 @@ async function runScenario2GrantedRuntime(browser, servers) {
         };
 
         let popupRun;
+        let actionPopupError = null;
         try {
           popupRun = await operatePackagedPopup('action_popup');
-        } catch {
+        } catch (err) {
+          actionPopupError = err instanceof Error ? err.message : String(err);
           // Some headless browsers (e.g. Edge --headless=new) auto-dismiss transient action popups on focus loss;
           // fall back to a background popup.html tab in the exact article window so chrome.tabs.query({ active: true, currentWindow: true })
           // still selects the unmodified active article tab.
-          popupRun = await operatePackagedPopup('background_tab_in_article_window');
+          try {
+            popupRun = await operatePackagedPopup('background_tab_in_article_window');
+          } catch (fallbackErr) {
+            const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+            throw new Error(
+              `${fallbackMsg} | action_popup_error=${actionPopupError}`,
+            );
+          }
         }
         popupMode = popupRun.popupMode;
         const {

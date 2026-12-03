@@ -37,9 +37,9 @@ export function resetStreamOptionsDowngradeCacheForTest(): void {
 const STREAM_OPTIONS_DETAIL_REJECTION_RE =
   /\b(?:extra_forbidden|value_error|unsupported|unknown|unrecognized|extra|invalid|not[-_\s]?allowed|unexpected|forbidden|disallowed|schema|additional\s+properties|not\s+permitted|not\s+supported|does\s+not\s+support|does\s+not\s+exist|cannot\s+use)\b/i;
 const STREAM_OPTIONS_CLAUSE_BEFORE_RE =
-  /\b(?:unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden|not\s+(?:allowed|permitted|supported)|does\s+not\s+support)(?:\s+(?:request|body|json))?(?:\s+(?:parameter|field|property|option|key|argument|input|setting)s?)?(?:\s+supplied)?(?:\s+(?:named|called))?(?:\s*[:=]\s*|\s+)['"`]?(?:stream_options(?:\.include_usage)?|include_usage)['"`]?(?=$|[\s.,;:!?)\]}"'])/i;
+  /\b(?:unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden|not\s+(?:allowed|permitted|supported)|does\s+not\s+support)(?:\s+(?:request|body|json))?(?:\s+(?:parameter|field|property|option|key|argument|input|setting)s?)?(?:\s+supplied)?(?:\s+(?:named|called))?(?:\s*[:=]\s*|\s+)['"`]?(?:stream_options\.include_usage|stream_options|include_usage)['"`]?(?=$|[\s,;:!?)\]}"']|\.(?=$|\s|[)\]}"']))/i;
 const STREAM_OPTIONS_CLAUSE_AFTER_RE =
-  /(?:^|[\s([{"'`])(?:stream_options(?:\.include_usage)?|include_usage)['"`]?\s*(?:is\s+(?:not\s+(?:supported|allowed|permitted|recognized|valid)|(?:an?\s+)?(?:unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden)(?:\s+(?:parameter|field|property|option|key|argument|input|setting))?)|(?:parameter|field|property|option|key|argument|input|setting)\s+(?:is\s+)?(?:not\s+(?:supported|allowed|permitted|recognized|valid)|unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden)|[:=]\s*(?:extra\s+(?:fields?|inputs?)\s+(?:(?:is|are)\s+)?not\s+permitted|unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden|not\s+(?:supported|allowed|permitted))|(?:not\s+(?:supported|allowed|permitted)|unsupported|unknown|unrecognized|unexpected|forbidden|disallowed))(?=$|[\s.,;:!?)\]}"'])/i;
+  /(?:^|[\s([{"'`])(?:stream_options\.include_usage|stream_options|include_usage)['"`]?\s*(?:is\s+(?:not\s+(?:supported|allowed|permitted|recognized|valid)|(?:an?\s+)?(?:unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden)(?:\s+(?:parameter|field|property|option|key|argument|input|setting))?)|(?:parameter|field|property|option|key|argument|input|setting)\s+(?:is\s+)?(?:not\s+(?:supported|allowed|permitted|recognized|valid)|unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden)|[:=]\s*(?:extra\s+(?:fields?|inputs?)\s+(?:(?:is|are)\s+)?not\s+permitted|unknown|unrecognized|unsupported|invalid|unexpected|extra|disallowed|forbidden|not\s+(?:supported|allowed|permitted))|(?:not\s+(?:supported|allowed|permitted)|unsupported|unknown|unrecognized|unexpected|forbidden|disallowed))(?=$|[\s,;:!?)\]}"']|\.(?=$|\s|[)\]}"']))/i;
 const UNRELATED_400_ERROR_RE =
   /context_length|maximum context|token limit|model_not_found|model .* not found|insufficient_quota|billing|content_policy|content_filter|safety|invalid_api_key|authentication|unauthorized|rate_limit/i;
 
@@ -121,72 +121,75 @@ function isStreamOptionsUnsupported400(errBody: string): boolean {
   const trimmed = errBody.trim();
   if (!trimmed) return false;
 
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
-      const errObj =
-        record.error && typeof record.error === 'object' && !Array.isArray(record.error)
-          ? (record.error as Record<string, unknown>)
-          : null;
-
-      const structuredCodeText = [record.code, record.type, errObj?.code, errObj?.type]
-        .filter(isNonEmptyString)
-        .join(' ');
-      if (structuredCodeText && UNRELATED_400_ERROR_RE.test(structuredCodeText)) {
-        return false;
-      }
-
-      const diagnosticStrings = collectRecognizedDiagnosticStrings(record, errObj);
-
-      const structuredParam = isNonEmptyString(errObj?.param)
-        ? errObj.param
-        : isNonEmptyString(record.param)
-          ? record.param
-          : undefined;
-      if (structuredParam !== undefined) {
-        if (!isStreamOptionsParamName(structuredParam)) {
-          return false;
-        }
-        return !diagnosticStrings.some((s) => UNRELATED_400_ERROR_RE.test(s));
-      }
-
-      if (Array.isArray(record.detail)) {
-        let hasAnyLoc = false;
-        let hasStreamOptionsRejection = false;
-        for (const item of record.detail) {
-          if (!item || typeof item !== 'object') continue;
-          const detailItem = item as { loc?: unknown; type?: unknown; msg?: unknown };
-          const loc = Array.isArray(detailItem.loc) ? detailItem.loc : [];
-          if (loc.length === 0) continue;
-          hasAnyLoc = true;
-          if (isSupportedStreamOptionsLoc(loc)) {
-            const detailType = typeof detailItem.type === 'string' ? detailItem.type : '';
-            const detailMsg = typeof detailItem.msg === 'string' ? detailItem.msg : '';
-            const detailText = `${detailType} ${detailMsg}`;
-            if (
-              STREAM_OPTIONS_DETAIL_REJECTION_RE.test(detailText) &&
-              !UNRELATED_400_ERROR_RE.test(detailText)
-            ) {
-              hasStreamOptionsRejection = true;
-            }
-          }
-        }
-        if (hasAnyLoc) {
-          return hasStreamOptionsRejection;
-        }
-      }
-
-      if (diagnosticStrings.some((s) => UNRELATED_400_ERROR_RE.test(s))) {
-        return false;
-      }
-      return diagnosticStrings.some((s) => hasDirectStreamOptionsRejectionClause(s));
-    }
+    parsed = JSON.parse(trimmed);
   } catch {
     // Non-JSON error body falls through to direct clause text checks
+    return hasDirectStreamOptionsRejectionClause(trimmed);
   }
 
-  return hasDirectStreamOptionsRejectionClause(trimmed);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const errObj =
+    record.error && typeof record.error === 'object' && !Array.isArray(record.error)
+      ? (record.error as Record<string, unknown>)
+      : null;
+
+  const structuredCodeText = [record.code, record.type, errObj?.code, errObj?.type]
+    .filter(isNonEmptyString)
+    .join(' ');
+  if (structuredCodeText && UNRELATED_400_ERROR_RE.test(structuredCodeText)) {
+    return false;
+  }
+
+  const diagnosticStrings = collectRecognizedDiagnosticStrings(record, errObj);
+
+  const structuredParam = isNonEmptyString(errObj?.param)
+    ? errObj.param
+    : isNonEmptyString(record.param)
+      ? record.param
+      : undefined;
+  if (structuredParam !== undefined) {
+    if (!isStreamOptionsParamName(structuredParam)) {
+      return false;
+    }
+    return !diagnosticStrings.some((s) => UNRELATED_400_ERROR_RE.test(s));
+  }
+
+  if (Array.isArray(record.detail)) {
+    let hasAnyLoc = false;
+    let hasStreamOptionsRejection = false;
+    for (const item of record.detail) {
+      if (!item || typeof item !== 'object') continue;
+      const detailItem = item as { loc?: unknown; type?: unknown; msg?: unknown };
+      const loc = Array.isArray(detailItem.loc) ? detailItem.loc : [];
+      if (loc.length === 0) continue;
+      hasAnyLoc = true;
+      if (isSupportedStreamOptionsLoc(loc)) {
+        const detailType = typeof detailItem.type === 'string' ? detailItem.type : '';
+        const detailMsg = typeof detailItem.msg === 'string' ? detailItem.msg : '';
+        const detailText = `${detailType} ${detailMsg}`;
+        if (
+          STREAM_OPTIONS_DETAIL_REJECTION_RE.test(detailText) &&
+          !UNRELATED_400_ERROR_RE.test(detailText)
+        ) {
+          hasStreamOptionsRejection = true;
+        }
+      }
+    }
+    if (hasAnyLoc) {
+      return hasStreamOptionsRejection;
+    }
+  }
+
+  if (diagnosticStrings.some((s) => UNRELATED_400_ERROR_RE.test(s))) {
+    return false;
+  }
+  return diagnosticStrings.some((s) => hasDirectStreamOptionsRejectionClause(s));
 }
 
 function canConsumeFallbackAttempt(options: StreamOptions): boolean {

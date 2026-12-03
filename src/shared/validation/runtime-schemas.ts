@@ -102,6 +102,9 @@ const MAX_DERIVED_EVENT_ID_CHARS =
 const MAX_DERIVED_ITEM_ID_CHARS = MAX_DERIVED_WORD_SENSE_ITEM_ID_CHARS;
 const MAX_TOKEN_CHARS = 256;
 const MAX_URL_CHARS = 2048;
+// Raw URLs up to MAX_URL_CHARS expand up to 9x under UTF-8 percent-encoding in normalizePageUrl()/new URL()
+// (3-byte UTF-8 BMP chars like CJK expand 9 ASCII chars per UTF-16 code unit; 4-byte pairs expand 6x/unit).
+const MAX_DERIVED_SOURCE_ID_CHARS = MAX_URL_CHARS * 12;
 const MAX_DOMAIN_CHARS = 253;
 const MAX_API_KEY_CHARS = 4096;
 const MAX_MODEL_NAME_CHARS = 256;
@@ -2646,11 +2649,13 @@ function validateLearningSourceEntry(
 ): ValidationResult<{ source: LearningSource; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    maxLen: MAX_DERIVED_SOURCE_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
-  const normalizedUrlRaw = validateString(raw.normalizedUrl, `${field}.normalizedUrl`, {});
+  const normalizedUrlRaw = validateString(raw.normalizedUrl, `${field}.normalizedUrl`, {
+    maxLen: MAX_DERIVED_SOURCE_ID_CHARS,
+  });
   if (!normalizedUrlRaw.ok) return normalizedUrlRaw;
   const { url: normalizedUrl, sanitized } = sanitizeSourceUrlWithCounter(normalizedUrlRaw.value);
   const title = validateString(raw.title, `${field}.title`, {});
@@ -3146,7 +3151,7 @@ function validateLearningItemV2Entry(
   const kind = validateEnum<LearningItemKind>(raw.kind, `${field}.kind`, ['word_sense', 'sentence']);
   if (!kind.ok) return kind;
   const sourceId = validateString(raw.sourceId, `${field}.sourceId`, {
-    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    maxLen: MAX_DERIVED_SOURCE_ID_CHARS,
     nonEmpty: true,
   });
   if (!sourceId.ok) return sourceId;

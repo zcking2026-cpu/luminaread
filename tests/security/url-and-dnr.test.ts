@@ -15,6 +15,7 @@ import {
 import { createLlmClient } from '../../src/llm/client';
 import { resetStreamOptionsDowngradeCacheForTest } from '../../src/llm/adapters/openai-compatible';
 import { LlmError } from '../../src/llm/types';
+import { estimateMessagesTokens } from '../../src/shared/utils/pricing';
 import { DEFAULT_SETTINGS, type ProviderConfig, type Settings } from '../../src/shared/types/settings';
 import {
   LLM_DIAGNOSTIC_TIMEOUT_MS,
@@ -769,14 +770,24 @@ describe('LLM client & adapters URL validation, redirect rejection, permission c
     for (const provider of providers) {
       const { response, cancelled } = makeStreamingBytesResponse(chunkSize, overflowingChunks);
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+      const messages = [{ role: 'user' as const, content: 'hi' }];
+      const expPrompt = estimateMessagesTokens(messages);
       let caught: unknown;
       try {
-        await createLlmClient(provider).streamChatWithUsage([{ role: 'user', content: 'hi' }]);
+        await createLlmClient(provider).streamChatWithUsage(messages);
       } catch (err) {
         caught = err;
       }
       expect(caught).toBeInstanceOf(LlmError);
       expect((caught as LlmError).code).toBe('RESPONSE_TOO_LARGE');
+      expect((caught as LlmError).unknownOutcome).toBe(true);
+      expect((caught as LlmError).partialUsage).toEqual({
+        promptTokens: expPrompt,
+        completionTokens: 0,
+        totalTokens: expPrompt,
+        source: 'estimated',
+        unknownOutcome: true,
+      });
       expect(cancelled()).toBe(true);
     }
 

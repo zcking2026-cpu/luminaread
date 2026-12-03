@@ -424,9 +424,9 @@ function buildRestoreInputs(bundle: AnyExportBundle): {
   wordGroups: RestoreWordGroupInput[];
   sentences: RestoreSentenceInput[];
 } {
-  // For v2 bundles, canonical learningItems is the source of truth whenever present;
-  // only fall back to v1/compatibility projections when v1 or learningItems is empty.
-  if (bundle.version === 2 && bundle.learningItems.length > 0) {
+  // For v2 bundles, canonical learningItems is always the sole source of truth,
+  // including when empty (never fall back to compatibility words/sentences projections).
+  if (bundle.version === 2) {
     const wordGroupsMap = new Map<string, LearningItem[]>();
     const sentenceItems: LearningItem[] = [];
 
@@ -753,6 +753,7 @@ async function importValidatedBundleAtomic(
       string,
       { itemId: string; targetId: string; senseId?: string }
     >();
+    const incomingWordIdToResolvedWordId = new Map<string, string>();
     const incomingSentenceIdToResolved = new Map<string, string>();
 
     for (const group of wordGroups) {
@@ -766,6 +767,7 @@ async function importValidatedBundleAtomic(
           }
           existingWordIds.add(targetWordId);
         }
+        incomingWordIdToResolvedWordId.set(group.incomingWordId, targetWordId);
         const existingByDedupe = new Map(existingSiblings.map((s) => [s.dedupeKey, s]));
         const usedSenseIds = new Set(existingSiblings.map((s) => s.senseId ?? ''));
         const mergedInflections = mergeNormalizedInflections(
@@ -867,6 +869,7 @@ async function importValidatedBundleAtomic(
           targetWordId = makeImportId('word');
         }
         existingWordIds.add(targetWordId);
+        incomingWordIdToResolvedWordId.set(group.incomingWordId, targetWordId);
         const usedSenseIds = new Set<string>();
         const usedSenseOrders = new Set<number>();
         const inserted: LearningItem[] = [];
@@ -1123,6 +1126,14 @@ async function importValidatedBundleAtomic(
               : evt.itemId;
           const resolved =
             lookupItemId !== null ? incomingItemIdToResolved.get(lookupItemId) : undefined;
+          const resolvedWordTargetId =
+            evt.targetType === 'word' && evt.itemId === null && evt.senseId === null
+              ? incomingWordIdToResolvedWordId.get(evt.targetId)
+              : undefined;
+          const resolvedSentenceTargetId =
+            evt.targetType === 'sentence' && evt.itemId === null && evt.senseId === null
+              ? incomingSentenceIdToResolved.get(evt.targetId)
+              : undefined;
           let toPut: LearningEvent;
           if (resolved) {
             toPut = {
@@ -1130,6 +1141,20 @@ async function importValidatedBundleAtomic(
               itemId: resolved.itemId,
               targetId: resolved.targetId,
               senseId: evt.targetType === 'word' ? (resolved.senseId ?? evt.senseId) : null,
+            };
+          } else if (resolvedWordTargetId !== undefined) {
+            toPut = {
+              ...evt,
+              itemId: null,
+              targetId: resolvedWordTargetId,
+              senseId: null,
+            };
+          } else if (resolvedSentenceTargetId !== undefined) {
+            toPut = {
+              ...evt,
+              itemId: null,
+              targetId: resolvedSentenceTargetId,
+              senseId: null,
             };
           } else {
             const typedLiveTargetIds =

@@ -592,7 +592,7 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(parsed).toEqual([expectedFirst, 'second\n  nested item']);
   });
 
-  it('F-005: bounds marker recognition state on 10,000 leading spaces and <<<P + 10,000 zeros 1-char chunks while keeping valid indented zero-padded markers', () => {
+  it('F-005: recognizes >32-space indented and >10-digit leading-zero markers identically to batch grammar while rejecting huge/duplicate markers from confirming sections', () => {
     // 1) Valid indented zero-padded marker streaming 1 char per chunk
     const validParser = createSectionedTranslationParser(2);
     const validInput = '   <<<P001>>>\n第一段\n   <<<P002>>>\n第二段';
@@ -601,65 +601,149 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     }
     expect(validParser.finalize()).toEqual({ 0: '第一段', 1: '第二段' });
 
-    // 2) Boundary check: 32 spaces & 10 digits accepted; 33 spaces or 11 digits stay literal
-    const maxValidParser = createSectionedTranslationParser(2);
-    maxValidParser.pushIncremental(`<<<P1>>>\n第一段\n${' '.repeat(32)}<<<P0000000002>>>\n第二段`);
-    expect(maxValidParser.finalize()).toEqual({ 0: '第一段', 1: '第二段' });
+    // 2) >32 leading spaces + <<<P2>>> followed by <<<P3>>>: P2 must NOT merge into P1 (both truncated and complete)
+    const indentedStream =
+      `<<<P1>>>\n第一段译文\n${' '.repeat(33)}<<<P2>>>\n第二段译文\n<<<P3>>>\n第三段未完`;
+    const indentedParser = createSectionedTranslationParser(3);
+    const p1Step = indentedParser.pushIncremental('<<<P1>>>\n第一段译文\n');
+    expect(p1Step.completed).toEqual({});
+    expect(p1Step.readPartialText()).toBe('第一段译文');
 
-    const overIndentParser = createSectionedTranslationParser(2);
-    overIndentParser.pushIncremental(`<<<P1>>>\n第一段\n${' '.repeat(33)}<<<P2>>>\n非标记`);
-    expect(overIndentParser.finalize()).toEqual({
-      0: `第一段\n${' '.repeat(33)}<<<P2>>>\n非标记`,
+    const p2Step = indentedParser.pushIncremental(`${' '.repeat(33)}<<<P2>>>\n第二段译文\n`);
+    expect(p2Step.newlyCompleted).toEqual([{ index: 0, text: '第一段译文' }]);
+    expect(p2Step.completed).toEqual({ 0: '第一段译文' });
+    expect(p2Step.partialIndex).toBe(1);
+    expect(p2Step.readPartialText()).toBe('第二段译文');
+
+    const p3Step = indentedParser.pushIncremental('<<<P3>>>\n第三段未完');
+    expect(p3Step.newlyCompleted).toEqual([{ index: 1, text: '第二段译文' }]);
+    expect(p3Step.completed).toEqual({ 0: '第一段译文', 1: '第二段译文' });
+    expect(indentedParser.finalize({ truncated: true })).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+    });
+    expect(indentedParser.finalize({ truncated: false })).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+      2: '第三段未完',
+    });
+    expect(finalizeSectionedTranslationStream(indentedStream, 3)).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+      2: '第三段未完',
     });
 
-    const overDigitsParser = createSectionedTranslationParser(2);
-    overDigitsParser.pushIncremental(`<<<P1>>>\n第一段\n<<<P${'0'.repeat(10)}2>>>\n非标记`);
-    expect(overDigitsParser.finalize()).toEqual({
-      0: `第一段\n<<<P${'0'.repeat(10)}2>>>\n非标记`,
+    // 3) >10-digit leading-zero in-range marker (<<<P000000000002>>>) & inline text after >>>
+    const zeroPadParser = createSectionedTranslationParser(2);
+    zeroPadParser.pushIncremental('<<<P1>>>\n第一段\n<<<P000000000002>>>  第二段');
+    expect(zeroPadParser.finalize({ truncated: true })).toEqual({ 0: '第一段' });
+    expect(zeroPadParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
     });
 
-    // 3) Pathological 10,000 leading spaces arriving 1 char per chunk (before & inside active section)
+    // 4) Huge out-of-range marker (<<<P999999999999999>>>), <<<P0>>>, and indented zero-padded duplicate <<<P1>>>
+    //    must NEVER confirm P1 even if a later valid marker arrives
+    const hugeOobParser = createSectionedTranslationParser(3);
+    hugeOobParser.pushIncremental('<<<P1>>>\n第一段\n<<<P999999999999999>>>\n越界内容\n<<<P2>>>\n第二段');
+    expect(hugeOobParser.finalize({ truncated: true })).toEqual({});
+    expect(hugeOobParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+
+    const zeroMarkerParser = createSectionedTranslationParser(2);
+    zeroMarkerParser.pushIncremental('<<<P1>>>\n第一段\n<<<P0>>>\n零号伪造\n<<<P2>>>\n第二段');
+    expect(zeroMarkerParser.finalize({ truncated: true })).toEqual({});
+    expect(zeroMarkerParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+
+    const indentedDupParser = createSectionedTranslationParser(2);
+    indentedDupParser.pushIncremental(
+      `<<<P1>>>\n第一段\n${' '.repeat(40)}<<<P000000000001>>>\n伪造覆盖\n<<<P2>>>\n第二段`,
+    );
+    expect(indentedDupParser.finalize({ truncated: true })).toEqual({});
+    expect(indentedDupParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+
+    // 5) EOF edge cases: final marker without trailing newline vs partial marker at EOF
+    const eofMarkerOnly = createSectionedTranslationParser(2);
+    eofMarkerOnly.pushIncremental('<<<P1>>>\n第一段\n<<<P2>>>');
+    expect(eofMarkerOnly.finalize({ truncated: true })).toEqual({ 0: '第一段' });
+    expect(eofMarkerOnly.finalize({ truncated: false })).toEqual({ 0: '第一段' });
+
+    const eofPartialMarker = createSectionedTranslationParser(2);
+    const eofStep = eofPartialMarker.pushIncremental('<<<P1>>>\n第一段\n   <<<P0002');
+    expect(eofStep.readPartialText()).toBe('第一段');
+    expect(eofPartialMarker.finalize({ truncated: true })).toEqual({});
+    expect(eofPartialMarker.finalize({ truncated: false })).toEqual({ 0: '第一段\n   <<<P0002' });
+  });
+
+  it('F-005: keeps O(1) scanner state and linear O(N) performance on 50,000 leading spaces and 50,000 digits pushed in small chunks', () => {
+    // 1) 50,000 leading spaces pushed as 1-char chunks before <<<P001>>>, as a blank line, and directly indenting <<<P002>>>
     const spaceParser = createSectionedTranslationParser(2);
     const startSpacesMs = performance.now();
-    for (let i = 0; i < 10_000; i += 1) {
+    for (let i = 0; i < 50_000; i += 1) {
       spaceParser.push(' ');
     }
     spaceParser.push('   <<<P001>>>\n第一段\n');
-    for (let i = 0; i < 10_000; i += 1) {
+    for (let i = 0; i < 50_000; i += 1) {
       spaceParser.push(' ');
     }
-    spaceParser.push('\n   <<<P002>>>\n第二段');
+    spaceParser.push('\n');
+    for (let i = 0; i < 50_000; i += 1) {
+      spaceParser.push(' ');
+    }
+    const p2Step = spaceParser.push('<<<P002>>>\n第二段');
     const spacesResult = spaceParser.finalize();
     const spacesElapsedMs = performance.now() - startSpacesMs;
 
-    expect(spacesElapsedMs).toBeLessThan(150);
+    expect(p2Step.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    expect(spacesElapsedMs).toBeLessThan(250);
     expect(spacesResult).toEqual({ 0: '第一段', 1: '第二段' });
 
-    // 4) Pathological <<<P + 10,000 zeros arriving 1 char per chunk
-    const zerosParser = createSectionedTranslationParser(2);
+    // 2) Pathological <<<P + 50,000 zeros arriving as 1-char chunks (both literal flush on \n and valid resolution on 2>>>)
+    const zerosLiteralParser = createSectionedTranslationParser(2);
     const startZerosMs = performance.now();
     for (const ch of '<<<P') {
-      zerosParser.pushIncremental(ch);
+      zerosLiteralParser.pushIncremental(ch);
     }
-    for (let i = 0; i < 10_000; i += 1) {
-      zerosParser.pushIncremental('0');
+    for (let i = 0; i < 50_000; i += 1) {
+      zerosLiteralParser.pushIncremental('0');
     }
-    zerosParser.pushIncremental('\n   <<<P001>>>\n第一段\n');
+    zerosLiteralParser.pushIncremental('\n   <<<P001>>>\n第一段\n');
     for (const ch of '<<<P') {
-      zerosParser.pushIncremental(ch);
+      zerosLiteralParser.pushIncremental(ch);
     }
-    for (let i = 0; i < 10_000; i += 1) {
-      zerosParser.pushIncremental('0');
+    for (let i = 0; i < 50_000; i += 1) {
+      zerosLiteralParser.pushIncremental('0');
     }
-    zerosParser.pushIncremental('\n   <<<P002>>>\n第二段');
-    const zerosResult = zerosParser.finalize();
+    zerosLiteralParser.pushIncremental('\n   <<<P002>>>\n第二段');
+    const zerosResult = zerosLiteralParser.finalize();
     const zerosElapsedMs = performance.now() - startZerosMs;
 
-    expect(zerosElapsedMs).toBeLessThan(150);
+    expect(zerosElapsedMs).toBeLessThan(250);
     expect(zerosResult).toEqual({
-      0: `第一段\n<<<P${'0'.repeat(10_000)}`,
+      0: `第一段\n<<<P${'0'.repeat(50_000)}`,
       1: '第二段',
     });
+
+    const zerosValidParser = createSectionedTranslationParser(2);
+    const startValidZerosMs = performance.now();
+    zerosValidParser.push('<<<P1>>>\n第一段\n<<<P');
+    for (let i = 0; i < 50_000; i += 1) {
+      zerosValidParser.push('0');
+    }
+    const validZeroStep = zerosValidParser.push('2>>>\n第二段');
+    const validZerosElapsedMs = performance.now() - startValidZerosMs;
+
+    expect(validZerosElapsedMs).toBeLessThan(250);
+    expect(validZeroStep.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    expect(zerosValidParser.finalize()).toEqual({ 0: '第一段', 1: '第二段' });
   });
 
   it('F-007: strictly rejects duplicate, ambiguous normalized, and oversized puzzle option IDs and correctOptionId without truncation', () => {

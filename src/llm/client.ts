@@ -385,11 +385,12 @@ export function createLlmClient(config: ProviderConfig) {
           accumulatedText.length > 0 ||
           accumulatedThinking.length > 0 ||
           capturedRawUsage !== null;
-        const isTransportOrTimeout =
+        const isLocalReadInterruption =
           timedOut ||
           classified.code === 'TIMEOUT' ||
-          classified.code === 'NETWORK_ERROR';
-        const isExplicitProviderTerminal = !isTransportOrTimeout;
+          classified.code === 'NETWORK_ERROR' ||
+          classified.code === 'RESPONSE_TOO_LARGE';
+        const isExplicitProviderTerminal = !isLocalReadInterruption;
 
         if (isExplicitProviderTerminal && !hasPartialData) {
           emitErrorEvent(classified.message);
@@ -398,7 +399,7 @@ export function createLlmClient(config: ProviderConfig) {
           });
         }
 
-        const isUnknownOutcome = isTransportOrTimeout && !providerConfirmedTerminal;
+        const isUnknownOutcome = isLocalReadInterruption && !providerConfirmedTerminal;
         const partialUsage = buildPartialUsage(isUnknownOutcome);
         const partialBreakdown = extractUsageBreakdown(capturedRawUsage);
 

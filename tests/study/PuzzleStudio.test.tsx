@@ -1046,4 +1046,307 @@ describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
       feedback: feedbackText,
     });
   });
+
+  it('preserves failed imitation draft, feedback, and retry action across same-sentence puzzle switches and regeneration, while resetting on sentence switch', async () => {
+    const { entry: firstEntry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+    const { entry: secondEntry } = await upsertSentence({
+      sentence: 'What sustains curiosity is not certainty, but attentive doubt.',
+      translation: '维系好奇心的不是笃定，而是专注的怀疑。',
+      surroundingParagraph: 'What sustains curiosity is not certainty, but attentive doubt.',
+      sourceUrl: 'https://example.com/curiosity',
+      sourceTitle: 'On Curiosity',
+      dissection: { coreTrunk: '[What sustains...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+    await saveSentencePuzzle(firstEntry.id, { ...samplePuzzle, sentenceId: firstEntry.id });
+
+    const streamRecords: Array<{
+      req: StreamRequest;
+      handlers: {
+        onDelta: (t: string) => void;
+        onDone: (p: StreamDonePayload) => void;
+        onError: (e: { message: string; code: string }) => void;
+      };
+    }> = [];
+    const openStream = vi.fn((req: StreamRequest, handlers) => {
+      streamRecords.push({ req, handlers });
+      return { abort: vi.fn() };
+    });
+
+    render(
+      <PuzzleStudio
+        focusedSentenceId={firstEntry.id}
+        openStream={openStream}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    });
+
+    // Solve structure puzzle and trigger an imitation save failure
+    fireEvent.click(screen.getByRole('button', { name: /What makes the argument compelling/ }));
+    fireEvent.click(screen.getByText(/顺手试写一句（可选）/));
+
+    const draftText = 'What makes restraint persuasive is not silence, but proportion.';
+    const feedbackText = '层次清晰，proportion 呼应原句克制感很准确。';
+    const textarea = screen.getByPlaceholderText(/试着用相似的句式/) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: draftText } });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+
+    expect(streamRecords).toHaveLength(1);
+    expect(streamRecords[0].req.kind).toBe('IMITATION_FEEDBACK');
+
+    act(() => {
+      streamRecords[0].handlers.onDone({
+        fullProse: feedbackText,
+        imitationPersisted: false,
+      });
+    });
+
+    expect(textarea.value).toBe(draftText);
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试保存到本地' })).toBeInTheDocument();
+
+    // Switch puzzle type on the SAME sentence -> failed imitation state MUST be preserved
+    fireEvent.click(screen.getByRole('button', { name: '语义精辨题' }));
+    await waitFor(() => {
+      expect(streamRecords).toHaveLength(2);
+    });
+    expect(streamRecords[1].req.kind).toBe('GENERATE_PUZZLE');
+
+    // Preserved even while the nuance puzzle is still loading
+    expect((screen.getByPlaceholderText(/试着用相似的句式/) as HTMLTextAreaElement).value).toBe(
+      draftText,
+    );
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试保存到本地' })).toBeInTheDocument();
+
+    const nuancePrompt = '这里 restraint 相比 modesty 更强调哪一层语境含义？';
+    act(() => {
+      streamRecords[1].handlers.onDone({
+        fullProse: '',
+        puzzle: {
+          ...samplePuzzle,
+          puzzleId: 'puz_nuance_1',
+          sentenceId: firstEntry.id,
+          type: 'nuance',
+          prompt: nuancePrompt,
+        },
+      });
+    });
+
+    expect(screen.getByText(nuancePrompt)).toBeInTheDocument();
+    expect((screen.getByPlaceholderText(/试着用相似的句式/) as HTMLTextAreaElement).value).toBe(
+      draftText,
+    );
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试保存到本地' })).toBeInTheDocument();
+
+    // Regenerate another puzzle on the SAME sentence via 换一道题 -> STILL preserved
+    fireEvent.click(screen.getByRole('button', { name: '换一道题' }));
+    await waitFor(() => {
+      expect(streamRecords).toHaveLength(3);
+    });
+    expect(streamRecords[2].req.kind).toBe('GENERATE_PUZZLE');
+
+    const regeneratedNuancePrompt = '若把 restraint 换成 hesitation，句意会发生什么变化？';
+    act(() => {
+      streamRecords[2].handlers.onDone({
+        fullProse: '',
+        puzzle: {
+          ...samplePuzzle,
+          puzzleId: 'puz_nuance_2',
+          sentenceId: firstEntry.id,
+          type: 'nuance',
+          prompt: regeneratedNuancePrompt,
+        },
+      });
+    });
+
+    expect(screen.getByText(regeneratedNuancePrompt)).toBeInTheDocument();
+    expect((screen.getByPlaceholderText(/试着用相似的句式/) as HTMLTextAreaElement).value).toBe(
+      draftText,
+    );
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+
+    // Clicking local retry after same-sentence puzzle switches still persists the failed imitation
+    fireEvent.click(screen.getByRole('button', { name: '重试保存到本地' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '重试保存到本地' })).not.toBeInTheDocument();
+    });
+    expect((screen.getByPlaceholderText(/试着用相似的句式/) as HTMLTextAreaElement).value).toBe('');
+    expect(screen.getByText(draftText)).toBeInTheDocument();
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+
+    const persistedFirst = await getSentenceById(firstEntry.id);
+    expect(persistedFirst?.imitations).toHaveLength(1);
+    expect(persistedFirst?.imitations?.[0]).toMatchObject({
+      draft: draftText,
+      feedback: feedbackText,
+    });
+
+    // Trigger another failed imitation on firstEntry, then switch to a DIFFERENT sentence -> resets
+    const secondFailedDraft = 'What makes a note useful is not length, but clarity.';
+    const secondFailedFeedback = '这条失败状态属于第一句，切句后应清空。';
+    fireEvent.change(screen.getByPlaceholderText(/试着用相似的句式/), {
+      target: { value: secondFailedDraft },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+    expect(streamRecords).toHaveLength(4);
+
+    act(() => {
+      streamRecords[3].handlers.onDone({
+        fullProse: secondFailedFeedback,
+        imitationPersisted: false,
+      });
+    });
+    expect(screen.getByRole('button', { name: '重试保存到本地' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '下一句' }));
+    await waitFor(() => {
+      expect(streamRecords).toHaveLength(5);
+    });
+    expect((streamRecords[4].req as { sentence: { id: string } }).sentence.id).toBe(secondEntry.id);
+    expect(screen.queryByRole('button', { name: '重试保存到本地' })).not.toBeInTheDocument();
+    expect(screen.queryByText(secondFailedFeedback)).not.toBeInTheDocument();
+  });
+
+  it('preserves newer editor text when an in-flight stream save or local retry save succeeds, and clears only when unchanged', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+    await saveSentencePuzzle(entry.id, { ...samplePuzzle, sentenceId: entry.id });
+
+    let resolveDeferredRetry: ((res: unknown) => void) | null = null;
+    sendMessageMock.mockImplementation(async (req: unknown) => {
+      const typed = req as { type?: string };
+      if (typed.type === 'SAVE_SENTENCE_IMITATION') {
+        const persistedResult = await handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+        return new Promise((resolve) => {
+          resolveDeferredRetry = () => resolve(persistedResult);
+        });
+      }
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+    });
+
+    const streamRecords: Array<{
+      req: StreamRequest;
+      handlers: {
+        onDelta: (t: string) => void;
+        onDone: (p: StreamDonePayload) => void;
+        onError: (e: { message: string; code: string }) => void;
+      };
+    }> = [];
+    const openStream = vi.fn((req: StreamRequest, handlers) => {
+      streamRecords.push({ req, handlers });
+      return { abort: vi.fn() };
+    });
+
+    render(<PuzzleStudio openStream={openStream} onOpenSettings={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /What makes the argument compelling/ }));
+    fireEvent.click(screen.getByText(/顺手试写一句（可选）/));
+
+    const textarea = screen.getByPlaceholderText(/试着用相似的句式/) as HTMLTextAreaElement;
+
+    // 1. Stream save succeeds AFTER the user already edited the textarea -> keep the newer draft
+    const firstDraft = 'What makes a habit last is not force, but rhythm.';
+    const newerDraftDuringStream = 'What makes a conversation memorable is not wit, but care.';
+    fireEvent.change(textarea, { target: { value: firstDraft } });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+    expect(streamRecords).toHaveLength(1);
+
+    fireEvent.change(textarea, { target: { value: newerDraftDuringStream } });
+    act(() => {
+      streamRecords[0].handlers.onDone({
+        fullProse: '第一条点评：rhythm 用词贴切。',
+        imitationPersisted: true,
+      });
+    });
+
+    expect(screen.getByText(firstDraft)).toBeInTheDocument();
+    expect(screen.getByText('第一条点评：rhythm 用词贴切。')).toBeInTheDocument();
+    expect(textarea.value).toBe(newerDraftDuringStream);
+
+    // 2. Unchanged editor (including surrounding whitespace) DOES clear to '' upon stream save success
+    const paddedSecondDraft = `  ${newerDraftDuringStream}  `;
+    fireEvent.change(textarea, { target: { value: paddedSecondDraft } });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+    expect(streamRecords).toHaveLength(2);
+
+    act(() => {
+      streamRecords[1].handlers.onDone({
+        fullProse: '第二条点评：语义过渡非常自然。',
+        imitationPersisted: true,
+      });
+    });
+
+    expect(screen.getByText(newerDraftDuringStream)).toBeInTheDocument();
+    expect(screen.getByText('第二条点评：语义过渡非常自然。')).toBeInTheDocument();
+    expect(textarea.value).toBe('');
+
+    // 3. Local retry save succeeds AFTER the user edited the textarea while retry was in flight -> preserve newer text
+    const failedThirdDraft = 'What makes a design calm is not emptiness, but order.';
+    const thirdFeedback = '第三条点评：对比节奏平衡。';
+    const newerDraftDuringRetry = 'What makes study sustainable is not urgency, but ease.';
+    fireEvent.change(textarea, { target: { value: failedThirdDraft } });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+    expect(streamRecords).toHaveLength(3);
+
+    act(() => {
+      streamRecords[2].handlers.onDone({
+        fullProse: thirdFeedback,
+        imitationPersisted: false,
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '重试保存到本地' }));
+    await waitFor(() => {
+      expect(resolveDeferredRetry).not.toBeNull();
+    });
+
+    // Edit textarea while SAVE_SENTENCE_IMITATION is still pending
+    fireEvent.change(textarea, { target: { value: newerDraftDuringRetry } });
+
+    await act(async () => {
+      resolveDeferredRetry!(undefined);
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '重试保存到本地' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    expect(textarea.value).toBe(newerDraftDuringRetry);
+    expect(screen.getByText(failedThirdDraft)).toBeInTheDocument();
+    expect(screen.getByText(thirdFeedback)).toBeInTheDocument();
+
+    const persisted = await getSentenceById(entry.id);
+    expect(persisted?.imitations).toHaveLength(1);
+    expect(persisted?.imitations?.[0]).toMatchObject({
+      draft: failedThirdDraft,
+      feedback: thirdFeedback,
+    });
+  });
 });

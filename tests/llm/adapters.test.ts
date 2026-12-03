@@ -1227,4 +1227,179 @@ describe('LLM adapters', () => {
     );
     expect(oaiToolJson.finishReason).toBe('unknown');
   });
+
+  it('never falls through to raw text on valid JSON arrays/primitives and rejects dotted/prefixed stream_options names while preserving punctuated clauses (F-003)', async () => {
+    const noResendCases = [
+      // Valid JSON array and primitives must never fall through to raw text matching
+      '[{"input":"unsupported parameter: stream_options"}]',
+      '"unsupported parameter: stream_options"',
+      'null',
+      '123',
+      // Dotted unsupported subfields and prefixed identifiers must never match
+      JSON.stringify({ error: { message: 'Unsupported parameter: stream_options.foo' } }),
+      'Unsupported parameter: stream_options.foo',
+      'Unsupported parameter: stream_options.include_usage.foo',
+      JSON.stringify({ error: { message: "Unsupported parameter: 'stream_options.foo'" } }),
+      JSON.stringify({ error: { message: 'Unsupported parameter: other.stream_options' } }),
+      'other.include_usage is not supported',
+    ];
+
+    for (const body of noResendCases) {
+      resetStreamOptionsDowngradeCacheForTest();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(body, { status: 400 }))
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Still includes"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+      const onDowngraded = vi.fn();
+
+      await expect(
+        openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: 'hi' }], {
+          onStreamOptionsDowngraded: onDowngraded,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(onDowngraded).not.toHaveBeenCalled();
+
+      const nextText = await openAiCompatibleAdapter.streamChat(
+        baseOpenAiConfig,
+        [{ role: 'user', content: 'hi again' }],
+        {},
+      );
+      expect(nextText).toBe('Still includes');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(fetchMock.mock.calls[1][1].body)).stream_options).toEqual({
+        include_usage: true,
+      });
+    }
+
+    // Legitimate sentence-ending punctuation continues to trigger fallback cleanly
+    const validPunctuatedCases = [
+      'Unsupported parameter: stream_options. Please omit it.',
+      'Unsupported parameter: stream_options',
+      JSON.stringify({ error: { message: 'Unsupported parameter: stream_options. Please omit it.' } }),
+      JSON.stringify({ error: { message: 'Unsupported parameter: stream_options.include_usage.' } }),
+    ];
+
+    for (const [idx, body] of validPunctuatedCases.entries()) {
+      resetStreamOptionsDowngradeCacheForTest();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(body, { status: 400 }))
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            `data: {"choices":[{"delta":{"content":"Punctuated ${idx}"}}]}\n\n`,
+            'data: [DONE]\n\n',
+          ]),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+      const onDowngraded = vi.fn();
+
+      const out = await openAiCompatibleAdapter.streamChat(
+        baseOpenAiConfig,
+        [{ role: 'user', content: 'hi' }],
+        { onStreamOptionsDowngraded: onDowngraded },
+      );
+      expect(out).toBe(`Punctuated ${idx}`);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(onDowngraded).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(fetchMock.mock.calls[1][1].body)).stream_options).toBeUndefined();
+    }
+  });
+
+  it('distinguishes explicit Gemini FINISH_REASON_UNSPECIFIED from omitted finishReason in buffered JSON and SSE (F-004)', async () => {
+    const gemCfg: ProviderConfig = {
+      id: 'gemini',
+      name: 'Gemini',
+      type: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'g-key',
+      model: 'gemini-2.5-flash',
+      stripOriginHeader: false,
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: { parts: [{ text: 'Unspecified chat JSON' }] },
+                  finishReason: 'FINISH_REASON_UNSPECIFIED',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: { parts: [{ text: 'Unspecified stream JSON' }] },
+                  finishReason: 'FINISH_REASON_UNSPECIFIED',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Omitted stream JSON' }] } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"SSE unspecified"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}\n\n',
+          ]),
+        ),
+    );
+
+    const chatUnspecifiedFinish: LlmFinishReason[] = [];
+    const chatRes = await geminiAdapter.chat(gemCfg, [{ role: 'user', content: '1' }], {
+      onFinish: (r) => chatUnspecifiedFinish.push(r),
+    });
+    expect(chatRes.text).toBe('Unspecified chat JSON');
+    expect(chatRes.finishReason).toBe('unknown');
+    expect(chatUnspecifiedFinish).toEqual(['unknown']);
+
+    const streamJsonUnspecifiedFinish: LlmFinishReason[] = [];
+    const streamJsonRes = await geminiAdapter.streamChat(gemCfg, [{ role: 'user', content: '2' }], {
+      onFinish: (r) => streamJsonUnspecifiedFinish.push(r),
+    });
+    expect(streamJsonRes).toBe('Unspecified stream JSON');
+    expect(streamJsonUnspecifiedFinish).toEqual(['unknown']);
+
+    const streamJsonOmittedFinish: LlmFinishReason[] = [];
+    const streamJsonOmittedRes = await geminiAdapter.streamChat(
+      gemCfg,
+      [{ role: 'user', content: '3' }],
+      { onFinish: (r) => streamJsonOmittedFinish.push(r) },
+    );
+    expect(streamJsonOmittedRes).toBe('Omitted stream JSON');
+    expect(streamJsonOmittedFinish).toEqual(['stop']);
+
+    const sseFinish: LlmFinishReason[] = [];
+    const sseTerminal = vi.fn();
+    const sseText = await geminiAdapter.streamChat(gemCfg, [{ role: 'user', content: '4' }], {
+      onFinish: (r) => sseFinish.push(r),
+      onProviderTerminalConfirmed: sseTerminal,
+    });
+    expect(sseText).toBe('SSE unspecified');
+    expect(sseFinish).toEqual([]);
+    expect(sseTerminal).not.toHaveBeenCalled();
+  });
 });

@@ -48,7 +48,16 @@ export interface PuzzleStudioProps {
 interface PendingUnsavedImitation {
   sentenceId: string;
   draft: string;
+  editorDraft: string;
   feedback: string;
+}
+
+function clearDraftIfMatches(
+  current: string,
+  savedEditorDraft: string,
+  savedTrimmedDraft: string,
+): string {
+  return current === savedEditorDraft || current === savedTrimmedDraft ? '' : current;
 }
 
 const PUZZLE_TYPE_ORDER: readonly PuzzleType[] = ['structure', 'nuance', 'pivot'];
@@ -114,6 +123,16 @@ export function PuzzleStudio({
     setImitationStreaming(false);
   }, []);
 
+  const resetImitationState = useCallback(() => {
+    abortImitationStream();
+    imitationRetrySeqRef.current += 1;
+    setImitationDraft('');
+    setImitationFeedback('');
+    setPendingUnsavedImitation(null);
+    setImitationSaveWarning(null);
+    setRetryingImitationSave(false);
+  }, [abortImitationStream]);
+
   useEffect(() => {
     if (focusedSentenceId) {
       setMode('sentences');
@@ -152,21 +171,22 @@ export function PuzzleStudio({
   const activeSentenceId = activeSentence?.id ?? null;
   const activeSentenceRef = useRef<SentenceEntry | null>(activeSentence);
   activeSentenceRef.current = activeSentence;
+  const imitationSentenceIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (imitationSentenceIdRef.current !== activeSentenceId) {
+      imitationSentenceIdRef.current = activeSentenceId;
+      resetImitationState();
+    }
+  }, [activeSentenceId, resetImitationState]);
 
   const generatePuzzle = useCallback(
     (sentence: SentenceEntry, targetType: PuzzleType, forceFresh = false) => {
       const cacheKey = `${sentence.id}:${targetType}`;
-      abortImitationStream();
-      imitationRetrySeqRef.current += 1;
       setError(null);
       setPuzzleSaveNotice(null);
       setRevealedHints(0);
       setChosenOptionId(null);
-      setImitationDraft('');
-      setImitationFeedback('');
-      setPendingUnsavedImitation(null);
-      setImitationSaveWarning(null);
-      setRetryingImitationSave(false);
 
       if (!forceFresh) {
         const cachedInSession = cache.get(cacheKey);
@@ -251,7 +271,7 @@ export function PuzzleStudio({
         },
       );
     },
-    [abortImitationStream, cache, openStream],
+    [cache, openStream],
   );
 
   useEffect(() => {
@@ -262,9 +282,15 @@ export function PuzzleStudio({
       puzzleStreamRef.current?.abort();
       puzzleStreamRef.current = null;
       setLoading(false);
+    };
+  }, [mode, activeSentenceId, puzzleType, generatePuzzle]);
+
+  useEffect(() => {
+    if (mode !== 'sentences') return;
+    return () => {
       abortImitationStream();
     };
-  }, [mode, activeSentenceId, puzzleType, generatePuzzle, abortImitationStream]);
+  }, [mode, abortImitationStream]);
 
   const handleChooseOption = async (optionId: string) => {
     if (!puzzle || !activeSentence || chosenOptionId !== null) {
@@ -315,7 +341,8 @@ export function PuzzleStudio({
   const handleSubmitImitation = () => {
     if (!activeSentence || !imitationDraft.trim() || imitationStreaming) return;
     const sentenceId = activeSentence.id;
-    const submittedDraft = imitationDraft.trim();
+    const rawDraft = imitationDraft;
+    const submittedDraft = rawDraft.trim();
     imitationRetrySeqRef.current += 1;
     imitationStreamRef.current?.abort();
     const reqId = ++imitationRequestIdRef.current;
@@ -347,6 +374,7 @@ export function PuzzleStudio({
               setPendingUnsavedImitation({
                 sentenceId,
                 draft: submittedDraft,
+                editorDraft: rawDraft,
                 feedback: cleanFeedback,
               });
               setImitationSaveWarning('点评已生成，但本地保存失败，草稿与点评已保留。');
@@ -359,7 +387,9 @@ export function PuzzleStudio({
               createdAt: Date.now(),
             };
             appendPersistedImitation(sentenceId, record);
-            setImitationDraft('');
+            setImitationDraft((current) =>
+              clearDraftIfMatches(current, rawDraft, submittedDraft),
+            );
             setImitationFeedback('');
             setPendingUnsavedImitation(null);
             setImitationSaveWarning(null);
@@ -378,7 +408,14 @@ export function PuzzleStudio({
   };
 
   const handleRetrySaveImitation = async () => {
-    if (!pendingUnsavedImitation || retryingImitationSave) return;
+    if (
+      !pendingUnsavedImitation ||
+      !activeSentence ||
+      pendingUnsavedImitation.sentenceId !== activeSentence.id ||
+      retryingImitationSave
+    ) {
+      return;
+    }
     const target = pendingUnsavedImitation;
     const retryId = ++imitationRetrySeqRef.current;
     setRetryingImitationSave(true);
@@ -389,11 +426,14 @@ export function PuzzleStudio({
         draft: target.draft,
         feedback: target.feedback,
       });
-      if (!mountedRef.current || imitationRetrySeqRef.current !== retryId) return;
+      if (!mountedRef.current) return;
       appendPersistedImitation(target.sentenceId, savedRecord);
+      if (imitationRetrySeqRef.current !== retryId) return;
       setPendingUnsavedImitation(null);
       setImitationSaveWarning(null);
-      setImitationDraft('');
+      setImitationDraft((current) =>
+        clearDraftIfMatches(current, target.editorDraft, target.draft),
+      );
       setImitationFeedback('');
     } catch (err) {
       if (!mountedRef.current || imitationRetrySeqRef.current !== retryId) return;
@@ -496,6 +536,22 @@ export function PuzzleStudio({
   const chosenOption = puzzle?.options.find((o) => o.id === chosenOptionId) ?? null;
   const isCorrect = Boolean(puzzle && chosenOptionId === puzzle.correctOptionId);
   const imitationHistory = activeSentence?.imitations ?? [];
+  const activePendingUnsavedImitation =
+    pendingUnsavedImitation &&
+    activeSentence &&
+    pendingUnsavedImitation.sentenceId === activeSentence.id
+      ? pendingUnsavedImitation
+      : null;
+  const showImitationSection = Boolean(
+    activeSentence &&
+      (chosenOption ||
+        imitationHistory.length > 0 ||
+        activePendingUnsavedImitation !== null ||
+        imitationStreaming ||
+        imitationDraft.length > 0 ||
+        imitationFeedback.length > 0 ||
+        imitationSaveWarning !== null),
+  );
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -679,80 +735,84 @@ export function PuzzleStudio({
                 </div>
               </div>
             )}
+          </>
+        )}
 
-            {(chosenOption || imitationHistory.length > 0 || pendingUnsavedImitation !== null) && (
-              <details className="study-card" style={{ padding: '14px 16px', boxShadow: 'none' }}>
-                <summary style={{ cursor: 'pointer', fontWeight: 500, color: 'var(--accent-ink)' }}>
-                  顺手试写一句（可选）
-                  {imitationHistory.length > 0 ? ` · 已有 ${imitationHistory.length} 条记录` : ''}
-                </summary>
-                <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {activeSentence.extensions.patterns.length > 0 && (
-                    <div className="study-muted">
-                      参考句型：<code>{activeSentence.extensions.patterns[0].template}</code>
-                    </div>
-                  )}
-                  <textarea
-                    rows={3}
-                    className="study-textarea"
-                    placeholder="试着用相似的句式写一句你自己的英文表达（不打分，纯粹练手）…"
-                    value={imitationDraft}
-                    onChange={(e) => setImitationDraft(e.target.value)}
-                  />
-                  <div className="study-row">
-                    <button
-                      type="button"
-                      className="study-btn study-btn--primary"
-                      disabled={!imitationDraft.trim() || imitationStreaming}
-                      onClick={handleSubmitImitation}
-                    >
-                      {imitationStreaming ? '正在细读…' : '请 AI 温和点评'}
-                    </button>
-                  </div>
-                  {imitationSaveWarning && (
-                    <div className="study-notice study-notice--warn" role="alert">
-                      <div>{imitationSaveWarning}</div>
-                      {pendingUnsavedImitation && (
-                        <div className="study-row" style={{ marginTop: 10 }}>
-                          <button
-                            type="button"
-                            className="study-btn study-btn--primary"
-                            disabled={retryingImitationSave}
-                            onClick={() => void handleRetrySaveImitation()}
-                          >
-                            {retryingImitationSave ? '正在保存…' : '重试保存到本地'}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {imitationFeedback && (
-                    <div className="study-hint-box study-prose">{imitationFeedback}</div>
-                  )}
-                  {imitationHistory.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
-                      <div className="study-muted" style={{ fontWeight: 500 }}>
-                        历史仿写记录（{imitationHistory.length}）
-                      </div>
-                      {imitationHistory.map((item) => (
-                        <div
-                          key={item.id}
-                          className="study-hint-box"
-                          style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
-                        >
-                          <div style={{ fontWeight: 500 }}>{item.draft}</div>
-                          <div className="study-prose">{item.feedback}</div>
-                          <div className="study-muted" style={{ fontSize: 12 }}>
-                            {new Date(item.createdAt).toLocaleString()}
-                          </div>
-                        </div>
-                      ))}
+        {showImitationSection && activeSentence && (
+          <details
+            key={activeSentence.id}
+            className="study-card"
+            style={{ padding: '14px 16px', boxShadow: 'none' }}
+          >
+            <summary style={{ cursor: 'pointer', fontWeight: 500, color: 'var(--accent-ink)' }}>
+              顺手试写一句（可选）
+              {imitationHistory.length > 0 ? ` · 已有 ${imitationHistory.length} 条记录` : ''}
+            </summary>
+            <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {activeSentence.extensions.patterns.length > 0 && (
+                <div className="study-muted">
+                  参考句型：<code>{activeSentence.extensions.patterns[0].template}</code>
+                </div>
+              )}
+              <textarea
+                rows={3}
+                className="study-textarea"
+                placeholder="试着用相似的句式写一句你自己的英文表达（不打分，纯粹练手）…"
+                value={imitationDraft}
+                onChange={(e) => setImitationDraft(e.target.value)}
+              />
+              <div className="study-row">
+                <button
+                  type="button"
+                  className="study-btn study-btn--primary"
+                  disabled={!imitationDraft.trim() || imitationStreaming}
+                  onClick={handleSubmitImitation}
+                >
+                  {imitationStreaming ? '正在细读…' : '请 AI 温和点评'}
+                </button>
+              </div>
+              {imitationSaveWarning && (
+                <div className="study-notice study-notice--warn" role="alert">
+                  <div>{imitationSaveWarning}</div>
+                  {activePendingUnsavedImitation && (
+                    <div className="study-row" style={{ marginTop: 10 }}>
+                      <button
+                        type="button"
+                        className="study-btn study-btn--primary"
+                        disabled={retryingImitationSave}
+                        onClick={() => void handleRetrySaveImitation()}
+                      >
+                        {retryingImitationSave ? '正在保存…' : '重试保存到本地'}
+                      </button>
                     </div>
                   )}
                 </div>
-              </details>
-            )}
-          </>
+              )}
+              {imitationFeedback && (
+                <div className="study-hint-box study-prose">{imitationFeedback}</div>
+              )}
+              {imitationHistory.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+                  <div className="study-muted" style={{ fontWeight: 500 }}>
+                    历史仿写记录（{imitationHistory.length}）
+                  </div>
+                  {imitationHistory.map((item) => (
+                    <div
+                      key={item.id}
+                      className="study-hint-box"
+                      style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+                    >
+                      <div style={{ fontWeight: 500 }}>{item.draft}</div>
+                      <div className="study-prose">{item.feedback}</div>
+                      <div className="study-muted" style={{ fontSize: 12 }}>
+                        {new Date(item.createdAt).toLocaleString()}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </details>
         )}
       </section>
     </div>

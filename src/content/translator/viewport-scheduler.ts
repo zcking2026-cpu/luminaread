@@ -36,6 +36,8 @@ export interface ViewportSchedulerDeps {
   readonly onNavigationMismatch: () => void;
 }
 
+const OWN_UI_SELECTOR = '#luminaread-root, .lr-bilingual-block, .lr-encounter-mark';
+
 /**
  * Coordinates IntersectionObserver viewport detection, MutationObserver SPA tracking,
  * control attribute invalidation, offscreen deferral, and bounded batch queue draining.
@@ -420,9 +422,50 @@ export class ViewportScheduler {
   private isOwnUiNode(node: Node | null): boolean {
     if (!node) return false;
     const el = node instanceof Element ? node : node.parentElement;
-    return el
-      ? el.closest('#luminaread-root, .lr-bilingual-block, .lr-encounter-mark') !== null
-      : false;
+    return el ? el.closest(OWN_UI_SELECTOR) !== null : false;
+  }
+
+  private isOwnUiRootOrMarker(node: Node | null): boolean {
+    return node instanceof Element && node.matches(OWN_UI_SELECTOR);
+  }
+
+  private hasAnyTrackedCandidate(): boolean {
+    const { state, renderer } = this.deps;
+    return (
+      state.sourceTextByElement.size > 0 ||
+      state.observedSet.size > 0 ||
+      state.pendingSet.size > 0 ||
+      state.inFlightSet.size > 0 ||
+      renderer.getRenderedBlocks().size > 0 ||
+      state.uncachedRestoredSet.size > 0
+    );
+  }
+
+  private isTrackedCandidate(el: HTMLElement): boolean {
+    const { state, renderer } = this.deps;
+    return (
+      state.sourceTextByElement.has(el) ||
+      state.observedSet.has(el) ||
+      state.pendingSet.has(el) ||
+      state.inFlightSet.has(el) ||
+      renderer.hasBlock(el) ||
+      state.uncachedRestoredSet.has(el)
+    );
+  }
+
+  private containsTrackedCandidate(
+    node: Element,
+    getTrackedCandidates: () => Set<HTMLElement>,
+  ): boolean {
+    if (!this.hasAnyTrackedCandidate() || node.firstElementChild === null) {
+      return false;
+    }
+    for (const candidate of getTrackedCandidates()) {
+      if (node === candidate || node.contains(candidate)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private findTrackedSourceForNode(node: Node | null): HTMLElement | null {
@@ -560,6 +603,13 @@ export class ViewportScheduler {
     let hasExternalAddition = false;
     let hasExternalRemoval = false;
     const updatedTrackedSources = new Set<HTMLElement>();
+    let trackedCandidates: Set<HTMLElement> | null = null;
+    const getTrackedCandidates = (): Set<HTMLElement> => {
+      if (!trackedCandidates) {
+        trackedCandidates = this.collectTrackedCandidates();
+      }
+      return trackedCandidates;
+    };
 
     for (const mutation of mutations) {
       if (this.isOwnUiNode(mutation.target)) continue;
@@ -587,6 +637,7 @@ export class ViewportScheduler {
             }
           }
           if (didInvalidate) {
+            trackedCandidates = null;
             state.orderedReadableBlocks = state.orderedReadableBlocks.filter(
               (el) => el.isConnected && isEligibleReadableElement(el),
             );
@@ -629,10 +680,9 @@ export class ViewportScheduler {
 
       const trackedTarget = this.findTrackedSourceForNode(mutation.target);
       if (trackedTarget) {
-        const hasExternalChildChange = [
-          ...Array.from(mutation.addedNodes),
-          ...Array.from(mutation.removedNodes),
-        ].some((n) => !this.isOwnUiNode(n));
+        const hasExternalChildChange =
+          Array.from(mutation.addedNodes).some((n) => !this.isOwnUiNode(n)) ||
+          Array.from(mutation.removedNodes).some((n) => !this.isOwnUiRootOrMarker(n));
         if (hasExternalChildChange) {
           updatedTrackedSources.add(trackedTarget);
         }
@@ -653,8 +703,14 @@ export class ViewportScheduler {
 
       if (!hasExternalRemoval && mutation.removedNodes.length > 0) {
         for (const removed of Array.from(mutation.removedNodes)) {
-          if (this.isOwnUiNode(removed)) continue;
-          if (removed instanceof Element) {
+          if (!(removed instanceof Element)) continue;
+          // Check tracked sources/subtrees before current-ancestry UI filtering so sources
+          // reparented into #luminaread-root or .lr-bilingual-block decoys are still pruned.
+          if (
+            (removed instanceof HTMLElement && this.isTrackedCandidate(removed)) ||
+            !this.isOwnUiNode(removed) ||
+            this.containsTrackedCandidate(removed, getTrackedCandidates)
+          ) {
             hasExternalRemoval = true;
             break;
           }

@@ -628,10 +628,7 @@ const LINE_STATE = {
 
 type LineState = (typeof LINE_STATE)[keyof typeof LINE_STATE];
 
-const MAX_SAFE_MARKER_ACCUM = Math.floor(Number.MAX_SAFE_INTEGER / 10);
-const MAX_MARKER_INDENT = 32;
-const MAX_MARKER_DIGITS = 10;
-const MAX_PENDING_MARKER_CHARS = 64;
+const SAFE_MARKER_ACCUM_LIMIT = Math.floor((Number.MAX_SAFE_INTEGER - 9) / 10);
 
 type PreambleStage =
   | 'leading_ws_or_fence'
@@ -663,12 +660,9 @@ export class SectionedTranslationStreamParser {
   private preambleTagBuf = '';
   private closeTagTail = '';
 
-  // Line-anchored marker state machine (strictly bounded per line)
+  // Line-anchored marker finite automaton (O(1) scanner state + chunked literal deferral)
   private lineState: LineState = LINE_STATE.WS;
   private pendingLineChunks: string[] = [];
-  private pendingLineLen = 0;
-  private markerIndentCount = 0;
-  private markerDigitCount = 0;
   private markerNum = 0;
 
   // Active section incremental bounded-tail chunk state
@@ -986,7 +980,9 @@ export class SectionedTranslationStreamParser {
           this.appendActiveText(pos === 0 ? text : text.slice(pos));
           return;
         }
-        this.appendActiveText(text.slice(pos, nlIdx + 1));
+        this.appendActiveText(
+          pos === 0 && nlIdx + 1 === len ? text : text.slice(pos, nlIdx + 1),
+        );
         pos = nlIdx + 1;
         this.lineState = LINE_STATE.WS;
         continue;
@@ -996,7 +992,11 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.AFTER_MARKER_WS) {
         if (ch === ' ' || ch === '\t') {
-          pos += 1;
+          let wsEnd = pos + 1;
+          while (wsEnd < len && (text[wsEnd] === ' ' || text[wsEnd] === '\t')) {
+            wsEnd += 1;
+          }
+          pos = wsEnd;
           continue;
         }
         if (ch === '\n') {
@@ -1011,60 +1011,36 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.WS) {
         if (ch === ' ' || ch === '\t') {
-          const maxTake = Math.min(
-            MAX_MARKER_INDENT - this.markerIndentCount,
-            MAX_PENDING_MARKER_CHARS - this.pendingLineLen,
-          );
-          if (maxTake <= 0) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
           let wsEnd = pos + 1;
-          while (
-            wsEnd < len &&
-            wsEnd - pos < maxTake &&
-            (text[wsEnd] === ' ' || text[wsEnd] === '\t')
-          ) {
+          while (wsEnd < len && (text[wsEnd] === ' ' || text[wsEnd] === '\t')) {
             wsEnd += 1;
           }
-          const runLen = wsEnd - pos;
-          this.pendingLineChunks.push(pos === 0 && wsEnd === len ? text : text.slice(pos, wsEnd));
-          this.pendingLineLen += runLen;
-          this.markerIndentCount += runLen;
+          this.pushPendingLineSlice(text, pos, wsEnd);
           pos = wsEnd;
           continue;
         }
         if (ch === '<') {
-          if (!this.tryAppendPendingMarkerChar('<')) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
+          this.pushPendingLineLiteral('<');
           this.lineState = LINE_STATE.LT1;
           pos += 1;
           continue;
         }
         if (ch === '\n') {
-          const pending = this.joinPendingLine();
-          this.clearPendingLine();
-          this.appendActiveText(pending + '\n');
+          this.flushPendingLineAsBody(true);
           pos += 1;
           continue;
         }
-        if (this.pendingLineLen > 0) {
-          const pending = this.joinPendingLine();
-          this.clearPendingLine();
-          this.appendActiveText(pending);
+        if (this.pendingLineChunks.length > 0) {
+          this.flushPendingLineAsBody(false);
+        } else {
+          this.lineState = LINE_STATE.BODY;
         }
-        this.lineState = LINE_STATE.BODY;
         continue;
       }
 
       if (this.lineState === LINE_STATE.LT1) {
         if (ch === '<') {
-          if (!this.tryAppendPendingMarkerChar('<')) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
+          this.pushPendingLineLiteral('<');
           this.lineState = LINE_STATE.LT2;
           pos += 1;
           continue;
@@ -1076,10 +1052,7 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.LT2) {
         if (ch === '<') {
-          if (!this.tryAppendPendingMarkerChar('<')) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
+          this.pushPendingLineLiteral('<');
           this.lineState = LINE_STATE.LT3;
           pos += 1;
           continue;
@@ -1091,10 +1064,7 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.LT3) {
         if (ch === 'P') {
-          if (!this.tryAppendPendingMarkerChar('P')) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
+          this.pushPendingLineLiteral('P');
           this.lineState = LINE_STATE.P;
           pos += 1;
           continue;
@@ -1106,12 +1076,8 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.P) {
         if (isDigitChar(ch)) {
-          if (!this.tryAppendPendingMarkerChar(ch)) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
+          this.pushPendingLineLiteral(ch);
           this.markerNum = ch.charCodeAt(0) - 48;
-          this.markerDigitCount = 1;
           this.lineState = LINE_STATE.DIGITS;
           pos += 1;
           continue;
@@ -1123,25 +1089,24 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.DIGITS) {
         if (isDigitChar(ch)) {
-          if (
-            this.markerDigitCount >= MAX_MARKER_DIGITS ||
-            !this.tryAppendPendingMarkerChar(ch)
-          ) {
-            this.flushPendingLineAsBody(false);
-            continue;
+          let digitEnd = pos;
+          while (digitEnd < len && isDigitChar(text[digitEnd])) {
+            const digit = text.charCodeAt(digitEnd) - 48;
+            if (this.markerNum <= this.expectedCount) {
+              if (this.markerNum <= SAFE_MARKER_ACCUM_LIMIT) {
+                this.markerNum = this.markerNum * 10 + digit;
+              } else {
+                this.markerNum = this.expectedCount + 1;
+              }
+            }
+            digitEnd += 1;
           }
-          this.markerDigitCount += 1;
-          if (this.markerNum <= this.expectedCount && this.markerNum < MAX_SAFE_MARKER_ACCUM) {
-            this.markerNum = this.markerNum * 10 + (ch.charCodeAt(0) - 48);
-          }
-          pos += 1;
+          this.pushPendingLineSlice(text, pos, digitEnd);
+          pos = digitEnd;
           continue;
         }
         if (ch === '>') {
-          if (!this.tryAppendPendingMarkerChar('>')) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
+          this.pushPendingLineLiteral('>');
           this.lineState = LINE_STATE.GT1;
           pos += 1;
           continue;
@@ -1153,10 +1118,7 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.GT1) {
         if (ch === '>') {
-          if (!this.tryAppendPendingMarkerChar('>')) {
-            this.flushPendingLineAsBody(false);
-            continue;
-          }
+          this.pushPendingLineLiteral('>');
           this.lineState = LINE_STATE.GT2;
           pos += 1;
           continue;
@@ -1182,14 +1144,25 @@ export class SectionedTranslationStreamParser {
 
   private clearPendingLine(): void {
     this.pendingLineChunks.length = 0;
-    this.pendingLineLen = 0;
-    this.markerIndentCount = 0;
-    this.markerDigitCount = 0;
     this.markerNum = 0;
   }
 
+  private pushPendingLineSlice(text: string, start: number, end: number): void {
+    if (this.activeIndex !== null && end > start) {
+      this.pendingLineChunks.push(
+        start === 0 && end === text.length ? text : text.slice(start, end),
+      );
+    }
+  }
+
+  private pushPendingLineLiteral(ch: string): void {
+    if (this.activeIndex !== null) {
+      this.pendingLineChunks.push(ch);
+    }
+  }
+
   private joinPendingLine(): string {
-    if (this.pendingLineLen === 0) {
+    if (this.pendingLineChunks.length === 0) {
       return '';
     }
     return this.pendingLineChunks.length === 1
@@ -1197,27 +1170,17 @@ export class SectionedTranslationStreamParser {
       : this.pendingLineChunks.join('');
   }
 
-  private tryAppendPendingMarkerChar(ch: string): boolean {
-    if (this.pendingLineLen >= MAX_PENDING_MARKER_CHARS) {
-      return false;
-    }
-    this.pendingLineChunks.push(ch);
-    this.pendingLineLen += 1;
-    return true;
-  }
-
   private flushPendingLineAsBody(isNewline: boolean): void {
-    const pending = this.joinPendingLine();
-    this.clearPendingLine();
-    if (isNewline) {
-      this.appendActiveText(pending + '\n');
-      this.lineState = LINE_STATE.WS;
-    } else {
-      if (pending) {
-        this.appendActiveText(pending);
+    if (this.activeIndex !== null) {
+      for (let i = 0; i < this.pendingLineChunks.length; i += 1) {
+        this.appendActiveText(this.pendingLineChunks[i]);
       }
-      this.lineState = LINE_STATE.BODY;
+      if (isNewline) {
+        this.appendActiveText('\n');
+      }
     }
+    this.clearPendingLine();
+    this.lineState = isNewline ? LINE_STATE.WS : LINE_STATE.BODY;
   }
 
   private resetActiveSectionBuffers(): void {
@@ -1240,7 +1203,7 @@ export class SectionedTranslationStreamParser {
     }
 
     const hasPendingNonWsLine =
-      this.pendingLineLen > 0 && this.lineState !== LINE_STATE.WS;
+      this.pendingLineChunks.length > 0 && this.lineState !== LINE_STATE.WS;
     if (this.tailBuf.length > 0 || hasPendingNonWsLine || (!forFinalize && this.pendingHasFence)) {
       const committed =
         this.committedChunks.length === 0

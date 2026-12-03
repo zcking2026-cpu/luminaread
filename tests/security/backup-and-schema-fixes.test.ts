@@ -10,7 +10,13 @@ import {
 import type { FollowUpMessage, SentenceEntry, WordEntry } from '../../src/shared/types/models';
 import type { SentencePuzzle } from '../../src/shared/types/puzzle';
 import { createInitialFsrsCard } from '../../src/shared/srs/fsrs';
-import { listLearningItems, saveSentencePuzzle } from '../../src/storage/learning-repo';
+import {
+  exportLearningBundleV2,
+  listLearningItems,
+  listLearningSources,
+  saveSentencePuzzle,
+} from '../../src/storage/learning-repo';
+import { normalizePageUrl } from '../../src/shared/utils/url';
 import {
   escapeMarkdownText,
   exportToJson,
@@ -1540,5 +1546,115 @@ describe('Strict v2 backup reconstruction, cachedPuzzles/imitations validation, 
     });
     const persisted = await saveSentencePuzzle(entry.id, makeValidPuzzle(entry.id));
     expect(persisted).toBe(true);
+  });
+
+  it('validates derived Unicode sourceId/normalizedUrl bounds (up to 24,576 chars) while rejecting >24,576-char source IDs and round-tripping 240+ CJK URL backups (Phase 4 F-013)', async () => {
+    const unicodeUrl250 = `https://example.com/docs/${'汉'.repeat(250)}`;
+    const maxUnicodeUrl = `https://example.com/${'字'.repeat(2048 - 'https://example.com/'.length)}`;
+    expect(unicodeUrl250.length).toBeLessThanOrEqual(2048);
+    expect(maxUnicodeUrl).toHaveLength(2048);
+
+    // 1. Runtime save accepts both 250-CJK and full 2,048-char CJK URLs
+    const upsert250 = validateRuntimeRequest({
+      type: 'UPSERT_SENTENCE',
+      input: {
+        sentence: 'Unicode URL runtime save check.',
+        translation: 'Unicode URL 保存校验。',
+        surroundingParagraph: 'Context.',
+        sourceUrl: unicodeUrl250,
+        sourceTitle: '中文文档',
+        dissection: { coreTrunk: 'Check.', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+      },
+    });
+    expect(upsert250.ok).toBe(true);
+
+    const upsertMax = validateRuntimeRequest({
+      type: 'UPSERT_SENTENCE',
+      input: {
+        sentence: 'Max Unicode URL runtime save check.',
+        translation: '极限 Unicode URL 保存校验。',
+        surroundingParagraph: 'Context.',
+        sourceUrl: maxUnicodeUrl,
+        sourceTitle: '极限中文文档',
+        dissection: { coreTrunk: 'Check.', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+      },
+    });
+    expect(upsertMax.ok).toBe(true);
+
+    // 2. Full round-trip: save sentence with 250+ CJK chars -> export V2 -> reset -> validate -> import
+    await upsertSentence({
+      sentence: 'Percent-encoded sourceId exceeds 2048 chars for valid <=2048-char CJK URLs.',
+      translation: '合法 <=2048 字符的中文 URL 经百分号编码后 sourceId 会超过 2048 字符。',
+      surroundingParagraph: 'Context.',
+      sourceUrl: unicodeUrl250,
+      sourceTitle: '中文文档 250',
+      dissection: { coreTrunk: 'sourceId exceeds 2048 chars.', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+    const expectedSourceId = normalizePageUrl(unicodeUrl250);
+    expect(expectedSourceId.length).toBeGreaterThan(2048);
+
+    const exportedV2 = await exportLearningBundleV2(1_700_000_005_000);
+    const exportedJson = JSON.stringify(exportedV2);
+    expect(validateExportBundleJson(exportedJson).ok).toBe(true);
+
+    await resetDbForTest();
+    const restored = await importBundleFromJson(exportedJson);
+    expect(restored).toEqual({
+      wordsAdded: 0,
+      wordsMerged: 0,
+      sentencesAdded: 1,
+      sanitizedUrlsCount: 0,
+    });
+    const sentencesAfterRestore = await listSentences();
+    expect(sentencesAfterRestore).toHaveLength(1);
+    expect(sentencesAfterRestore[0].sourceUrl).toBe(unicodeUrl250);
+    const sourcesAfterRestore = await listLearningSources();
+    expect(sourcesAfterRestore).toHaveLength(1);
+    expect(sourcesAfterRestore[0].id).toBe(expectedSourceId);
+    expect(sourcesAfterRestore[0].normalizedUrl).toBe(expectedSourceId);
+
+    // 3. Derived bound boundary: accepts 24,576 chars and rejects 24,577 chars with PAYLOAD_TOO_LARGE
+    const derived24576 = `https://example.com/${'a'.repeat(24576 - 'https://example.com/'.length)}`;
+    const derived24577 = `https://example.com/${'a'.repeat(24577 - 'https://example.com/'.length)}`;
+    expect(derived24576).toHaveLength(24576);
+    expect(derived24577).toHaveLength(24577);
+
+    const boundaryValid = makeValidV2Bundle();
+    boundaryValid.learningItems[1].sourceId = derived24576;
+    boundaryValid.learningSources = [
+      {
+        id: derived24576,
+        normalizedUrl: derived24576,
+        title: 'Boundary Source',
+        itemCount: 1,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ];
+    expect(validateExportBundleObject(boundaryValid).ok).toBe(true);
+
+    const oversizedItemSourceId = structuredClone(boundaryValid);
+    oversizedItemSourceId.learningItems[1].sourceId = derived24577;
+    expect(validateExportBundleObject(oversizedItemSourceId)).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+
+    const oversizedSourceId = structuredClone(boundaryValid);
+    oversizedSourceId.learningSources[0].id = derived24577;
+    expect(validateExportBundleObject(oversizedSourceId)).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+
+    const oversizedNormalizedUrl = structuredClone(boundaryValid);
+    oversizedNormalizedUrl.learningSources[0].normalizedUrl = derived24577;
+    expect(validateExportBundleObject(oversizedNormalizedUrl)).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
   });
 });

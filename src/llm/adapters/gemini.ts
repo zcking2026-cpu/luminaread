@@ -105,27 +105,33 @@ function extractGeminiUsage(usage: GeminiUsageMetadata | null | undefined): RawU
   return hasAny ? raw : null;
 }
 
+type MappedGeminiFinish =
+  | { finishReason: LlmFinishReason; confirmed: true }
+  | { finishReason: 'unknown'; confirmed: false };
+
 function mapGeminiFinishReason(
   reason: string | null | undefined,
-): LlmFinishReason | undefined {
+): MappedGeminiFinish | undefined {
   if (typeof reason !== 'string') return undefined;
   const trimmed = reason.trim();
-  if (!trimmed || trimmed === 'FINISH_REASON_UNSPECIFIED') return undefined;
+  if (!trimmed) return undefined;
   switch (trimmed) {
+    case 'FINISH_REASON_UNSPECIFIED':
+      return { finishReason: 'unknown', confirmed: false };
     case 'STOP':
-      return 'stop';
+      return { finishReason: 'stop', confirmed: true };
     case 'MAX_TOKENS':
-      return 'length';
+      return { finishReason: 'length', confirmed: true };
     case 'SAFETY':
     case 'RECITATION':
     case 'PROHIBITED_CONTENT':
     case 'BLOCKLIST':
     case 'SPII':
     case 'IMAGE_SAFETY':
-      return 'content_filter';
+      return { finishReason: 'content_filter', confirmed: true };
     case 'OTHER':
     default:
-      return 'unknown';
+      return { finishReason: 'unknown', confirmed: true };
   }
 }
 
@@ -227,6 +233,7 @@ function createGeminiPayloadProcessor(
   let latestUsage: RawUsage | undefined;
   let finishReason: LlmFinishReason = 'unknown';
   let seenExplicitFinish = false;
+  let seenUnspecifiedFinish = false;
 
   const processPayload = (parsed: GeminiResponsePayload): void => {
     if (!parsed || typeof parsed !== 'object') return;
@@ -293,9 +300,13 @@ function createGeminiPayloadProcessor(
 
     const mappedFinish = mapGeminiFinishReason(candidate?.finishReason);
     if (mappedFinish !== undefined) {
-      finishReason = mappedFinish;
-      seenExplicitFinish = true;
-      options.onProviderTerminalConfirmed?.();
+      if (mappedFinish.confirmed) {
+        finishReason = mappedFinish.finishReason;
+        seenExplicitFinish = true;
+        options.onProviderTerminalConfirmed?.();
+      } else {
+        seenUnspecifiedFinish = true;
+      }
     }
   };
 
@@ -306,7 +317,9 @@ function createGeminiPayloadProcessor(
     }
     const resolvedFinish: LlmFinishReason = seenExplicitFinish
       ? finishReason
-      : (defaultIfOmitted ?? 'unknown');
+      : seenUnspecifiedFinish
+        ? 'unknown'
+        : (defaultIfOmitted ?? 'unknown');
     if (seenExplicitFinish || defaultIfOmitted !== undefined) {
       options.onFinish?.(resolvedFinish);
     }

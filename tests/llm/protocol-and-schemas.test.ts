@@ -806,4 +806,95 @@ describe('Phase 3 strict LLM output schemas, line-anchored incremental parser, a
     expect(cached.translations[0]).toBe('第一段');
     expect(cached.translations[1]).toBeUndefined();
   });
+
+  it('preserves unknown finishReason for explicit Gemini FINISH_REASON_UNSPECIFIED in JSON/SSE while keeping omitted JSON as stop (F-004)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        // 1) chat() buffered JSON with explicit FINISH_REASON_UNSPECIFIED -> finishReason: 'unknown'
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: { parts: [{ text: 'JSON unspecified' }] },
+                  finishReason: 'FINISH_REASON_UNSPECIFIED',
+                },
+              ],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        // 2) stream() receiving application/json with explicit FINISH_REASON_UNSPECIFIED -> finishReason: 'unknown'
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: { parts: [{ text: 'Stream JSON unspecified' }] },
+                  finishReason: 'FINISH_REASON_UNSPECIFIED',
+                },
+              ],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        // 3) chat() buffered JSON with omitted finishReason -> finishReason: 'stop' (compatibility preserved)
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'JSON omitted' }] } }],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        // 4) stream() receiving application/json with omitted finishReason -> finishReason: 'stop'
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Stream JSON omitted' }] } }],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        // 5) stream() SSE with FINISH_REASON_UNSPECIFIED -> never confirms terminal, unknownOutcome: true
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"SSE unspecified"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":4,"totalTokenCount":16}}\n\n',
+          ]),
+        ),
+    );
+
+    const gemClient = createLlmClient(geminiBase);
+
+    const jsonUnspecified = await gemClient.complete([{ role: 'user', content: 'a' }]);
+    expect(jsonUnspecified.text).toBe('JSON unspecified');
+    expect(jsonUnspecified.finishReason).toBe('unknown');
+
+    const streamJsonUnspecified = await gemClient.stream([{ role: 'user', content: 'b' }]);
+    expect(streamJsonUnspecified.text).toBe('Stream JSON unspecified');
+    expect(streamJsonUnspecified.finishReason).toBe('unknown');
+
+    const jsonOmitted = await gemClient.complete([{ role: 'user', content: 'c' }]);
+    expect(jsonOmitted.text).toBe('JSON omitted');
+    expect(jsonOmitted.finishReason).toBe('stop');
+
+    const streamJsonOmitted = await gemClient.stream([{ role: 'user', content: 'd' }]);
+    expect(streamJsonOmitted.text).toBe('Stream JSON omitted');
+    expect(streamJsonOmitted.finishReason).toBe('stop');
+
+    const sseTerminalSpy = vi.fn();
+    const sseUnspecified = await gemClient.stream([{ role: 'user', content: 'e' }], {
+      onProviderTerminalConfirmed: sseTerminalSpy,
+    });
+    expect(sseUnspecified.text).toBe('SSE unspecified');
+    expect(sseUnspecified.finishReason).toBe('unknown');
+    expect(sseUnspecified.usage.unknownOutcome).toBe(true);
+    expect(sseTerminalSpy).not.toHaveBeenCalled();
+  });
 });
