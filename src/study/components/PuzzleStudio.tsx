@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { openBgStream, type OpenStreamFn } from '../../shared/messaging';
+import { openBgStream, sendBgMessage, type OpenStreamFn } from '../../shared/messaging';
 import type { SentenceEntry } from '../../shared/types/models';
 import type { PuzzleType, SentencePuzzle } from '../../shared/types/puzzle';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
-import { addReviewLog } from '../../storage/review-log-repo';
-import {
-  getDueSentences,
-  listSentences,
-  recordSentenceReview,
-} from '../../storage/sentence-repo';
+
+function makeReviewOpId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `review_${crypto.randomUUID()}`;
+  }
+  return `review_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export interface PuzzleStudioProps {
   focusedSentenceId?: string | null;
@@ -60,7 +61,10 @@ export function PuzzleStudio({
   const activeStreamRef = useRef<{ abort: () => void } | null>(null);
 
   const loadCandidates = useCallback(async () => {
-    const [due, all] = await Promise.all([getDueSentences(), listSentences()]);
+    const [due, all] = await Promise.all([
+      sendBgMessage<SentenceEntry[]>({ type: 'GET_DUE_SENTENCES' }),
+      sendBgMessage<SentenceEntry[]>({ type: 'LIST_SENTENCES' }),
+    ]);
     const ordered = [
       ...due,
       ...all.filter((s) => !due.some((d) => d.id === s.id)),
@@ -151,14 +155,13 @@ export function PuzzleStudio({
     if (onRecordReview) {
       await onRecordReview(activeSentence.id, solved, puzzle.type, revealedHints);
     } else {
-      await recordSentenceReview(activeSentence.id, solved);
-      await addReviewLog({
-        targetType: 'sentence',
-        targetId: activeSentence.id,
+      await sendBgMessage({
+        type: 'RECORD_SENTENCE_REVIEW',
+        sentenceId: activeSentence.id,
+        solved,
         puzzleType: puzzle.type,
         hintsUsed: revealedHints,
-        solved,
-        reviewedAt: Date.now(),
+        clientOpId: makeReviewOpId(),
       });
       onDataChanged?.();
     }

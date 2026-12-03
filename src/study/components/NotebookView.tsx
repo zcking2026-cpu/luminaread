@@ -6,18 +6,6 @@ import { exportToJson, exportToMarkdown } from '../../shared/utils/export';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
 import { MAX_EXPORT_BUNDLE_BYTES } from '../../shared/validation/limits';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
-import {
-  deleteSentence,
-  listSentences,
-  setSentenceState,
-} from '../../storage/sentence-repo';
-import {
-  deleteWord,
-  listWords,
-  removeWordSense,
-  setSenseState,
-  setWordMuted,
-} from '../../storage/word-repo';
 
 export interface NotebookViewProps {
   onPracticeSentence: (sentenceId: string) => void;
@@ -91,7 +79,10 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
   const [noteDraft, setNoteDraft] = useState('');
 
   const reload = useCallback(async () => {
-    const [w, s] = await Promise.all([listWords(), listSentences()]);
+    const [w, s] = await Promise.all([
+      sendBgMessage<WordEntry[]>({ type: 'LIST_WORDS' }),
+      sendBgMessage<SentenceEntry[]>({ type: 'LIST_SENTENCES' }),
+    ]);
     setWords(w);
     setSentences(s);
     onDataChanged?.();
@@ -267,9 +258,18 @@ function readFileAsText(file: File): Promise<string> {
 
   const saveNote = async (target: { kind: 'sense'; wordId: string; senseId: string } | { kind: 'sentence'; id: string }) => {
     if (target.kind === 'sense') {
-      await setSenseState(target.wordId, target.senseId, { userNote: noteDraft.trim() });
+      await sendBgMessage({
+        type: 'SET_SENSE_STATE',
+        wordId: target.wordId,
+        senseId: target.senseId,
+        patch: { userNote: noteDraft.trim() },
+      });
     } else {
-      await setSentenceState(target.id, { userNote: noteDraft.trim() });
+      await sendBgMessage({
+        type: 'SET_SENTENCE_STATE',
+        id: target.id,
+        patch: { userNote: noteDraft.trim() },
+      });
     }
     setEditingNoteKey(null);
     await reload();
@@ -378,7 +378,11 @@ function readFileAsText(file: File): Promise<string> {
                     type="button"
                     className="study-btn"
                     onClick={async () => {
-                      await setWordMuted(word.id, !word.muted);
+                      await sendBgMessage({
+                        type: 'SET_WORD_MUTED',
+                        wordId: word.id,
+                        muted: !word.muted,
+                      });
                       await reload();
                     }}
                   >
@@ -388,7 +392,7 @@ function readFileAsText(file: File): Promise<string> {
                     type="button"
                     className="study-btn study-btn--danger"
                     onClick={async () => {
-                      await deleteWord(word.id);
+                      await sendBgMessage({ type: 'DELETE_WORD', wordId: word.id });
                       await reload();
                     }}
                   >
@@ -439,8 +443,11 @@ function readFileAsText(file: File): Promise<string> {
                           type="button"
                           className="study-btn"
                           onClick={async () => {
-                            await setSenseState(word.id, sense.senseId, {
-                              masteryLevel: isMastered ? 1 : MASTERY_MAX,
+                            await sendBgMessage({
+                              type: 'SET_SENSE_STATE',
+                              wordId: word.id,
+                              senseId: sense.senseId,
+                              patch: { masteryLevel: isMastered ? 1 : MASTERY_MAX },
                             });
                             await reload();
                           }}
@@ -461,7 +468,11 @@ function readFileAsText(file: File): Promise<string> {
                           type="button"
                           className="study-btn study-btn--danger"
                           onClick={async () => {
-                            await removeWordSense(word.id, sense.senseId);
+                            await sendBgMessage({
+                              type: 'REMOVE_WORD_SENSE',
+                              wordId: word.id,
+                              senseId: sense.senseId,
+                            });
                             await reload();
                           }}
                         >
@@ -550,8 +561,10 @@ function readFileAsText(file: File): Promise<string> {
                       type="button"
                       className="study-btn"
                       onClick={async () => {
-                        await setSentenceState(s.id, {
-                          masteryLevel: isMastered ? 1 : MASTERY_MAX,
+                        await sendBgMessage({
+                          type: 'SET_SENTENCE_STATE',
+                          id: s.id,
+                          patch: { masteryLevel: isMastered ? 1 : MASTERY_MAX },
                         });
                         await reload();
                       }}
@@ -572,7 +585,7 @@ function readFileAsText(file: File): Promise<string> {
                       type="button"
                       className="study-btn study-btn--danger"
                       onClick={async () => {
-                        await deleteSentence(s.id);
+                        await sendBgMessage({ type: 'DELETE_SENTENCE', id: s.id });
                         await reload();
                       }}
                     >

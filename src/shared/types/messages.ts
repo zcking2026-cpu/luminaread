@@ -140,8 +140,21 @@ export type RuntimeRequest =
   | { type: 'GET_STATS' }
   | { type: 'UPSERT_WORD_SENSE'; input: UpsertWordSenseInput }
   | { type: 'REMOVE_WORD_SENSE'; wordId: string; senseId: string }
+  | { type: 'DELETE_WORD'; wordId: string }
+  | { type: 'SET_WORD_MUTED'; wordId: string; muted: boolean }
+  | {
+      type: 'SET_SENSE_STATE';
+      wordId: string;
+      senseId: string;
+      patch: { muted?: boolean; masteryLevel?: number; userNote?: string };
+    }
   | { type: 'UPSERT_SENTENCE'; input: UpsertSentenceInput }
   | { type: 'DELETE_SENTENCE'; id: string }
+  | {
+      type: 'SET_SENTENCE_STATE';
+      id: string;
+      patch: { muted?: boolean; masteryLevel?: number; userNote?: string };
+    }
   | { type: 'UNDO_TAB_SAVE'; undoToken: string }
   | { type: 'IMPORT_NOTEBOOK_BUNDLE'; rawJson: string }
   | {
@@ -151,10 +164,19 @@ export type RuntimeRequest =
       solved: boolean;
       puzzleType?: string;
       encounterToken?: string;
+      clientOpId?: string;
     }
   | { type: 'APPEND_WORD_FOLLOWUP'; wordId: string; senseId: string; messages: FollowUpMessage[] }
   | { type: 'APPEND_SENTENCE_FOLLOWUP'; sentenceId: string; messages: FollowUpMessage[] }
-  | { type: 'RECORD_SENTENCE_REVIEW'; sentenceId: string; solved: boolean; puzzleType: string; hintsUsed: number; reflection?: string }
+  | {
+      type: 'RECORD_SENTENCE_REVIEW';
+      sentenceId: string;
+      solved: boolean;
+      puzzleType: string;
+      hintsUsed: number;
+      reflection?: string;
+      clientOpId?: string;
+    }
   | {
       type: 'TEST_CONNECTION';
       provider: ProviderConfig | PublicProviderPatch;

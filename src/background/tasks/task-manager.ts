@@ -1,0 +1,270 @@
+import { AppError } from '../../shared/errors';
+import {
+  MAX_CONCURRENT_DIAGNOSTIC_TASKS,
+  MAX_CONCURRENT_LLM_TASKS_GLOBAL,
+  MAX_CONCURRENT_STREAMS_PER_TAB,
+} from '../../shared/validation/limits';
+
+export type TaskKind = 'stream' | 'batch' | 'diagnostic';
+
+export interface AcquireTaskParams {
+  kind: TaskKind;
+  tabId?: number;
+  origin?: string;
+  controller?: AbortController;
+  timeoutMs?: number;
+}
+
+export interface ManagedTaskHandle {
+  readonly id: number;
+  readonly kind: TaskKind;
+  readonly controller: AbortController;
+  readonly signal: AbortSignal;
+  readonly timedOut: () => boolean;
+  readonly release: () => void;
+}
+
+export type AcquireTaskResult =
+  | { ok: true; task: ManagedTaskHandle }
+  | { ok: false; code: 'CONCURRENCY_LIMIT'; error: string };
+
+export interface TaskManagerSnapshot {
+  globalActive: number;
+  diagnosticActive: number;
+  byTab: Record<number, number>;
+  byOrigin: Record<string, number>;
+}
+
+interface ActiveTaskRecord {
+  id: number;
+  kind: TaskKind;
+  tabId?: number;
+  origin?: string;
+  controller: AbortController;
+  timeoutId?: ReturnType<typeof setTimeout>;
+  timedOut: boolean;
+  released: boolean;
+}
+
+function normalizeOriginKey(rawOrigin: string | undefined): string | undefined {
+  if (typeof rawOrigin !== 'string') return undefined;
+  const trimmed = rawOrigin.trim();
+  if (!trimmed) return undefined;
+  const withoutWildcard = trimmed.endsWith('/*') ? trimmed.slice(0, -2) : trimmed;
+  try {
+    const parsed = new URL(withoutWildcard);
+    if (parsed.origin && parsed.origin !== 'null') {
+      return parsed.origin.toLowerCase();
+    }
+  } catch {
+    // Fall back to normalized string below
+  }
+  return withoutWildcard.replace(/\/+$/, '').toLowerCase();
+}
+
+function safeAbort(controller: AbortController, reason?: unknown): void {
+  try {
+    controller.abort(reason);
+  } catch {
+    // Ignore abort listener exceptions so remaining tasks still cancel cleanly
+  }
+}
+
+export class TaskManager {
+  private nextTaskId = 1;
+  private readonly activeTasks = new Set<ActiveTaskRecord>();
+
+  private countDiagnosticTasks(): number {
+    let count = 0;
+    for (const task of this.activeTasks) {
+      if (task.kind === 'diagnostic') count += 1;
+    }
+    return count;
+  }
+
+  private countTabTasks(tabId: number): number {
+    let count = 0;
+    for (const task of this.activeTasks) {
+      if (task.tabId === tabId) count += 1;
+    }
+    return count;
+  }
+
+  private cleanupRecord(record: ActiveTaskRecord): void {
+    if (record.released) return;
+    record.released = true;
+    if (record.timeoutId !== undefined) {
+      clearTimeout(record.timeoutId);
+      record.timeoutId = undefined;
+    }
+    this.activeTasks.delete(record);
+  }
+
+  acquireTask(params: AcquireTaskParams): AcquireTaskResult {
+    if (params.kind === 'diagnostic' && this.countDiagnosticTasks() >= MAX_CONCURRENT_DIAGNOSTIC_TASKS) {
+      return {
+        ok: false,
+        code: 'CONCURRENCY_LIMIT',
+        error: '当前已有连接测试或模型列表诊断任务正在运行，请稍后再试。',
+      };
+    }
+
+    if (params.tabId !== undefined && this.countTabTasks(params.tabId) >= MAX_CONCURRENT_STREAMS_PER_TAB) {
+      return {
+        ok: false,
+        code: 'CONCURRENCY_LIMIT',
+        error: `当前标签页并发 AI 请求数已达上限（${MAX_CONCURRENT_STREAMS_PER_TAB}），请稍候重试。`,
+      };
+    }
+
+    if (this.activeTasks.size >= MAX_CONCURRENT_LLM_TASKS_GLOBAL) {
+      return {
+        ok: false,
+        code: 'CONCURRENCY_LIMIT',
+        error: `后台并发 AI 任务数已达上限（${MAX_CONCURRENT_LLM_TASKS_GLOBAL}），请稍候重试。`,
+      };
+    }
+
+    const controller = params.controller ?? new AbortController();
+    const normalizedOrigin = normalizeOriginKey(params.origin);
+    const record: ActiveTaskRecord = {
+      id: this.nextTaskId++,
+      kind: params.kind,
+      ...(params.tabId !== undefined ? { tabId: params.tabId } : {}),
+      ...(normalizedOrigin !== undefined ? { origin: normalizedOrigin } : {}),
+      controller,
+      timedOut: false,
+      released: false,
+    };
+
+    if (typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0) {
+      record.timeoutId = setTimeout(() => {
+        if (record.released) return;
+        record.timedOut = true;
+        this.cleanupRecord(record);
+        safeAbort(
+          record.controller,
+          new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', { retryable: true }),
+        );
+      }, params.timeoutMs);
+    }
+
+    this.activeTasks.add(record);
+
+    const release = (): void => {
+      this.cleanupRecord(record);
+    };
+
+    return {
+      ok: true,
+      task: {
+        id: record.id,
+        kind: record.kind,
+        controller,
+        signal: controller.signal,
+        timedOut: () => record.timedOut,
+        release,
+      },
+    };
+  }
+
+  async runManagedTask<T>(
+    params: AcquireTaskParams,
+    fn: (task: ManagedTaskHandle) => Promise<T>,
+  ): Promise<T> {
+    const acquired = this.acquireTask(params);
+    if (!acquired.ok) {
+      throw new AppError(acquired.code, acquired.error, { retryable: true });
+    }
+    const { task } = acquired;
+    try {
+      return await fn(task);
+    } catch (err) {
+      if (task.timedOut()) {
+        throw new AppError('TASK_TIMEOUT', '后台任务执行超时，请稍后重试。', {
+          retryable: true,
+          cause: err,
+        });
+      }
+      throw err;
+    } finally {
+      task.release();
+    }
+  }
+
+  cancelTask(taskId: number): boolean {
+    for (const record of Array.from(this.activeTasks)) {
+      if (record.id === taskId) {
+        this.cleanupRecord(record);
+        safeAbort(record.controller);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  cancelTabTasks(tabId: number): number {
+    let cancelled = 0;
+    for (const record of Array.from(this.activeTasks)) {
+      if (record.tabId === tabId) {
+        this.cleanupRecord(record);
+        safeAbort(record.controller);
+        cancelled += 1;
+      }
+    }
+    return cancelled;
+  }
+
+  cancelOriginTasks(origin: string): number {
+    const target = normalizeOriginKey(origin);
+    if (!target) return 0;
+
+    let cancelled = 0;
+    for (const record of Array.from(this.activeTasks)) {
+      if (record.origin === target) {
+        this.cleanupRecord(record);
+        safeAbort(record.controller);
+        cancelled += 1;
+      }
+    }
+    return cancelled;
+  }
+
+  getSnapshot(): TaskManagerSnapshot {
+    const byTab: Record<number, number> = {};
+    const byOrigin: Record<string, number> = {};
+    let diagnosticActive = 0;
+
+    for (const task of this.activeTasks) {
+      if (task.kind === 'diagnostic') {
+        diagnosticActive += 1;
+      }
+      if (task.tabId !== undefined) {
+        byTab[task.tabId] = (byTab[task.tabId] ?? 0) + 1;
+      }
+      if (task.origin !== undefined) {
+        byOrigin[task.origin] = (byOrigin[task.origin] ?? 0) + 1;
+      }
+    }
+
+    return {
+      globalActive: this.activeTasks.size,
+      diagnosticActive,
+      byTab,
+      byOrigin,
+    };
+  }
+
+  resetForTest(): void {
+    for (const record of Array.from(this.activeTasks)) {
+      if (record.timeoutId !== undefined) {
+        clearTimeout(record.timeoutId);
+      }
+      record.released = true;
+    }
+    this.activeTasks.clear();
+    this.nextTaskId = 1;
+  }
+}
+
+export const defaultTaskManager = new TaskManager();

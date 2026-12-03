@@ -1,10 +1,20 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { handleRuntimeMessage } from '../../src/background/router';
 import { resetDbForTest } from '../../src/storage/db';
+import { listReviewLogs } from '../../src/storage/review-log-repo';
 import { upsertSentence } from '../../src/storage/sentence-repo';
 import { PuzzleStudio } from '../../src/study/components/PuzzleStudio';
 import type { StreamDonePayload, StreamRequest } from '../../src/shared/types/messages';
 import type { SentencePuzzle } from '../../src/shared/types/puzzle';
+
+const EXT_ID = 'luminaread-test-ext-id';
+const TRUSTED_STUDY_SENDER: chrome.runtime.MessageSender = {
+  id: EXT_ID,
+  url: `chrome-extension://${EXT_ID}/study.html#puzzle`,
+  frameId: 0,
+  tab: { id: 902, url: `chrome-extension://${EXT_ID}/study.html#puzzle` } as chrome.tabs.Tab,
+};
 
 const samplePuzzle: SentencePuzzle = {
   puzzleId: 'puz_1',
@@ -27,8 +37,20 @@ const samplePuzzle: SentencePuzzle = {
 };
 
 describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
+  let sendMessageMock: ReturnType<typeof vi.fn>;
+
   beforeEach(async () => {
     await resetDbForTest();
+    sendMessageMock = vi.fn(async (req: unknown) =>
+      handleRuntimeMessage(req, TRUSTED_STUDY_SENDER),
+    );
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (path: string) => `chrome-extension://${EXT_ID}/${path}`,
+        sendMessage: sendMessageMock,
+      },
+    });
   });
 
   it('shows calm empty state when no complex sentences are saved yet', async () => {
@@ -130,5 +152,71 @@ describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
       activeHandlers!.onDone({ fullProse: '结构运用非常自然，quiet 作名词也很地道。' });
     });
     expect(screen.getByText(/结构运用非常自然/)).toBeInTheDocument();
+  });
+
+  it('records sentence review atomically through background RECORD_SENTENCE_REVIEW RPC with clientOpId when onRecordReview is omitted', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onDataChanged = vi.fn();
+
+    render(
+      <PuzzleStudio
+        openStream={openStream}
+        onOpenSettings={vi.fn()}
+        onDataChanged={onDataChanged}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(openStream).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '',
+        puzzle: { ...samplePuzzle, sentenceId: entry.id },
+      });
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /What makes the argument compelling/ }),
+    );
+
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'RECORD_SENTENCE_REVIEW',
+          sentenceId: entry.id,
+          solved: true,
+          puzzleType: 'structure',
+          hintsUsed: 0,
+          clientOpId: expect.any(String),
+        }),
+      );
+      expect(onDataChanged).toHaveBeenCalledTimes(1);
+    });
+
+    const logs = await listReviewLogs();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].targetType).toBe('sentence');
+    expect(logs[0].targetId).toBe(entry.id);
+    expect(logs[0].id).toMatch(/^op:review_/);
   });
 });

@@ -32,7 +32,7 @@ import type {
 } from '../types/settings';
 import type { ExportBundle } from '../utils/export';
 import { MASTERY_MAX } from '../utils/mastery';
-import type { ModelPrice } from '../utils/pricing';
+import type { ModelPrice } from '../types/pricing';
 import { normalizeLemma } from '../utils/text';
 import {
   MAX_BATCH_ITEM_CHARS,
@@ -1570,6 +1570,70 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       return ok({ type: 'REMOVE_WORD_SENSE', wordId: wordId.value, senseId: senseId.value });
     }
 
+    case 'DELETE_WORD': {
+      const wordId = validateString(raw.wordId, 'wordId', {
+        maxLen: MAX_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!wordId.ok) return wordId;
+      return ok({ type: 'DELETE_WORD', wordId: wordId.value });
+    }
+
+    case 'SET_WORD_MUTED': {
+      const wordId = validateString(raw.wordId, 'wordId', {
+        maxLen: MAX_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!wordId.ok) return wordId;
+      const muted = validateBoolean(raw.muted, 'muted');
+      if (!muted.ok) return muted;
+      return ok({ type: 'SET_WORD_MUTED', wordId: wordId.value, muted: muted.value });
+    }
+
+    case 'SET_SENSE_STATE': {
+      const wordId = validateString(raw.wordId, 'wordId', {
+        maxLen: MAX_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!wordId.ok) return wordId;
+      const senseId = validateString(raw.senseId, 'senseId', {
+        maxLen: MAX_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!senseId.ok) return senseId;
+      if (!isPlainObject(raw.patch)) {
+        return failInvalid('patch 必须是对象。');
+      }
+      const patch: { muted?: boolean; masteryLevel?: number; userNote?: string } = {};
+      if (raw.patch.muted !== undefined) {
+        const muted = validateBoolean(raw.patch.muted, 'patch.muted');
+        if (!muted.ok) return muted;
+        patch.muted = muted.value;
+      }
+      if (raw.patch.masteryLevel !== undefined) {
+        const masteryLevel = validateFiniteNumber(raw.patch.masteryLevel, 'patch.masteryLevel', {
+          integer: true,
+          min: 0,
+          max: MASTERY_MAX,
+        });
+        if (!masteryLevel.ok) return masteryLevel;
+        patch.masteryLevel = masteryLevel.value;
+      }
+      if (raw.patch.userNote !== undefined) {
+        const userNote = validateString(raw.patch.userNote, 'patch.userNote', {
+          maxLen: MAX_USER_NOTE_CHARS,
+        });
+        if (!userNote.ok) return userNote;
+        patch.userNote = userNote.value;
+      }
+      return ok({
+        type: 'SET_SENSE_STATE',
+        wordId: wordId.value,
+        senseId: senseId.value,
+        patch,
+      });
+    }
+
     case 'UPSERT_SENTENCE': {
       const input = validateUpsertSentenceInput(raw.input);
       if (!input.ok) return input;
@@ -1580,6 +1644,41 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       const id = validateString(raw.id, 'id', { maxLen: MAX_ID_CHARS, nonEmpty: true });
       if (!id.ok) return id;
       return ok({ type: 'DELETE_SENTENCE', id: id.value });
+    }
+
+    case 'SET_SENTENCE_STATE': {
+      const id = validateString(raw.id, 'id', { maxLen: MAX_ID_CHARS, nonEmpty: true });
+      if (!id.ok) return id;
+      if (!isPlainObject(raw.patch)) {
+        return failInvalid('patch 必须是对象。');
+      }
+      const patch: { muted?: boolean; masteryLevel?: number; userNote?: string } = {};
+      if (raw.patch.muted !== undefined) {
+        const muted = validateBoolean(raw.patch.muted, 'patch.muted');
+        if (!muted.ok) return muted;
+        patch.muted = muted.value;
+      }
+      if (raw.patch.masteryLevel !== undefined) {
+        const masteryLevel = validateFiniteNumber(raw.patch.masteryLevel, 'patch.masteryLevel', {
+          integer: true,
+          min: 0,
+          max: MASTERY_MAX,
+        });
+        if (!masteryLevel.ok) return masteryLevel;
+        patch.masteryLevel = masteryLevel.value;
+      }
+      if (raw.patch.userNote !== undefined) {
+        const userNote = validateString(raw.patch.userNote, 'patch.userNote', {
+          maxLen: MAX_USER_NOTE_CHARS,
+        });
+        if (!userNote.ok) return userNote;
+        patch.userNote = userNote.value;
+      }
+      return ok({
+        type: 'SET_SENTENCE_STATE',
+        id: id.value,
+        patch,
+      });
     }
 
     case 'UNDO_TAB_SAVE': {
@@ -1625,6 +1724,11 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         nonEmpty: true,
       });
       if (!encounterToken.ok) return encounterToken;
+      const clientOpId = validateOptionalString(raw.clientOpId, 'clientOpId', {
+        maxLen: MAX_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!clientOpId.ok) return clientOpId;
       return ok({
         type: 'RECORD_WORD_ENCOUNTER',
         wordId: wordId.value,
@@ -1632,6 +1736,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         solved: solved.value,
         ...(puzzleType.value !== undefined ? { puzzleType: puzzleType.value } : {}),
         ...(encounterToken.value !== undefined ? { encounterToken: encounterToken.value } : {}),
+        ...(clientOpId.value !== undefined ? { clientOpId: clientOpId.value } : {}),
       });
     }
 
@@ -1700,6 +1805,11 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         maxLen: MAX_USER_NOTE_CHARS,
       });
       if (!reflection.ok) return reflection;
+      const clientOpId = validateOptionalString(raw.clientOpId, 'clientOpId', {
+        maxLen: MAX_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!clientOpId.ok) return clientOpId;
       return ok({
         type: 'RECORD_SENTENCE_REVIEW',
         sentenceId: sentenceId.value,
@@ -1707,6 +1817,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
         puzzleType: puzzleType.value,
         hintsUsed: hintsUsed.value,
         ...(reflection.value !== undefined ? { reflection: reflection.value } : {}),
+        ...(clientOpId.value !== undefined ? { clientOpId: clientOpId.value } : {}),
       });
     }
 

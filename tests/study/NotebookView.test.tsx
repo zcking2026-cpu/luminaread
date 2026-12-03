@@ -1,10 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { handleRuntimeMessage } from '../../src/background/router';
 import { MAX_EXPORT_BUNDLE_BYTES } from '../../src/shared/validation/limits';
 import { resetDbForTest } from '../../src/storage/db';
 import { upsertWordSense } from '../../src/storage/word-repo';
 import { upsertSentence } from '../../src/storage/sentence-repo';
 import { NotebookView } from '../../src/study/components/NotebookView';
+
+const EXT_ID = 'luminaread-test-ext-id';
+const TRUSTED_STUDY_SENDER: chrome.runtime.MessageSender = {
+  id: EXT_ID,
+  url: `chrome-extension://${EXT_ID}/study.html#notebook`,
+  frameId: 0,
+  tab: { id: 901, url: `chrome-extension://${EXT_ID}/study.html#notebook` } as chrome.tabs.Tab,
+};
 
 describe('NotebookView', () => {
   let sendMessageMock: ReturnType<typeof vi.fn>;
@@ -28,11 +37,15 @@ describe('NotebookView', () => {
           return { ok: false, error: 'JSON 格式无效', code: 'INVALID_PAYLOAD' };
         }
       }
-      return { ok: true, data: true };
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
     });
 
     vi.stubGlobal('chrome', {
-      runtime: { sendMessage: sendMessageMock },
+      runtime: {
+        id: EXT_ID,
+        getURL: (path: string) => `chrome-extension://${EXT_ID}/${path}`,
+        sendMessage: sendMessageMock,
+      },
     });
 
     await upsertWordSense({
@@ -303,5 +316,29 @@ describe('NotebookView', () => {
       });
       anchorClickSpy.mockRestore();
     }
+  });
+
+  it('mutates words and sentences through background RPCs (SET_WORD_MUTED, DELETE_SENTENCE)', async () => {
+    render(<NotebookView onPracticeSentence={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByText('address')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '整词静音' }));
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'SET_WORD_MUTED', muted: true }),
+      );
+      expect(screen.getByText('整词已静音')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /长难句本/ }));
+    fireEvent.click(screen.getByRole('button', { name: '删除' }));
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'DELETE_SENTENCE' }),
+      );
+      expect(screen.getByText(/暂无匹配的长难句记录/)).toBeInTheDocument();
+    });
   });
 });

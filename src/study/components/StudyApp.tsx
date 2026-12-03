@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
+import type { SentenceEntry } from '../../shared/types/models';
 import type { SentencePuzzle } from '../../shared/types/puzzle';
 import {
   DEFAULT_PUBLIC_SETTINGS,
   type AdminSettingsView,
   type PublicSettings,
 } from '../../shared/types/settings';
-import { getDueSentences } from '../../storage/sentence-repo';
 import { NotebookView } from './NotebookView';
 import { PuzzleStudio } from './PuzzleStudio';
 import { SettingsView } from './SettingsView';
@@ -32,7 +32,7 @@ export function StudyApp() {
 
   const refreshDueCount = useCallback(async () => {
     try {
-      const due = await getDueSentences();
+      const due = await sendBgMessage<SentenceEntry[]>({ type: 'GET_DUE_SENTENCES' });
       setDueSentenceCount(due.length);
     } catch {
       // ignore
