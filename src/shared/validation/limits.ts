@@ -1,0 +1,55 @@
+/**
+ * Centralized Phase 1 security & resource boundary limits for LuminaRead.
+ *
+ * Every untrusted message boundary, LLM payload, concurrency slot, response
+ * size guard, and import/export cap should reference these constants rather
+ * than duplicating magic numbers.
+ */
+
+// Batch translation & cache lookup bounds
+export const MAX_BATCH_TEXTS = 24;
+export const MAX_BATCH_ITEM_CHARS = 4000;
+/**
+ * Bounded whole-block cache lookup ONLY — never sent raw to an LLM endpoint.
+ */
+export const MAX_CACHE_LOOKUP_ITEM_CHARS = 24000;
+export const MAX_BATCH_TOTAL_CHARS = 16000;
+export const MAX_CONTEXT_BEFORE_CHARS = 2000;
+
+// Page metadata & study / query text bounds
+export const MAX_PAGE_TITLE_CHARS = 200;
+export const MAX_WORD_CHARS = 120;
+export const MAX_SENTENCE_CHARS = 2000;
+export const MAX_PARAGRAPH_CHARS = 3000;
+export const MAX_QUICK_TEXT_CHARS = 4000;
+export const MAX_QUESTION_CHARS = 1500;
+export const MAX_USER_IMITATION_CHARS = 3000;
+export const MAX_USER_NOTE_CHARS = 2000;
+
+// Follow-up conversation history bounds
+export const MAX_FOLLOWUP_HISTORY_TURNS = 12;
+export const MAX_FOLLOWUP_TURN_CHARS = 3000;
+export const MAX_PERSISTED_FOLLOWUP_TURNS = 40;
+
+// Settings collection bounds
+export const MAX_MUTED_DOMAINS = 200;
+export const MAX_HIDDEN_DOCK_DOMAINS = 200;
+export const MAX_CUSTOM_MODEL_PRICING = 100;
+export const MAX_SITE_AUTO_ATTACH_ORIGINS = 200;
+
+// Concurrency & timeout guards
+export const MAX_CONCURRENT_STREAMS_PER_TAB = 3;
+export const MAX_CONCURRENT_LLM_TASKS_GLOBAL = 6;
+export const MAX_CONCURRENT_DIAGNOSTIC_TASKS = 1;
+export const LLM_STREAM_TIMEOUT_MS = 90_000;
+export const LLM_DIAGNOSTIC_TIMEOUT_MS = 20_000;
+
+// Response & transfer size caps
+export const MAX_STREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const MAX_JSON_RESPONSE_BYTES = 512 * 1024;
+export const MAX_ERROR_BODY_BYTES = 32 * 1024;
+export const MAX_EXPORT_BUNDLE_BYTES = 10 * 1024 * 1024;
+
+// Import item caps
+export const MAX_IMPORT_WORDS = 10_000;
+export const MAX_IMPORT_SENTENCES = 10_000;
