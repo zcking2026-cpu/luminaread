@@ -9,7 +9,11 @@ import type {
   Distractor,
 } from './models';
 import type {
+  ApiKeyAction,
+  ContentPublicSettings,
   ProviderConfig,
+  PublicProviderPatch,
+  PublicSettingsPatch,
   Settings,
   TranslationMarkupFormat,
   TranslationStyle,
@@ -64,11 +68,72 @@ export interface UpsertSentenceInput {
   followUpHistory?: FollowUpMessage[];
 }
 
+export interface ScanVocabularyEntry {
+  lemma: string;
+  inflections: string[];
+}
+
+export interface TabWordView {
+  wordId: string;
+  senseId: string;
+  displayWord: string;
+  phonetic?: string;
+  partOfSpeech?: string;
+  contextMeaning: string;
+  nuanceNote: string;
+  distractors: Distractor[];
+  masteryLevel: number;
+  isSavedOnCurrentOrigin: boolean;
+  encounterToken: string;
+}
+
+export interface TabWordSaveReceipt {
+  wordId: string;
+  senseId: string;
+  displayWord: string;
+  contextMeaning: string;
+  masteryLevel: number;
+  deduplicated: boolean;
+  undoToken?: string;
+  followUpWriteToken?: string;
+}
+
+export interface TabSentenceSaveReceipt {
+  sentenceId: string;
+  deduplicated: boolean;
+  undoToken?: string;
+  followUpWriteToken?: string;
+}
+
+export interface PermissionStateSnapshot {
+  hasActiveTabSitePermission: boolean;
+  activeTabOrigin?: string;
+  allSitesGranted: boolean;
+  allSitesEnabled: boolean;
+  enabledSiteOrigins: string[];
+  primaryProviderOrigin: string | null;
+  primaryProviderGranted: boolean;
+  fastProviderOrigin: string | null;
+  fastProviderGranted: boolean;
+  hasStoredPageCache: boolean;
+}
+
+export interface ImportNotebookResult {
+  wordsAdded: number;
+  wordsMerged: number;
+  sentencesAdded: number;
+  sanitizedUrlsCount: number;
+}
+
 export type RuntimeRequest =
   | { type: 'GET_SETTINGS' }
-  | { type: 'SAVE_SETTINGS'; patch: Partial<Settings> }
+  | { type: 'GET_PUBLIC_SETTINGS' }
+  | { type: 'GET_ADMIN_SETTINGS' }
+  | { type: 'SAVE_SETTINGS'; patch: Partial<Settings> | PublicSettingsPatch }
   | { type: 'GET_DUE_WORDS' }
   | { type: 'GET_WORD_BY_LEMMA'; lemma: string }
+  | { type: 'GET_SCAN_VOCABULARY' }
+  | { type: 'GET_WORD_FOR_TAB'; lemma: string }
   | { type: 'LIST_WORDS' }
   | { type: 'LIST_SENTENCES' }
   | { type: 'GET_DUE_SENTENCES' }
@@ -77,17 +142,37 @@ export type RuntimeRequest =
   | { type: 'REMOVE_WORD_SENSE'; wordId: string; senseId: string }
   | { type: 'UPSERT_SENTENCE'; input: UpsertSentenceInput }
   | { type: 'DELETE_SENTENCE'; id: string }
-  | { type: 'RECORD_WORD_ENCOUNTER'; wordId: string; senseId: string; solved: boolean; puzzleType?: string }
+  | { type: 'UNDO_TAB_SAVE'; undoToken: string }
+  | { type: 'IMPORT_NOTEBOOK_BUNDLE'; rawJson: string }
+  | {
+      type: 'RECORD_WORD_ENCOUNTER';
+      wordId: string;
+      senseId: string;
+      solved: boolean;
+      puzzleType?: string;
+      encounterToken?: string;
+    }
   | { type: 'APPEND_WORD_FOLLOWUP'; wordId: string; senseId: string; messages: FollowUpMessage[] }
   | { type: 'APPEND_SENTENCE_FOLLOWUP'; sentenceId: string; messages: FollowUpMessage[] }
   | { type: 'RECORD_SENTENCE_REVIEW'; sentenceId: string; solved: boolean; puzzleType: string; hintsUsed: number; reflection?: string }
-  | { type: 'TEST_CONNECTION'; provider: ProviderConfig }
-  | { type: 'LIST_MODELS'; provider: ProviderConfig }
+  | {
+      type: 'TEST_CONNECTION';
+      provider: ProviderConfig | PublicProviderPatch;
+      slot?: 'primary' | 'fast';
+      apiKeyAction?: ApiKeyAction;
+    }
+  | {
+      type: 'LIST_MODELS';
+      provider: ProviderConfig | PublicProviderPatch;
+      slot?: 'primary' | 'fast';
+      apiKeyAction?: ApiKeyAction;
+    }
   | {
       type: 'TRANSLATE_BATCH';
       texts: string[];
       pageTitle: string;
       pageUrl?: string;
+      expectedPageUrl?: string;
       contextBefore?: string;
       bypassCache?: boolean;
       translationStyle?: TranslationStyle;
@@ -97,6 +182,7 @@ export type RuntimeRequest =
       type: 'GET_PAGE_TRANSLATION_STATE';
       pageUrl: string;
       translationStyle?: TranslationStyle;
+      targetTabId?: number;
     }
   | {
       type: 'SAVE_PAGE_TRANSLATION_STATE';
@@ -107,6 +193,7 @@ export type RuntimeRequest =
       translationStyle?: TranslationStyle;
       expectedProviderFingerprint?: string;
       expectedProfileGeneration?: number;
+      targetTabId?: number;
     }
   | {
       type: 'CLEAR_PAGE_TRANSLATION_CACHE';
@@ -115,17 +202,21 @@ export type RuntimeRequest =
       translationStyle?: TranslationStyle;
       expectedProviderFingerprint?: string;
       expectedProfileGeneration?: number;
+      targetTabId?: number;
     }
   | { type: 'CLEAR_ALL_TRANSLATION_CACHE' }
   | { type: 'GET_TRANSLATION_CACHE_STATS' }
-  | { type: 'GET_PAGE_USAGE'; pageUrl: string }
+  | { type: 'GET_PAGE_USAGE'; pageUrl: string; targetTabId?: number }
   | { type: 'GET_USAGE_SUMMARY'; limit?: number }
   | { type: 'CLEAR_USAGE_LOGS' }
-  | { type: 'SET_DOCK_DOMAIN_HIDDEN'; domain: string; hidden: boolean }
+  | { type: 'SET_DOCK_DOMAIN_HIDDEN'; domain: string; hidden: boolean; targetTabId?: number }
   | { type: 'SET_FLOATING_DOCK_TOP_RATIO'; ratio: number }
   | { type: 'SET_SHOW_FLOATING_DOCK'; show: boolean }
   | { type: 'SET_TRANSLATION_STYLE'; style: TranslationStyle }
-  | { type: 'SET_HIGHLIGHT_KEY_POINTS'; enabled: boolean };
+  | { type: 'SET_HIGHLIGHT_KEY_POINTS'; enabled: boolean }
+  | { type: 'SET_PREFERRED_TRANSLATION_MODE'; mode: 'bilingual' | 'chinese' }
+  | { type: 'SET_SITE_AUTO_ATTACH'; allSites?: boolean; origin?: string; enabled?: boolean }
+  | { type: 'GET_PERMISSION_STATE'; targetTabId?: number };
 
 export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }
@@ -134,13 +225,26 @@ export type RuntimeResponse<T = unknown> =
 export type PageTranslationMode = 'off' | 'bilingual' | 'chinese';
 
 export type ContentCommand =
-  | { type: 'OPEN_DIALOG_BUBBLE' }
-  | { type: 'TOGGLE_BILINGUAL' }
-  | { type: 'SET_TRANSLATION_MODE'; mode: PageTranslationMode }
+  | { type: 'OPEN_DIALOG_BUBBLE'; expectedUrl?: string; documentToken?: string }
+  | { type: 'TOGGLE_BILINGUAL'; expectedUrl?: string; documentToken?: string }
+  | {
+      type: 'SET_TRANSLATION_MODE';
+      mode: PageTranslationMode;
+      expectedUrl?: string;
+      documentToken?: string;
+    }
   | { type: 'GET_PAGE_STATE' }
   | { type: 'REFRESH_WORD_SCAN' }
   | { type: 'SET_BILINGUAL_STYLE'; style: Settings['bilingualStyle'] }
-  | { type: 'CONTINUE_LIVE_TRANSLATION'; expectedPageUrl: string };
+  | {
+      type: 'CONTINUE_LIVE_TRANSLATION';
+      expectedPageUrl: string;
+      expectedUrl?: string;
+      documentToken?: string;
+    }
+  | { type: 'PUBLIC_SETTINGS_UPDATED'; settings: ContentPublicSettings }
+  | { type: 'PING_CONTENT_READY'; expectedUrl?: string; documentToken?: string }
+  | { type: 'TEARDOWN_CONTENT_INSTANCE'; reason: 'permission_revoked' | 'disabled' };
 
 export interface PageStateResponse {
   bilingualEnabled: boolean;
@@ -182,6 +286,7 @@ export type StreamRequest =
       savedWordId?: string;
       savedSenseId?: string;
       savedSentenceId?: string;
+      followUpWriteToken?: string;
     }
   | {
       kind: 'GENERATE_PUZZLE';
@@ -226,6 +331,9 @@ export interface StreamDonePayload {
   savedWord?: WordEntry;
   savedSense?: WordSense;
   savedSentence?: SentenceEntry;
+  tabWordReceipt?: TabWordSaveReceipt;
+  tabSentenceReceipt?: TabSentenceSaveReceipt;
+  followUpWriteToken?: string;
   deduplicated?: boolean;
   reviewLog?: ReviewLog;
   usage?: UsageLogEntry;

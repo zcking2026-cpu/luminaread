@@ -2,6 +2,7 @@ import { createLlmClient } from '../llm/client';
 import { buildSectionedBatchMessages } from '../llm/prompts';
 import { LlmError, type TokenUsage } from '../llm/types';
 import type { RuntimeRequest, RuntimeResponse } from '../shared/types/messages';
+import type { ProviderConfig, PublicProviderPatch } from '../shared/types/settings';
 import { finalizeSectionedTranslationStream } from '../shared/utils/stream-parser';
 import { normalizePageUrl } from '../shared/utils/url';
 import {
@@ -61,6 +62,21 @@ const FORBIDDEN_GLOBAL_RESPONSE: RuntimeResponse = {
   error: '无权从网页上下文访问全局统计或全局缓存操作。',
   code: 'FORBIDDEN',
 };
+
+function coerceLegacyProviderConfig(
+  provider: ProviderConfig | PublicProviderPatch,
+  fallback: ProviderConfig,
+): ProviderConfig {
+  return {
+    id: provider.id ?? fallback.id,
+    name: provider.name ?? fallback.name,
+    type: provider.type ?? fallback.type,
+    baseUrl: provider.baseUrl ?? fallback.baseUrl,
+    apiKey: provider.apiKey ?? fallback.apiKey,
+    model: provider.model ?? fallback.model,
+    stripOriginHeader: provider.stripOriginHeader ?? fallback.stripOriginHeader,
+  };
+}
 
 async function openOrFocusStudyTab(hash?: 'puzzle' | 'notebook' | 'settings'): Promise<void> {
   const baseUrl = chrome.runtime.getURL('study.html');
@@ -193,14 +209,15 @@ export async function handleRuntimeMessage(
       case 'TEST_CONNECTION': {
         // Ensure temporary DNR rule is synced if testing an unsaved local provider
         const settings = await loadSettings();
-        await syncOriginStripRules({ ...settings, primaryProvider: message.provider });
-        const client = createLlmClient(message.provider);
+        const provider = coerceLegacyProviderConfig(message.provider, settings.primaryProvider);
+        await syncOriginStripRules({ ...settings, primaryProvider: provider });
+        const client = createLlmClient(provider);
         try {
           const res = await client.testConnection();
           await persistUsage({
             pageUrl: '',
             pageTitle: '连接测试',
-            provider: message.provider,
+            provider,
             customPricing: settings.customModelPricing,
             kind: 'TEST_CONNECTION',
             usage: res.usage,
@@ -214,7 +231,7 @@ export async function handleRuntimeMessage(
             await persistUsage({
               pageUrl: '',
               pageTitle: '连接测试',
-              provider: message.provider,
+              provider,
               customPricing: settings.customModelPricing,
               kind: 'TEST_CONNECTION',
               usage: err.partialUsage,
@@ -227,8 +244,9 @@ export async function handleRuntimeMessage(
 
       case 'LIST_MODELS': {
         const settings = await loadSettings();
-        await syncOriginStripRules({ ...settings, primaryProvider: message.provider });
-        const client = createLlmClient(message.provider);
+        const provider = coerceLegacyProviderConfig(message.provider, settings.primaryProvider);
+        await syncOriginStripRules({ ...settings, primaryProvider: provider });
+        const client = createLlmClient(provider);
         const models = await client.listModels();
         return { ok: true, data: models };
       }

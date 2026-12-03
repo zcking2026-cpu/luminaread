@@ -1,5 +1,12 @@
+import type { ImportNotebookResult } from '../types/messages';
 import type { SentenceEntry, WordEntry } from '../types/models';
+import {
+  validateExportBundleJson,
+  validateExportBundleObject,
+} from '../validation/runtime-schemas';
+import { sanitizeHttpUrl } from '../validation/url-security';
 import { MASTERY_LABELS } from './mastery';
+import { normalizeLemma } from './text';
 import { getDb } from '../../storage/db';
 
 export interface ExportBundle {
@@ -7,6 +14,26 @@ export interface ExportBundle {
   exportedAt: number;
   words: WordEntry[];
   sentences: SentenceEntry[];
+}
+
+function makeImportId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function mergeNormalizedInflections(
+  existing: string[],
+  incoming: string[],
+  lemma: string,
+): string[] {
+  const set = new Set<string>();
+  for (const item of [...existing, ...incoming, lemma]) {
+    const norm = normalizeLemma(item);
+    if (norm) set.add(norm);
+  }
+  return Array.from(set);
 }
 
 export function exportToMarkdown(words: WordEntry[], sentences: SentenceEntry[]): string {
@@ -34,7 +61,12 @@ export function exportToMarkdown(words: WordEntry[], sentences: SentenceEntry[])
           lines.push(`- **常见其他义项**：${sense.otherSenses.join('；')}`);
         }
         lines.push(`- **原句**：${sense.originalSentence}`);
-        lines.push(`- **来源**：[${sense.sourceTitle || sense.sourceUrl}](${sense.sourceUrl})`);
+        const safeSenseUrl = sanitizeHttpUrl(sense.sourceUrl);
+        if (safeSenseUrl) {
+          lines.push(`- **来源**：[${sense.sourceTitle || safeSenseUrl}](${safeSenseUrl})`);
+        } else {
+          lines.push(`- **来源**：${sense.sourceTitle || '未知来源'}`);
+        }
         if (sense.userNote) lines.push(`- **个人备注**：${sense.userNote}`);
         if (sense.followUpHistory.length > 0) {
           lines.push('- **追问笔记**：');
@@ -56,7 +88,12 @@ export function exportToMarkdown(words: WordEntry[], sentences: SentenceEntry[])
       lines.push(`### ${idx + 1}. ${s.sentence}`, '');
       lines.push(`- **参考译文**：${s.translation}`);
       lines.push(`- **掌握度**：${label}`);
-      lines.push(`- **来源**：[${s.sourceTitle || s.sourceUrl}](${s.sourceUrl})`);
+      const safeSentenceUrl = sanitizeHttpUrl(s.sourceUrl);
+      if (safeSentenceUrl) {
+        lines.push(`- **来源**：[${s.sourceTitle || safeSentenceUrl}](${safeSentenceUrl})`);
+      } else {
+        lines.push(`- **来源**：${s.sourceTitle || '未知来源'}`);
+      }
       if (s.dissection.coreTrunk) {
         lines.push(`- **核心主干**：${s.dissection.coreTrunk}`);
       }
@@ -94,68 +131,150 @@ export function exportToJson(bundle: ExportBundle): string {
 }
 
 export function parseImportJson(raw: string): ExportBundle {
-  let parsed: unknown;
+  const res = validateExportBundleJson(raw);
+  if (!res.ok) {
+    throw new Error(res.error);
+  }
+  return res.value.bundle;
+}
+
+async function importValidatedBundleAtomic(
+  bundle: ExportBundle,
+  sanitizedUrlsCount: number,
+): Promise<ImportNotebookResult> {
+  const db = await getDb();
+  const tx = db.transaction(['words', 'sentences'], 'readwrite');
+  const wordStore = tx.objectStore('words');
+  const wordLemmaIndex = wordStore.index('by-lemma');
+  const sentenceStore = tx.objectStore('sentences');
+
+  let wordsAdded = 0;
+  let wordsMerged = 0;
+  let sentencesAdded = 0;
+
   try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error('导入失败：文件不是有效的 JSON 格式。');
+    for (const word of bundle.words) {
+      const normalizedLemma = normalizeLemma(word.lemma);
+      if (!normalizedLemma) continue;
+
+      const sanitizedSenses = word.senses.map((s) => ({
+        ...s,
+        sourceUrl: sanitizeHttpUrl(s.sourceUrl) ?? '',
+      }));
+      const normalizedInflections = mergeNormalizedInflections(
+        [],
+        word.inflections,
+        normalizedLemma,
+      );
+
+      const existing = await wordLemmaIndex.get(normalizedLemma);
+      if (existing) {
+        const existingKeys = new Set(
+          existing.senses.map((s) => `${s.sourceUrl}::${s.originalSentence.trim()}`),
+        );
+        const mergedSenses = [...existing.senses];
+        for (const s of sanitizedSenses) {
+          const key = `${s.sourceUrl}::${s.originalSentence.trim()}`;
+          if (!existingKeys.has(key)) {
+            mergedSenses.push(s);
+            existingKeys.add(key);
+          }
+        }
+        const mergedWord: WordEntry = {
+          ...existing,
+          senses: mergedSenses,
+          inflections: mergeNormalizedInflections(
+            existing.inflections,
+            normalizedInflections,
+            normalizedLemma,
+          ),
+          updatedAt: Math.max(existing.updatedAt, word.updatedAt),
+        };
+        await wordStore.put(mergedWord);
+        wordsMerged += 1;
+      } else {
+        const conflictingById = await wordStore.get(word.id);
+        const targetId = conflictingById ? makeImportId('word') : word.id;
+        const wordToPut: WordEntry = {
+          ...word,
+          id: targetId,
+          lemma: normalizedLemma,
+          inflections: normalizedInflections,
+          senses: sanitizedSenses,
+        };
+        await wordStore.put(wordToPut);
+        wordsAdded += 1;
+      }
+    }
+
+    const existingSentences = await sentenceStore.getAll();
+    const existingSentenceKeys = new Set(
+      existingSentences.map((s) => `${s.sourceUrl}::${s.sentence.trim()}`),
+    );
+    const existingSentenceIds = new Set(existingSentences.map((s) => s.id));
+
+    for (const sentence of bundle.sentences) {
+      const safeSourceUrl = sanitizeHttpUrl(sentence.sourceUrl) ?? '';
+      const trimmedSentence = sentence.sentence.trim();
+      const dedupeKey = `${safeSourceUrl}::${trimmedSentence}`;
+      if (existingSentenceKeys.has(dedupeKey)) {
+        continue;
+      }
+      const targetId = existingSentenceIds.has(sentence.id)
+        ? makeImportId('sent')
+        : sentence.id;
+      const sentenceToPut: SentenceEntry = {
+        ...sentence,
+        id: targetId,
+        sentence: trimmedSentence,
+        sourceUrl: safeSourceUrl,
+      };
+      await sentenceStore.put(sentenceToPut);
+      existingSentenceKeys.add(dedupeKey);
+      existingSentenceIds.add(targetId);
+      sentencesAdded += 1;
+    }
+
+    await tx.done;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Transaction may already be aborted or finished
+    }
+    await tx.done.catch(() => {});
+    throw err;
   }
 
-  if (
-    typeof parsed !== 'object' ||
-    parsed === null ||
-    !Array.isArray((parsed as Partial<ExportBundle>).words) ||
-    !Array.isArray((parsed as Partial<ExportBundle>).sentences)
-  ) {
-    throw new Error('导入失败：JSON 备份格式不正确，缺少 words 或 sentences 数组。');
-  }
-
-  const candidate = parsed as ExportBundle;
   return {
-    version: 1,
-    exportedAt: typeof candidate.exportedAt === 'number' ? candidate.exportedAt : Date.now(),
-    words: candidate.words,
-    sentences: candidate.sentences,
+    wordsAdded,
+    wordsMerged,
+    sentencesAdded,
+    sanitizedUrlsCount,
   };
+}
+
+export async function importBundleFromJson(rawJson: string): Promise<ImportNotebookResult> {
+  const res = validateExportBundleJson(rawJson);
+  if (!res.ok) {
+    throw new Error(res.error);
+  }
+  return importValidatedBundleAtomic(res.value.bundle, res.value.sanitizedUrlsCount);
 }
 
 export async function importBundle(
   bundle: ExportBundle,
 ): Promise<{ wordsImported: number; sentencesImported: number }> {
-  const db = await getDb();
-  let wordsImported = 0;
-  let sentencesImported = 0;
-
-  for (const word of bundle.words) {
-    if (!word?.id || !word?.lemma || !Array.isArray(word.senses)) continue;
-    const existing = await db.getFromIndex('words', 'by-lemma', word.lemma);
-    if (existing) {
-      const existingKeys = new Set(
-        existing.senses.map((s) => `${s.sourceUrl}::${s.originalSentence.trim()}`),
-      );
-      const mergedSenses = [...existing.senses];
-      for (const s of word.senses) {
-        const key = `${s.sourceUrl}::${s.originalSentence.trim()}`;
-        if (!existingKeys.has(key)) {
-          mergedSenses.push(s);
-          existingKeys.add(key);
-        }
-      }
-      existing.senses = mergedSenses;
-      existing.inflections = Array.from(new Set([...existing.inflections, ...(word.inflections ?? [])]));
-      existing.updatedAt = Math.max(existing.updatedAt, word.updatedAt ?? Date.now());
-      await db.put('words', existing);
-    } else {
-      await db.put('words', word);
-    }
-    wordsImported += 1;
+  const res = validateExportBundleObject(bundle);
+  if (!res.ok) {
+    throw new Error(res.error);
   }
-
-  for (const sentence of bundle.sentences) {
-    if (!sentence?.id || !sentence?.sentence) continue;
-    await db.put('sentences', sentence);
-    sentencesImported += 1;
-  }
-
-  return { wordsImported, sentencesImported };
+  const result = await importValidatedBundleAtomic(
+    res.value.bundle,
+    res.value.sanitizedUrlsCount,
+  );
+  return {
+    wordsImported: result.wordsAdded + result.wordsMerged,
+    sentencesImported: result.sentencesAdded,
+  };
 }
