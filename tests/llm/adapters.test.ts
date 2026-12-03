@@ -800,6 +800,76 @@ describe('LLM adapters', () => {
     }
   });
 
+  it('refuses same-clause unrelated 400s mentioning stream_options/include_usage without resending or poisoning endpoint cache, while matching genuine direct rejections (F-004)', async () => {
+    const sameClauseFalsePositives = [
+      'Invalid temperature when stream_options is enabled',
+      'Unsupported value for max_tokens with stream_options',
+      'Unexpected model error while processing include_usage',
+    ];
+
+    for (const errText of sameClauseFalsePositives) {
+      resetStreamOptionsDowngradeCacheForTest();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(errText, { status: 400 }))
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Still enabled"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(
+        openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: 'hi' }], {}),
+      ).rejects.toMatchObject({ status: 400 });
+      // Strictly 1 fetch: NO fallback resend!
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Subsequent request to the exact same (baseUrl, model) preserves stream_options
+      const ok = await openAiCompatibleAdapter.streamChat(
+        baseOpenAiConfig,
+        [{ role: 'user', content: 'hi' }],
+        {},
+      );
+      expect(ok).toBe('Still enabled');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(fetchMock.mock.calls[1][1].body)).stream_options).toEqual({
+        include_usage: true,
+      });
+    }
+
+    // Genuine direct attribution phrases continue to trigger fallback cleanly
+    const genuineDirectPhrases = [
+      "Unknown parameter: 'stream_options'",
+      'Unsupported parameter: stream_options.include_usage',
+      'stream_options is not supported by this model',
+      'include_usage parameter is unsupported',
+    ];
+    for (const phrase of genuineDirectPhrases) {
+      resetStreamOptionsDowngradeCacheForTest();
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(phrase, { status: 400 }))
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Recovered"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const text = await openAiCompatibleAdapter.streamChat(
+        baseOpenAiConfig,
+        [{ role: 'user', content: 'hi' }],
+        {},
+      );
+      expect(text).toBe('Recovered');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(fetchMock.mock.calls[1][1].body)).stream_options).toBeUndefined();
+    }
+  });
+
   it('omits temperature and uses max_completion_tokens for dated gpt-5-2025-08-07 while keeping temperature for gpt-5-chat-latest (F-010)', async () => {
     const fetchMock = vi
       .fn()

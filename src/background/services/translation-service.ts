@@ -335,7 +335,7 @@ async function handleTranslateBatchRpc(
   const finalMap = isTruncated
     ? (() => {
         const parser = createSectionedTranslationParser(prepared.missingTexts.length);
-        parser.push(raw);
+        parser.pushIncremental(raw);
         return parser.finalize({ truncated: true });
       })()
     : finalizeSectionedTranslationStream(raw, prepared.missingTexts.length);
@@ -763,7 +763,7 @@ export async function handleTranslateBatchStream(
       },
       onDelta: (chunk) => {
         sawDelta = true;
-        const parsed = sectionParser.push(chunk);
+        const parsed = sectionParser.pushIncremental(chunk);
 
         for (const item of parsed.newlyCompleted) {
           const localIdx = item.index;
@@ -782,17 +782,20 @@ export async function handleTranslateBatchStream(
           }
         }
 
-        if (parsed.partial && !emittedCompleted.has(parsed.partial.index)) {
-          const prevLen = lastPartialLenByLocal.get(parsed.partial.index);
-          if (shouldEmitPartialProgress(parsed.partial.text.length, prevLen)) {
-            lastPartialLenByLocal.set(parsed.partial.index, parsed.partial.text.length);
-            session.safePost({
-              type: 'BATCH_PROGRESS',
-              index: missingIndices[parsed.partial.index],
-              text: parsed.partial.text,
-              done: false,
-              markupFormat: 'v1-hl',
-            });
+        if (parsed.partialIndex !== null && !emittedCompleted.has(parsed.partialIndex)) {
+          const prevLen = lastPartialLenByLocal.get(parsed.partialIndex);
+          if (shouldEmitPartialProgress(parsed.partialLength, prevLen)) {
+            const partialText = parsed.readPartialText();
+            if (partialText) {
+              lastPartialLenByLocal.set(parsed.partialIndex, partialText.length);
+              session.safePost({
+                type: 'BATCH_PROGRESS',
+                index: missingIndices[parsed.partialIndex],
+                text: partialText,
+                done: false,
+                markupFormat: 'v1-hl',
+              });
+            }
           }
         }
       },
@@ -800,7 +803,7 @@ export async function handleTranslateBatchStream(
   );
 
   if (!sawDelta && fullRaw) {
-    sectionParser.push(fullRaw);
+    sectionParser.pushIncremental(fullRaw);
   }
   const isTruncated = isTruncatedFinish(finishReason);
   const finalMap = sectionParser.finalize({ truncated: isTruncated });

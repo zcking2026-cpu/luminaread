@@ -30,6 +30,7 @@ import {
 import { deleteSentence, listSentences, upsertSentence } from '../../src/storage/sentence-repo';
 import {
   appendWordFollowUp,
+  deleteWord,
   listWords,
   removeWordSense,
   setSenseState,
@@ -2471,5 +2472,834 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     const restoredEvents = await listLearningEvents();
     expect(restoredEvents).toHaveLength(2);
     expect(restoredEvents.every((e) => e.itemId === canonicalItemId)).toBe(true);
+  });
+
+  it('Drill 14 (Phase 4 F-009 regression): exportLearningBundleV2 canonicalizes legacy word events strictly from their own (targetId, senseId) tuple without cross-tuple remapping', async () => {
+    const t0 = 1_700_000_000_000;
+    const db = await getDb();
+    const fsrs = createInitialFsrsCard(t0);
+
+    // Live item (wordId: 'a:b', senseId: 'c') stored under legacy unescaped key 'word_sense:a:b:c'
+    const sharedLegacyKey = 'word_sense:a:b:c';
+    const liveLegacyItem: LearningItem = {
+      id: sharedLegacyKey,
+      kind: 'word_sense',
+      wordId: 'a:b',
+      senseId: 'c',
+      senseOrder: 0,
+      lemma: 'alphacolon',
+      displayWord: 'alphacolon',
+      inflections: ['alphacolon'],
+      wordMuted: false,
+      sourceId: 'https://f009.example.com/1',
+      rawSourceUrl: 'https://f009.example.com/1',
+      sourceTitle: 'F009 Live',
+      dedupeKey: makeWordSenseDedupeKey('alphacolon', 'https://f009.example.com/1', 'Live colon tuple.'),
+      payload: {
+        kind: 'word_sense',
+        wordForm: 'alphacolon',
+        contextMeaning: '冒号实时义项',
+        nuanceNote: '测试按自身元组规范化事件',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Live colon tuple.',
+        surroundingParagraph: 'Live colon tuple paragraph.',
+        followUpHistory: [],
+      },
+      fsrs,
+      masteryLevel: 0,
+      dueAt: t0,
+      muted: false,
+      reviewCount: 1,
+      lastReviewedAt: t0 + 50,
+      createdAt: t0,
+      updatedAt: t0 + 50,
+    };
+
+    // Also include a legacy + canonical duplicate pair for ('x', 'y:z') to verify deterministic deduplication
+    const dupCanonicalItem: LearningItem = {
+      ...liveLegacyItem,
+      id: makeWordSenseItemId('x', 'y:z'),
+      wordId: 'x',
+      senseId: 'y:z',
+      lemma: 'dupword',
+      displayWord: 'dupword',
+      inflections: ['dupword'],
+      dedupeKey: makeWordSenseDedupeKey('dupword', 'https://f009.example.com/dup', 'Dup canonical.'),
+      payload: {
+        kind: 'word_sense',
+        wordForm: 'dupword',
+        contextMeaning: '规范主键较新记录',
+        nuanceNote: '',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Dup canonical.',
+        surroundingParagraph: 'Dup canonical paragraph.',
+        followUpHistory: [],
+      },
+      updatedAt: t0 + 200,
+    };
+    const dupLegacyItem: LearningItem = {
+      ...dupCanonicalItem,
+      id: 'word_sense:x:y:z',
+      payload: {
+        ...(dupCanonicalItem.payload as WordSenseLearningPayload),
+        contextMeaning: '旧主键较旧记录',
+      },
+      updatedAt: t0 + 100,
+    };
+
+    const liveItemEvent: LearningEvent = {
+      id: 'event:evt-f009-live',
+      itemId: sharedLegacyKey,
+      targetType: 'word',
+      targetId: 'a:b',
+      senseId: 'c',
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 0,
+      solved: true,
+      rating: 4,
+      reviewedAt: t0 + 50,
+    };
+    // Detached event for deleted item (targetId: 'a', senseId: 'b:c') ALSO referencing 'word_sense:a:b:c'
+    const detachedCollidingEvent: LearningEvent = {
+      id: 'event:evt-f009-detached',
+      itemId: sharedLegacyKey,
+      targetType: 'word',
+      targetId: 'a',
+      senseId: 'b:c',
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 1,
+      solved: false,
+      rating: 1,
+      reviewedAt: t0 + 60,
+    };
+
+    await db.put('learningItems', liveLegacyItem);
+    await db.put('learningItems', dupCanonicalItem);
+    await db.put('learningItems', dupLegacyItem);
+    await db.put('learningEvents', liveItemEvent);
+    await db.put('learningEvents', detachedCollidingEvent);
+    await db.put('learningSources', {
+      id: 'https://f009.example.com/1',
+      normalizedUrl: 'https://f009.example.com/1',
+      title: 'F009 Live',
+      itemCount: 1,
+      createdAt: t0,
+      updatedAt: t0,
+    });
+
+    const exported = await exportLearningBundleV2(t0 + 500);
+    expect(exported.learningItems).toHaveLength(2);
+    const exportedLive = exported.learningItems.find((it) => it.wordId === 'a:b');
+    expect(exportedLive?.id).toBe('word_sense:a%3Ab:c');
+    const exportedDup = exported.learningItems.find((it) => it.wordId === 'x');
+    expect(exportedDup?.id).toBe('word_sense:x:y%3Az');
+    expect((exportedDup?.payload as WordSenseLearningPayload).contextMeaning).toBe(
+      '规范主键较新记录',
+    );
+
+    const exportedLiveEvt = exported.learningEvents.find((e) => e.id === 'event:evt-f009-live');
+    const exportedDetachedEvt = exported.learningEvents.find(
+      (e) => e.id === 'event:evt-f009-detached',
+    );
+    expect(exportedLiveEvt?.itemId).toBe('word_sense:a%3Ab:c');
+    // Detached event MUST remap strictly from its own ('a', 'b:c') tuple, NOT ('a:b', 'c')
+    expect(exportedDetachedEvt?.itemId).toBe('word_sense:a:b%3Ac');
+
+    const exportedJson = JSON.stringify(exported);
+    expect(validateExportBundleJson(exportedJson).ok).toBe(true);
+
+    // Restore cleanly into a fresh DB
+    await resetDbForTest();
+    const restoreRes = await importBundleFromJson(exportedJson);
+    expect(restoreRes.wordsAdded).toBe(2);
+
+    const restoredItems = await listLearningItems();
+    expect(restoredItems.find((it) => it.id === 'word_sense:a%3Ab:c')).toBeDefined();
+    expect(restoredItems.find((it) => it.id === 'word_sense:x:y%3Az')).toBeDefined();
+
+    const restoredEvents = await listLearningEvents();
+    expect(restoredEvents.find((e) => e.id === 'event:evt-f009-live')?.itemId).toBe(
+      'word_sense:a%3Ab:c',
+    );
+    expect(restoredEvents.find((e) => e.id === 'event:evt-f009-detached')).toMatchObject({
+      itemId: 'word_sense:a:b%3Ac',
+      targetId: 'a',
+      senseId: 'b:c',
+    });
+  });
+
+  it('Drill 15 (Phase 5 F-007 merge collision): atomically normalizes pre-existing legacy v4 keys and events before canonical merge writes so colliding canonical keys never overwrite unrelated records', async () => {
+    const t0 = 1_700_000_000_000;
+    const db = await getDb();
+    const fsrs = createInitialFsrsCard(t0);
+
+    // Part A: Existing legacy ('a', 'b%3Ac') sits at unescaped key 'word_sense:a:b%3Ac',
+    // which literally equals the canonical key of incoming ('a', 'b:c')!
+    const collidingKey = makeWordSenseItemId('a', 'b:c');
+    expect(collidingKey).toBe('word_sense:a:b%3Ac');
+    const canonicalKeyForLegacy = makeWordSenseItemId('a', 'b%3Ac');
+    expect(canonicalKeyForLegacy).toBe('word_sense:a:b%253Ac');
+
+    const legacyItem: LearningItem = {
+      id: collidingKey, // unescaped `word_sense:a:b%3Ac`
+      kind: 'word_sense',
+      wordId: 'a',
+      senseId: 'b%3Ac',
+      senseOrder: 0,
+      lemma: 'escapecollide',
+      displayWord: 'escapecollide',
+      inflections: ['escapecollide'],
+      wordMuted: false,
+      sourceId: 'https://f007.example.com/legacy',
+      rawSourceUrl: 'https://f007.example.com/legacy',
+      sourceTitle: 'Legacy Escaped Sense',
+      dedupeKey: makeWordSenseDedupeKey(
+        'escapecollide',
+        'https://f007.example.com/legacy',
+        'Legacy sense with percent-3A.',
+      ),
+      payload: {
+        kind: 'word_sense',
+        wordForm: 'escapecollide',
+        contextMeaning: '旧版含%3A义项（绝不可被覆盖）',
+        nuanceNote: '旧键恰好等于另一义项的新规范键',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Legacy sense with percent-3A.',
+        surroundingParagraph: 'Legacy paragraph.',
+        followUpHistory: [],
+      },
+      fsrs,
+      masteryLevel: 1,
+      dueAt: t0 + 5_000,
+      muted: false,
+      reviewCount: 2,
+      lastReviewedAt: t0 + 100,
+      createdAt: t0,
+      updatedAt: t0 + 100,
+    };
+    const legacyEvt: LearningEvent = {
+      id: 'event:evt-f007-legacy',
+      itemId: collidingKey,
+      targetType: 'word',
+      targetId: 'a',
+      senseId: 'b%3Ac',
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 0,
+      solved: true,
+      rating: 4,
+      reviewedAt: t0 + 100,
+    };
+    await db.put('learningItems', legacyItem);
+    await db.put('learningEvents', legacyEvt);
+    await db.put('learningSources', {
+      id: 'https://f007.example.com/legacy',
+      normalizedUrl: 'https://f007.example.com/legacy',
+      title: 'Legacy Escaped Sense',
+      itemCount: 1,
+      createdAt: t0,
+      updatedAt: t0 + 100,
+    });
+
+    // Incoming v2 backup contains ('a', 'b:c') with canonical id 'word_sense:a:b%3Ac'
+    const incomingSenseItem: LearningItem = {
+      id: collidingKey,
+      kind: 'word_sense',
+      wordId: 'a',
+      senseId: 'b:c',
+      senseOrder: 0,
+      lemma: 'escapecollide',
+      displayWord: 'escapecollide',
+      inflections: ['escapecollide'],
+      wordMuted: false,
+      sourceId: 'https://f007.example.com/incoming',
+      rawSourceUrl: 'https://f007.example.com/incoming',
+      sourceTitle: 'Incoming Colon Sense',
+      dedupeKey: makeWordSenseDedupeKey(
+        'escapecollide',
+        'https://f007.example.com/incoming',
+        'Incoming sense with literal colon.',
+      ),
+      payload: {
+        kind: 'word_sense',
+        wordForm: 'escapecollide',
+        contextMeaning: '新导入含冒号义项',
+        nuanceNote: '',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Incoming sense with literal colon.',
+        surroundingParagraph: 'Incoming paragraph.',
+        followUpHistory: [],
+      },
+      fsrs,
+      masteryLevel: 0,
+      dueAt: t0 + 200,
+      muted: false,
+      reviewCount: 1,
+      lastReviewedAt: t0 + 200,
+      createdAt: t0 + 200,
+      updatedAt: t0 + 200,
+    };
+    const incomingBundleV2: ExportBundleV2 = {
+      version: 2,
+      exportedAt: t0 + 300,
+      words: [
+        makeWord({
+          id: 'a',
+          lemma: 'escapecollide',
+          displayWord: 'escapecollide',
+          inflections: ['escapecollide'],
+          senses: [
+            makeSense({
+              senseId: 'b:c',
+              wordForm: 'escapecollide',
+              contextMeaning: '新导入含冒号义项',
+              nuanceNote: '',
+              otherSenses: [],
+              distractors: [],
+              originalSentence: 'Incoming sense with literal colon.',
+              surroundingParagraph: 'Incoming paragraph.',
+              sourceUrl: 'https://f007.example.com/incoming',
+              sourceTitle: 'Incoming Colon Sense',
+              masteryLevel: 0,
+              encounterCount: 1,
+              lastEncounteredAt: t0 + 200,
+              nextEligibleAt: t0 + 200,
+              createdAt: t0 + 200,
+              updatedAt: t0 + 200,
+            }),
+          ],
+          createdAt: t0 + 200,
+          updatedAt: t0 + 200,
+        }),
+      ],
+      sentences: [],
+      learningItems: [incomingSenseItem],
+      learningSources: [
+        {
+          id: 'https://f007.example.com/incoming',
+          normalizedUrl: 'https://f007.example.com/incoming',
+          title: 'Incoming Colon Sense',
+          itemCount: 1,
+          createdAt: t0 + 200,
+          updatedAt: t0 + 200,
+        },
+      ],
+      learningEvents: [
+        {
+          id: 'event:evt-f007-incoming',
+          itemId: collidingKey,
+          targetType: 'word',
+          targetId: 'a',
+          senseId: 'b:c',
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 200,
+        },
+      ],
+    };
+    const incomingJson = JSON.stringify(incomingBundleV2);
+    expect(validateExportBundleJson(incomingJson).ok).toBe(true);
+
+    const mergeRes = await importBundleFromJson(incomingJson);
+    expect(mergeRes.wordsMerged).toBe(1);
+
+    const itemsAfter = await listLearningItems();
+    expect(itemsAfter).toHaveLength(2);
+    const preservedLegacy = await db.get('learningItems', canonicalKeyForLegacy);
+    const importedColon = await db.get('learningItems', collidingKey);
+    expect(preservedLegacy).toMatchObject({
+      id: canonicalKeyForLegacy,
+      wordId: 'a',
+      senseId: 'b%3Ac',
+      reviewCount: 2,
+    });
+    expect((preservedLegacy?.payload as WordSenseLearningPayload).contextMeaning).toBe(
+      '旧版含%3A义项（绝不可被覆盖）',
+    );
+    expect(importedColon).toMatchObject({
+      id: collidingKey,
+      wordId: 'a',
+      senseId: 'b:c',
+      reviewCount: 1,
+    });
+    expect((importedColon?.payload as WordSenseLearningPayload).contextMeaning).toBe(
+      '新导入含冒号义项',
+    );
+
+    const eventsAfter = await listLearningEvents();
+    expect(eventsAfter).toHaveLength(2);
+    expect(eventsAfter.find((e) => e.id === 'event:evt-f007-legacy')).toMatchObject({
+      itemId: canonicalKeyForLegacy,
+      targetId: 'a',
+      senseId: 'b%3Ac',
+    });
+    expect(eventsAfter.find((e) => e.id === 'event:evt-f007-incoming')).toMatchObject({
+      itemId: collidingKey,
+      targetId: 'a',
+      senseId: 'b:c',
+    });
+
+    // Part B: Two colliding legacy records in the same DB ('word_sense:x:y%3Az' and 'word_sense:x:y:z')
+    // normalize cleanly in-place without clobbering each other when merging a distinct-lemma bundle
+    await resetDbForTest();
+    const db2 = await getDb();
+    await db2.put('learningItems', {
+      ...legacyItem,
+      id: 'word_sense:x:y%3Az',
+      wordId: 'x',
+      senseId: 'y%3Az',
+      lemma: 'wordx',
+      displayWord: 'wordx',
+      inflections: ['wordx'],
+      dedupeKey: makeWordSenseDedupeKey('wordx', 'https://f007.example.com/x1', 'X1.'),
+      payload: {
+        ...(legacyItem.payload as WordSenseLearningPayload),
+        wordForm: 'wordx',
+        contextMeaning: 'X-percent',
+        originalSentence: 'X1.',
+      },
+    });
+    await db2.put('learningItems', {
+      ...legacyItem,
+      id: 'word_sense:x:y:z',
+      wordId: 'x',
+      senseId: 'y:z',
+      senseOrder: 1,
+      lemma: 'wordx',
+      displayWord: 'wordx',
+      inflections: ['wordx'],
+      dedupeKey: makeWordSenseDedupeKey('wordx', 'https://f007.example.com/x2', 'X2.'),
+      payload: {
+        ...(legacyItem.payload as WordSenseLearningPayload),
+        wordForm: 'wordx',
+        contextMeaning: 'X-colon',
+        originalSentence: 'X2.',
+      },
+    });
+    await db2.put('learningEvents', {
+      ...legacyEvt,
+      id: 'event:evt-x-percent',
+      itemId: 'word_sense:x:y%3Az',
+      targetId: 'x',
+      senseId: 'y%3Az',
+    });
+    await db2.put('learningEvents', {
+      ...legacyEvt,
+      id: 'event:evt-x-colon',
+      itemId: 'word_sense:x:y:z',
+      targetId: 'x',
+      senseId: 'y:z',
+    });
+
+    const distinctLemmaBundle: ExportBundleV2 = {
+      ...incomingBundleV2,
+      words: [
+        makeWord({
+          id: 'x',
+          lemma: 'differentword',
+          displayWord: 'differentword',
+          inflections: ['differentword'],
+          senses: [
+            makeSense({
+              senseId: 'y:z',
+              wordForm: 'differentword',
+              contextMeaning: '不同词条碰撞ID',
+              originalSentence: 'Distinct word.',
+              sourceUrl: 'https://f007.example.com/other',
+            }),
+          ],
+        }),
+      ],
+      learningItems: [
+        {
+          ...incomingSenseItem,
+          id: makeWordSenseItemId('x', 'y:z'),
+          wordId: 'x',
+          senseId: 'y:z',
+          lemma: 'differentword',
+          displayWord: 'differentword',
+          inflections: ['differentword'],
+          dedupeKey: makeWordSenseDedupeKey(
+            'differentword',
+            'https://f007.example.com/other',
+            'Distinct word.',
+          ),
+          payload: {
+            ...(incomingSenseItem.payload as WordSenseLearningPayload),
+            wordForm: 'differentword',
+            contextMeaning: '不同词条碰撞ID',
+            originalSentence: 'Distinct word.',
+          },
+        },
+      ],
+      learningEvents: [
+        {
+          id: 'event:evt-other',
+          itemId: makeWordSenseItemId('x', 'y:z'),
+          targetType: 'word',
+          targetId: 'x',
+          senseId: 'y:z',
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 300,
+        },
+      ],
+    };
+
+    const distinctMerge = await importBundleFromJson(JSON.stringify(distinctLemmaBundle));
+    expect(distinctMerge.wordsAdded).toBe(1);
+
+    expect(await db2.get('learningItems', 'word_sense:x:y:z')).toBeUndefined();
+    const xPercent = await db2.get('learningItems', makeWordSenseItemId('x', 'y%3Az'));
+    const xColon = await db2.get('learningItems', makeWordSenseItemId('x', 'y:z'));
+    expect((xPercent?.payload as WordSenseLearningPayload).contextMeaning).toBe('X-percent');
+    expect((xColon?.payload as WordSenseLearningPayload).contextMeaning).toBe('X-colon');
+
+    const allWordsPartB = await listWords();
+    expect(allWordsPartB).toHaveLength(2);
+    const otherWord = allWordsPartB.find((w) => w.lemma === 'differentword')!;
+    expect(otherWord.id).not.toBe('x');
+
+    const allEventsPartB = await listLearningEvents();
+    expect(allEventsPartB).toHaveLength(3);
+    expect(allEventsPartB.find((e) => e.id === 'event:evt-x-percent')?.itemId).toBe(
+      makeWordSenseItemId('x', 'y%3Az'),
+    );
+    expect(allEventsPartB.find((e) => e.id === 'event:evt-x-colon')?.itemId).toBe(
+      makeWordSenseItemId('x', 'y:z'),
+    );
+    expect(allEventsPartB.find((e) => e.id === 'event:evt-other')).toMatchObject({
+      itemId: makeWordSenseItemId(otherWord.id, 'y:z'),
+      targetId: otherWord.id,
+      senseId: 'y:z',
+    });
+  });
+
+  it('Drill 16 (Phase 4 F-003 bidirectional merge order): keeps detached history separated from unrelated live records in BOTH B->A and A->B merge orders', async () => {
+    const t0 = 1_700_000_000_000;
+    const sharedSentenceId = 'S-shared';
+    const sharedWordId = 'W-shared';
+    const detachedSenseId = 's-a-deleted';
+    const liveSenseId = 's-b-live';
+
+    // 1. Build Backup A: detached historical events for deleted S-shared and W-shared (no live items)
+    await importBundleFromJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: t0,
+        words: [
+          makeWord({
+            id: sharedWordId,
+            lemma: 'obsolete',
+            displayWord: 'obsolete',
+            inflections: ['obsolete'],
+            senses: [
+              makeSense({
+                senseId: detachedSenseId,
+                wordForm: 'obsolete',
+                contextMeaning: '已删除词义',
+                originalSentence: 'Deleted A word sentence.',
+                sourceUrl: 'https://backup-a.example.com/word',
+                masteryLevel: 0,
+                encounterCount: 0,
+                lastEncounteredAt: undefined,
+                nextEligibleAt: t0,
+                createdAt: t0,
+                updatedAt: t0,
+              }),
+            ],
+            createdAt: t0,
+            updatedAt: t0,
+          }),
+        ],
+        sentences: [
+          makeSentence({
+            id: sharedSentenceId,
+            sentence: 'Deleted A sentence.',
+            translation: 'A库已删除句子。',
+            sourceUrl: 'https://backup-a.example.com/sent',
+            masteryLevel: 0,
+            reviewCount: 0,
+            lastReviewedAt: undefined,
+            nextEligibleAt: t0,
+            createdAt: t0,
+            updatedAt: t0,
+          }),
+        ],
+      } satisfies ExportBundle),
+    );
+    await recordWordEncounterAtomic({
+      wordId: sharedWordId,
+      senseId: detachedSenseId,
+      solved: false,
+      clientOpId: 'op-backup-a-word',
+      now: t0 + 100,
+    });
+    await recordSentenceReviewAtomic({
+      sentenceId: sharedSentenceId,
+      solved: true,
+      puzzleType: 'structure',
+      hintsUsed: 1,
+      reflection: 'Backup A detached sentence review',
+      clientOpId: 'op-backup-a-sent',
+      now: t0 + 200,
+    });
+    await deleteWord(sharedWordId);
+    await deleteSentence(sharedSentenceId);
+    const backupA = await exportLearningBundleV2(t0 + 300);
+    expect(backupA.words).toHaveLength(0);
+    expect(backupA.sentences).toHaveLength(0);
+    expect(backupA.learningEvents).toHaveLength(2);
+    const backupAJson = JSON.stringify(backupA);
+    expect(validateExportBundleJson(backupAJson).ok).toBe(true);
+
+    // 2. Build Backup B: unrelated live word W-shared and live sentence S-shared (with cached puzzle & linked events)
+    await resetDbForTest();
+    await importBundleFromJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: t0,
+        words: [
+          makeWord({
+            id: sharedWordId,
+            lemma: 'resilient',
+            displayWord: 'resilient',
+            inflections: ['resilient'],
+            senses: [
+              makeSense({
+                senseId: liveSenseId,
+                wordForm: 'resilient',
+                contextMeaning: '有韧性的',
+                originalSentence: 'Live B word stays resilient.',
+                sourceUrl: 'https://backup-b.example.com/word',
+                masteryLevel: 0,
+                encounterCount: 0,
+                lastEncounteredAt: undefined,
+                nextEligibleAt: t0,
+                createdAt: t0,
+                updatedAt: t0,
+              }),
+            ],
+            createdAt: t0,
+            updatedAt: t0,
+          }),
+        ],
+        sentences: [
+          makeSentence({
+            id: sharedSentenceId,
+            sentence: 'Live B sentence must keep its own puzzle and events.',
+            translation: 'B库在线句子必须保留自己的谜题与事件。',
+            sourceUrl: 'https://backup-b.example.com/sent',
+            masteryLevel: 0,
+            reviewCount: 0,
+            lastReviewedAt: undefined,
+            nextEligibleAt: t0,
+            createdAt: t0,
+            updatedAt: t0,
+          }),
+        ],
+      } satisfies ExportBundle),
+    );
+    await saveSentencePuzzle(sharedSentenceId, makeSamplePuzzle(sharedSentenceId), t0 + 400);
+    await recordWordEncounterAtomic({
+      wordId: sharedWordId,
+      senseId: liveSenseId,
+      solved: true,
+      clientOpId: 'op-backup-b-word',
+      now: t0 + 500,
+    });
+    await recordSentenceReviewAtomic({
+      sentenceId: sharedSentenceId,
+      solved: true,
+      puzzleType: 'structure',
+      hintsUsed: 0,
+      reflection: 'Backup B live sentence review',
+      clientOpId: 'op-backup-b-sent',
+      now: t0 + 600,
+    });
+    const backupB = await exportLearningBundleV2(t0 + 700);
+    expect(backupB.words).toHaveLength(1);
+    expect(backupB.sentences).toHaveLength(1);
+    expect(backupB.learningEvents).toHaveLength(2);
+    const backupBJson = JSON.stringify(backupB);
+    expect(validateExportBundleJson(backupBJson).ok).toBe(true);
+
+    // Order 1 (B then A): B imported first, then A merged -> A's detached events isolated from B's live records
+    await resetDbForTest();
+    await importBundleFromJson(backupBJson);
+    await importBundleFromJson(backupAJson);
+
+    const order1Words = await listWords();
+    const order1Sentences = await listSentences();
+    const order1Events = await listLearningEvents();
+    expect(order1Words).toHaveLength(1);
+    expect(order1Sentences).toHaveLength(1);
+    expect(order1Events).toHaveLength(4);
+    expect(order1Words[0].id).toBe(sharedWordId);
+    expect(order1Sentences[0].id).toBe(sharedSentenceId);
+    expect(order1Sentences[0].cachedPuzzles?.structure?.puzzle.sentenceId).toBe(sharedSentenceId);
+
+    const o1LiveWordEvt = order1Events.find((e) => e.id === 'op:op-backup-b-word')!;
+    const o1LiveSentEvt = order1Events.find((e) => e.id === 'op:op-backup-b-sent')!;
+    const o1DetachedWordEvt = order1Events.find((e) => e.id === 'op:op-backup-a-word')!;
+    const o1DetachedSentEvt = order1Events.find((e) => e.id === 'op:op-backup-a-sent')!;
+    expect(o1LiveWordEvt.targetId).toBe(sharedWordId);
+    expect(o1LiveWordEvt.itemId).toBe(makeWordSenseItemId(sharedWordId, liveSenseId));
+    expect(o1LiveSentEvt.targetId).toBe(sharedSentenceId);
+    expect(o1LiveSentEvt.itemId).toBe(makeSentenceItemId(sharedSentenceId));
+    expect(o1DetachedWordEvt.targetId).not.toBe(order1Words[0].id);
+    expect(o1DetachedWordEvt.itemId).not.toBe(
+      makeWordSenseItemId(order1Words[0].id, order1Words[0].senses[0].senseId),
+    );
+    expect(o1DetachedSentEvt.targetId).not.toBe(order1Sentences[0].id);
+    expect(o1DetachedSentEvt.itemId).not.toBe(makeSentenceItemId(order1Sentences[0].id));
+
+    const o1ReExportJson = JSON.stringify(await exportLearningBundleV2(t0 + 800));
+    expect(validateExportBundleJson(o1ReExportJson).ok).toBe(true);
+    await resetDbForTest();
+    await importBundleFromJson(o1ReExportJson);
+    expect(await listLearningEvents()).toHaveLength(4);
+
+    // Order 2 (A then B): A imported first, then B merged -> A's detached events stay intact and B allocates fresh IDs
+    await resetDbForTest();
+    await importBundleFromJson(backupAJson);
+    await importBundleFromJson(backupBJson);
+
+    const order2Words = await listWords();
+    const order2Sentences = await listSentences();
+    const order2Events = await listLearningEvents();
+    expect(order2Words).toHaveLength(1);
+    expect(order2Sentences).toHaveLength(1);
+    expect(order2Events).toHaveLength(4);
+
+    const o2LiveWord = order2Words[0];
+    const o2LiveSent = order2Sentences[0];
+    expect(o2LiveWord.lemma).toBe('resilient');
+    expect(o2LiveWord.id).not.toBe(sharedWordId);
+    expect(o2LiveSent.sentence).toBe('Live B sentence must keep its own puzzle and events.');
+    expect(o2LiveSent.id).not.toBe(sharedSentenceId);
+    expect(o2LiveSent.cachedPuzzles?.structure?.puzzle.sentenceId).toBe(o2LiveSent.id);
+
+    const o2LiveWordEvt = order2Events.find((e) => e.id === 'op:op-backup-b-word')!;
+    const o2LiveSentEvt = order2Events.find((e) => e.id === 'op:op-backup-b-sent')!;
+    const o2DetachedWordEvt = order2Events.find((e) => e.id === 'op:op-backup-a-word')!;
+    const o2DetachedSentEvt = order2Events.find((e) => e.id === 'op:op-backup-a-sent')!;
+
+    expect(o2LiveWordEvt.targetId).toBe(o2LiveWord.id);
+    expect(o2LiveWordEvt.itemId).toBe(makeWordSenseItemId(o2LiveWord.id, liveSenseId));
+    expect(o2LiveSentEvt.targetId).toBe(o2LiveSent.id);
+    expect(o2LiveSentEvt.itemId).toBe(makeSentenceItemId(o2LiveSent.id));
+
+    expect(o2DetachedWordEvt.targetId).toBe(sharedWordId);
+    expect(o2DetachedWordEvt.itemId).toBe(makeWordSenseItemId(sharedWordId, detachedSenseId));
+    expect(o2DetachedWordEvt.targetId).not.toBe(o2LiveWord.id);
+    expect(o2DetachedWordEvt.itemId).not.toBe(
+      makeWordSenseItemId(o2LiveWord.id, o2LiveWord.senses[0].senseId),
+    );
+    expect(o2DetachedSentEvt.targetId).toBe(sharedSentenceId);
+    expect(o2DetachedSentEvt.itemId).toBe(makeSentenceItemId(sharedSentenceId));
+    expect(o2DetachedSentEvt.targetId).not.toBe(o2LiveSent.id);
+    expect(o2DetachedSentEvt.itemId).not.toBe(makeSentenceItemId(o2LiveSent.id));
+
+    const o2ReExportJson = JSON.stringify(await exportLearningBundleV2(t0 + 900));
+    expect(validateExportBundleJson(o2ReExportJson).ok).toBe(true);
+    await resetDbForTest();
+    await importBundleFromJson(o2ReExportJson);
+    const o2RestoredWords = await listWords();
+    const o2RestoredSentences = await listSentences();
+    const o2RestoredEvents = await listLearningEvents();
+    expect(o2RestoredWords[0].id).toBe(o2LiveWord.id);
+    expect(o2RestoredSentences[0].id).toBe(o2LiveSent.id);
+    expect(o2RestoredSentences[0].cachedPuzzles?.structure?.puzzle.sentenceId).toBe(o2LiveSent.id);
+    expect(o2RestoredEvents).toHaveLength(4);
+    expect(
+      o2RestoredEvents.find((e) => e.id === 'op:op-backup-a-sent')?.targetId,
+    ).toBe(sharedSentenceId);
+    expect(
+      o2RestoredEvents.find((e) => e.id === 'op:op-backup-b-sent')?.targetId,
+    ).toBe(o2LiveSent.id);
+
+    // Order 2 extra guard: merging a new sense onto a live word whose wordId also has a detached deleted-sense event
+    // must allocate a fresh senseId rather than reusing the deleted sense's exact senseId
+    const dbExtra = await getDb();
+    const deletedSenseIdOnLiveWord = 's-deleted-on-resilient';
+    await dbExtra.put('learningEvents', {
+      id: 'event:evt-deleted-sense-on-live',
+      itemId: makeWordSenseItemId(o2LiveWord.id, deletedSenseIdOnLiveWord),
+      targetType: 'word',
+      targetId: o2LiveWord.id,
+      senseId: deletedSenseIdOnLiveWord,
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 0,
+      solved: false,
+      rating: 1,
+      reviewedAt: t0 + 950,
+    });
+
+    const mergeSameLemmaSenseCollision: ExportBundleV2 = {
+      version: 2,
+      exportedAt: t0 + 1_000,
+      words: [
+        makeWord({
+          id: 'w_remote_resilient',
+          lemma: 'resilient',
+          displayWord: 'resilient',
+          inflections: ['resilient'],
+          senses: [
+            makeSense({
+              senseId: deletedSenseIdOnLiveWord,
+              wordForm: 'resilient',
+              contextMeaning: '快速恢复的',
+              originalSentence: 'A resilient queue recovers quickly.',
+              sourceUrl: 'https://backup-c.example.com/resilient-2',
+            }),
+          ],
+        }),
+      ],
+      sentences: [],
+      learningItems: [],
+      learningSources: [],
+      learningEvents: [
+        {
+          id: 'event:evt-new-sense-c',
+          itemId: makeWordSenseItemId('w_remote_resilient', deletedSenseIdOnLiveWord),
+          targetType: 'word',
+          targetId: 'w_remote_resilient',
+          senseId: deletedSenseIdOnLiveWord,
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 1_000,
+        },
+      ],
+    };
+
+    const mergeExtraRes = await importBundleFromJson(JSON.stringify(mergeSameLemmaSenseCollision));
+    expect(mergeExtraRes.wordsMerged).toBe(1);
+    const updatedResilient = (await listWords()).find((w) => w.lemma === 'resilient')!;
+    expect(updatedResilient.senses).toHaveLength(2);
+    const addedSenseC = updatedResilient.senses.find(
+      (s) => s.originalSentence === 'A resilient queue recovers quickly.',
+    )!;
+    expect(addedSenseC.senseId).not.toBe(deletedSenseIdOnLiveWord);
+    const eventsExtra = await listLearningEvents();
+    expect(eventsExtra.find((e) => e.id === 'event:evt-deleted-sense-on-live')).toMatchObject({
+      targetId: o2LiveWord.id,
+      senseId: deletedSenseIdOnLiveWord,
+      itemId: makeWordSenseItemId(o2LiveWord.id, deletedSenseIdOnLiveWord),
+    });
+    expect(eventsExtra.find((e) => e.id === 'event:evt-new-sense-c')).toMatchObject({
+      targetId: o2LiveWord.id,
+      senseId: addedSenseC.senseId,
+      itemId: makeWordSenseItemId(o2LiveWord.id, addedSenseC.senseId),
+    });
   });
 });

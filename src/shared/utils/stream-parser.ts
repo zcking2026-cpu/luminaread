@@ -339,25 +339,34 @@ function findTrailingClosingTagMatch(
   return null;
 }
 
+function matchClosingTagWithChar(
+  prefix: string,
+  ch: string,
+): 'complete' | 'partial' | 'none' {
+  const nextIdx = prefix.length;
+  let chCode = ch.charCodeAt(0);
+  if (chCode >= 65 && chCode <= 90) {
+    chCode += 32;
+  }
+  for (let t = 0; t < CLOSING_WRAPPER_TAGS.length; t += 1) {
+    const tag = CLOSING_WRAPPER_TAGS[t];
+    if (nextIdx >= tag.length) continue;
+    if (tag.charCodeAt(nextIdx) !== chCode) continue;
+    if (matchesTagPrefixAt(prefix, 0, nextIdx, tag)) {
+      return nextIdx + 1 === tag.length ? 'complete' : 'partial';
+    }
+  }
+  return 'none';
+}
+
 function resolveStrippedEnd(
   text: string,
   end: number,
   hasLeadingFence: boolean,
-  cache?: Map<number, number>,
 ): number {
   let cur = end;
-  const visited: number[] | undefined = cache ? [] : undefined;
 
   while (cur > 0) {
-    if (cache) {
-      const cached = cache.get(cur);
-      if (cached !== undefined) {
-        cur = cached;
-        break;
-      }
-      visited!.push(cur);
-    }
-
     const wsEnd = trimTrailingWhitespaceEnd(text, cur);
     if (wsEnd < cur) {
       cur = wsEnd;
@@ -382,12 +391,6 @@ function resolveStrippedEnd(
     }
 
     break;
-  }
-
-  if (cache && visited && visited.length > 0) {
-    for (let i = 0; i < visited.length; i += 1) {
-      cache.set(visited[i], cur);
-    }
   }
 
   return cur;
@@ -595,6 +598,14 @@ export interface SectionedTranslationPushResult {
   partial?: { index: number; text: string };
 }
 
+export interface SectionedTranslationIncrementalPushResult {
+  completed: Readonly<Record<number, string>>;
+  newlyCompleted: Array<{ index: number; text: string }>;
+  partialIndex: number | null;
+  partialLength: number;
+  readPartialText: () => string;
+}
+
 export interface SectionedTranslationFinalizeOptions {
   truncated?: boolean;
 }
@@ -625,7 +636,8 @@ type PreambleStage =
 
 /**
  * Incremental O(N) streaming parser for line-anchored `<<<Pk>>>` sectioned batch translations.
- * Processes each pushed chunk in O(chunk.length) amortized time without re-scanning previous chunks.
+ * Processes each pushed chunk in O(chunk.length) amortized time without re-scanning or flattening
+ * accumulated prose during streaming.
  */
 export class SectionedTranslationStreamParser {
   private readonly expectedCount: number;
@@ -650,25 +662,31 @@ export class SectionedTranslationStreamParser {
   private pendingLine = '';
   private markerNum = 0;
 
-  // Active section incremental text state
+  // Active section incremental bounded-tail chunk state
   private activeLeadingState: 'checking' | 'resolved' = 'checking';
   private activeLeadingBuf = '';
-  private activeCleanText = '';
-  private activeVisibleEnd = 0;
-  private activeRecentTail = '';
-  private cachedPartialVisibleEnd = -1;
-  private cachedPartialSliceEnd = -1;
-  private cachedPartialText = '';
-  private readonly suffixBoundaryCache = new Map<number, number>();
+  private committedChunks: string[] = [];
+  private committedLen = 0;
+  private pendingSuffixChunks: string[] = [];
+  private pendingHasFence = false;
+  private tailBuf = '';
+  private cachedMaterializedLen = -1;
+  private cachedMaterializedText = '';
 
   constructor(expectedCount: number) {
     this.expectedCount =
       Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
   }
 
-  push(chunk: string): SectionedTranslationPushResult {
+  pushIncremental(chunk: string): SectionedTranslationIncrementalPushResult {
     if (this.expectedCount <= 0) {
-      return { completed: this.completed, newlyCompleted: [] };
+      return {
+        completed: this.completed,
+        newlyCompleted: [],
+        partialIndex: null,
+        partialLength: 0,
+        readPartialText: () => '',
+      };
     }
 
     const newlyCompleted: Array<{ index: number; text: string }> = [];
@@ -679,18 +697,42 @@ export class SectionedTranslationStreamParser {
       this.consumeChunk(chunk, newlyCompleted);
     }
 
-    const partialText = this.getPartialText();
-    if (this.activeIndex !== null && partialText) {
-      return {
-        completed: this.completed,
-        newlyCompleted,
-        partial: { index: this.activeIndex, text: partialText },
-      };
-    }
+    const partialIndex =
+      this.activeIndex !== null &&
+      this.activeLeadingState === 'resolved' &&
+      this.committedLen > 0
+        ? this.activeIndex
+        : null;
+    const partialLength = partialIndex !== null ? this.committedLen : 0;
 
     return {
       completed: this.completed,
       newlyCompleted,
+      partialIndex,
+      partialLength,
+      readPartialText: () =>
+        partialIndex !== null && this.activeIndex === partialIndex
+          ? this.materializeVisiblePartialText()
+          : '',
+    };
+  }
+
+  push(chunk: string): SectionedTranslationPushResult {
+    const step = this.pushIncremental(chunk);
+    if (step.partialIndex !== null && step.partialLength > 0) {
+      const partialText = step.readPartialText();
+      if (partialText) {
+        return {
+          completed: step.completed,
+          newlyCompleted: step.newlyCompleted,
+          partial: { index: step.partialIndex, text: partialText },
+        };
+      }
+    }
+
+    return {
+      completed: step.completed,
+      newlyCompleted: step.newlyCompleted,
     };
   }
 
@@ -711,8 +753,7 @@ export class SectionedTranslationStreamParser {
 
     const result: Record<number, string> = { ...this.unconfirmedClosed, ...this.completed };
     if (this.activeIndex !== null) {
-      const rawActive = this.activeLeadingBuf + this.activeCleanText + this.pendingLine;
-      const body = stripSectionWrappers(rawActive, this.hasLeadingFence);
+      const body = this.closeActiveSection(true);
       if (body) {
         result[this.activeIndex] = body;
       }
@@ -1101,13 +1142,52 @@ export class SectionedTranslationStreamParser {
   private resetActiveSectionBuffers(): void {
     this.activeLeadingState = 'checking';
     this.activeLeadingBuf = '';
-    this.activeCleanText = '';
-    this.activeVisibleEnd = 0;
-    this.activeRecentTail = '';
-    this.cachedPartialVisibleEnd = -1;
-    this.cachedPartialSliceEnd = -1;
-    this.cachedPartialText = '';
-    this.suffixBoundaryCache.clear();
+    this.committedChunks = [];
+    this.committedLen = 0;
+    this.pendingSuffixChunks = [];
+    this.pendingHasFence = false;
+    this.tailBuf = '';
+    this.cachedMaterializedLen = -1;
+    this.cachedMaterializedText = '';
+  }
+
+  private closeActiveSection(forFinalize: boolean): string {
+    if (this.activeLeadingState === 'checking') {
+      const rawLeading = this.pendingLine
+        ? this.activeLeadingBuf + this.pendingLine
+        : this.activeLeadingBuf;
+      return stripSectionWrappers(rawLeading, forFinalize && this.hasLeadingFence);
+    }
+
+    const hasPendingNonWsLine =
+      this.pendingLine.length > 0 && this.lineState !== LINE_STATE.WS;
+    if (this.tailBuf.length > 0 || hasPendingNonWsLine || (!forFinalize && this.pendingHasFence)) {
+      const committed =
+        this.committedChunks.length === 0
+          ? ''
+          : this.committedChunks.length === 1
+            ? this.committedChunks[0]
+            : this.committedChunks.join('');
+      const pendingSuffix =
+        this.pendingSuffixChunks.length === 0
+          ? ''
+          : this.pendingSuffixChunks.length === 1
+            ? this.pendingSuffixChunks[0]
+            : this.pendingSuffixChunks.join('');
+      const rawBody =
+        committed + pendingSuffix + this.tailBuf + (forFinalize ? this.pendingLine : '');
+      return stripSectionWrappers(rawBody, forFinalize && this.hasLeadingFence);
+    }
+
+    if (this.committedLen === 0) {
+      return '';
+    }
+    if (this.cachedMaterializedLen === this.committedLen) {
+      return this.cachedMaterializedText;
+    }
+    return this.committedChunks.length === 1
+      ? this.committedChunks[0]
+      : this.committedChunks.join('');
   }
 
   private handleMarker(
@@ -1119,8 +1199,7 @@ export class SectionedTranslationStreamParser {
 
     // Close any currently open active section first.
     if (this.activeIndex !== null) {
-      const rawBody = this.activeLeadingBuf + this.activeCleanText;
-      const body = stripSectionWrappers(rawBody);
+      const body = this.closeActiveSection(false);
       if (body) {
         if (isValidNextMarker) {
           this.completed[this.activeIndex] = body;
@@ -1154,22 +1233,10 @@ export class SectionedTranslationStreamParser {
       return;
     }
     if (this.activeLeadingState === 'resolved') {
-      const prevLen = this.activeCleanText.length;
-      this.activeCleanText += text;
-      if (text.length >= 32) {
-        this.activeRecentTail = text.slice(-32);
-      } else {
-        const combinedTail = this.activeRecentTail + text;
-        this.activeRecentTail =
-          combinedTail.length > 32 ? combinedTail.slice(-32) : combinedTail;
-      }
-      const trimmedLocalEnd = trimTrailingWhitespaceEnd(text, text.length);
-      if (trimmedLocalEnd > 0) {
-        this.activeVisibleEnd = prevLen + trimmedLocalEnd;
-      }
+      this.feedResolvedText(text);
       return;
     }
-    this.activeLeadingBuf += text;
+    this.activeLeadingBuf = this.activeLeadingBuf ? this.activeLeadingBuf + text : text;
     this.resolveActiveLeadingBuf();
   }
 
@@ -1189,78 +1256,151 @@ export class SectionedTranslationStreamParser {
         this.activeLeadingBuf = trimmed;
         return;
       }
-      this.activeCleanText = trimmed;
-      this.activeVisibleEnd = trimTrailingWhitespaceEnd(trimmed, trimmed.length);
-      this.activeRecentTail = trimmed.length > 32 ? trimmed.slice(-32) : trimmed;
-      this.cachedPartialVisibleEnd = -1;
-      this.cachedPartialSliceEnd = -1;
-      this.cachedPartialText = '';
-      this.suffixBoundaryCache.clear();
       this.activeLeadingBuf = '';
       this.activeLeadingState = 'resolved';
+      this.committedChunks = [];
+      this.committedLen = 0;
+      this.pendingSuffixChunks = [];
+      this.pendingHasFence = false;
+      this.tailBuf = '';
+      this.cachedMaterializedLen = -1;
+      this.cachedMaterializedText = '';
+      this.feedResolvedText(trimmed);
       return;
     }
   }
 
-  private tailMightBeWrapperOrFence(tail: string): boolean {
-    if (this.hasLeadingFence && tail.endsWith('```')) {
-      return true;
+  private commitPendingAndText(str: string): void {
+    if (this.pendingSuffixChunks.length > 0) {
+      for (let i = 0; i < this.pendingSuffixChunks.length; i += 1) {
+        const chunk = this.pendingSuffixChunks[i];
+        this.committedChunks.push(chunk);
+        this.committedLen += chunk.length;
+      }
+      this.pendingSuffixChunks.length = 0;
+      this.pendingHasFence = false;
     }
-    return findTrailingClosingTagMatch(tail, tail.length, true) !== null;
+    if (str.length > 0) {
+      this.committedChunks.push(str);
+      this.committedLen += str.length;
+    }
   }
 
-  private getPartialText(): string {
-    if (this.activeIndex === null || this.activeLeadingState !== 'resolved') {
-      return '';
-    }
-    if (this.activeVisibleEnd === 0) {
-      return '';
-    }
-    if (this.cachedPartialVisibleEnd === this.activeVisibleEnd) {
-      return this.cachedPartialText;
-    }
+  private feedResolvedText(chunk: string): void {
+    const len = chunk.length;
+    let pos = 0;
 
-    const text = this.activeCleanText;
-    const isAtExactTail = this.activeVisibleEnd === text.length;
-    if (isAtExactTail && !this.tailMightBeWrapperOrFence(this.activeRecentTail)) {
-      this.cachedPartialVisibleEnd = this.activeVisibleEnd;
-      this.cachedPartialSliceEnd = text.length;
-      this.cachedPartialText = text;
-      return text;
-    }
+    while (pos < len) {
+      if (this.tailBuf.length > 0) {
+        const ch = chunk[pos];
+        if (this.tailBuf.charCodeAt(0) === 96) {
+          // Only reachable when this.hasLeadingFence is true; tailBuf is '`' or '``'
+          if (ch === '`') {
+            if (this.tailBuf.length === 2) {
+              this.pendingSuffixChunks.push('```');
+              this.pendingHasFence = true;
+              this.tailBuf = '';
+            } else {
+              this.tailBuf += '`';
+            }
+            pos += 1;
+            continue;
+          }
+          this.commitPendingAndText(this.tailBuf);
+          this.tailBuf = '';
+          continue;
+        }
 
-    let cur = this.activeVisibleEnd;
-    if (isAtExactTail) {
-      const partialMatch = findTrailingClosingTagMatch(text, cur, true);
-      if (partialMatch && !partialMatch.isComplete) {
-        cur -= partialMatch.len;
+        // tailBuf starts with '<' and is a strict prefix of a closing wrapper tag
+        const status = matchClosingTagWithChar(this.tailBuf, ch);
+        if (status === 'partial') {
+          this.tailBuf += ch;
+          pos += 1;
+          continue;
+        }
+        if (status === 'complete') {
+          this.pendingSuffixChunks.push(this.tailBuf + ch);
+          this.tailBuf = '';
+          pos += 1;
+          continue;
+        }
+
+        // Failed to extend closing tag prefix; commit tailBuf as prose and re-evaluate chunk[pos]
+        this.commitPendingAndText(this.tailBuf);
+        this.tailBuf = '';
+        continue;
       }
+
+      // tailBuf is empty: scan contiguous whitespace, closing-token start, or visible prose
+      const firstCode = chunk.charCodeAt(pos);
+      if (isWhitespaceCode(firstCode)) {
+        let wsEnd = pos + 1;
+        while (wsEnd < len && isWhitespaceCode(chunk.charCodeAt(wsEnd))) {
+          wsEnd += 1;
+        }
+        this.pendingSuffixChunks.push(pos === 0 && wsEnd === len ? chunk : chunk.slice(pos, wsEnd));
+        pos = wsEnd;
+        continue;
+      }
+
+      if (firstCode === 60) {
+        this.tailBuf = '<';
+        pos += 1;
+        continue;
+      }
+
+      if (this.hasLeadingFence && firstCode === 96) {
+        this.tailBuf = '`';
+        pos += 1;
+        continue;
+      }
+
+      let spanEnd = pos + 1;
+      if (this.hasLeadingFence) {
+        while (spanEnd < len) {
+          const code = chunk.charCodeAt(spanEnd);
+          if (code === 60 || code === 96 || isWhitespaceCode(code)) {
+            break;
+          }
+          spanEnd += 1;
+        }
+      } else {
+        while (spanEnd < len) {
+          const code = chunk.charCodeAt(spanEnd);
+          if (code === 60 || isWhitespaceCode(code)) {
+            break;
+          }
+          spanEnd += 1;
+        }
+      }
+
+      this.commitPendingAndText(pos === 0 && spanEnd === len ? chunk : chunk.slice(pos, spanEnd));
+      pos = spanEnd;
     }
+  }
 
-    const end = resolveStrippedEnd(
-      text,
-      cur,
-      this.hasLeadingFence,
-      this.suffixBoundaryCache,
-    );
-
-    if (end === 0) {
-      this.cachedPartialVisibleEnd = this.activeVisibleEnd;
-      this.cachedPartialSliceEnd = 0;
-      this.cachedPartialText = '';
+  private materializeVisiblePartialText(): string {
+    if (
+      this.activeIndex === null ||
+      this.activeLeadingState !== 'resolved' ||
+      this.committedLen === 0
+    ) {
       return '';
     }
-
-    if (end === this.cachedPartialSliceEnd) {
-      this.cachedPartialVisibleEnd = this.activeVisibleEnd;
-      return this.cachedPartialText;
+    if (this.cachedMaterializedLen === this.committedLen) {
+      return this.cachedMaterializedText;
     }
 
-    const result = end === text.length ? text : text.slice(0, end);
-    this.cachedPartialVisibleEnd = this.activeVisibleEnd;
-    this.cachedPartialSliceEnd = end;
-    this.cachedPartialText = result;
-    return result;
+    const text =
+      this.committedChunks.length === 1
+        ? this.committedChunks[0]
+        : this.committedChunks.join('');
+    if (this.committedChunks.length > 1) {
+      this.committedChunks = [text];
+    }
+    this.cachedMaterializedLen = this.committedLen;
+    this.cachedMaterializedText = text;
+    return text;
   }
 }
 

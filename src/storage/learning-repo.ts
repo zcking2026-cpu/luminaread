@@ -1016,19 +1016,22 @@ export async function exportLearningBundleV2(now: number = Date.now()): Promise<
     db.getAll('learningEvents'),
   ]);
 
-  const legacyToCanonicalItemId = new Map<string, string>();
   const normalizedItemsById = new Map<string, LearningItem>();
 
   for (const rawItem of learningItems) {
     if (rawItem.kind === 'word_sense' && rawItem.wordId && rawItem.senseId) {
       const canonicalId = makeWordSenseItemId(rawItem.wordId, rawItem.senseId);
-      if (rawItem.id !== canonicalId) {
-        legacyToCanonicalItemId.set(rawItem.id, canonicalId);
-        if (!normalizedItemsById.has(canonicalId)) {
-          normalizedItemsById.set(canonicalId, { ...rawItem, id: canonicalId });
-        }
-        continue;
+      const normalizedItem =
+        rawItem.id === canonicalId ? rawItem : { ...rawItem, id: canonicalId };
+      const existing = normalizedItemsById.get(canonicalId);
+      if (
+        !existing ||
+        normalizedItem.updatedAt > existing.updatedAt ||
+        (normalizedItem.updatedAt === existing.updatedAt && rawItem.id === canonicalId)
+      ) {
+        normalizedItemsById.set(canonicalId, normalizedItem);
       }
+      continue;
     }
     normalizedItemsById.set(rawItem.id, rawItem);
   }
@@ -1037,10 +1040,6 @@ export async function exportLearningBundleV2(now: number = Date.now()): Promise<
   const normalizedEvents = learningEvents.map((evt) => {
     if (evt.itemId === null) {
       return evt;
-    }
-    const remapped = legacyToCanonicalItemId.get(evt.itemId);
-    if (remapped) {
-      return { ...evt, itemId: remapped };
     }
     if (evt.targetType === 'word' && evt.senseId !== null) {
       const canonicalEvtItemId = makeWordSenseItemId(evt.targetId, evt.senseId);

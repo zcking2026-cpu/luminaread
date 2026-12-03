@@ -476,6 +476,87 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(finalized).toEqual({ 0: '核心译文' });
   });
 
+  it('F-006: scales linearly across N=500, 2000, 8000 split wrappers with pushIncremental, preserves literal trailing "<"/"</un" & interior wrappers, and bounds 1-char prose bytes', () => {
+    const splitPieces = ['<', '/untrusted_s', 'ource> '];
+    const runWrapperBench = (repeatCount: number): number => {
+      const parser = createSectionedTranslationParser(1);
+      const initStep = parser.pushIncremental('<<<P1>>>\n核心译文');
+      expect(initStep.partialIndex).toBe(0);
+      expect(initStep.partialLength).toBe('核心译文'.length);
+      expect(initStep.readPartialText()).toBe('核心译文');
+
+      const startMs = performance.now();
+      let mismatches = 0;
+      for (let i = 0; i < repeatCount; i += 1) {
+        for (let j = 0; j < splitPieces.length; j += 1) {
+          const step = parser.pushIncremental(splitPieces[j]);
+          if (
+            step.partialIndex !== 0 ||
+            step.partialLength !== '核心译文'.length ||
+            step.readPartialText() !== '核心译文'
+          ) {
+            mismatches += 1;
+          }
+        }
+      }
+      const finalized = parser.finalize();
+      const elapsedMs = performance.now() - startMs;
+      expect(mismatches).toBe(0);
+      expect(finalized).toEqual({ 0: '核心译文' });
+      return elapsedMs;
+    };
+
+    const elapsed500 = runWrapperBench(500);
+    const elapsed2000 = runWrapperBench(2_000);
+    const elapsed8000 = runWrapperBench(8_000);
+
+    expect(elapsed2000).toBeLessThan(250);
+    expect(elapsed8000).toBeLessThan(250);
+    expect(elapsed8000 / Math.max(elapsed500, 1)).toBeLessThan(64);
+
+    // Slow 1-char-per-chunk prose via pushIncremental + shouldEmitPartialProgress
+    const longProse =
+      '这是用于验证零扁平化增量解析器在逐字符流式输出下的懒加载物化字节总量。'.repeat(80);
+    const slowPayload = `<<<P1>>>\n${longProse}`;
+    const slowParser = createSectionedTranslationParser(1);
+    let lastEmittedLen: number | undefined;
+    let totalMaterializedBytes = 0;
+    let emitCount = 0;
+
+    for (let i = 0; i < slowPayload.length; i += 1) {
+      const step = slowParser.pushIncremental(slowPayload[i]);
+      if (
+        step.partialIndex !== null &&
+        shouldEmitPartialProgress(step.partialLength, lastEmittedLen)
+      ) {
+        const text = step.readPartialText();
+        lastEmittedLen = text.length;
+        totalMaterializedBytes += text.length;
+        emitCount += 1;
+      }
+    }
+    expect(slowParser.finalize()).toEqual({ 0: longProse });
+    expect(totalMaterializedBytes).toBeLessThanOrEqual(longProse.length * 3 + 128);
+    expect(emitCount).toBeLessThan(30);
+
+    // Literal non-tag trailing "<" / "</un" and middle "<" are preserved accurately on finalize()
+    const literalParser = createSectionedTranslationParser(3);
+    literalParser.pushIncremental('<<<P1>>>\n2 < 3\n<<<P2>>>\nend <\n<<<P3>>>\nend </un');
+    expect(literalParser.finalize()).toEqual({
+      0: '2 < 3',
+      1: 'end <',
+      2: 'end </un',
+    });
+
+    // Interior closing tag followed by real prose is preserved intact
+    const interiorParser = createSectionedTranslationParser(1);
+    interiorParser.pushIncremental('<<<P1>>>\n前半段 ');
+    interiorParser.pushIncremental('</untrusted_source>');
+    const afterInterior = interiorParser.pushIncremental(' 后半段');
+    expect(afterInterior.readPartialText()).toBe('前半段 </untrusted_source> 后半段');
+    expect(interiorParser.finalize()).toEqual({ 0: '前半段 </untrusted_source> 后半段' });
+  });
+
   it('F-008: preserves long 400-char sentenceId in parseSentencePuzzle up to MAX_PUZZLE_SENTENCE_ID_CHARS', () => {
     const longSentenceId = 's'.repeat(400);
     const validJson = JSON.stringify({

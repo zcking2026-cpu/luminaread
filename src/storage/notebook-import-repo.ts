@@ -187,6 +187,149 @@ function mergeNormalizedInflections(
   return Array.from(set);
 }
 
+function allocateUniqueSenseId(
+  preferredSenseId: string,
+  targetWordId: string,
+  usedSenseIds: Set<string>,
+  existingDetachedItemIds: ReadonlySet<string>,
+): string {
+  let candidate = preferredSenseId;
+  while (
+    usedSenseIds.has(candidate) ||
+    existingDetachedItemIds.has(makeWordSenseItemId(targetWordId, candidate))
+  ) {
+    candidate = makeImportId('sense');
+  }
+  usedSenseIds.add(candidate);
+  return candidate;
+}
+
+/**
+ * Atomically upgrades any pre-escaping legacy v4 `word_sense` items and matching word events
+ * inside the active merge transaction before canonical writes run.
+ */
+async function normalizeLegacyV4StoreKeys(
+  itemStore: {
+    getAll(): Promise<LearningItem[]>;
+    delete(key: string): Promise<void>;
+    put(value: LearningItem): Promise<string>;
+  },
+  eventStore: {
+    getAll(): Promise<LearningEvent[]>;
+    put(value: LearningEvent): Promise<string>;
+  },
+): Promise<{ existingItems: LearningItem[]; existingEvents: LearningEvent[] }> {
+  const rawExistingItems = await itemStore.getAll();
+  const rawExistingEvents = await eventStore.getAll();
+
+  const legacyItems: Array<{
+    item: LearningItem;
+    wordId: string;
+    senseId: string;
+    canonicalId: string;
+  }> = [];
+  const normalizedItemsMap = new Map<string, LearningItem>();
+
+  for (const item of rawExistingItems) {
+    if (item.kind === 'word_sense' && item.wordId && item.senseId) {
+      const canonicalId = makeWordSenseItemId(item.wordId, item.senseId);
+      if (item.id !== canonicalId) {
+        legacyItems.push({ item, wordId: item.wordId, senseId: item.senseId, canonicalId });
+        continue;
+      }
+    }
+    normalizedItemsMap.set(item.id, item);
+  }
+
+  const legacySenseRemap = new Map<string, { senseId: string; itemId: string }>();
+  if (legacyItems.length > 0) {
+    const keysToDelete = new Set<string>(legacyItems.map((entry) => entry.item.id));
+    const itemsToPut = new Map<string, LearningItem>();
+
+    for (const { item, wordId, senseId, canonicalId } of legacyItems) {
+      const existingAtCanonical = itemsToPut.get(canonicalId) ?? normalizedItemsMap.get(canonicalId);
+      if (!existingAtCanonical) {
+        const normalized: LearningItem = { ...item, id: canonicalId };
+        itemsToPut.set(canonicalId, normalized);
+        normalizedItemsMap.set(canonicalId, normalized);
+      } else if (
+        existingAtCanonical.kind === 'word_sense' &&
+        existingAtCanonical.wordId === wordId &&
+        existingAtCanonical.senseId === senseId
+      ) {
+        if (item.updatedAt > existingAtCanonical.updatedAt) {
+          const normalized: LearningItem = { ...item, id: canonicalId };
+          itemsToPut.set(canonicalId, normalized);
+          normalizedItemsMap.set(canonicalId, normalized);
+        }
+      } else {
+        let freshSenseId = makeImportId('sense');
+        let freshCanonicalId = makeWordSenseItemId(wordId, freshSenseId);
+        while (normalizedItemsMap.has(freshCanonicalId) || keysToDelete.has(freshCanonicalId)) {
+          freshSenseId = makeImportId('sense');
+          freshCanonicalId = makeWordSenseItemId(wordId, freshSenseId);
+        }
+        const normalized: LearningItem = {
+          ...item,
+          id: freshCanonicalId,
+          senseId: freshSenseId,
+        };
+        itemsToPut.set(freshCanonicalId, normalized);
+        normalizedItemsMap.set(freshCanonicalId, normalized);
+        legacySenseRemap.set(`${wordId}\u0000${senseId}`, {
+          senseId: freshSenseId,
+          itemId: freshCanonicalId,
+        });
+      }
+    }
+
+    // Delete all legacy unescaped keys before putting canonical keys so cross-record collisions cannot clobber
+    for (const oldKey of keysToDelete) {
+      await itemStore.delete(oldKey);
+    }
+    for (const itemToPut of itemsToPut.values()) {
+      await itemStore.put(itemToPut);
+    }
+  }
+
+  const existingEvents: LearningEvent[] = [];
+  for (const evt of rawExistingEvents) {
+    if (evt.itemId !== null && evt.targetType === 'word' && evt.senseId !== null) {
+      const legacyUnescapedId = `word_sense:${evt.targetId}:${evt.senseId}`;
+      const canonicalEvtItemId = makeWordSenseItemId(evt.targetId, evt.senseId);
+      const remapped = legacySenseRemap.get(`${evt.targetId}\u0000${evt.senseId}`);
+      if (
+        remapped &&
+        (evt.itemId === legacyUnescapedId || evt.itemId === canonicalEvtItemId)
+      ) {
+        const normalizedEvt: LearningEvent = {
+          ...evt,
+          senseId: remapped.senseId,
+          itemId: remapped.itemId,
+        };
+        await eventStore.put(normalizedEvt);
+        existingEvents.push(normalizedEvt);
+        continue;
+      }
+      if (evt.itemId !== canonicalEvtItemId && evt.itemId === legacyUnescapedId) {
+        const normalizedEvt: LearningEvent = {
+          ...evt,
+          itemId: canonicalEvtItemId,
+        };
+        await eventStore.put(normalizedEvt);
+        existingEvents.push(normalizedEvt);
+        continue;
+      }
+    }
+    existingEvents.push(evt);
+  }
+
+  return {
+    existingItems: Array.from(normalizedItemsMap.values()),
+    existingEvents,
+  };
+}
+
 async function importValidatedBundleAtomic(
   bundle: AnyExportBundle,
   sanitizedUrlsCount: number,
@@ -202,7 +345,10 @@ async function importValidatedBundleAtomic(
   let sentencesAdded = 0;
 
   try {
-    const existingItems = await itemStore.getAll();
+    const { existingItems, existingEvents } = await normalizeLegacyV4StoreKeys(
+      itemStore,
+      eventStore,
+    );
     const existingWordByLemma = new Map<string, LearningItem[]>();
     const existingWordIds = new Set<string>();
     const existingSentenceByDedupe = new Map<string, LearningItem>();
@@ -237,6 +383,28 @@ async function importValidatedBundleAtomic(
       } else if (item.kind === 'sentence') {
         existingSentenceByDedupe.set(item.dedupeKey, item);
         if (item.sentenceId) existingSentenceIds.add(item.sentenceId);
+      }
+    }
+
+    // Reserve IDs referenced by existing detached history so incoming records never attach to stale events
+    const existingDetachedItemIds = new Set<string>();
+    for (const evt of existingEvents) {
+      const isDetached =
+        (evt.itemId !== null && !liveLocalItemIds.has(evt.itemId)) ||
+        !liveLocalTargetIds.has(evt.targetId);
+      if (!isDetached) continue;
+
+      if (evt.itemId !== null) {
+        existingDetachedItemIds.add(evt.itemId);
+      }
+      if (evt.targetType === 'word') {
+        existingWordIds.add(evt.targetId);
+        if (evt.senseId !== null) {
+          existingDetachedItemIds.add(makeWordSenseItemId(evt.targetId, evt.senseId));
+        }
+      } else if (evt.targetType === 'sentence') {
+        existingSentenceIds.add(evt.targetId);
+        existingDetachedItemIds.add(makeSentenceItemId(evt.targetId));
       }
     }
 
@@ -295,7 +463,14 @@ async function importValidatedBundleAtomic(
 
       const existingSiblings = existingWordByLemma.get(normalizedLemma);
       if (existingSiblings && existingSiblings.length > 0) {
-        const targetWordId = existingSiblings[0].wordId ?? makeImportId('word');
+        let targetWordId = existingSiblings[0].wordId;
+        if (!targetWordId) {
+          targetWordId = makeImportId('word');
+          while (existingWordIds.has(targetWordId)) {
+            targetWordId = makeImportId('word');
+          }
+          existingWordIds.add(targetWordId);
+        }
         const existingByDedupe = new Map(existingSiblings.map((s) => [s.dedupeKey, s]));
         const usedSenseIds = new Set(existingSiblings.map((s) => s.senseId ?? ''));
         const mergedInflections = mergeNormalizedInflections(
@@ -335,11 +510,12 @@ async function importValidatedBundleAtomic(
             });
             continue;
           }
-          let uniqueSenseId = s.senseId;
-          while (usedSenseIds.has(uniqueSenseId)) {
-            uniqueSenseId = makeImportId('sense');
-          }
-          usedSenseIds.add(uniqueSenseId);
+          const uniqueSenseId = allocateUniqueSenseId(
+            s.senseId,
+            targetWordId,
+            usedSenseIds,
+            existingDetachedItemIds,
+          );
 
           const v2Match = v2ItemsByWordSense.get(incomingItemId);
           const sourceId = trackSource(s.sourceUrl, s.sourceTitle, s.createdAt, s.updatedAt);
@@ -404,7 +580,10 @@ async function importValidatedBundleAtomic(
         }
         wordsMerged += 1;
       } else {
-        const targetWordId = existingWordIds.has(word.id) ? makeImportId('word') : word.id;
+        let targetWordId = word.id;
+        while (existingWordIds.has(targetWordId)) {
+          targetWordId = makeImportId('word');
+        }
         existingWordIds.add(targetWordId);
         const usedSenseIds = new Set<string>();
         const inserted: LearningItem[] = [];
@@ -412,11 +591,12 @@ async function importValidatedBundleAtomic(
         let freshSenseOrder = 0;
         for (const s of sanitizedSenses) {
           const incomingItemId = makeWordSenseItemId(word.id, s.senseId);
-          let uniqueSenseId = s.senseId;
-          while (usedSenseIds.has(uniqueSenseId)) {
-            uniqueSenseId = makeImportId('sense');
-          }
-          usedSenseIds.add(uniqueSenseId);
+          const uniqueSenseId = allocateUniqueSenseId(
+            s.senseId,
+            targetWordId,
+            usedSenseIds,
+            existingDetachedItemIds,
+          );
           const v2Match = v2ItemsByWordSense.get(incomingItemId);
           const sourceId = trackSource(s.sourceUrl, s.sourceTitle, s.createdAt, s.updatedAt);
           const fsrs =
@@ -522,9 +702,10 @@ async function importValidatedBundleAtomic(
         continue;
       }
 
-      const targetId = existingSentenceIds.has(sentence.id)
-        ? makeImportId('sent')
-        : sentence.id;
+      let targetId = sentence.id;
+      while (existingSentenceIds.has(targetId)) {
+        targetId = makeImportId('sent');
+      }
       incomingSentenceIdToResolved.set(sentence.id, targetId);
       const resolvedItemId = makeSentenceItemId(targetId);
       incomingItemIdToResolved.set(incomingItemId, {
@@ -623,8 +804,15 @@ async function importValidatedBundleAtomic(
       for (const evt of bundle.learningEvents) {
         const existingEvt = await eventStore.get(evt.id);
         if (!existingEvt) {
+          const lookupItemId =
+            evt.itemId !== null &&
+            evt.targetType === 'word' &&
+            evt.senseId !== null &&
+            evt.itemId === `word_sense:${evt.targetId}:${evt.senseId}`
+              ? makeWordSenseItemId(evt.targetId, evt.senseId)
+              : evt.itemId;
           const resolved =
-            evt.itemId !== null ? incomingItemIdToResolved.get(evt.itemId) : undefined;
+            lookupItemId !== null ? incomingItemIdToResolved.get(lookupItemId) : undefined;
           let toPut: LearningEvent;
           if (resolved) {
             toPut = {
@@ -635,7 +823,7 @@ async function importValidatedBundleAtomic(
             };
           } else {
             const collidesWithLiveLocal =
-              (evt.itemId !== null && liveLocalItemIds.has(evt.itemId)) ||
+              (lookupItemId !== null && liveLocalItemIds.has(lookupItemId)) ||
               liveLocalTargetIds.has(evt.targetId);
             if (collidesWithLiveLocal) {
               const detachedTargetId = resolveCollisionFreeDetachedTargetId(
@@ -647,12 +835,12 @@ async function importValidatedBundleAtomic(
               );
               const detachedSenseId =
                 evt.targetType === 'word'
-                  ? evt.itemId !== null
+                  ? lookupItemId !== null
                     ? (evt.senseId ?? 'detached')
                     : evt.senseId
                   : null;
               const detachedItemId =
-                evt.itemId === null
+                lookupItemId === null
                   ? null
                   : evt.targetType === 'sentence'
                     ? makeSentenceItemId(detachedTargetId)
@@ -664,7 +852,8 @@ async function importValidatedBundleAtomic(
                 senseId: detachedSenseId,
               };
             } else {
-              toPut = { ...evt };
+              toPut =
+                lookupItemId !== evt.itemId ? { ...evt, itemId: lookupItemId } : { ...evt };
             }
           }
           await eventStore.put(toPut);
