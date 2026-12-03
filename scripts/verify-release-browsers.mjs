@@ -200,7 +200,8 @@ function parseCliArgs(argv) {
           '  --browser=edge    Require and run Microsoft Edge',
           '',
           'Environment:',
-          '  LUMINAREAD_BROWSER_BIN  Override path/command to browser executable',
+          '  LUMINAREAD_BROWSER_BIN    Override path/command to browser executable',
+          '  LUMINAREAD_CDP_TRANSPORT  CDP transport mode: "pipe" (default) or "port"',
         ].join('\n'),
       );
       process.exit(0);
@@ -442,29 +443,27 @@ function startLocalServers() {
   });
 }
 
-async function createCdpClient(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    const onOpen = () => {
-      ws.removeEventListener('error', onError);
-      resolve();
-    };
-    const onError = (err) => {
-      ws.removeEventListener('open', onOpen);
-      reject(err instanceof Error ? err : new Error('WebSocket connection error'));
-    };
-    ws.addEventListener('open', onOpen, { once: true });
-    ws.addEventListener('error', onError, { once: true });
-  });
-
+function createCdpRpcController(writeMessage, closeTransport) {
   let seq = 1;
+  let closed = false;
   const pending = new Map();
   const eventListeners = new Set();
 
-  ws.addEventListener('message', (ev) => {
+  const rejectAllPending = (reason) => {
+    if (closed && pending.size === 0) return;
+    closed = true;
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`${reason} (before response for ${entry.method})`));
+      pending.delete(id);
+    }
+  };
+
+  const handleRawMessage = (rawJson) => {
+    if (!rawJson) return;
     let msg;
     try {
-      msg = JSON.parse(String(ev.data));
+      msg = JSON.parse(rawJson);
     } catch {
       return;
     }
@@ -488,18 +487,14 @@ async function createCdpClient(wsUrl) {
         }
       }
     }
-  });
-
-  ws.addEventListener('close', () => {
-    for (const [id, entry] of pending.entries()) {
-      clearTimeout(entry.timer);
-      entry.reject(new Error(`CDP WebSocket closed before response for ${entry.method}`));
-      pending.delete(id);
-    }
-  });
+  };
 
   const send = (method, params = {}, sessionId = undefined, timeoutMs = 25_000) =>
     new Promise((resolve, reject) => {
+      if (closed) {
+        reject(new Error(`CDP transport closed before sending ${method}`));
+        return;
+      }
       const id = seq++;
       const timer = setTimeout(() => {
         if (pending.has(id)) {
@@ -509,7 +504,21 @@ async function createCdpClient(wsUrl) {
       }, timeoutMs);
       pending.set(id, { resolve, reject, timer, method });
       const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
-      ws.send(JSON.stringify(payload));
+      try {
+        writeMessage(JSON.stringify(payload), (err) => {
+          if (err && pending.has(id)) {
+            pending.delete(id);
+            clearTimeout(timer);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      } catch (err) {
+        if (pending.has(id)) {
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
     });
 
   const onEvent = (listener) => {
@@ -517,7 +526,142 @@ async function createCdpClient(wsUrl) {
     return () => eventListeners.delete(listener);
   };
 
-  return { ws, send, onEvent };
+  const close = () => {
+    rejectAllPending('CDP transport closed');
+    try {
+      closeTransport?.();
+    } catch {
+      // ignore close error
+    }
+  };
+
+  return {
+    send,
+    onEvent,
+    close,
+    handleRawMessage,
+    rejectAllPending,
+  };
+}
+
+export function resolveCdpTransport(env = process.env) {
+  const raw = (env.LUMINAREAD_CDP_TRANSPORT || '').trim().toLowerCase();
+  if (!raw) return 'pipe';
+  if (raw === 'pipe' || raw === 'port') return raw;
+  throw new Error(
+    `Invalid LUMINAREAD_CDP_TRANSPORT="${env.LUMINAREAD_CDP_TRANSPORT}" (expected "pipe" or "port")`,
+  );
+}
+
+/**
+ * Connects to Chromium's `--remote-debugging-pipe` stdio transport:
+ * JSON-RPC frames delimited by NUL (0x00) bytes over fd 3 (write) and fd 4 (read).
+ */
+export function createPipeCdpClient(writeStream, readStream) {
+  if (!writeStream || typeof writeStream.write !== 'function') {
+    throw new Error('createPipeCdpClient requires a writable stream on fd 3');
+  }
+  if (!readStream || typeof readStream.on !== 'function') {
+    throw new Error('createPipeCdpClient requires a readable stream on fd 4');
+  }
+
+  let buffer = Buffer.alloc(0);
+
+  const rpc = createCdpRpcController(
+    (json, onError) => {
+      const frame = Buffer.from(`${json}\0`, 'utf8');
+      writeStream.write(frame, onError);
+    },
+    () => {
+      readStream.off('data', onData);
+      readStream.off('end', onEnd);
+      readStream.off('close', onClose);
+      readStream.off('error', onReadError);
+      writeStream.off('close', onWriteClose);
+      writeStream.off('error', onWriteError);
+      if (typeof writeStream.end === 'function') {
+        writeStream.end();
+      }
+      if (typeof writeStream.destroy === 'function') {
+        writeStream.destroy();
+      }
+      if (typeof readStream.destroy === 'function') {
+        readStream.destroy();
+      }
+    },
+  );
+
+  const onData = (chunk) => {
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    buffer = buffer.length === 0 ? incoming : Buffer.concat([buffer, incoming]);
+    let searchFrom = 0;
+    while (true) {
+      const nulIndex = buffer.indexOf(0, searchFrom);
+      if (nulIndex === -1) {
+        if (searchFrom > 0) {
+          buffer = buffer.subarray(searchFrom);
+        }
+        break;
+      }
+      const frameText = buffer.subarray(searchFrom, nulIndex).toString('utf8');
+      searchFrom = nulIndex + 1;
+      rpc.handleRawMessage(frameText);
+    }
+  };
+
+  const onEnd = () => rpc.rejectAllPending('CDP pipe read stream ended');
+  const onClose = () => rpc.rejectAllPending('CDP pipe read stream closed');
+  const onReadError = (err) =>
+    rpc.rejectAllPending(`CDP pipe read error: ${err?.message || String(err)}`);
+  const onWriteClose = () => rpc.rejectAllPending('CDP pipe write stream closed');
+  const onWriteError = (err) =>
+    rpc.rejectAllPending(`CDP pipe write error: ${err?.message || String(err)}`);
+
+  readStream.on('data', onData);
+  readStream.on('end', onEnd);
+  readStream.on('close', onClose);
+  readStream.on('error', onReadError);
+  writeStream.on('close', onWriteClose);
+  writeStream.on('error', onWriteError);
+
+  return {
+    send: rpc.send,
+    onEvent: rpc.onEvent,
+    close: rpc.close,
+  };
+}
+
+async function createCdpClient(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    const onOpen = () => {
+      ws.removeEventListener('error', onError);
+      resolve();
+    };
+    const onError = (err) => {
+      ws.removeEventListener('open', onOpen);
+      reject(err instanceof Error ? err : new Error('WebSocket connection error'));
+    };
+    ws.addEventListener('open', onOpen, { once: true });
+    ws.addEventListener('error', onError, { once: true });
+  });
+
+  const rpc = createCdpRpcController(
+    (json) => ws.send(json),
+    () => ws.close(),
+  );
+
+  ws.addEventListener('message', (ev) => {
+    rpc.handleRawMessage(String(ev.data));
+  });
+  ws.addEventListener('close', () => {
+    rpc.rejectAllPending('CDP WebSocket closed');
+  });
+  ws.addEventListener('error', () => {
+    rpc.rejectAllPending('CDP WebSocket error');
+  });
+
+  return { ws, send: rpc.send, onEvent: rpc.onEvent, close: rpc.close };
 }
 
 async function evalInSession(cdp, sessionId, expression) {
@@ -641,14 +785,17 @@ async function removeDirWithRetry(dirPath) {
 
 async function runBrowserScenario(browser, extDir, label, runChecks) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), `lr-verify-${browser.id}-${label}-`));
-  const port = await getFreePort();
+  const cdpTransport = resolveCdpTransport();
+  const port = cdpTransport === 'port' ? await getFreePort() : 0;
   const args = [
     '--headless=new',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-gpu',
     '--enable-unsafe-extension-debugging',
-    `--remote-debugging-port=${port}`,
+    ...(cdpTransport === 'pipe'
+      ? ['--remote-debugging-pipe']
+      : [`--remote-debugging-port=${port}`]),
     `--user-data-dir=${userData}`,
   ];
   if (process.platform === 'linux' && process.env.CI === 'true') {
@@ -658,37 +805,61 @@ async function runBrowserScenario(browser, extDir, label, runChecks) {
 
   let exitedEarly = false;
   let earlyExitCode = null;
-  const proc = spawn(browser.bin, args, { stdio: 'ignore' });
+  const proc = spawn(browser.bin, args, {
+    stdio: cdpTransport === 'pipe' ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore',
+  });
+  let rejectEarlyExit = null;
+  const earlyExitPromise = new Promise((_, reject) => {
+    rejectEarlyExit = reject;
+  });
+  earlyExitPromise.catch(() => {});
   proc.once('exit', (code) => {
     exitedEarly = true;
     earlyExitCode = code;
+    rejectEarlyExit?.(
+      new Error(`${browser.name} exited before CDP became ready (exitCode=${String(code)})`),
+    );
   });
 
   let cdp = null;
   try {
-    let version = null;
-    for (let i = 0; i < 80; i++) {
-      if (exitedEarly) {
-        throw new Error(
-          `${browser.name} exited before CDP became ready (exitCode=${String(earlyExitCode)})`,
-        );
+    let browserVersion = 'unknown';
+    if (cdpTransport === 'pipe') {
+      if (!proc.stdio[3] || !proc.stdio[4]) {
+        throw new Error(`${browser.name} stdio pipes [3, 4] unavailable for --remote-debugging-pipe`);
       }
-      try {
-        const resp = await fetch(`http://127.0.0.1:${port}/json/version`);
-        if (resp.ok) {
-          version = await resp.json();
-          break;
+      cdp = createPipeCdpClient(proc.stdio[3], proc.stdio[4]);
+      const versionInfo = await Promise.race([
+        cdp.send('Browser.getVersion', {}, undefined, 12_000),
+        earlyExitPromise,
+      ]);
+      browserVersion = versionInfo?.product || 'unknown';
+    } else {
+      let version = null;
+      for (let i = 0; i < 80; i++) {
+        if (exitedEarly) {
+          throw new Error(
+            `${browser.name} exited before CDP became ready (exitCode=${String(earlyExitCode)})`,
+          );
         }
-      } catch {
-        // retry until CDP listens
+        try {
+          const resp = await fetch(`http://127.0.0.1:${port}/json/version`);
+          if (resp.ok) {
+            version = await resp.json();
+            break;
+          }
+        } catch {
+          // retry until CDP listens
+        }
+        await sleep(150);
       }
-      await sleep(150);
-    }
-    if (!version?.webSocketDebuggerUrl) {
-      throw new Error(`${browser.name} CDP failed to start on port ${port}`);
+      if (!version?.webSocketDebuggerUrl) {
+        throw new Error(`${browser.name} CDP failed to start on port ${port}`);
+      }
+      cdp = await createCdpClient(version.webSocketDebuggerUrl);
+      browserVersion = version.Browser || 'unknown';
     }
 
-    cdp = await createCdpClient(version.webSocketDebuggerUrl);
     const loaded = await cdp.send('Extensions.loadUnpacked', { path: extDir });
     const extId = loaded?.id;
     assert(typeof extId === 'string' && extId.length > 0, `Extensions.loadUnpacked did not return extId: ${JSON.stringify(loaded)}`);
@@ -738,11 +909,13 @@ async function runBrowserScenario(browser, extDir, label, runChecks) {
       cdp,
       extId,
       swSession,
-      browserVersion: version.Browser || 'unknown',
+      browserVersion,
+      cdpTransport,
     });
 
     return {
-      browserVersion: version.Browser || 'unknown',
+      cdpTransport,
+      browserVersion,
       result,
     };
   } finally {
@@ -753,7 +926,7 @@ async function runBrowserScenario(browser, extDir, label, runChecks) {
         // ignore if already closing
       }
       try {
-        cdp.ws.close();
+        cdp.close();
       } catch {
         // ignore
       }
@@ -1021,16 +1194,25 @@ async function runScenario1ProductionDist(browser, servers) {
   });
 }
 
+/**
+ * Scenario 2 (`grantedRuntime`) copies `dist/` to a temporary directory and pre-grants
+ * ONLY the two local loopback test origins (`llmPort` and `pagePort`) in the temp manifest.
+ * Scenario 1 (`productionDist`) remains strictly on the 100% unmodified `dist/` to verify
+ * Option A zero-static-host-permissions and fail-closed `PERMISSION_DENIED` behavior, while
+ * Scenario 2 exercises the post-grant runtime flows in headless Chromium/Edge where MV3's
+ * native `chrome.permissions.request(...)` confirmation dialog cannot be dismissed via CDP.
+ */
 async function runScenario2GrantedRuntime(browser, servers) {
   const grantedDistDir = fs.mkdtempSync(path.join(os.tmpdir(), `lr-granted-dist-${browser.id}-`));
   try {
-    fs.cpSync(DIST_DIR, grantedDistDir, { recursive: true });
-    const manifestPath = path.join(grantedDistDir, 'manifest.json');
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    manifest.host_permissions = [
+    const grantedOriginPatterns = [
       `http://127.0.0.1:${servers.llmPort}/*`,
       `http://127.0.0.1:${servers.pagePort}/*`,
     ];
+    fs.cpSync(DIST_DIR, grantedDistDir, { recursive: true });
+    const manifestPath = path.join(grantedDistDir, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.host_permissions = grantedOriginPatterns;
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
     return await runBrowserScenario(
@@ -1038,10 +1220,21 @@ async function runScenario2GrantedRuntime(browser, servers) {
       grantedDistDir,
       'granted',
       async ({ cdp, extId, swSession }) => {
+        const pageOriginPattern = `http://127.0.0.1:${servers.pagePort}/*`;
         const pageUrl = `http://127.0.0.1:${servers.pagePort}/article`;
         const maliciousUrl = `http://127.0.0.1:${servers.pagePort}/malicious`;
         const llmBaseUrl = `http://127.0.0.1:${servers.llmPort}/v1`;
         servers.setLlmMode('normal');
+
+        const grantedOriginsVerified = await evalInSession(
+          cdp,
+          swSession,
+          `(async () => await chrome.permissions.contains({ origins: ${JSON.stringify(grantedOriginPatterns)} }))()`,
+        );
+        assert(
+          grantedOriginsVerified === true,
+          `Expected chrome.permissions.contains({ origins: ${JSON.stringify(grantedOriginPatterns)} }) to return true, got ${String(grantedOriginsVerified)}`,
+        );
 
         const articlePage = await openTrackedTarget(cdp, pageUrl);
         const studyAdminPage = await openTrackedTarget(
@@ -1432,7 +1625,115 @@ async function runScenario2GrantedRuntime(browser, servers) {
         maliciousPage.unsubscribe();
         servers.setLlmMode('normal');
 
-        // 7. Extension Surfaces: navigate real browser targets to popup.html and study.html
+        // 7. Dynamic site auto-attach via SET_SITE_AUTO_ATTACH RPC
+        const enableAutoAttachRes = await evalInSession(
+          cdp,
+          studyAdminPage.sessionId,
+          `(async () => new Promise((resolve) => chrome.runtime.sendMessage({
+            type: 'SET_SITE_AUTO_ATTACH',
+            origin: ${JSON.stringify(pageOriginPattern)},
+            enabled: true
+          }, resolve)))()`,
+        );
+        assert(
+          enableAutoAttachRes?.ok === true &&
+            Array.isArray(enableAutoAttachRes.data?.siteAutoAttach?.origins) &&
+            enableAutoAttachRes.data.siteAutoAttach.origins.includes(pageOriginPattern),
+          `SET_SITE_AUTO_ATTACH(enable) failed: ${JSON.stringify(enableAutoAttachRes)}`,
+        );
+
+        const registeredAfterEnable = await evalInSession(
+          cdp,
+          swSession,
+          `(async () => await chrome.scripting.getRegisteredContentScripts({ ids: ['luminaread-site-content'] }))()`,
+        );
+        assert(
+          Array.isArray(registeredAfterEnable) &&
+            registeredAfterEnable.length === 1 &&
+            Array.isArray(registeredAfterEnable[0].matches) &&
+            registeredAfterEnable[0].matches.includes(pageOriginPattern),
+          `Expected luminaread-site-content registered for ${pageOriginPattern}, got ${JSON.stringify(registeredAfterEnable)}`,
+        );
+
+        const autoAttachUrl = `${pageUrl}?autoattach=1`;
+        const autoAttachPage = await openTrackedTarget(cdp, autoAttachUrl);
+        await waitForCondition(
+          async () => {
+            const count = await evalInSession(
+              cdp,
+              autoAttachPage.sessionId,
+              `document.querySelectorAll('#luminaread-root').length`,
+            );
+            return count === 1;
+          },
+          {
+            timeoutMs: 8_000,
+            intervalMs: 120,
+            description: 'dynamic auto-attach #luminaread-root mount',
+          },
+        );
+        const autoAttachPing = await evalInSession(
+          cdp,
+          swSession,
+          `(async () => {
+            const tabs = await chrome.tabs.query({ url: ${JSON.stringify(pageUrl + '*')} });
+            const targetTab = tabs.find((t) => t.url === ${JSON.stringify(autoAttachUrl)});
+            if (!targetTab || typeof targetTab.id !== 'number') return null;
+            return await chrome.tabs.sendMessage(
+              targetTab.id,
+              { type: 'PING_CONTENT_READY', expectedUrl: ${JSON.stringify(autoAttachUrl)} },
+              { frameId: 0 },
+            );
+          })()`,
+        );
+        assert(
+          autoAttachPing?.ok === true && autoAttachPing?.ready === true,
+          `Auto-attached content script PING_CONTENT_READY failed: ${JSON.stringify(autoAttachPing)}`,
+        );
+
+        const disableAutoAttachRes = await evalInSession(
+          cdp,
+          studyAdminPage.sessionId,
+          `(async () => new Promise((resolve) => chrome.runtime.sendMessage({
+            type: 'SET_SITE_AUTO_ATTACH',
+            origin: ${JSON.stringify(pageOriginPattern)},
+            enabled: false
+          }, resolve)))()`,
+        );
+        assert(
+          disableAutoAttachRes?.ok === true &&
+            Array.isArray(disableAutoAttachRes.data?.siteAutoAttach?.origins) &&
+            !disableAutoAttachRes.data.siteAutoAttach.origins.includes(pageOriginPattern),
+          `SET_SITE_AUTO_ATTACH(disable) failed: ${JSON.stringify(disableAutoAttachRes)}`,
+        );
+
+        const registeredAfterDisable = await evalInSession(
+          cdp,
+          swSession,
+          `(async () => await chrome.scripting.getRegisteredContentScripts({ ids: ['luminaread-site-content'] }))()`,
+        );
+        assert(
+          Array.isArray(registeredAfterDisable) && registeredAfterDisable.length === 0,
+          `Expected luminaread-site-content unregistered after disable, got ${JSON.stringify(registeredAfterDisable)}`,
+        );
+        await waitForCondition(
+          async () => {
+            const count = await evalInSession(
+              cdp,
+              autoAttachPage.sessionId,
+              `document.querySelectorAll('#luminaread-root').length`,
+            );
+            return count === 0;
+          },
+          {
+            timeoutMs: 6_000,
+            intervalMs: 120,
+            description: 'auto-attach teardown after SET_SITE_AUTO_ATTACH disable',
+          },
+        );
+        autoAttachPage.unsubscribe();
+
+        // 8. Extension Surfaces: navigate real browser targets to popup.html and study.html
         studyAdminPage.unsubscribe();
 
         const verifySurface = async (surfacePath, expectedShellSelector) => {
@@ -1482,6 +1783,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
 
         return {
           extId,
+          grantedOriginsVerified,
           committedDnrRuleCount: committedRules.length,
           extensionOriginStripped: extReq.origin === null,
           webpageOriginPreserved: pageReq.origin === `http://127.0.0.1:${servers.pagePort}`,
@@ -1491,6 +1793,12 @@ async function runScenario2GrantedRuntime(browser, servers) {
           afterTeardown,
           rootAfterRemount: remountCheck.roots,
           bilingualBlocksRendered: remountCheck.blocks.length,
+          dynamicAutoAttach: {
+            registeredScriptId: registeredAfterEnable[0].id,
+            registeredMatches: registeredAfterEnable[0].matches,
+            autoAttachedPingReady: autoAttachPing.ready === true,
+            unregisteredAfterDisable: registeredAfterDisable.length === 0,
+          },
           maliciousPage: {
             decoyPresentBefore: decoyBefore === 1,
             pingReady: maliciousTabInfo.ping?.ready === true,
@@ -1527,6 +1835,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
 
 async function main() {
   const { browserMode } = parseCliArgs(process.argv.slice(2));
+  const cdpTransport = resolveCdpTransport();
 
   const distManifest = path.join(DIST_DIR, 'manifest.json');
   if (!fs.existsSync(distManifest)) {
@@ -1538,6 +1847,7 @@ async function main() {
   const report = {
     status: 'PASS',
     mode: browserMode,
+    cdpTransport,
     platform: process.platform,
     nodeVersion: process.version,
     browsers: {},
@@ -1551,6 +1861,7 @@ async function main() {
       report.browsers[browser.id] = {
         name: browser.name,
         binaryPath: browser.bin,
+        cdpTransport: scenario1.cdpTransport,
         browserVersion: scenario1.browserVersion,
         durationMs: Date.now() - startedAt,
         productionDist: scenario1.result,
@@ -1566,7 +1877,13 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('RELEASE_BROWSERS_VERIFICATION_FAIL:', err?.stack || String(err));
-  process.exit(1);
-});
+const isCli =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isCli) {
+  main().catch((err) => {
+    console.error('RELEASE_BROWSERS_VERIFICATION_FAIL:', err?.stack || String(err));
+    process.exit(1);
+  });
+}

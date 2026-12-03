@@ -370,4 +370,178 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
     expect(article.querySelectorAll('.lr-encounter-mark')).toHaveLength(MAX_MARKS_PER_PAGE);
     expect(elapsedMs).toBeLessThan(200);
   });
+
+  it('falls back to shorter phrases and single words within the same text node once the longest match is consumed', () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="fallback-p">First break down into steps, second break down into pieces, third break down now, fourth break.</p>
+      </article>
+    `;
+
+    const scanner = trackScanner(new WordScanner());
+    const count = scanner.scan([
+      makeWord('break'),
+      makeWord('break down'),
+      makeWord('break down into'),
+    ]);
+
+    expect(count).toBe(3);
+    const marks = Array.from(document.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+    expect(marks.map((el) => ({ text: el.textContent, lemma: el.dataset.lrLemma }))).toEqual([
+      { text: 'break down into', lemma: 'break down into' },
+      { text: 'break down', lemma: 'break down' },
+      { text: 'break', lemma: 'break' },
+    ]);
+  });
+
+  it('handles 3,000 shared-prefix multi-word phrases in linear time without O(text * V) slowdown (F-006)', () => {
+    const vocab: ScanVocabularyEntry[] = [];
+    for (let i = 1; i <= 3000; i += 1) {
+      const suffix = String(i).padStart(4, '0');
+      vocab.push({
+        lemma: `take alpha${suffix}`,
+        inflections: [],
+      });
+    }
+    expect(vocab).toHaveLength(3000);
+
+    const repeatedNearMiss = Array.from({ length: 600 }, () => 'take something').join(' ');
+    const article = document.createElement('article');
+    const p = document.createElement('p');
+    p.textContent = `${repeatedNearMiss} and finally take alpha2999 here.`;
+    article.appendChild(p);
+    document.body.innerHTML = '';
+    document.body.appendChild(article);
+
+    const scanner = trackScanner(new WordScanner());
+    const startMs = performance.now();
+    const count = scanner.scan(vocab, article);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(count).toBe(1);
+    const marks = article.querySelectorAll<HTMLElement>('.lr-encounter-mark');
+    expect(marks).toHaveLength(1);
+    expect(marks[0].textContent).toBe('take alpha2999');
+    expect(marks[0].dataset.lrLemma).toBe('take alpha2999');
+    expect(elapsedMs).toBeLessThan(150);
+  });
+
+  it('handles repeated long-prefix near-misses in linear time with zero quadratic backtracking (F-006)', () => {
+    const vocab: ScanVocabularyEntry[] = [
+      { lemma: 'alpha beta gamma delta epsilon target', inflections: [] },
+      { lemma: 'alpha beta gamma delta omega', inflections: [] },
+      { lemma: 'beta gamma delta epsilon zeta', inflections: [] },
+    ];
+
+    const repeatedPrefix = Array.from({ length: 500 }, () => 'alpha beta gamma delta epsilon').join(
+      ' ',
+    );
+    const article = document.createElement('article');
+    const p = document.createElement('p');
+    p.textContent = `${repeatedPrefix} alpha beta gamma delta epsilon target.`;
+    article.appendChild(p);
+    document.body.innerHTML = '';
+    document.body.appendChild(article);
+
+    const scanner = trackScanner(new WordScanner());
+    const startMs = performance.now();
+    const count = scanner.scan(vocab, article);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(count).toBe(1);
+    const marks = article.querySelectorAll<HTMLElement>('.lr-encounter-mark');
+    expect(marks).toHaveLength(1);
+    expect(marks[0].textContent).toBe('alpha beta gamma delta epsilon target');
+    expect(marks[0].dataset.lrLemma).toBe('alpha beta gamma delta epsilon target');
+    expect(elapsedMs).toBeLessThan(150);
+  });
+
+  it('incrementally scans in-place characterData textNode.data mutations without duplicate marks or self-mutation loops (F-007)', async () => {
+    const flushMutations = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    document.body.innerHTML = `
+      <article>
+        <p id="p-pre">Already marked nuance here.</p>
+        <p id="p-live">Initial plain placeholder text.</p>
+        <pre><code id="code-live">Initial code placeholder text.</code></pre>
+      </article>
+      <div id="luminaread-root">Extension UI placeholder text.</div>
+      <div class="lr-bilingual-block">Bilingual block placeholder text.</div>
+    `;
+
+    const scanner = trackScanner(new WordScanner());
+    const initialCount = scanner.scan([
+      makeWord('nuance'),
+      makeWord('resilient'),
+      makeWord('pragmatic'),
+    ]);
+    expect(initialCount).toBe(1);
+
+    const liveP = document.getElementById('p-live')!;
+    const liveTextNode = liveP.firstChild as Text;
+    expect(liveTextNode.nodeType).toBe(Node.TEXT_NODE);
+
+    // Count MutationObserver callbacks fired on article to guard against infinite self-loops
+    let observedCallbackCount = 0;
+    const loopGuardObserver = new MutationObserver(() => {
+      observedCallbackCount += 1;
+    });
+    loopGuardObserver.observe(liveP, { childList: true, subtree: true, characterData: true });
+
+    try {
+      // Mutate skipped regions in-place: must remain unmarked
+      (document.getElementById('code-live')!.firstChild as Text).data =
+        'Code now contains resilient pragmatic';
+      (document.getElementById('luminaread-root')!.firstChild as Text).data =
+        'Extension now contains resilient pragmatic';
+      (document.querySelector('.lr-bilingual-block')!.firstChild as Text).data =
+        'Bilingual now contains resilient pragmatic';
+
+      // Mutate eligible Text node in-place via characterData
+      liveTextNode.data = 'Now contains resilient nuance';
+
+      await flushMutations();
+
+      // 'nuance' was already marked in #p-pre, so ONLY 'resilient' should be newly marked in #p-live
+      const allMarks = Array.from(document.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+      expect(allMarks).toHaveLength(2);
+      expect(allMarks.map((m) => m.dataset.lrLemma)).toEqual(['nuance', 'resilient']);
+
+      const liveMarks = liveP.querySelectorAll<HTMLElement>('.lr-encounter-mark');
+      expect(liveMarks).toHaveLength(1);
+      expect(liveMarks[0].textContent).toBe('resilient');
+      expect(liveP.textContent).toBe('Now contains resilient nuance');
+
+      // Protected / extension regions remained completely untouched
+      expect(document.querySelector('code .lr-encounter-mark')).toBeNull();
+      expect(document.querySelector('#luminaread-root .lr-encounter-mark')).toBeNull();
+      expect(document.querySelector('.lr-bilingual-block .lr-encounter-mark')).toBeNull();
+
+      // Ensure no runaway mutation loop occurs across subsequent microtasks
+      const countAfterFirstSettle = observedCallbackCount;
+      await flushMutations();
+      await flushMutations();
+      expect(observedCallbackCount).toBe(countAfterFirstSettle);
+
+      // Subsequent characterData mutation on remaining trailing text node marks 'pragmatic' cleanly
+      const trailingText = liveMarks[0].nextSibling as Text;
+      expect(trailingText.nodeType).toBe(Node.TEXT_NODE);
+      trailingText.data = ' nuance and pragmatic insight';
+
+      await flushMutations();
+
+      const finalMarks = Array.from(document.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+      expect(finalMarks.map((m) => m.dataset.lrLemma)).toEqual([
+        'nuance',
+        'resilient',
+        'pragmatic',
+      ]);
+      expect(liveP.textContent).toBe('Now contains resilient nuance and pragmatic insight');
+    } finally {
+      loopGuardObserver.disconnect();
+    }
+  });
 });

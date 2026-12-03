@@ -7,6 +7,7 @@ import {
   scheduleFsrsReview,
 } from '../shared/srs/fsrs';
 import {
+  makeEventId,
   makeSentenceDedupeKey,
   makeSentenceItemId,
   makeWordSenseDedupeKey,
@@ -862,7 +863,7 @@ export async function recordLearningReviewAtomic(params: {
 
     if (trimmedOpId && shouldRecordEvent) {
       const existingEvent =
-        (await eventStore.get(eventId)) ?? (await eventStore.get(`event:${eventId}`));
+        (await eventStore.get(eventId)) ?? (await eventStore.get(makeEventId(eventId)));
       if (existingEvent) {
         const expectedSenseId = params.targetType === 'word' ? (params.senseId ?? null) : null;
         if (

@@ -125,8 +125,9 @@ describe('Phase 3 protocol compatibility across OpenAI, Anthropic, and Gemini', 
       cachedInputTokens: 60,
       reasoningTokens: 15,
     });
-    expect(events.some((e) => e.type === 'thinking')).toBe(true);
-    expect(events.some((e) => e.type === 'finish' && e.reason === 'stop')).toBe(true);
+    expect(events.some((e) => e.type === 'text_delta')).toBe(true);
+    expect(events.some((e) => e.type === 'thinking_delta')).toBe(true);
+    expect(events.filter((e) => e.type === 'done')).toEqual([{ type: 'done', reason: 'stop' }]);
 
     const sentBody = JSON.parse(String(fetchReasoning.mock.calls[0][1].body));
     expect(sentBody.temperature).toBeUndefined();
@@ -373,6 +374,77 @@ describe('Phase 3 protocol compatibility across OpenAI, Anthropic, and Gemini', 
     const models = await client.listModels();
     expect(models).toEqual([{ id: 'gpt-4o-mini' }]);
     expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('enforces unified LlmProviderAdapter contract and decoupled maxTokensParam across OpenAI, Anthropic, and Gemini (F-001)', async () => {
+    for (const [adapter, cfg] of [
+      [openAiCompatibleAdapter, openAiBase],
+      [anthropicAdapter, anthropicBase],
+      [geminiAdapter, geminiBase],
+    ] as const) {
+      expect(adapter.id).toBe(cfg.type);
+      const caps = adapter.capabilities(cfg);
+      expect(caps.maxTokensParam).toBe('max_tokens');
+      expect(adapter.classifyError(new TypeError('Failed to fetch'), cfg).code).toBe(
+        'NETWORK_ERROR',
+      );
+      expect(
+        adapter.normalizeUsage(
+          { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          [{ role: 'user', content: 'hi' }],
+          'hello',
+        ),
+      ).toEqual({
+        promptTokens: 10,
+        completionTokens: 5,
+        totalTokens: 15,
+        source: 'api',
+      });
+    }
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeSseResponse(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', 'data: [DONE]\n\n']),
+      )
+      .mockResolvedValueOnce(
+        makeSseResponse(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', 'data: [DONE]\n\n']),
+      )
+      .mockResolvedValueOnce(
+        makeSseResponse(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\n', 'data: [DONE]\n\n']),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1) o3-mini: supportsTemperature=false, maxTokensParam='max_completion_tokens'
+    await createLlmClient({ ...openAiBase, model: 'o3-mini' }).streamChat(
+      [{ role: 'user', content: 'hi' }],
+      { maxTokens: 256 },
+    );
+    const o3Body = JSON.parse(String(fetchMock.mock.calls[0][1].body));
+    expect(o3Body.temperature).toBeUndefined();
+    expect(o3Body.max_completion_tokens).toBe(256);
+    expect(o3Body.max_tokens).toBeUndefined();
+
+    // 2) deepseek-reasoner: supportsTemperature=false, maxTokensParam='max_tokens'
+    await createLlmClient({
+      ...openAiBase,
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-reasoner',
+    }).streamChat([{ role: 'user', content: 'hi' }], { maxTokens: 512 });
+    const dsBody = JSON.parse(String(fetchMock.mock.calls[1][1].body));
+    expect(dsBody.temperature).toBeUndefined();
+    expect(dsBody.max_tokens).toBe(512);
+    expect(dsBody.max_completion_tokens).toBeUndefined();
+
+    // 3) gpt-5-chat: supportsTemperature=true, maxTokensParam='max_completion_tokens'
+    await createLlmClient({ ...openAiBase, model: 'gpt-5-chat' }).streamChat(
+      [{ role: 'user', content: 'hi' }],
+      { temperature: 0.4, maxTokens: 128 },
+    );
+    const gpt5ChatBody = JSON.parse(String(fetchMock.mock.calls[2][1].body));
+    expect(gpt5ChatBody.temperature).toBe(0.4);
+    expect(gpt5ChatBody.max_completion_tokens).toBe(128);
+    expect(gpt5ChatBody.max_tokens).toBeUndefined();
   });
 });
 

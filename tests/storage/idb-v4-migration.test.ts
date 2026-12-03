@@ -29,10 +29,13 @@ import {
 import { listSentences, upsertSentence } from '../../src/storage/sentence-repo';
 import { listWords, upsertWordSense } from '../../src/storage/word-repo';
 import {
+  escapeLearningKeyComponent,
+  makeEventId,
   makeSentenceDedupeKey,
   makeSentenceItemId,
   makeWordSenseDedupeKey,
   makeWordSenseItemId,
+  unescapeLearningKeyComponent,
   UNKNOWN_LEARNING_SOURCE_ID,
   type ExportBundleV2,
   type LearningEvent,
@@ -40,6 +43,7 @@ import {
   type SentenceLearningPayload,
   type WordSenseLearningPayload,
 } from '../../src/shared/types/learning';
+import { validateExportBundleJson } from '../../src/shared/validation/runtime-schemas';
 import type {
   ExportBundle,
   ReviewLog,
@@ -1600,5 +1604,522 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     const unknownSource = v1Sources.find((s) => s.id === UNKNOWN_LEARNING_SOURCE_ID);
     expect(legacySource?.itemCount).toBe(2); // 1 safe sense + 1 sentence
     expect(unknownSource?.itemCount).toBe(1); // 1 sanitized unsafe sense
+  });
+
+  it('Drill 8 (F-001): escapes ":" and "%" losslessly in word_sense keys, migrates colon-ambiguous v3 records + reviewLogs distinctly, and aborts cleanly on duplicate derived primary keys', async () => {
+    for (const raw of ['a:b', 'b:c', 'a%3Ab', '%25:%3A', 'plain_id']) {
+      expect(unescapeLearningKeyComponent(escapeLearningKeyComponent(raw))).toBe(raw);
+    }
+    expect(makeWordSenseItemId('a:b', 'c')).toBe('word_sense:a%3Ab:c');
+    expect(makeWordSenseItemId('a', 'b:c')).toBe('word_sense:a:b%3Ac');
+    expect(makeWordSenseItemId('a:b', 'c')).not.toBe(makeWordSenseItemId('a', 'b:c'));
+
+    // Part A: Two distinct legacy words with colon-ambiguous (wordId, senseId) pairs migrate distinctly
+    const v3 = await openRawV3Db();
+    await v3.put(
+      'words',
+      makeWord({
+        id: 'a:b',
+        lemma: 'alpha',
+        displayWord: 'alpha',
+        senses: [
+          makeSense({
+            senseId: 'c',
+            wordForm: 'alpha',
+            contextMeaning: '甲义项',
+            originalSentence: 'Alpha colon case.',
+            sourceUrl: 'https://colon.example.com/1',
+          }),
+        ],
+      }),
+    );
+    await v3.put(
+      'words',
+      makeWord({
+        id: 'a',
+        lemma: 'beta',
+        displayWord: 'beta',
+        senses: [
+          makeSense({
+            senseId: 'b:c',
+            wordForm: 'beta',
+            contextMeaning: '乙义项',
+            originalSentence: 'Beta colon case.',
+            sourceUrl: 'https://colon.example.com/2',
+          }),
+        ],
+      }),
+    );
+    await v3.put('reviewLogs', {
+      id: 'log-colon-1',
+      targetType: 'word',
+      targetId: 'a:b',
+      senseId: 'c',
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 0,
+      solved: true,
+      reviewedAt: 1_700_000_000_001,
+    });
+    await v3.put('reviewLogs', {
+      id: 'log-colon-2',
+      targetType: 'word',
+      targetId: 'a',
+      senseId: 'b:c',
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 1,
+      solved: true,
+      reviewedAt: 1_700_000_000_002,
+    });
+    v3.close();
+
+    const db = await getDb();
+    expect(db.version).toBe(4);
+    const itemA = await db.get('learningItems', makeWordSenseItemId('a:b', 'c'));
+    const itemB = await db.get('learningItems', makeWordSenseItemId('a', 'b:c'));
+    expect(itemA?.lemma).toBe('alpha');
+    expect(itemB?.lemma).toBe('beta');
+    expect(await db.count('learningItems')).toBe(2);
+
+    const evtA = await db.get('learningEvents', makeEventId('log-colon-1'));
+    const evtB = await db.get('learningEvents', makeEventId('log-colon-2'));
+    expect(evtA?.itemId).toBe(makeWordSenseItemId('a:b', 'c'));
+    expect(evtB?.itemId).toBe(makeWordSenseItemId('a', 'b:c'));
+
+    // Part B: Corrupted legacy word with duplicate senseId aborts migration cleanly at v3 instead of overwriting
+    await resetDbForTest();
+    const corruptV3 = await openRawV3Db();
+    await corruptV3.put(
+      'words',
+      makeWord({
+        id: 'corrupt-word',
+        lemma: 'corrupt',
+        displayWord: 'corrupt',
+        senses: [
+          makeSense({
+            senseId: 'dup-sense',
+            contextMeaning: 'first',
+            originalSentence: 'First sentence.',
+          }),
+          makeSense({
+            senseId: 'dup-sense',
+            contextMeaning: 'second',
+            originalSentence: 'Second sentence.',
+          }),
+        ],
+      }),
+    );
+    corruptV3.close();
+
+    await expect(getDb()).rejects.toThrow(/duplicate learningItems primary key/i);
+
+    const probeV3 = await openDB(DB_NAME);
+    try {
+      expect(probeV3.version).toBe(3);
+      expect(probeV3.objectStoreNames.contains('learningItems')).toBe(false);
+    } finally {
+      probeV3.close();
+    }
+  });
+
+  it('Drill 9 (F-004): v1 import with 2,048-char ":"/"%" wordId, senseId, sentenceId -> review -> export v2 -> restore v2 cleanly in fresh DB', async () => {
+    const wordId2048 = `w:${'%'.repeat(1022)}${':'.repeat(1024)}`;
+    const senseId2048 = `s%${':'.repeat(1023)}${'x'.repeat(1023)}`;
+    const sentId2048 = `sent:${'%'.repeat(1021)}${'y'.repeat(1022)}`;
+    expect(wordId2048).toHaveLength(2048);
+    expect(senseId2048).toHaveLength(2048);
+    expect(sentId2048).toHaveLength(2048);
+
+    const v1Bundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [
+        makeWord({
+          id: wordId2048,
+          lemma: 'boundary',
+          displayWord: 'boundary',
+          senses: [
+            makeSense({
+              senseId: senseId2048,
+              wordForm: 'boundary',
+              originalSentence: 'Boundary IDs containing colons and percents expand on escape.',
+              sourceUrl: 'https://boundary.example.com/1',
+            }),
+          ],
+        }),
+      ],
+      sentences: [
+        makeSentence({
+          id: sentId2048,
+          sentence: 'Long sentence IDs survive v2 export and restore.',
+          sourceUrl: 'https://boundary.example.com/1',
+        }),
+      ],
+    };
+
+    await importBundleFromJson(JSON.stringify(v1Bundle));
+
+    const expectedDerivedItemId = makeWordSenseItemId(wordId2048, senseId2048);
+    expect(expectedDerivedItemId.length).toBeGreaterThan(2048);
+    expect(expectedDerivedItemId.length).toBeLessThanOrEqual(12300);
+
+    await recordWordEncounterAtomic({
+      wordId: wordId2048,
+      senseId: senseId2048,
+      solved: true,
+      clientOpId: 'op-boundary-word',
+      now: 1_700_000_100_000,
+    });
+    await recordSentenceReviewAtomic({
+      sentenceId: sentId2048,
+      solved: true,
+      puzzleType: 'structure',
+      hintsUsed: 0,
+      clientOpId: 'op-boundary-sent',
+      now: 1_700_000_200_000,
+    });
+
+    const exportedV2 = await exportLearningBundleV2(1_700_000_300_000);
+    const v2Json = JSON.stringify(exportedV2);
+    expect(validateExportBundleJson(v2Json).ok).toBe(true);
+
+    await resetDbForTest();
+    const restoreRes = await importBundleFromJson(v2Json);
+    expect(restoreRes).toEqual({
+      wordsAdded: 1,
+      wordsMerged: 0,
+      sentencesAdded: 1,
+      sanitizedUrlsCount: 0,
+    });
+
+    const restoredItems = await listLearningItems();
+    expect(restoredItems).toHaveLength(2);
+    expect(restoredItems.find((it) => it.id === expectedDerivedItemId)).toBeDefined();
+    expect(restoredItems.find((it) => it.id === makeSentenceItemId(sentId2048))).toBeDefined();
+
+    const restoredEvents = await listLearningEvents();
+    expect(restoredEvents).toHaveLength(2);
+    expect(restoredEvents.find((e) => e.id === 'op:op-boundary-word')?.itemId).toBe(
+      expectedDerivedItemId,
+    );
+    expect(restoredEvents.find((e) => e.id === 'op:op-boundary-sent')?.itemId).toBe(
+      makeSentenceItemId(sentId2048),
+    );
+  });
+
+  it('Drill 10 (F-003): v2 merge remaps linked learningEvents & embedded cachedPuzzles sentenceId while leaving detached historical events untouched', async () => {
+    const t0 = 1_700_000_000_000;
+    // 1. Seed existing local word ("address") and existing local sentence
+    const localWordRes = await upsertWordSense(
+      {
+        lemma: 'address',
+        displayWord: 'address',
+        wordForm: 'address',
+        inflections: ['address'],
+        contextMeaning: '处理',
+        nuanceNote: '本地已有义项',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Local address sentence.',
+        surroundingParagraph: 'Local address paragraph.',
+        sourceUrl: 'https://merge.example.com/local',
+        sourceTitle: 'Local Doc',
+      },
+      t0,
+    );
+    const localSentRes = await upsertSentence(
+      {
+        sentence: 'Shared sentence across backups.',
+        translation: '跨备份共享的句子。',
+        surroundingParagraph: 'Shared sentence context.',
+        sourceUrl: 'https://merge.example.com/shared-sent',
+        sourceTitle: 'Shared Doc',
+        dissection: { coreTrunk: 'Shared sentence', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+      },
+      t0,
+    );
+    const localWordId = localWordRes.word.id;
+    const localSenseId = localWordRes.sense.senseId;
+    const localSentenceId = localSentRes.entry.id;
+
+    // 2. Build an incoming v2 bundle with:
+    //    - word merging into existing lemma "address" (different remote wordId + colliding senseId + deduped sense)
+    //    - fresh word ("candid") whose wordId collides with localWordId
+    //    - sentence deduplicating onto localSentenceId (with cachedPuzzles.nuance bound to remoteSentId)
+    //    - fresh sentence whose id collides with localSentenceId (with cachedPuzzles.structure bound to localSentenceId)
+    //    - linked learningEvents + detached historical learningEvents
+    const remoteAddressWordId = 'w_remote_address';
+    const remoteNewSenseId = localSenseId; // intentionally collides with localSenseId
+    const remoteDedupSenseId = 's_remote_dedup';
+    const remoteCandidSenseId = 's_candid_1';
+    const remoteDupSentId = 'sent_remote_dup';
+    const remoteNewSentOriginalId = localSentenceId; // intentionally collides with localSentenceId
+
+    const v2MergeBundle: ExportBundleV2 = {
+      version: 2,
+      exportedAt: t0 + 10_000,
+      words: [
+        makeWord({
+          id: remoteAddressWordId,
+          lemma: 'address',
+          displayWord: 'address',
+          senses: [
+            makeSense({
+              senseId: remoteNewSenseId,
+              contextMeaning: '发表演说',
+              originalSentence: 'Incoming new sense for address.',
+              sourceUrl: 'https://merge.example.com/remote-sense',
+              createdAt: t0 + 100,
+              updatedAt: t0 + 100,
+            }),
+            makeSense({
+              senseId: remoteDedupSenseId,
+              contextMeaning: '处理（重复）',
+              originalSentence: 'Local address sentence.',
+              sourceUrl: 'https://merge.example.com/local',
+              createdAt: t0 + 200,
+              updatedAt: t0 + 200,
+            }),
+          ],
+          createdAt: t0 + 100,
+          updatedAt: t0 + 200,
+        }),
+        makeWord({
+          id: localWordId, // collides with existing local "address" wordId
+          lemma: 'candid',
+          displayWord: 'candid',
+          inflections: ['candid'],
+          senses: [
+            makeSense({
+              senseId: remoteCandidSenseId,
+              wordForm: 'candid',
+              contextMeaning: '坦诚的',
+              originalSentence: 'Candid feedback prevents silent bugs.',
+              sourceUrl: 'https://merge.example.com/candid',
+              createdAt: t0 + 300,
+              updatedAt: t0 + 300,
+            }),
+          ],
+          createdAt: t0 + 300,
+          updatedAt: t0 + 300,
+        }),
+      ],
+      sentences: [
+        makeSentence({
+          id: remoteDupSentId,
+          sentence: 'Shared sentence across backups.',
+          sourceUrl: 'https://merge.example.com/shared-sent',
+          cachedPuzzles: {
+            nuance: {
+              puzzle: {
+                ...makeSamplePuzzle(remoteDupSentId),
+                puzzleId: 'puz-nuance-remote',
+                type: 'nuance',
+                sentenceId: remoteDupSentId,
+              },
+              generatedAt: t0 + 400,
+            },
+          },
+          imitations: [
+            {
+              id: 'imit-remote-1',
+              draft: 'Merged imitation draft.',
+              feedback: 'Good structure.',
+              createdAt: t0 + 450,
+            },
+          ],
+          createdAt: t0 + 400,
+          updatedAt: t0 + 450,
+        }),
+        makeSentence({
+          id: remoteNewSentOriginalId,
+          sentence: 'Distinct incoming sentence with colliding ID.',
+          sourceUrl: 'https://merge.example.com/distinct-sent',
+          cachedPuzzles: {
+            structure: {
+              puzzle: makeSamplePuzzle(remoteNewSentOriginalId),
+              generatedAt: t0 + 500,
+            },
+          },
+          createdAt: t0 + 500,
+          updatedAt: t0 + 500,
+        }),
+      ],
+      learningItems: [],
+      learningSources: [],
+      learningEvents: [
+        {
+          id: 'event:evt-address-new',
+          itemId: makeWordSenseItemId(remoteAddressWordId, remoteNewSenseId),
+          targetType: 'word',
+          targetId: remoteAddressWordId,
+          senseId: remoteNewSenseId,
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 1_000,
+        },
+        {
+          id: 'event:evt-address-dedup',
+          itemId: makeWordSenseItemId(remoteAddressWordId, remoteDedupSenseId),
+          targetType: 'word',
+          targetId: remoteAddressWordId,
+          senseId: remoteDedupSenseId,
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 1,
+          solved: true,
+          rating: 3,
+          reviewedAt: t0 + 1_100,
+        },
+        {
+          id: 'event:evt-candid-new',
+          itemId: makeWordSenseItemId(localWordId, remoteCandidSenseId),
+          targetType: 'word',
+          targetId: localWordId,
+          senseId: remoteCandidSenseId,
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 1_200,
+        },
+        {
+          id: 'event:evt-sent-dedup',
+          itemId: makeSentenceItemId(remoteDupSentId),
+          targetType: 'sentence',
+          targetId: remoteDupSentId,
+          senseId: null,
+          puzzleType: 'nuance',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 1_300,
+        },
+        {
+          id: 'event:evt-sent-new',
+          itemId: makeSentenceItemId(remoteNewSentOriginalId),
+          targetType: 'sentence',
+          targetId: remoteNewSentOriginalId,
+          senseId: null,
+          puzzleType: 'structure',
+          hintsUsed: 2,
+          solved: true,
+          rating: 2,
+          reviewedAt: t0 + 1_400,
+        },
+        // Detached historical events (item absent from bundle) MUST remain untouched
+        {
+          id: 'event:evt-detached-deleted',
+          itemId: makeWordSenseItemId('deleted_word_99', 'deleted_sense_99'),
+          targetType: 'word',
+          targetId: 'deleted_word_99',
+          senseId: 'deleted_sense_99',
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: false,
+          rating: 1,
+          reviewedAt: t0 + 1_500,
+        },
+        {
+          id: 'event:evt-detached-shared-targetid',
+          itemId: makeWordSenseItemId(localWordId, 'deleted_old_sense'),
+          targetType: 'word',
+          targetId: localWordId,
+          senseId: 'deleted_old_sense',
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 1_600,
+        },
+        {
+          id: 'event:evt-detached-null-itemid',
+          itemId: null,
+          targetType: 'word',
+          targetId: localWordId,
+          senseId: null,
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 1_700,
+        },
+      ],
+    };
+
+    const mergeRes = await importBundleFromJson(JSON.stringify(v2MergeBundle));
+    expect(mergeRes).toEqual({
+      wordsAdded: 1,
+      wordsMerged: 1,
+      sentencesAdded: 1,
+      sanitizedUrlsCount: 0,
+    });
+
+    const words = await listWords();
+    expect(words).toHaveLength(2);
+    const mergedAddress = words.find((w) => w.lemma === 'address')!;
+    const addedCandid = words.find((w) => w.lemma === 'candid')!;
+    expect(mergedAddress.id).toBe(localWordId);
+    expect(mergedAddress.senses).toHaveLength(2);
+    const newAddressSense = mergedAddress.senses.find(
+      (s) => s.originalSentence === 'Incoming new sense for address.',
+    )!;
+    expect(newAddressSense.senseId).not.toBe(localSenseId);
+    expect(addedCandid.id).not.toBe(localWordId);
+
+    const sentences = await listSentences();
+    expect(sentences).toHaveLength(2);
+    const dedupedSent = sentences.find((s) => s.id === localSentenceId)!;
+    const addedSent = sentences.find((s) => s.id !== localSentenceId)!;
+    expect(dedupedSent.cachedPuzzles?.nuance?.puzzle.sentenceId).toBe(localSentenceId);
+    expect(dedupedSent.imitations?.map((im) => im.id)).toContain('imit-remote-1');
+    expect(addedSent.cachedPuzzles?.structure?.puzzle.sentenceId).toBe(addedSent.id);
+
+    const events = await listLearningEvents();
+    expect(events).toHaveLength(8);
+
+    expect(events.find((e) => e.id === 'event:evt-address-new')).toMatchObject({
+      itemId: makeWordSenseItemId(localWordId, newAddressSense.senseId),
+      targetId: localWordId,
+      senseId: newAddressSense.senseId,
+    });
+    expect(events.find((e) => e.id === 'event:evt-address-dedup')).toMatchObject({
+      itemId: makeWordSenseItemId(localWordId, localSenseId),
+      targetId: localWordId,
+      senseId: localSenseId,
+    });
+    expect(events.find((e) => e.id === 'event:evt-candid-new')).toMatchObject({
+      itemId: makeWordSenseItemId(addedCandid.id, remoteCandidSenseId),
+      targetId: addedCandid.id,
+      senseId: remoteCandidSenseId,
+    });
+    expect(events.find((e) => e.id === 'event:evt-sent-dedup')).toMatchObject({
+      itemId: makeSentenceItemId(localSentenceId),
+      targetId: localSentenceId,
+      senseId: null,
+    });
+    expect(events.find((e) => e.id === 'event:evt-sent-new')).toMatchObject({
+      itemId: makeSentenceItemId(addedSent.id),
+      targetId: addedSent.id,
+      senseId: null,
+    });
+
+    // Detached historical events remain completely untouched
+    expect(events.find((e) => e.id === 'event:evt-detached-deleted')).toMatchObject({
+      itemId: makeWordSenseItemId('deleted_word_99', 'deleted_sense_99'),
+      targetId: 'deleted_word_99',
+      senseId: 'deleted_sense_99',
+    });
+    expect(events.find((e) => e.id === 'event:evt-detached-shared-targetid')).toMatchObject({
+      itemId: makeWordSenseItemId(localWordId, 'deleted_old_sense'),
+      targetId: localWordId,
+      senseId: 'deleted_old_sense',
+    });
+    expect(events.find((e) => e.id === 'event:evt-detached-null-itemid')).toMatchObject({
+      itemId: null,
+      targetId: localWordId,
+      senseId: null,
+    });
   });
 });

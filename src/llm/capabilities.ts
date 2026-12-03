@@ -17,6 +17,15 @@ function isOpenAiReasoningModel(baseName: string): boolean {
   );
 }
 
+function resolveOpenAiMaxTokensParam(
+  baseName: string,
+): LlmModelCapabilities['maxTokensParam'] {
+  if (/^o[134](?:$|-|:)/.test(baseName) || /^gpt-5(?=$|[-:.])/.test(baseName)) {
+    return 'max_completion_tokens';
+  }
+  return 'max_tokens';
+}
+
 function isThinkingCapableModel(type: ProviderConfig['type'], baseName: string): boolean {
   if (type === 'gemini') {
     return /^gemini-(?:2\.5|3)/.test(baseName) || baseName.includes('thinking');
@@ -69,6 +78,7 @@ export function resolveModelCapabilities(
         supportsStreamUsageOptions: false,
         supportsThinking: isThinkingCapableModel('anthropic', baseName),
         maxOutputTokens: resolveAnthropicMaxOutputTokens(baseName),
+        maxTokensParam: 'max_tokens',
         supportsSystemRole: true,
         supportsListModels: true,
       };
@@ -80,6 +90,7 @@ export function resolveModelCapabilities(
         supportsStreamUsageOptions: false,
         supportsThinking: isThinkingCapableModel('gemini', baseName),
         maxOutputTokens: 8192,
+        maxTokensParam: 'max_tokens',
         supportsSystemRole: true,
         supportsListModels: true,
       };
@@ -93,6 +104,7 @@ export function resolveModelCapabilities(
         supportsStreamUsageOptions: true,
         supportsThinking: isThinkingCapableModel('openai-compatible', baseName),
         maxOutputTokens: 8192,
+        maxTokensParam: resolveOpenAiMaxTokensParam(baseName),
         supportsSystemRole: !/^o1-(?:mini|preview)(?:$|-)/.test(baseName),
         supportsListModels: true,
       };

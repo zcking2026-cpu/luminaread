@@ -15,6 +15,104 @@ const ALLOWED_OPTIONAL_HOST_PERMISSIONS = new Set([
 ]);
 
 const REQUIRED_COMMANDS = ['open-dialog-bubble', 'toggle-bilingual'];
+const ALLOWED_CSP_TOKENS = new Set(["'self'", "'none'"]);
+const WASM_CSP_DIRECTIVES = new Set(['script-src', 'script-src-elem']);
+
+function validateExtensionPagesCsp(policy, label, errors) {
+  if (typeof policy !== 'string' || !policy.trim()) {
+    errors.push(
+      `${label}: content_security_policy.extension_pages must be a non-empty CSP string`,
+    );
+    return;
+  }
+
+  const rawDirectives = policy.split(';');
+  const seenDirectives = new Set();
+  let parsedCount = 0;
+
+  for (let i = 0; i < rawDirectives.length; i++) {
+    const trimmed = rawDirectives[i].trim();
+    if (!trimmed) {
+      if (i === rawDirectives.length - 1 && parsedCount > 0) {
+        continue;
+      }
+      errors.push(
+        `${label}: content_security_policy.extension_pages contains an empty or malformed directive`,
+      );
+      continue;
+    }
+
+    const tokens = trimmed.split(/\s+/);
+    const rawDirective = tokens[0];
+    const directive = rawDirective.toLowerCase();
+    const sources = tokens.slice(1);
+
+    if (!/^[a-z][a-z0-9-]*$/i.test(rawDirective)) {
+      errors.push(
+        `${label}: content_security_policy.extension_pages has malformed directive "${rawDirective}"`,
+      );
+      continue;
+    }
+
+    if (seenDirectives.has(directive)) {
+      errors.push(
+        `${label}: content_security_policy.extension_pages contains duplicate directive "${directive}"`,
+      );
+      continue;
+    }
+    seenDirectives.add(directive);
+    parsedCount += 1;
+
+    if (sources.length === 0) {
+      errors.push(
+        `${label}: content_security_policy.extension_pages directive "${directive}" must specify at least one source`,
+      );
+      continue;
+    }
+
+    for (const rawSource of sources) {
+      const source = rawSource.toLowerCase();
+      const isAllowed =
+        ALLOWED_CSP_TOKENS.has(source) ||
+        (source === "'wasm-unsafe-eval'" && WASM_CSP_DIRECTIVES.has(directive));
+
+      if (!isAllowed) {
+        errors.push(
+          `${label}: content_security_policy.extension_pages directive "${directive}" disallows source "${rawSource}"`,
+        );
+      }
+    }
+  }
+
+  if (parsedCount === 0) {
+    errors.push(
+      `${label}: content_security_policy.extension_pages must declare at least one directive`,
+    );
+  }
+}
+
+function validateContentSecurityPolicy(csp, label, errors) {
+  if (!csp || typeof csp !== 'object' || Array.isArray(csp)) {
+    errors.push(`${label}: content_security_policy must be a JSON object`);
+    return;
+  }
+
+  if (csp.sandbox !== undefined) {
+    errors.push(
+      `${label}: content_security_policy.sandbox is not permitted (not needed in LuminaRead)`,
+    );
+  }
+
+  for (const key of Object.keys(csp)) {
+    if (key !== 'extension_pages' && key !== 'sandbox') {
+      errors.push(`${label}: content_security_policy contains unsupported key "${key}"`);
+    }
+  }
+
+  if (csp.extension_pages !== undefined || Object.keys(csp).length === 0) {
+    validateExtensionPagesCsp(csp.extension_pages, label, errors);
+  }
+}
 
 export function validateManifestObject(manifest, options = {}) {
   const errors = [];
@@ -64,6 +162,14 @@ export function validateManifestObject(manifest, options = {}) {
     }
   }
 
+  if (manifest.optional_permissions !== undefined) {
+    if (!Array.isArray(manifest.optional_permissions) || manifest.optional_permissions.length > 0) {
+      errors.push(
+        `${label}: optional_permissions must be empty/omitted under Option A least-privilege model`,
+      );
+    }
+  }
+
   if (
     !Array.isArray(manifest.optional_host_permissions) ||
     manifest.optional_host_permissions.length === 0
@@ -91,12 +197,7 @@ export function validateManifestObject(manifest, options = {}) {
   }
 
   if (manifest.content_security_policy !== undefined) {
-    const serialized = JSON.stringify(manifest.content_security_policy);
-    if (/unsafe-eval|unsafe-inline|https?:\/\//i.test(serialized)) {
-      errors.push(
-        `${label}: content_security_policy must not permit unsafe-eval, unsafe-inline, or remote hosts`,
-      );
-    }
+    validateContentSecurityPolicy(manifest.content_security_policy, label, errors);
   }
 
   const bg = manifest.background;
@@ -125,20 +226,92 @@ export function validateManifestObject(manifest, options = {}) {
     }
   }
 
-  if (options.distDir) {
-    const checkAsset = (relPath, field) => {
-      if (typeof relPath !== 'string' || !relPath.trim()) return;
-      const abs = path.resolve(options.distDir, relPath);
-      if (!fs.existsSync(abs)) {
-        errors.push(`${label}: dist asset missing for ${field}: ${relPath}`);
+  const distRoot = options.distDir ? path.resolve(options.distDir) : null;
+  let distRootReal = distRoot;
+  if (distRoot) {
+    try {
+      if (fs.existsSync(distRoot)) {
+        distRootReal = fs.realpathSync(distRoot);
       }
-    };
+    } catch {
+      // fall back to resolved path
+    }
+  }
+
+  const checkAsset = (relPath, field) => {
+    if (!distRoot) return;
+    if (typeof relPath !== 'string' || !relPath.trim()) return;
+    if (path.isAbsolute(relPath)) {
+      errors.push(`${label}: dist asset path for ${field} must be relative: ${relPath}`);
+      return;
+    }
+    const abs = path.resolve(distRoot, relPath);
+    const rel = path.relative(distRoot, abs);
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+      errors.push(`${label}: dist asset path escapes distDir for ${field}: ${relPath}`);
+      return;
+    }
+    if (!fs.existsSync(abs)) {
+      errors.push(`${label}: dist asset missing for ${field}: ${relPath}`);
+      return;
+    }
+    let stat;
+    try {
+      stat = fs.statSync(abs);
+    } catch {
+      errors.push(`${label}: dist asset unreadable for ${field}: ${relPath}`);
+      return;
+    }
+    if (!stat.isFile()) {
+      errors.push(`${label}: dist asset is not a file for ${field}: ${relPath}`);
+      return;
+    }
+    try {
+      const realAbs = fs.realpathSync(abs);
+      const realRel = path.relative(distRootReal, realAbs);
+      if (realRel === '' || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+        errors.push(`${label}: dist asset symlink escapes distDir for ${field}: ${relPath}`);
+      }
+    } catch {
+      errors.push(`${label}: dist asset realpath check failed for ${field}: ${relPath}`);
+    }
+  };
+
+  if (distRoot) {
     checkAsset(bg?.service_worker, 'background.service_worker');
     checkAsset(action?.default_popup, 'action.default_popup');
     if (manifest.icons && typeof manifest.icons === 'object' && !Array.isArray(manifest.icons)) {
       for (const [size, iconPath] of Object.entries(manifest.icons)) {
-        checkAsset(iconPath, `icons.${size}`);
+        if (typeof iconPath !== 'string' || !iconPath.trim()) {
+          errors.push(`${label}: icons.${size} must be a non-empty string path`);
+        } else {
+          checkAsset(iconPath, `icons.${size}`);
+        }
       }
+    }
+  }
+
+  if (action && typeof action === 'object' && action.default_icon !== undefined) {
+    if (typeof action.default_icon === 'string') {
+      if (!action.default_icon.trim()) {
+        errors.push(`${label}: action.default_icon must not be empty`);
+      } else {
+        checkAsset(action.default_icon, 'action.default_icon');
+      }
+    } else if (
+      action.default_icon &&
+      typeof action.default_icon === 'object' &&
+      !Array.isArray(action.default_icon)
+    ) {
+      for (const [size, iconPath] of Object.entries(action.default_icon)) {
+        if (typeof iconPath !== 'string' || !iconPath.trim()) {
+          errors.push(`${label}: action.default_icon.${size} must be a non-empty string path`);
+        } else {
+          checkAsset(iconPath, `action.default_icon.${size}`);
+        }
+      }
+    } else {
+      errors.push(`${label}: action.default_icon must be a string path or size-to-path object`);
     }
   }
 

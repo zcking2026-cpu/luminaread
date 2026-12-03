@@ -11,8 +11,11 @@ import {
 import { parseRetryAfterMs } from '../resilience';
 import { readSseStream, type SseFrame } from '../sse-reader';
 import {
+  classifyLlmError,
   createHttpStatusError,
   LlmError,
+  normalizeLlmUsage,
+  type ClassifiedLlmError,
   type LlmAdapterChatResult,
   type LlmFinishReason,
   type LlmMessage,
@@ -21,6 +24,7 @@ import {
   type ModelInfo,
   type RawUsage,
   type StreamOptions,
+  type TokenUsage,
 } from '../types';
 
 const endpointsWithoutStreamOptions = new Set<string>();
@@ -29,9 +33,72 @@ export function resetStreamOptionsDowngradeCacheForTest(): void {
   endpointsWithoutStreamOptions.clear();
 }
 
-const STREAM_OPTIONS_HINT_RE = /stream_options|include_usage/i;
+const STREAM_OPTIONS_HINT_RE = /\b(?:stream_options|include_usage)\b/i;
+const STREAM_OPTIONS_REJECTION_RE =
+  /\b(?:unsupported|unknown|unrecognized|extra|extra_forbidden|invalid|not[-_\s]?allowed|unexpected|forbidden|disallowed|schema|additional\s+properties|not\s+permitted|not\s+supported|does\s+not\s+support|does\s+not\s+exist|cannot\s+use)\b/i;
 const UNRELATED_400_ERROR_RE =
-  /context_length|maximum context|token limit|model_not_found|model .* not found|does not exist|insufficient_quota|billing|content_policy|content_filter|safety/i;
+  /context_length|maximum context|token limit|model_not_found|model .* not found|insufficient_quota|billing|content_policy|content_filter|safety/i;
+
+function isStreamOptionsParamName(param: unknown): boolean {
+  if (typeof param !== 'string') return false;
+  const normalized = param.trim().toLowerCase();
+  return (
+    normalized === 'stream_options' ||
+    normalized === 'include_usage' ||
+    normalized.startsWith('stream_options.')
+  );
+}
+
+function isStreamOptionsUnsupported400(errBody: string): boolean {
+  const trimmed = errBody.trim();
+  if (!trimmed) return false;
+
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      param?: unknown;
+      error?: { param?: unknown } | null;
+      detail?: unknown;
+    } | null;
+    if (parsed && typeof parsed === 'object') {
+      if (isStreamOptionsParamName(parsed.error?.param) || isStreamOptionsParamName(parsed.param)) {
+        return true;
+      }
+      if (Array.isArray(parsed.detail)) {
+        for (const item of parsed.detail) {
+          if (!item || typeof item !== 'object') continue;
+          const record = item as { loc?: unknown; type?: unknown; msg?: unknown };
+          const hasLoc =
+            Array.isArray(record.loc) &&
+            record.loc.some((segment) => isStreamOptionsParamName(segment));
+          if (hasLoc) {
+            const detailText = `${String(record.type ?? '')} ${String(record.msg ?? '')}`;
+            if (STREAM_OPTIONS_REJECTION_RE.test(detailText)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-JSON error body falls through to affirmative text checks
+  }
+
+  return (
+    STREAM_OPTIONS_HINT_RE.test(trimmed) &&
+    STREAM_OPTIONS_REJECTION_RE.test(trimmed) &&
+    !UNRELATED_400_ERROR_RE.test(trimmed)
+  );
+}
+
+function canConsumeFallbackAttempt(options: StreamOptions): boolean {
+  if (typeof options.consumeFallbackAttempt === 'function') {
+    return options.consumeFallbackAttempt();
+  }
+  if (typeof options.maxRetries === 'number' && !Number.isNaN(options.maxRetries)) {
+    return options.maxRetries > 0;
+  }
+  return true;
+}
 
 const THINK_OPEN_TAG = '<think>';
 const THINK_CLOSE_TAG = '</think>';
@@ -341,13 +408,14 @@ function buildChatRequestBody(params: {
   };
   if (capabilities.supportsTemperature) {
     body.temperature = options.temperature ?? 0.3;
-    if (
-      typeof options.maxTokens === 'number' &&
-      Number.isFinite(options.maxTokens) &&
-      Math.floor(options.maxTokens) > 0
-    ) {
-      body.max_tokens = Math.floor(options.maxTokens);
-    }
+  }
+  if (
+    typeof options.maxTokens === 'number' &&
+    Number.isFinite(options.maxTokens) &&
+    Math.floor(options.maxTokens) > 0
+  ) {
+    const maxTokensKey = capabilities.maxTokensParam ?? 'max_tokens';
+    body[maxTokensKey] = Math.floor(options.maxTokens);
   }
   if (stream && withStreamOptions) {
     body.stream_options = { include_usage: true };
@@ -421,14 +489,13 @@ async function parseJsonChatResponse(
   }
 
   const mappedFinish = mapFinishReason(choice?.finish_reason);
-  if (mappedFinish !== undefined) {
-    options.onFinish?.(mappedFinish);
-  }
+  const resolvedFinish: LlmFinishReason = mappedFinish ?? 'stop';
+  options.onFinish?.(resolvedFinish);
 
   return {
     text: fullText,
     ...(fullThinking ? { thinking: fullThinking } : {}),
-    finishReason: mappedFinish ?? 'unknown',
+    finishReason: resolvedFinish,
     ...(usage ? { usage } : {}),
   };
 }
@@ -443,6 +510,8 @@ async function consumeOpenAiSseResponse(
   let fullText = '';
   let fullThinking = '';
   let lastUsage: RawUsage | undefined;
+  let seenDone = false;
+  let seenExplicitFinish = false;
   let seenFinishReason: LlmFinishReason | undefined;
 
   const emitText = (chunk: string) => {
@@ -460,7 +529,11 @@ async function consumeOpenAiSseResponse(
 
   const onFrame = (frame: SseFrame): void => {
     const data = frame.data.trim();
-    if (!data || data === '[DONE]') return;
+    if (!data) return;
+    if (data === '[DONE]') {
+      seenDone = true;
+      return;
+    }
 
     let parsed: OpenAiResponsePayload;
     try {
@@ -507,9 +580,9 @@ async function consumeOpenAiSseResponse(
         thinkParser.push(contentText);
       }
 
-      const mappedFinish = mapFinishReason(choice.finish_reason);
-      if (mappedFinish !== undefined) {
-        seenFinishReason = mappedFinish;
+      if (typeof choice.finish_reason === 'string' && choice.finish_reason.trim().length > 0) {
+        seenExplicitFinish = true;
+        seenFinishReason = mapFinishReason(choice.finish_reason);
       }
     }
 
@@ -528,20 +601,45 @@ async function consumeOpenAiSseResponse(
   });
 
   thinkParser.finish();
-  if (seenFinishReason !== undefined) {
-    options.onFinish?.(seenFinishReason);
+  const resolvedFinish: LlmFinishReason | undefined = seenExplicitFinish
+    ? (seenFinishReason ?? 'unknown')
+    : seenDone
+      ? 'stop'
+      : undefined;
+  if (resolvedFinish !== undefined) {
+    options.onFinish?.(resolvedFinish);
   }
 
   return {
     text: fullText,
     ...(fullThinking ? { thinking: fullThinking } : {}),
-    finishReason: seenFinishReason ?? 'unknown',
+    finishReason: resolvedFinish ?? 'unknown',
     ...(lastUsage ? { usage: lastUsage } : {}),
   };
 }
 
 export const openAiCompatibleAdapter = {
   id: 'openai-compatible' as const,
+
+  capabilities(config: ProviderConfig): LlmModelCapabilities {
+    return resolveModelCapabilities(config);
+  },
+
+  classifyError(
+    err: unknown,
+    config: ProviderConfig,
+    timedOut = false,
+  ): ClassifiedLlmError {
+    return classifyLlmError(err, config, timedOut);
+  },
+
+  normalizeUsage(
+    raw: RawUsage | null | undefined,
+    messages: LlmMessage[],
+    outputText: string,
+  ): TokenUsage {
+    return normalizeLlmUsage(raw, messages, outputText);
+  },
 
   async streamChat(
     config: ProviderConfig,
@@ -580,10 +678,11 @@ export const openAiCompatibleAdapter = {
 
     if (includeStreamOptions && res.status === 400) {
       const errBody = await readBoundedErrorBody(res);
-      if (!STREAM_OPTIONS_HINT_RE.test(errBody) && UNRELATED_400_ERROR_RE.test(errBody)) {
+      if (!isStreamOptionsUnsupported400(errBody) || !canConsumeFallbackAttempt(options)) {
         const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
         throw createHttpStatusError(errBody || 'HTTP 400', 400, retryAfterMs ?? undefined);
       }
+      options.onStreamOptionsDowngraded?.();
       res = await fetch(endpoint, {
         method: 'POST',
         headers,

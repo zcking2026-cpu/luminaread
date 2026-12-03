@@ -10,15 +10,20 @@ import {
 import { parseRetryAfterMs } from '../resilience';
 import { readSseStream } from '../sse-reader';
 import {
+  classifyLlmError,
   createHttpStatusError,
   LlmError,
+  normalizeLlmUsage,
+  type ClassifiedLlmError,
   type LlmAdapterChatResult,
   type LlmFinishReason,
   type LlmMessage,
+  type LlmModelCapabilities,
   type LlmProviderAdapter,
   type ModelInfo,
   type RawUsage,
   type StreamOptions,
+  type TokenUsage,
 } from '../types';
 
 const GEMINI_PROMPT_BLOCK_REASONS = new Set([
@@ -112,7 +117,10 @@ function mapGeminiFinishReason(
     case 'PROHIBITED_CONTENT':
     case 'BLOCKLIST':
     case 'SPII':
+    case 'IMAGE_SAFETY':
       return 'content_filter';
+    case 'OTHER':
+      return 'unknown';
     default:
       return undefined;
   }
@@ -209,6 +217,7 @@ function createGeminiPayloadProcessor(
   let thinking = '';
   let latestUsage: RawUsage | undefined;
   let finishReason: LlmFinishReason = 'unknown';
+  let seenExplicitFinish = false;
 
   const processPayload = (parsed: GeminiResponsePayload): void => {
     if (!parsed || typeof parsed !== 'object') return;
@@ -233,7 +242,7 @@ function createGeminiPayloadProcessor(
         options.onUsage?.(usageOnBlock);
       }
       finishReason = 'content_filter';
-      options.onFinish?.('content_filter');
+      seenExplicitFinish = true;
       throw new LlmError('PROVIDER_ERROR', '请求内容触发 Gemini 安全过滤，未能生成结果。');
     }
 
@@ -269,15 +278,18 @@ function createGeminiPayloadProcessor(
     }
 
     const mappedFinish = mapGeminiFinishReason(candidate?.finishReason);
-    if (mappedFinish) {
+    if (mappedFinish !== undefined) {
       finishReason = mappedFinish;
-      options.onFinish?.(mappedFinish);
+      seenExplicitFinish = true;
     }
   };
 
   const finalize = (): LlmAdapterChatResult => {
     if (finishReason === 'content_filter' && full.length === 0) {
       throw new LlmError('PROVIDER_ERROR', '输出触发 Gemini 安全过滤，未能返回内容。');
+    }
+    if (seenExplicitFinish) {
+      options.onFinish?.(finishReason);
     }
     return {
       text: full,
@@ -344,16 +356,44 @@ async function parseGeminiJsonResponse(
   } else {
     processor.processPayload(parsed as GeminiResponsePayload);
   }
-  return processor.finalize();
+  const result = processor.finalize();
+  if (result.finishReason === 'unknown') {
+    options.onFinish?.('stop');
+    return {
+      ...result,
+      finishReason: 'stop',
+    };
+  }
+  return result;
 }
 
 export const geminiAdapter = {
   id: 'gemini' as const,
 
+  capabilities(config: ProviderConfig): LlmModelCapabilities {
+    return resolveModelCapabilities(config);
+  },
+
+  classifyError(
+    err: unknown,
+    config: ProviderConfig,
+    timedOut = false,
+  ): ClassifiedLlmError {
+    return classifyLlmError(err, config, timedOut);
+  },
+
+  normalizeUsage(
+    raw: RawUsage | null | undefined,
+    messages: LlmMessage[],
+    outputText: string,
+  ): TokenUsage {
+    return normalizeLlmUsage(raw, messages, outputText);
+  },
+
   async streamChat(
     config: ProviderConfig,
     messages: LlmMessage[],
-    options: StreamOptions,
+    options: StreamOptions = {},
   ): Promise<string> {
     const normalizedModel = normalizeGeminiModelId(config.model);
     if (!normalizedModel) {
@@ -395,7 +435,7 @@ export const geminiAdapter = {
   async chat(
     config: ProviderConfig,
     messages: LlmMessage[],
-    options: Omit<StreamOptions, 'onDelta'>,
+    options: Omit<StreamOptions, 'onDelta'> = {},
   ): Promise<LlmAdapterChatResult> {
     const normalizedModel = normalizeGeminiModelId(config.model);
     if (!normalizedModel) {

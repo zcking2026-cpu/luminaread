@@ -4,15 +4,27 @@ import {
   SECTION_MARKER_PREFIX,
   SECTION_MARKER_REGEX,
   splitStreamOutput,
+  splitStreamProseAndMeta,
+  getStreamingProsePrefix,
   parseWordAnalysis,
   parseSentenceAnalysis,
+  parseFollowUpMeta,
+  parseImitationFeedbackMeta,
   parseBatchTranslations,
   parseSectionedTranslationStream,
   finalizeSectionedTranslationStream,
+  createSectionedTranslationParser,
+  shouldEmitPartialProgress,
   stripStreamingOuterWrappers,
   stripQuickTranslateWrappers,
   parseSentencePuzzle,
 } from '../../src/shared/utils/stream-parser';
+import {
+  sanitizeBoundedProse,
+  validateFollowUpMeta,
+  validateImitationFeedbackMeta,
+  validatePositionalBatchTranslations,
+} from '../../src/shared/validation/llm-output-schemas';
 
 describe('stream-parser (tolerant streaming & JSON extraction)', () => {
   it('hides delimiter and trailing JSON during live streaming prose', () => {
@@ -266,5 +278,147 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(stripQuickTranslateWrappers('干净译文<untrusted_tit', { streaming: true })).toBe(
       '干净译文',
     );
+  });
+
+  it('F-008: preserves positional slots in validatePositionalBatchTranslations and parseBatchTranslations without shifting index 1 to 0', () => {
+    expect(validatePositionalBatchTranslations([null, '第二段译文'], 2)).toEqual([
+      undefined,
+      '第二段译文',
+    ]);
+    expect(validatePositionalBatchTranslations([123, '', { bad: true }], 3)).toBeNull();
+
+    const jsonWithNullFirst = '```json\n[null, "第二段译文"]\n```';
+    expect(parseBatchTranslations(jsonWithNullFirst, 2)).toEqual(['', '第二段译文']);
+    expect(finalizeSectionedTranslationStream(jsonWithNullFirst, 2)).toEqual({
+      1: '第二段译文',
+    });
+
+    const emptyFirstBracket = '[1] \n[2] 第二段译文';
+    expect(finalizeSectionedTranslationStream(emptyFirstBracket, 2)).toEqual({
+      1: '第二段译文',
+    });
+  });
+
+  it('F-006: keeps incremental SectionedTranslationStreamParser O(N) on pathological trailing whitespace, avoids copying completed map, and bounds geometric partial bytes linearly', () => {
+    // 1) Pathological trailing whitespace chunks + split closing tag + more trailing whitespace
+    const parser = createSectionedTranslationParser(2);
+    const step0 = parser.push('<<<P1>>>\n第一段有效译文');
+    expect(step0.partial).toEqual({ index: 0, text: '第一段有效译文' });
+
+    const startMs = performance.now();
+    let mismatches = 0;
+    for (let i = 0; i < 5_000; i += 1) {
+      const wsStep = parser.push(i % 100 === 0 ? '\n' : ' ');
+      if (
+        wsStep.partial?.index !== 0 ||
+        wsStep.partial?.text !== '第一段有效译文' ||
+        wsStep.completed !== step0.completed
+      ) {
+        mismatches += 1;
+      }
+    }
+    for (const ch of '</untrusted_source>') {
+      const tagStep = parser.push(ch);
+      if (tagStep.partial?.index !== 0 || tagStep.partial?.text !== '第一段有效译文') {
+        mismatches += 1;
+      }
+    }
+    for (let i = 0; i < 2_000; i += 1) {
+      const wsAfterStep = parser.push(' ');
+      if (wsAfterStep.partial?.index !== 0 || wsAfterStep.partial?.text !== '第一段有效译文') {
+        mismatches += 1;
+      }
+    }
+    const elapsedMs = performance.now() - startMs;
+    expect(mismatches).toBe(0);
+    expect(elapsedMs).toBeLessThan(250);
+
+    const closeStep = parser.push('\n<<<P2>>>\n第二段');
+    expect(closeStep.newlyCompleted).toEqual([{ index: 0, text: '第一段有效译文' }]);
+    expect(closeStep.completed[0]).toBe('第一段有效译文');
+    const finalized = parser.finalize();
+    expect(finalized).toEqual({ 0: '第一段有效译文', 1: '第二段' });
+    expect(finalized).not.toBe(closeStep.completed);
+
+    // 2) Geometric coalescing bounds total emitted bytes to O(N) on 1-char-per-chunk slow stream
+    const sectionBody = '这是一段较长的译文内容，用于验证几何步长节流在逐字符流式场景下保持线性字节总量。'.repeat(
+      50,
+    );
+    const streamPayload = `<<<P1>>>\n${sectionBody}`;
+    const slowParser = createSectionedTranslationParser(1);
+    let lastEmittedLen: number | undefined;
+    let totalEmittedPartialBytes = 0;
+    let partialEmitCount = 0;
+
+    for (let i = 0; i < streamPayload.length; i += 1) {
+      const res = slowParser.push(streamPayload[i]);
+      if (res.partial && shouldEmitPartialProgress(res.partial.text.length, lastEmittedLen)) {
+        lastEmittedLen = res.partial.text.length;
+        totalEmittedPartialBytes += res.partial.text.length;
+        partialEmitCount += 1;
+      }
+    }
+    const slowFinal = slowParser.finalize();
+    expect(slowFinal).toEqual({ 0: sectionBody });
+    // Cumulative partial bytes <= 3N, total including final done <= 4N, and emit count is logarithmic
+    expect(totalEmittedPartialBytes).toBeLessThanOrEqual(sectionBody.length * 3 + 128);
+    expect(partialEmitCount).toBeLessThan(30);
+  });
+
+  it('F-007: holds back split META_DELIMITER prefixes while streaming and validates/sanitizes FollowUpMeta and ImitationFeedbackMeta', () => {
+    // Single '<' and '<<' held back when streaming, preserved at final EOF when not followed by delimiter
+    expect(getStreamingProsePrefix('核心意思是克制。\n<')).toBe('核心意思是克制。');
+    expect(getStreamingProsePrefix('核心意思是克制。\n<<')).toBe('核心意思是克制。');
+    expect(splitStreamProseAndMeta('比较表达式 a <', { streaming: false })).toEqual({
+      prose: '比较表达式 a <',
+      metaJson: null,
+      hasDelimiter: false,
+    });
+
+    const fullFollowUp = `这是清晰解释。\n${META_DELIMITER}\n\`\`\`json\n{
+      "keyTakeaway": "  restraint 强调主动收敛\\u0000<script>alert(1)</script>  ",
+      "relatedTerms": ["self-control", "self-control", "moderation", "temperance", "discipline", "poise", "reserve", "extra-7"]
+    }\n\`\`\``;
+    const splitFollow = splitStreamProseAndMeta(fullFollowUp, { streaming: false });
+    expect(splitFollow.prose).toBe('这是清晰解释。');
+    expect(splitFollow.hasDelimiter).toBe(true);
+    expect(parseFollowUpMeta(splitFollow.metaJson ?? '')).toEqual({
+      keyTakeaway: 'restraint 强调主动收敛',
+      relatedTerms: ['self-control', 'moderation', 'temperance', 'discipline', 'poise', 'reserve'],
+    });
+
+    // Rejects malformed, non-object, empty, or oversized FollowUpMeta
+    expect(validateFollowUpMeta(null)).toBeNull();
+    expect(validateFollowUpMeta({})).toBeNull();
+    expect(validateFollowUpMeta({ keyTakeaway: 123 })).toBeNull();
+    expect(validateFollowUpMeta({ keyTakeaway: 'ok', relatedTerms: 'not-array' })).toBeNull();
+    expect(parseFollowUpMeta('{"keyTakeaway": broken')).toBeNull();
+    expect(parseFollowUpMeta(JSON.stringify({ keyTakeaway: 'a'.repeat(9_000) }))).toBeNull();
+
+    // ImitationFeedbackMeta validation & verdict enum enforcement
+    expect(
+      parseImitationFeedbackMeta(
+        JSON.stringify({
+          verdict: 'mostly_natural',
+          naturalRewrite: 'What makes the essay persuasive is not its style, but its evidence.',
+          highlights: ['not A, but B 对比结构用得准确'],
+          tips: ['可将 style 替换为 novelty 提升精确度'],
+        }),
+      ),
+    ).toEqual({
+      verdict: 'mostly_natural',
+      naturalRewrite: 'What makes the essay persuasive is not its style, but its evidence.',
+      highlights: ['not A, but B 对比结构用得准确'],
+      tips: ['可将 style 替换为 novelty 提升精确度'],
+    });
+    expect(validateImitationFeedbackMeta({ verdict: '10/10' })).toBeNull();
+    expect(validateImitationFeedbackMeta({ highlights: 'not-array' })).toBeNull();
+    expect(parseImitationFeedbackMeta(JSON.stringify({ naturalRewrite: 'x'.repeat(9_000) }))).toBeNull();
+
+    // sanitizeBoundedProse strips control chars & executable tags while preserving safe JavaScript prose
+    expect(
+      sanitizeBoundedProse('In JavaScript, use const.\u0000<script>evil()</script> 结束', 200),
+    ).toBe('In JavaScript, use const. 结束');
+    expect(sanitizeBoundedProse('abcdef', 4)).toBe('abcd');
   });
 });

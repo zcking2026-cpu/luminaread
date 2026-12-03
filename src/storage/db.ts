@@ -1,6 +1,7 @@
 import { openDB, deleteDB, unwrap, type DBSchema, type IDBPDatabase } from 'idb';
 import { deriveGentleRating, initializeFsrsFromLegacy } from '../shared/srs/fsrs';
 import {
+  makeEventId,
   makeSentenceDedupeKey,
   makeSentenceItemId,
   makeWordSenseDedupeKey,
@@ -219,7 +220,10 @@ function recordSourceAccumulator(
  * Leaves legacy `words`/`sentences`/`reviewLogs` intact as read-only snapshots and NEVER
  * touches `translationCache`/`cacheMeta`/`pageTranslationStates`/`usageRollups`/`usageLogs`.
  */
-function backfillV3ToV4Native(rawTx: IDBTransaction): void {
+function backfillV3ToV4Native(
+  rawTx: IDBTransaction,
+  onAbortError?: (err: Error) => void,
+): void {
   const names = rawTx.objectStoreNames;
   const hasWords = names.contains('words');
   const hasSentences = names.contains('sentences');
@@ -234,12 +238,32 @@ function backfillV3ToV4Native(rawTx: IDBTransaction): void {
   let sentencesData: SentenceEntry[] = [];
   let logsData: ReviewLog[] = [];
 
+  const abortMigration = (message: string): void => {
+    onAbortError?.(new Error(message));
+    try {
+      rawTx.abort();
+    } catch {
+      // Ignore if transaction is already aborting or inactive
+    }
+  };
+
   const flushMigratedData = (): void => {
+    const seenItemIds = new Set<string>();
+    const seenSourceIds = new Set<string>();
+    const seenEventIds = new Set<string>();
+
     for (const word of wordsData) {
-      if (!word || !Array.isArray(word.senses)) continue;
+      if (!word || !word.id || !Array.isArray(word.senses)) continue;
       for (let senseIdx = 0; senseIdx < word.senses.length; senseIdx += 1) {
         const sense = word.senses[senseIdx];
         if (!sense || !sense.senseId) continue;
+        const itemId = makeWordSenseItemId(word.id, sense.senseId);
+        if (seenItemIds.has(itemId)) {
+          abortMigration(`IDB v4 migration aborted: duplicate learningItems primary key "${itemId}".`);
+          return;
+        }
+        seenItemIds.add(itemId);
+
         const createdAt = Number.isFinite(sense.createdAt) ? sense.createdAt : word.createdAt || 0;
         const updatedAt = Number.isFinite(sense.updatedAt) ? sense.updatedAt : word.updatedAt || createdAt;
         const rawSourceUrl = typeof sense.sourceUrl === 'string' ? sense.sourceUrl : '';
@@ -261,7 +285,7 @@ function backfillV3ToV4Native(rawTx: IDBTransaction): void {
         });
 
         const item: LearningItem = {
-          id: makeWordSenseItemId(word.id, sense.senseId),
+          id: itemId,
           kind: 'word_sense',
           wordId: word.id,
           senseId: sense.senseId,
@@ -303,6 +327,13 @@ function backfillV3ToV4Native(rawTx: IDBTransaction): void {
 
     for (const sentence of sentencesData) {
       if (!sentence || !sentence.id) continue;
+      const itemId = makeSentenceItemId(sentence.id);
+      if (seenItemIds.has(itemId)) {
+        abortMigration(`IDB v4 migration aborted: duplicate learningItems primary key "${itemId}".`);
+        return;
+      }
+      seenItemIds.add(itemId);
+
       const createdAt = Number.isFinite(sentence.createdAt) ? sentence.createdAt : 0;
       const updatedAt = Number.isFinite(sentence.updatedAt) ? sentence.updatedAt : createdAt;
       const rawSourceUrl = typeof sentence.sourceUrl === 'string' ? sentence.sourceUrl : '';
@@ -324,7 +355,7 @@ function backfillV3ToV4Native(rawTx: IDBTransaction): void {
       });
 
       const item: LearningItem = {
-        id: makeSentenceItemId(sentence.id),
+        id: itemId,
         kind: 'sentence',
         sentenceId: sentence.id,
         sourceId,
@@ -358,11 +389,27 @@ function backfillV3ToV4Native(rawTx: IDBTransaction): void {
     }
 
     for (const source of sourceMap.values()) {
+      if (seenSourceIds.has(source.id)) {
+        abortMigration(
+          `IDB v4 migration aborted: duplicate learningSources primary key "${source.id}".`,
+        );
+        return;
+      }
+      seenSourceIds.add(source.id);
       sourceStore.put(source);
     }
 
     for (const log of logsData) {
       if (!log || !log.id) continue;
+      const evtId = makeEventId(log.id);
+      if (seenEventIds.has(evtId)) {
+        abortMigration(
+          `IDB v4 migration aborted: duplicate learningEvents primary key "${evtId}".`,
+        );
+        return;
+      }
+      seenEventIds.add(evtId);
+
       const senseId = typeof log.senseId === 'string' && log.senseId.length > 0 ? log.senseId : null;
       const itemId =
         log.targetType === 'sentence'
@@ -371,7 +418,7 @@ function backfillV3ToV4Native(rawTx: IDBTransaction): void {
             ? makeWordSenseItemId(log.targetId, senseId)
             : null;
       const evt: LearningEvent = {
-        id: `event:${log.id}`,
+        id: evtId,
         itemId,
         targetType: log.targetType,
         targetId: log.targetId,
@@ -426,6 +473,7 @@ function applySchemaUpgrade(
   db: IDBPDatabase<LuminaSchema>,
   oldVersion: number,
   rawTx: IDBTransaction,
+  onAbortError?: (err: Error) => void,
 ): void {
   if (!db.objectStoreNames.contains('words')) {
     const wordStore = db.createObjectStore('words', { keyPath: 'id' });
@@ -482,7 +530,7 @@ function applySchemaUpgrade(
     }
 
     if (oldVersion > 0) {
-      backfillV3ToV4Native(rawTx);
+      backfillV3ToV4Native(rawTx, onAbortError);
     }
   }
 }
@@ -496,6 +544,7 @@ export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabas
   let resolvedDb: IDBPDatabase<LuminaSchema> | null = null;
   let settled = false;
   let blockedTimer: ReturnType<typeof setTimeout> | null = null;
+  let upgradeAbortError: Error | null = null;
 
   const currentPromise: Promise<IDBPDatabase<LuminaSchema>> = new Promise((resolve, reject) => {
     const clearBlockedTimer = () => {
@@ -527,7 +576,9 @@ export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabas
         tx.done.catch(() => {});
         // Once versionchange actually begins, clear the blocked timer so large migrations never time out
         clearBlockedTimer();
-        applySchemaUpgrade(db, oldVersion, unwrap(tx));
+        applySchemaUpgrade(db, oldVersion, unwrap(tx), (abortErr) => {
+          upgradeAbortError = abortErr;
+        });
       },
       blocking(_currentVersion, _blockedVersion, event) {
         if (resolvedDb) {
@@ -583,7 +634,7 @@ export function getDb(options?: { openTimeoutMs?: number }): Promise<IDBPDatabas
         if (dbPromise === currentPromise) {
           dbPromise = null;
         }
-        reject(err);
+        reject(upgradeAbortError ?? err);
       },
     );
   });

@@ -16,11 +16,15 @@ import type {
 } from '../../shared/types/messages';
 import type { PublicSettings } from '../../shared/types/settings';
 import {
+  parseFollowUpMeta,
+  parseImitationFeedbackMeta,
   parseSentenceAnalysis,
   parseSentencePuzzle,
   parseWordAnalysis,
-  splitStreamOutput,
+  splitStreamProseAndMeta,
 } from '../../shared/utils/stream-parser';
+import { MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS } from '../../shared/validation/limits';
+import { sanitizeBoundedProse } from '../../shared/validation/llm-output-schemas';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 import { saveSentenceImitation, saveSentencePuzzle } from '../../storage/learning-repo';
 import { appendSentenceFollowUp, upsertSentence } from '../../storage/sentence-repo';
@@ -105,6 +109,9 @@ export async function handleStudyMessage(
   return { ok: true, data: true };
 }
 
+const MAX_FOLLOWUP_PROSE_CHARS = MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS;
+const MAX_IMITATION_PROSE_CHARS = 16_000;
+
 function isTruncatedFinish(reason: LlmFinishReason): boolean {
   return reason === 'length' || reason === 'content_filter';
 }
@@ -112,9 +119,14 @@ function isTruncatedFinish(reason: LlmFinishReason): boolean {
 function createSplitProseEmitter(safePost: StreamSessionContext['safePost']): (chunk: string) => void {
   let rawAccumulated = '';
   let lastEmittedProse = '';
+  let delimiterSeen = false;
   return (chunk: string) => {
+    if (delimiterSeen || !chunk) return;
     rawAccumulated += chunk;
-    const { prose } = splitStreamOutput(rawAccumulated);
+    const { prose, hasDelimiter } = splitStreamProseAndMeta(rawAccumulated, { streaming: true });
+    if (hasDelimiter) {
+      delimiterSeen = true;
+    }
     if (prose !== lastEmittedProse) {
       lastEmittedProse = prose;
       safePost({ type: 'DELTA', prose });
@@ -388,19 +400,19 @@ export async function handleStudyStream(
         history: req.history,
         question: req.question,
       });
-      let full = '';
       let rawUsage: RawUsage | null = null;
-      const { usage } = await primaryClient.streamChatWithUsage(messages, {
+      const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.4,
         onUsage: (u) => {
           rawUsage = u;
         },
-        onDelta: (delta) => {
-          full += delta;
-          session.safePost({ type: 'DELTA', prose: full });
-        },
+        onDelta: createSplitProseEmitter(session.safePost),
       });
+
+      const { prose: rawProse, metaJson } = splitStreamProseAndMeta(fullRaw, { streaming: false });
+      const cleanProse = sanitizeBoundedProse(rawProse, MAX_FOLLOWUP_PROSE_CHARS);
+      const followUpMeta = metaJson ? parseFollowUpMeta(metaJson) : null;
 
       const persisted = await persistUsage({
         pageUrl,
@@ -414,15 +426,17 @@ export async function handleStudyStream(
       const persistedUsageInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedUsageInfo)) return;
 
-      const now = Date.now();
-      const pair = [
-        { role: 'user' as const, content: req.question, createdAt: now },
-        { role: 'assistant' as const, content: full, createdAt: now + 1 },
-      ];
-      if (req.savedWordId && req.savedSenseId) {
-        await appendWordFollowUp(req.savedWordId, req.savedSenseId, pair).catch(() => {});
-      } else if (!req.savedWordId && req.savedSentenceId) {
-        await appendSentenceFollowUp(req.savedSentenceId, pair).catch(() => {});
+      if (cleanProse) {
+        const now = Date.now();
+        const pair = [
+          { role: 'user' as const, content: req.question, createdAt: now },
+          { role: 'assistant' as const, content: cleanProse, createdAt: now + 1 },
+        ];
+        if (req.savedWordId && req.savedSenseId) {
+          await appendWordFollowUp(req.savedWordId, req.savedSenseId, pair).catch(() => {});
+        } else if (!req.savedWordId && req.savedSentenceId) {
+          await appendSentenceFollowUp(req.savedSentenceId, pair).catch(() => {});
+        }
       }
 
       if (session.abortEarly(persistedUsageInfo)) return;
@@ -430,7 +444,8 @@ export async function handleStudyStream(
       session.emitTerminal({
         type: 'DONE',
         payload: {
-          fullProse: full,
+          fullProse: cleanProse,
+          ...(followUpMeta ? { followUpMeta } : {}),
           usage: persistedUsageInfo.usage,
           usagePersisted: persistedUsageInfo.usagePersisted,
         },
@@ -528,19 +543,19 @@ export async function handleStudyStream(
 
       const primaryClient = createLlmClient(primaryProvider);
       const messages = buildImitationFeedbackMessages(req.sentence, req.userImitation);
-      let full = '';
       let rawUsage: RawUsage | null = null;
-      const { usage } = await primaryClient.streamChatWithUsage(messages, {
+      const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.4,
         onUsage: (u) => {
           rawUsage = u;
         },
-        onDelta: (delta) => {
-          full += delta;
-          session.safePost({ type: 'DELTA', prose: full });
-        },
+        onDelta: createSplitProseEmitter(session.safePost),
       });
+
+      const { prose: rawProse, metaJson } = splitStreamProseAndMeta(fullRaw, { streaming: false });
+      const cleanProse = sanitizeBoundedProse(rawProse, MAX_IMITATION_PROSE_CHARS);
+      const imitationMeta = metaJson ? parseImitationFeedbackMeta(metaJson) : null;
 
       const persisted = await persistUsage({
         pageUrl: '',
@@ -554,12 +569,15 @@ export async function handleStudyStream(
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
 
-      await saveSentenceImitation(req.sentence.id, req.userImitation, full).catch(() => {});
+      await saveSentenceImitation(req.sentence.id, req.userImitation, cleanProse).catch(() => {});
+
+      if (session.abortEarly(persistedInfo)) return;
 
       session.emitTerminal({
         type: 'DONE',
         payload: {
-          fullProse: full,
+          fullProse: cleanProse,
+          ...(imitationMeta ? { imitationMeta } : {}),
           usage: persistedInfo.usage,
           usagePersisted: persistedInfo.usagePersisted,
         },

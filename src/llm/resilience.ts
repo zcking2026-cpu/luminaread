@@ -2,9 +2,25 @@ import { LlmError } from './types';
 
 export const DEFAULT_LLM_MAX_RETRIES = 2;
 export const DEFAULT_LLM_RETRY_BUDGET_MS = 8_000;
+export const MAX_RETRY_ATTEMPTS = DEFAULT_LLM_MAX_RETRIES;
+export const MAX_RETRY_BUDGET_MS = DEFAULT_LLM_RETRY_BUDGET_MS;
 export const DEFAULT_LLM_BASE_BACKOFF_MS = 400;
 export const DEFAULT_LLM_CONNECT_TIMEOUT_MS = 15_000;
 export const DEFAULT_LLM_IDLE_TIMEOUT_MS = 30_000;
+
+function clampInt(value: number | undefined, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) return fallback;
+  if (value === Number.POSITIVE_INFINITY) return max;
+  if (value === Number.NEGATIVE_INFINITY) return min;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+function clampNumber(value: number | undefined, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || Number.isNaN(value)) return fallback;
+  if (value === Number.POSITIVE_INFINITY) return max;
+  if (value === Number.NEGATIVE_INFINITY) return min;
+  return Math.min(max, Math.max(min, value));
+}
 
 export type AttemptOutcomeClass =
   | 'confirmed_unexecuted'
@@ -53,7 +69,6 @@ export function classifyAttemptFailure(params: {
   status?: number;
   responseAccepted: boolean;
   isIdempotentMethod: boolean;
-  hasIdempotencyKey?: boolean;
   timedOut: boolean;
   abortedByCaller: boolean;
 }): AttemptOutcomeClass {
@@ -75,21 +90,15 @@ export function classifyAttemptFailure(params: {
   }
   // 502 / 504 gateway timeouts or bad gateways cannot prove upstream did not execute a paid POST
   if (status === 502 || status === 504) {
-    return params.isIdempotentMethod || params.hasIdempotencyKey
-      ? 'confirmed_unexecuted'
-      : 'unknown_outcome';
+    return params.isIdempotentMethod ? 'confirmed_unexecuted' : 'unknown_outcome';
   }
   // Other 5xx responses (e.g., 500) cannot safely prove non-execution on paid POST
   if (typeof status === 'number' && status >= 500) {
-    return params.isIdempotentMethod || params.hasIdempotencyKey
-      ? 'confirmed_unexecuted'
-      : 'unknown_outcome';
+    return params.isIdempotentMethod ? 'confirmed_unexecuted' : 'unknown_outcome';
   }
 
   if (params.timedOut) {
-    return params.isIdempotentMethod || params.hasIdempotencyKey
-      ? 'confirmed_unexecuted'
-      : 'unknown_outcome';
+    return params.isIdempotentMethod ? 'confirmed_unexecuted' : 'unknown_outcome';
   }
 
   if (isConfirmedPreSendNetworkError(params.error)) {
@@ -97,7 +106,7 @@ export function classifyAttemptFailure(params: {
   }
 
   // Generic post-send network/fetch error on a non-idempotent paid POST has unknown upstream outcome
-  if (params.isIdempotentMethod || params.hasIdempotencyKey) {
+  if (params.isIdempotentMethod) {
     return 'confirmed_unexecuted';
   }
   return 'unknown_outcome';
@@ -108,7 +117,6 @@ export function canSafelyAutoRetry(params: {
   error: unknown;
   status?: number;
   isIdempotentMethod: boolean;
-  hasIdempotencyKey?: boolean;
   timedOut: boolean;
   abortedByCaller: boolean;
 }): boolean {
@@ -121,7 +129,7 @@ export function canSafelyAutoRetry(params: {
   if (typeof params.status === 'number' && params.status >= 400 && params.status < 500) {
     return false;
   }
-  if (params.isIdempotentMethod || params.hasIdempotencyKey) {
+  if (params.isIdempotentMethod) {
     if (params.status === 502 || params.status === 504 || params.timedOut) {
       return true;
     }
@@ -160,6 +168,7 @@ export interface AttemptContext {
   signal: AbortSignal;
   markResponseAccepted: () => void;
   didConnectTimeout: () => boolean;
+  consumeRetryAttempt: () => boolean;
 }
 
 export interface RunWithResilienceOptions<T> {
@@ -170,7 +179,6 @@ export interface RunWithResilienceOptions<T> {
   retryBudgetMs?: number;
   baseBackoffMs?: number;
   isIdempotentMethod: boolean;
-  hasIdempotencyKey?: boolean;
   execute: (ctx: AttemptContext) => Promise<T>;
   onAttemptFailure?: (info: {
     attempt: number;
@@ -191,8 +199,18 @@ export interface ResilientFailure {
 export async function runWithResilience<T>(
   options: RunWithResilienceOptions<T>,
 ): Promise<T> {
-  const maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_LLM_MAX_RETRIES);
-  const retryBudgetMs = Math.max(0, options.retryBudgetMs ?? DEFAULT_LLM_RETRY_BUDGET_MS);
+  const maxRetries = clampInt(
+    options.maxRetries,
+    0,
+    MAX_RETRY_ATTEMPTS,
+    DEFAULT_LLM_MAX_RETRIES,
+  );
+  const retryBudgetMs = clampNumber(
+    options.retryBudgetMs,
+    0,
+    MAX_RETRY_BUDGET_MS,
+    DEFAULT_LLM_RETRY_BUDGET_MS,
+  );
   const baseBackoffMs = Math.max(0, options.baseBackoffMs ?? DEFAULT_LLM_BASE_BACKOFF_MS);
   const totalDeadlineAt = Date.now() + Math.max(0, options.totalTimeoutMs);
 
@@ -219,6 +237,15 @@ export async function runWithResilience<T>(
       : null;
 
   let backoffSpentMs = 0;
+  let retriesUsed = 0;
+
+  const consumeRetryAttempt = (): boolean => {
+    if (retriesUsed >= maxRetries) {
+      return false;
+    }
+    retriesUsed += 1;
+    return true;
+  };
 
   try {
     for (let attempt = 0; ; attempt += 1) {
@@ -263,13 +290,14 @@ export async function runWithResilience<T>(
 
       try {
         return await options.execute({
-          attempt,
+          attempt: retriesUsed,
           signal: attemptController.signal,
           markResponseAccepted: () => {
             responseAccepted = true;
             clearConnectTimer();
           },
           didConnectTimeout: () => connectTimedOut,
+          consumeRetryAttempt,
         });
       } catch (err) {
         clearConnectTimer();
@@ -287,45 +315,44 @@ export async function runWithResilience<T>(
           status,
           responseAccepted,
           isIdempotentMethod: options.isIdempotentMethod,
-          hasIdempotencyKey: options.hasIdempotencyKey,
           timedOut,
           abortedByCaller,
         });
 
         const retryable =
-          attempt < maxRetries &&
+          retriesUsed < maxRetries &&
           canSafelyAutoRetry({
             outcome,
             error: err,
             status,
             isIdempotentMethod: options.isIdempotentMethod,
-            hasIdempotencyKey: options.hasIdempotencyKey,
             timedOut,
             abortedByCaller,
           });
 
         if (retryable) {
           const retryAfterMs = extractRetryAfterMsFromError(err);
-          const expDelay = baseBackoffMs * 2 ** attempt;
+          const expDelay = baseBackoffMs * 2 ** retriesUsed;
           const desiredDelay = retryAfterMs !== undefined ? retryAfterMs : expDelay;
           const remainingBudget = retryBudgetMs - backoffSpentMs;
           const remainingTotal = Math.max(0, totalDeadlineAt - Date.now() - 250);
 
           if (desiredDelay <= remainingBudget && desiredDelay <= remainingTotal) {
-            options.onAttemptFailure?.({ attempt, error: err, outcome, willRetry: true });
+            options.onAttemptFailure?.({ attempt: retriesUsed, error: err, outcome, willRetry: true });
+            retriesUsed += 1;
             backoffSpentMs += desiredDelay;
             await sleepWithAbort(desiredDelay, totalController.signal);
             continue;
           }
         }
 
-        options.onAttemptFailure?.({ attempt, error: err, outcome, willRetry: false });
+        options.onAttemptFailure?.({ attempt: retriesUsed, error: err, outcome, willRetry: false });
         const failure: ResilientFailure = {
           error: err,
           outcome,
           timedOut,
           responseAccepted,
-          attempts: attempt + 1,
+          attempts: 1 + retriesUsed,
         };
         throw failure;
       } finally {

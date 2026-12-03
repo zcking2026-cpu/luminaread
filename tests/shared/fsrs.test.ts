@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeNextIntervalDays,
   computeRetrievability,
   createInitialFsrsCard,
   DEFAULT_MAXIMUM_INTERVAL_DAYS,
@@ -7,8 +8,14 @@ import {
   deriveGentleRating,
   deriveMasteryLevelFromFsrs,
   FSRS5_DEFAULT_WEIGHTS,
+  initialDifficulty,
   initializeFsrsFromLegacy,
+  initialStability,
   MS_PER_DAY,
+  nextDifficulty,
+  nextForgetStability,
+  nextRecallStability,
+  nextShortTermStability,
   scheduleFsrsReview,
 } from '../../src/shared/srs/fsrs';
 import type { FsrsCardState, FsrsRating } from '../../src/shared/types/learning';
@@ -422,6 +429,168 @@ describe('FSRS-5 scheduling engine (src/shared/srs/fsrs.ts)', () => {
           true,
         ),
       ).toBe(MASTERY_MAX);
+    });
+  });
+
+  describe('FSRS-5 reference vectors & prior-difficulty stability transitions (F-005)', () => {
+    it('matches exact 19-parameter FSRS-5 equations on pure transition helpers', () => {
+      const w = FSRS5_DEFAULT_WEIGHTS;
+
+      // Initial stability S0(1..4) = w[0..3]
+      expect(initialStability(1, w)).toBeCloseTo(0.40255, 10);
+      expect(initialStability(2, w)).toBeCloseTo(1.18385, 10);
+      expect(initialStability(3, w)).toBeCloseTo(3.173, 10);
+      expect(initialStability(4, w)).toBeCloseTo(15.69105, 10);
+
+      // Initial difficulty D0(G) = clamp(w4 - exp(w5 * (G - 1)) + 1, 1, 10)
+      expect(initialDifficulty(1, w)).toBeCloseTo(7.1949, 10);
+      expect(initialDifficulty(2, w)).toBeCloseTo(6.4883052685, 10);
+      expect(initialDifficulty(3, w)).toBeCloseTo(5.2824344223, 10);
+      expect(initialDifficulty(4, w)).toBeCloseTo(3.2245015894, 10);
+
+      // Next difficulty with linear damping and mean reversion toward D0(4)
+      expect(nextDifficulty(5, 1, w)).toBeCloseTo(6.6070351073, 10);
+      expect(nextDifficulty(5, 2, w)).toBeCloseTo(5.7994339073, 10);
+      expect(nextDifficulty(5, 3, w)).toBeCloseTo(4.9918327073, 10);
+      expect(nextDifficulty(5, 4, w)).toBeCloseTo(4.1842315073, 10);
+
+      // Recall & forget stability transitions at D=5, S=10, R=0.9
+      expect(nextForgetStability(5, 10, 0.9, w)).toBeCloseTo(2.1076962577, 10);
+      expect(nextRecallStability(5, 10, 0.9, 2, w)).toBeCloseTo(15.3139121143, 10);
+      expect(nextRecallStability(5, 10, 0.9, 3, w)).toBeCloseTo(32.9542639925, 10);
+      expect(nextRecallStability(5, 10, 0.9, 4, w)).toBeCloseTo(78.6286584846, 10);
+
+      // Same-day short-term stability S * exp(w17 * (G - 3 + w18))
+      expect(nextShortTermStability(3.173, 2, w)).toBeCloseTo(2.6648166809, 10);
+      expect(nextShortTermStability(3.173, 3, w)).toBeCloseTo(4.4668580644, 10);
+      expect(nextShortTermStability(3.173, 4, w)).toBeCloseTo(7.4875022774, 10);
+
+      // Interval formula at R=0.9 recovers S directly (when >= 0.5)
+      expect(computeNextIntervalDays(10, DEFAULT_REQUEST_RETENTION)).toBeCloseTo(10, 10);
+      // Calm 0.5d minimum clamp only affects intervalDays, not stability
+      expect(computeNextIntervalDays(0.2, DEFAULT_REQUEST_RETENTION)).toBe(0.5);
+    });
+
+    it('uses prior prevCard.difficulty (not updated nextD) for recall (Hard/Good/Easy) and lapse (Again) stability in scheduleFsrsReview', () => {
+      const t0 = 1_700_000_000_000;
+      const tReview = t0 + 10 * MS_PER_DAY;
+      const priorCard: FsrsCardState = {
+        stability: 10,
+        difficulty: 5,
+        elapsedDays: 10,
+        scheduledDays: 10,
+        reps: 3,
+        lapses: 0,
+        state: 'review',
+        lastReviewAt: t0,
+        dueAt: tReview,
+      };
+
+      const expectedVectors: ReadonlyArray<{
+        rating: FsrsRating;
+        expectedStability: number;
+        expectedDifficulty: number;
+        buggyNextDStability: number;
+        expectedState: FsrsCardState['state'];
+      }> = [
+        {
+          rating: 1,
+          expectedStability: 2.1077,
+          expectedDifficulty: 6.607,
+          buggyNextDStability: 2.0441,
+          expectedState: 'relearning',
+        },
+        {
+          rating: 2,
+          expectedStability: 15.3139,
+          expectedDifficulty: 5.7994,
+          buggyNextDStability: 14.6059,
+          expectedState: 'review',
+        },
+        {
+          rating: 3,
+          expectedStability: 32.9543,
+          expectedDifficulty: 4.9918,
+          buggyNextDStability: 32.9855,
+          expectedState: 'review',
+        },
+        {
+          rating: 4,
+          expectedStability: 78.6287,
+          expectedDifficulty: 4.1842,
+          buggyNextDStability: 87.9595,
+          expectedState: 'review',
+        },
+      ];
+
+      for (const tc of expectedVectors) {
+        const res = scheduleFsrsReview(priorCard, tc.rating, tReview);
+        expect(res.card.state).toBe(tc.expectedState);
+        expect(res.card.difficulty).toBe(tc.expectedDifficulty);
+        expect(res.card.stability).toBe(tc.expectedStability);
+        // Guard against regression where nextD was mistakenly fed into stability transition
+        expect(res.card.stability).not.toBe(tc.buggyNextDStability);
+      }
+    });
+
+    it('matches exact FSRS-5 stability and difficulty transitions across a multi-review sequence independently of calm interval clamping', () => {
+      const round4 = (v: number) => Math.round(v * 1e4) / 1e4;
+      const t0 = 1_700_000_000_000;
+
+      // Use custom weights with small S0(2)=0.2 to verify calm 0.5d interval floor does NOT corrupt stability
+      const smallInitialWeights = [...FSRS5_DEFAULT_WEIGHTS];
+      smallInitialWeights[1] = 0.2;
+
+      const step1 = scheduleFsrsReview(createInitialFsrsCard(t0), 2, t0, {
+        weights: smallInitialWeights,
+      });
+      expect(step1.card.stability).toBe(0.2);
+      expect(step1.card.difficulty).toBe(6.4883);
+      expect(step1.intervalDays).toBe(0.5); // calm 12h interval clamp applied to interval only
+
+      // Step 2: same-day (<1d) Good review uses shortTermStability(0.2, 3) and updates D
+      const tSameDay = t0 + 6 * 3_600_000;
+      const step2 = scheduleFsrsReview(step1.card, 3, tSameDay, {
+        weights: smallInitialWeights,
+      });
+      const expectedS2 = nextShortTermStability(step1.card.stability, 3, smallInitialWeights);
+      const expectedD2 = nextDifficulty(step1.card.difficulty, 3, smallInitialWeights);
+      expect(step2.card.stability).toBe(round4(expectedS2));
+      expect(step2.card.difficulty).toBe(round4(expectedD2));
+
+      // Step 3: 4-day delayed Easy recall must use step2.card.difficulty (prior D), not step3 D
+      const tLater = tSameDay + 4 * MS_PER_DAY;
+      const r3 = computeRetrievability(4, step2.card.stability);
+      const expectedS3 = nextRecallStability(
+        step2.card.difficulty,
+        step2.card.stability,
+        r3,
+        4,
+        smallInitialWeights,
+      );
+      const expectedD3 = nextDifficulty(step2.card.difficulty, 4, smallInitialWeights);
+      const step3 = scheduleFsrsReview(step2.card, 4, tLater, {
+        weights: smallInitialWeights,
+      });
+      expect(step3.card.stability).toBe(round4(expectedS3));
+      expect(step3.card.difficulty).toBe(round4(expectedD3));
+
+      // Step 4: lapse (Again) 2 days later must use step3.card.difficulty (prior D), not step4 D
+      const tLapse = tLater + 2 * MS_PER_DAY;
+      const r4 = computeRetrievability(2, step3.card.stability);
+      const expectedS4 = nextForgetStability(
+        step3.card.difficulty,
+        step3.card.stability,
+        r4,
+        smallInitialWeights,
+      );
+      const expectedD4 = nextDifficulty(step3.card.difficulty, 1, smallInitialWeights);
+      const step4 = scheduleFsrsReview(step3.card, 1, tLapse, {
+        weights: smallInitialWeights,
+      });
+      expect(step4.card.stability).toBe(round4(expectedS4));
+      expect(step4.card.difficulty).toBe(round4(expectedD4));
+      expect(step4.intervalDays).toBeCloseTo(GENTLE_MISS_COOLDOWN_MS / MS_PER_DAY, 4);
     });
   });
 });

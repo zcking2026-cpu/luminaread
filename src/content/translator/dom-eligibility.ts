@@ -305,6 +305,13 @@ function normalizeExtractedText(raw: string, preserveLineBreaks: boolean): strin
     .trim();
 }
 
+function isHiddenSubtreeElement(el: Element): boolean {
+  return (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true'
+  );
+}
+
 function collectTextFromChildren(
   root: Node,
   excludeButtons: boolean,
@@ -317,6 +324,7 @@ function collectTextFromChildren(
       if (
         node.classList.contains('lr-bilingual-block') ||
         IGNORED_TEXT_TAGS.has(tag) ||
+        isHiddenSubtreeElement(node) ||
         (excludeButtons && tag === 'BUTTON')
       ) {
         continue;
@@ -361,7 +369,11 @@ function collectFormattedChildren(
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
       const tag = node.tagName.toUpperCase();
-      if (node.classList.contains('lr-bilingual-block') || IGNORED_TEXT_TAGS.has(tag)) {
+      if (
+        node.classList.contains('lr-bilingual-block') ||
+        IGNORED_TEXT_TAGS.has(tag) ||
+        isHiddenSubtreeElement(node)
+      ) {
         continue;
       }
       if (tag === 'BR') {
@@ -530,6 +542,7 @@ function collectNonCodeText(root: Node): string {
       if (
         node.classList.contains('lr-bilingual-block') ||
         IGNORED_TEXT_TAGS.has(tag) ||
+        isHiddenSubtreeElement(node) ||
         tag === 'CODE' ||
         tag === 'KBD' ||
         tag === 'SAMP'

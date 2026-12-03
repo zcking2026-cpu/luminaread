@@ -25,6 +25,7 @@ import type { UsageLogEntry } from '../../shared/types/usage';
 import {
   createSectionedTranslationParser,
   finalizeSectionedTranslationStream,
+  shouldEmitPartialProgress,
   stripQuickTranslateWrappers,
 } from '../../shared/utils/stream-parser';
 import { makeProviderFingerprint, normalizePageUrl } from '../../shared/utils/url';
@@ -77,7 +78,7 @@ export type TranslationRuntimeRequest = Extract<
 >;
 
 function isTruncatedFinish(reason: LlmFinishReason): boolean {
-  return reason === 'length' || reason === 'content_filter';
+  return reason !== 'stop';
 }
 
 const PROFILE_MISMATCH_ERROR = {
@@ -732,7 +733,7 @@ export async function handleTranslateBatchStream(
 
   const translationClient = createLlmClient(translationProvider);
   const emittedCompleted = new Set<number>();
-  const lastPartialByLocal = new Map<number, string>();
+  const lastPartialLenByLocal = new Map<number, number>();
   const sectionParser = createSectionedTranslationParser(missingTexts.length);
   let capturedRawUsage: RawUsage | null = null;
   let finishReason: LlmFinishReason = 'unknown';
@@ -782,9 +783,9 @@ export async function handleTranslateBatchStream(
         }
 
         if (parsed.partial && !emittedCompleted.has(parsed.partial.index)) {
-          const prevPartial = lastPartialByLocal.get(parsed.partial.index);
-          if (prevPartial !== parsed.partial.text) {
-            lastPartialByLocal.set(parsed.partial.index, parsed.partial.text);
+          const prevLen = lastPartialLenByLocal.get(parsed.partial.index);
+          if (shouldEmitPartialProgress(parsed.partial.text.length, prevLen)) {
+            lastPartialLenByLocal.set(parsed.partial.index, parsed.partial.text.length);
             session.safePost({
               type: 'BATCH_PROGRESS',
               index: missingIndices[parsed.partial.index],

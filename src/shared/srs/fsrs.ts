@@ -124,16 +124,26 @@ export function computeRetrievability(elapsedDays: number, stability: number): n
   return clamp((1 + (FSRS_FACTOR * safeElapsed) / stability) ** FSRS_DECAY, 0, 1);
 }
 
-function initialStability(rating: FsrsRating, w: readonly number[]): number {
+export function initialStability(
+  rating: FsrsRating,
+  w: readonly number[] = FSRS5_DEFAULT_WEIGHTS,
+): number {
   return Math.max(0.1, w[rating - 1] ?? 0.4);
 }
 
-function initialDifficulty(rating: FsrsRating, w: readonly number[]): number {
+export function initialDifficulty(
+  rating: FsrsRating,
+  w: readonly number[] = FSRS5_DEFAULT_WEIGHTS,
+): number {
   const d0 = w[4] - Math.exp(w[5] * (rating - 1)) + 1;
   return clamp(d0, 1, 10);
 }
 
-function nextDifficulty(difficulty: number, rating: FsrsRating, w: readonly number[]): number {
+export function nextDifficulty(
+  difficulty: number,
+  rating: FsrsRating,
+  w: readonly number[] = FSRS5_DEFAULT_WEIGHTS,
+): number {
   const d0Easy = initialDifficulty(4, w);
   const delta = -w[6] * (rating - 3);
   const linear = difficulty + (delta * (10 - difficulty)) / 9;
@@ -141,12 +151,12 @@ function nextDifficulty(difficulty: number, rating: FsrsRating, w: readonly numb
   return clamp(meanReverted, 1, 10);
 }
 
-function nextRecallStability(
+export function nextRecallStability(
   difficulty: number,
   stability: number,
   retrievability: number,
   rating: FsrsRating,
-  w: readonly number[],
+  w: readonly number[] = FSRS5_DEFAULT_WEIGHTS,
 ): number {
   const hardPenalty = rating === 2 ? w[15] : 1;
   const easyBonus = rating === 4 ? w[16] : 1;
@@ -160,11 +170,11 @@ function nextRecallStability(
   return Math.max(0.1, stability * (1 + growth));
 }
 
-function nextForgetStability(
+export function nextForgetStability(
   difficulty: number,
   stability: number,
   retrievability: number,
-  w: readonly number[],
+  w: readonly number[] = FSRS5_DEFAULT_WEIGHTS,
 ): number {
   const next =
     w[11] *
@@ -174,11 +184,15 @@ function nextForgetStability(
   return Math.max(0.1, Math.min(stability, next));
 }
 
-function nextShortTermStability(stability: number, rating: FsrsRating, w: readonly number[]): number {
+export function nextShortTermStability(
+  stability: number,
+  rating: FsrsRating,
+  w: readonly number[] = FSRS5_DEFAULT_WEIGHTS,
+): number {
   return Math.max(0.1, stability * Math.exp(w[17] * (rating - 3 + w[18])));
 }
 
-function computeNextIntervalDays(
+export function computeNextIntervalDays(
   stability: number,
   requestRetention: number = DEFAULT_REQUEST_RETENTION,
   maximumIntervalDays: number = DEFAULT_MAXIMUM_INTERVAL_DAYS,
@@ -231,11 +245,12 @@ export function scheduleFsrsReview(
       dueAt = now + Math.round(intervalDays * MS_PER_DAY);
     }
   } else {
+    const priorDifficulty = clamp(prevCard.difficulty, 1, 10);
     const retrievability = computeRetrievability(elapsedDays, prevCard.stability);
-    nextD = nextDifficulty(prevCard.difficulty, rating, w);
+    nextD = nextDifficulty(priorDifficulty, rating, w);
 
     if (rating === 1) {
-      nextS = nextForgetStability(nextD, prevCard.stability, retrievability, w);
+      nextS = nextForgetStability(priorDifficulty, prevCard.stability, retrievability, w);
       nextState = 'relearning';
       lapses += 1;
       intervalDays = GENTLE_MISS_COOLDOWN_MS / MS_PER_DAY;
@@ -244,7 +259,7 @@ export function scheduleFsrsReview(
       nextS =
         elapsedDays < 1
           ? nextShortTermStability(prevCard.stability, rating, w)
-          : nextRecallStability(nextD, prevCard.stability, retrievability, rating, w);
+          : nextRecallStability(priorDifficulty, prevCard.stability, retrievability, rating, w);
       nextState = 'review';
       intervalDays = computeNextIntervalDays(nextS, requestRetention, maximumIntervalDays);
       dueAt = now + Math.round(intervalDays * MS_PER_DAY);

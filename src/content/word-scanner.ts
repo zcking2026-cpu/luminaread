@@ -11,10 +11,28 @@ export interface WordMarkClickPayload {
   el: HTMLElement;
 }
 
-interface PhraseCandidate {
-  tokens: string[];
+interface AcOutput {
   lemma: string;
-  charLength: number;
+  tokenCount: number;
+}
+
+interface AcNode {
+  children: Map<string, AcNode>;
+  fail: AcNode | null;
+  output: AcOutput | null;
+  dictLink: AcNode | null;
+}
+
+interface TextToken {
+  norm: string;
+  start: number;
+  end: number;
+  contiguousFromPrev: boolean;
+}
+
+interface MatchCandidate {
+  endTokenIdx: number;
+  lemma: string;
 }
 
 interface TextHit {
@@ -30,19 +48,38 @@ const SKIP_ANCESTOR_SELECTOR =
 
 const SINGLE_TOKEN_EXACT_REGEX = /^[a-z0-9_]+(?:['-][a-z0-9_]+)*$/;
 const TOKEN_GLOBAL_REGEX = /[A-Za-z0-9_]+(?:['\u2019-][A-Za-z0-9_]+)*/g;
-const TOKEN_STICKY_REGEX = /[A-Za-z0-9_]+(?:['\u2019-][A-Za-z0-9_]+)*/y;
-const WHITESPACE_STICKY_REGEX = /\s+/y;
 
 function normalizeToken(raw: string): string {
   const lower = raw.toLowerCase();
   return lower.indexOf('\u2019') === -1 ? lower : lower.replace(/\u2019/g, "'");
 }
 
+function createAcNode(): AcNode {
+  return {
+    children: new Map(),
+    fail: null,
+    output: null,
+    dictLink: null,
+  };
+}
+
+function isPureWhitespaceGap(content: string, start: number, end: number): boolean {
+  if (end <= start) return false;
+  for (let i = start; i < end; i += 1) {
+    const code = content.charCodeAt(i);
+    if (code === 32 || (code >= 9 && code <= 13)) continue;
+    if (code < 128 || !/\s/.test(content[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class WordScanner {
   private marks: HTMLElement[] = [];
   private clickHandler: ((payload: WordMarkClickPayload) => void) | null = null;
-  private singleWordToLemma = new Map<string, string>();
-  private phraseByFirstWord = new Map<string, PhraseCandidate[]>();
+  private acRoot: AcNode | null = null;
+  private lemmaToOutputs = new Map<string, AcNode[]>();
   private markedLemmas = new Set<string>();
   private pendingLemmas = new Set<string>();
   private totalMarks = 0;
@@ -80,29 +117,27 @@ export class WordScanner {
     this.markedLemmas.clear();
     this.pendingLemmas.clear();
     this.totalMarks = 0;
-    this.singleWordToLemma.clear();
-    this.phraseByFirstWord.clear();
+    this.acRoot = null;
+    this.lemmaToOutputs.clear();
+  }
+
+  private deactivateLemma(lemma: string): void {
+    this.pendingLemmas.delete(lemma);
+    const nodes = this.lemmaToOutputs.get(lemma);
+    if (nodes) {
+      for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i];
+        if (node.output?.lemma === lemma) {
+          node.output = null;
+        }
+      }
+      this.lemmaToOutputs.delete(lemma);
+    }
   }
 
   private removeLemmaFromLookup(lemma: string): void {
-    this.pendingLemmas.delete(lemma);
-    for (const [form, mappedLemma] of this.singleWordToLemma) {
-      if (mappedLemma === lemma) {
-        this.singleWordToLemma.delete(form);
-      }
-    }
-    for (const [firstWord, candidates] of this.phraseByFirstWord) {
-      const filtered = candidates.filter((c) => c.lemma !== lemma);
-      if (filtered.length === 0) {
-        this.phraseByFirstWord.delete(firstWord);
-      } else if (filtered.length !== candidates.length) {
-        this.phraseByFirstWord.set(firstWord, filtered);
-      }
-    }
-    if (
-      this.pendingLemmas.size === 0 ||
-      (this.singleWordToLemma.size === 0 && this.phraseByFirstWord.size === 0)
-    ) {
+    this.deactivateLemma(lemma);
+    if (this.pendingLemmas.size === 0 || !this.acRoot) {
       this.disconnectObserver();
     }
   }
@@ -138,8 +173,26 @@ export class WordScanner {
     }
   }
 
-  private indexVocabulary(dueWords: Array<WordEntry | ScanVocabularyEntry>): void {
-    const seenPhraseKeys = new Set<string>();
+  private compileVocabulary(dueWords: Array<WordEntry | ScanVocabularyEntry>): void {
+    const root = createAcNode();
+    root.fail = root;
+    let hasPatterns = false;
+
+    const insertPattern = (tokens: string[], lemma: string, overwriteExisting: boolean): void => {
+      let node = root;
+      for (let i = 0; i < tokens.length; i += 1) {
+        const token = tokens[i];
+        let next = node.children.get(token);
+        if (!next) {
+          next = createAcNode();
+          node.children.set(token, next);
+        }
+        node = next;
+      }
+      if (!overwriteExisting && node.output !== null) return;
+      node.output = { lemma, tokenCount: tokens.length };
+      hasPatterns = true;
+    };
 
     const registerForm = (rawForm: string, lemma: string): void => {
       const clean = normalizeToken(rawForm.trim());
@@ -151,26 +204,9 @@ export class WordScanner {
         for (let i = 0; i < parts.length; i += 1) {
           if (!SINGLE_TOKEN_EXACT_REGEX.test(parts[i])) return;
         }
-
-        const phraseKey = parts.join(' ');
-        if (seenPhraseKeys.has(phraseKey)) return;
-        seenPhraseKeys.add(phraseKey);
-
-        const firstWord = parts[0];
-        let bucket = this.phraseByFirstWord.get(firstWord);
-        if (!bucket) {
-          bucket = [];
-          this.phraseByFirstWord.set(firstWord, bucket);
-        }
-        bucket.push({
-          tokens: parts,
-          lemma,
-          charLength: phraseKey.length,
-        });
-        this.pendingLemmas.add(lemma);
+        insertPattern(parts, lemma, false);
       } else if (SINGLE_TOKEN_EXACT_REGEX.test(clean)) {
-        this.singleWordToLemma.set(clean, lemma);
-        this.pendingLemmas.add(lemma);
+        insertPattern([clean], lemma, true);
       }
     };
 
@@ -186,16 +222,49 @@ export class WordScanner {
       }
     }
 
-    for (const bucket of this.phraseByFirstWord.values()) {
-      if (bucket.length > 1) {
-        bucket.sort((a, b) => {
-          if (b.tokens.length !== a.tokens.length) {
-            return b.tokens.length - a.tokens.length;
-          }
-          return b.charLength - a.charLength;
-        });
+    if (!hasPatterns) {
+      this.acRoot = null;
+      return;
+    }
+
+    const recordOutputNode = (node: AcNode): void => {
+      if (node.output === null) return;
+      const lemma = node.output.lemma;
+      this.pendingLemmas.add(lemma);
+      let list = this.lemmaToOutputs.get(lemma);
+      if (!list) {
+        list = [];
+        this.lemmaToOutputs.set(lemma, list);
+      }
+      list.push(node);
+    };
+
+    // Build Aho-Corasick failure and dictionary suffix links via BFS in O(total pattern tokens)
+    const queue: AcNode[] = [];
+    for (const child of root.children.values()) {
+      child.fail = root;
+      child.dictLink = null;
+      recordOutputNode(child);
+      queue.push(child);
+    }
+
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++];
+      for (const [token, child] of current.children) {
+        let failNode = current.fail!;
+        while (failNode !== root && !failNode.children.has(token)) {
+          failNode = failNode.fail!;
+        }
+        const target = failNode.children.get(token) ?? root;
+        child.fail = target === child ? root : target;
+        child.dictLink = child.fail.output !== null ? child.fail : child.fail.dictLink;
+        recordOutputNode(child);
+        queue.push(child);
       }
     }
+
+    this.acRoot = this.pendingLemmas.size > 0 ? root : null;
   }
 
   private collectTextNodes(root: Node, target: Text[], seen?: Set<Text>): void {
@@ -239,109 +308,95 @@ export class WordScanner {
     }
   }
 
-  private matchLongestPhrase(
-    content: string,
-    start: number,
-    firstTokenEnd: number,
-    candidates: PhraseCandidate[],
-  ): TextHit | null {
-    let maxExtra = 0;
-    for (let i = 0; i < candidates.length; i += 1) {
-      const c = candidates[i];
-      if (!this.markedLemmas.has(c.lemma)) {
-        maxExtra = c.tokens.length - 1;
-        break;
-      }
-    }
-    if (maxExtra <= 0) return null;
-
-    const lookaheadTokens: string[] = [];
-    const lookaheadEnds: number[] = [];
-    let cursor = firstTokenEnd;
-
-    for (let k = 0; k < maxExtra; k += 1) {
-      WHITESPACE_STICKY_REGEX.lastIndex = cursor;
-      if (!WHITESPACE_STICKY_REGEX.exec(content)) break;
-      TOKEN_STICKY_REGEX.lastIndex = WHITESPACE_STICKY_REGEX.lastIndex;
-      const nextTok = TOKEN_STICKY_REGEX.exec(content);
-      if (!nextTok) break;
-      lookaheadTokens.push(normalizeToken(nextTok[0]));
-      cursor = TOKEN_STICKY_REGEX.lastIndex;
-      lookaheadEnds.push(cursor);
-    }
-
-    if (lookaheadTokens.length === 0) return null;
-
-    for (let i = 0; i < candidates.length; i += 1) {
-      const candidate = candidates[i];
-      if (this.markedLemmas.has(candidate.lemma)) continue;
-      const extraNeeded = candidate.tokens.length - 1;
-      if (lookaheadTokens.length < extraNeeded) continue;
-
-      let allMatch = true;
-      for (let j = 0; j < extraNeeded; j += 1) {
-        if (lookaheadTokens[j] !== candidate.tokens[j + 1]) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) {
-        const phraseEnd = lookaheadEnds[extraNeeded - 1];
-        return {
-          start,
-          end: phraseEnd,
-          matchText: content.slice(start, phraseEnd),
-          lemma: candidate.lemma,
-        };
-      }
-    }
-
-    return null;
-  }
-
-  private findHitsInText(content: string): TextHit[] {
-    const hits: TextHit[] = [];
-    const hasPhrases = this.phraseByFirstWord.size > 0;
-    const hasSingles = this.singleWordToLemma.size > 0;
-    if (!hasPhrases && !hasSingles) return hits;
-
+  private tokenizeText(content: string): TextToken[] {
+    const tokens: TextToken[] = [];
     TOKEN_GLOBAL_REGEX.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = TOKEN_GLOBAL_REGEX.exec(content)) !== null) {
-      if (this.totalMarks + hits.length >= MAX_MARKS_PER_PAGE) break;
-
-      const rawToken = m[0];
+      const raw = m[0];
       const start = m.index;
-      const end = start + rawToken.length;
-      const lower = normalizeToken(rawToken);
+      const end = start + raw.length;
+      const prevEnd = tokens.length > 0 ? tokens[tokens.length - 1].end : -1;
+      tokens.push({
+        norm: normalizeToken(raw),
+        start,
+        end,
+        contiguousFromPrev: prevEnd >= 0 && isPureWhitespaceGap(content, prevEnd, start),
+      });
+    }
+    return tokens;
+  }
 
-      let matchedPhrase = false;
-      if (hasPhrases) {
-        const candidates = this.phraseByFirstWord.get(lower);
-        if (candidates) {
-          const hit = this.matchLongestPhrase(content, start, end, candidates);
-          if (hit) {
-            this.markedLemmas.add(hit.lemma);
-            this.pendingLemmas.delete(hit.lemma);
-            hits.push(hit);
-            TOKEN_GLOBAL_REGEX.lastIndex = hit.end;
-            matchedPhrase = true;
+  private findHitsInText(content: string): TextHit[] {
+    const root = this.acRoot;
+    if (!root || this.pendingLemmas.size === 0) return [];
+
+    const tokens = this.tokenizeText(content);
+    if (tokens.length === 0) return [];
+
+    const candidatesByStart = new Map<number, MatchCandidate[]>();
+    let state = root;
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (i > 0 && !tok.contiguousFromPrev) {
+        state = root;
+      }
+      while (state !== root && !state.children.has(tok.norm)) {
+        state = state.fail!;
+      }
+      state = state.children.get(tok.norm) ?? root;
+
+      let outNode: AcNode | null = state.output !== null ? state : state.dictLink;
+      while (outNode !== null) {
+        const out = outNode.output;
+        if (out !== null && !this.markedLemmas.has(out.lemma)) {
+          const startIdx = i - out.tokenCount + 1;
+          let list = candidatesByStart.get(startIdx);
+          if (!list) {
+            list = [];
+            candidatesByStart.set(startIdx, list);
+          }
+          list.push({ endTokenIdx: i, lemma: out.lemma });
+        }
+        outNode = outNode.dictLink;
+      }
+    }
+
+    if (candidatesByStart.size === 0) return [];
+
+    const hits: TextHit[] = [];
+    let tokenIdx = 0;
+
+    while (tokenIdx < tokens.length && this.totalMarks + hits.length < MAX_MARKS_PER_PAGE) {
+      const candidates = candidatesByStart.get(tokenIdx);
+      let chosen: MatchCandidate | null = null;
+      if (candidates) {
+        // Candidates for a fixed startIdx are appended in increasing endTokenIdx order;
+        // scanning from back to front picks the longest eligible unmarked match.
+        for (let j = candidates.length - 1; j >= 0; j -= 1) {
+          const cand = candidates[j];
+          if (!this.markedLemmas.has(cand.lemma)) {
+            chosen = cand;
+            break;
           }
         }
       }
 
-      if (!matchedPhrase && hasSingles) {
-        const lemma = this.singleWordToLemma.get(lower);
-        if (lemma && !this.markedLemmas.has(lemma)) {
-          this.markedLemmas.add(lemma);
-          this.pendingLemmas.delete(lemma);
-          hits.push({
-            start,
-            end,
-            matchText: rawToken,
-            lemma,
-          });
-        }
+      if (chosen) {
+        this.markedLemmas.add(chosen.lemma);
+        this.deactivateLemma(chosen.lemma);
+        const startOffset = tokens[tokenIdx].start;
+        const endOffset = tokens[chosen.endTokenIdx].end;
+        hits.push({
+          start: startOffset,
+          end: endOffset,
+          matchText: content.slice(startOffset, endOffset),
+          lemma: chosen.lemma,
+        });
+        tokenIdx = chosen.endTokenIdx + 1;
+      } else {
+        tokenIdx += 1;
       }
     }
 
@@ -427,7 +482,7 @@ export class WordScanner {
     if (
       this.totalMarks >= MAX_MARKS_PER_PAGE ||
       this.pendingLemmas.size === 0 ||
-      (this.singleWordToLemma.size === 0 && this.phraseByFirstWord.size === 0)
+      !this.acRoot
     ) {
       this.disconnectObserver();
       return;
@@ -438,18 +493,30 @@ export class WordScanner {
     const seenCandidates = new Set<Node>();
 
     for (const record of records) {
-      if (record.type !== 'childList' || record.addedNodes.length === 0) continue;
-      for (const node of Array.from(record.addedNodes)) {
-        if (seenCandidates.has(node) || !this.scanRoot?.contains(node)) continue;
-        if (node.nodeType === Node.ELEMENT_NODE) {
-          const el = node as Element;
-          if (el.closest(SKIP_ANCESTOR_SELECTOR)) continue;
-          seenCandidates.add(el);
-          addedElements.add(el);
-          candidates.push(el);
-        } else if (node.nodeType === Node.TEXT_NODE) {
-          seenCandidates.add(node);
-          candidates.push(node);
+      if (record.type === 'childList') {
+        if (record.addedNodes.length === 0) continue;
+        for (const node of Array.from(record.addedNodes)) {
+          if (seenCandidates.has(node) || !this.scanRoot?.contains(node)) continue;
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            const el = node as Element;
+            if (el.closest(SKIP_ANCESTOR_SELECTOR)) continue;
+            seenCandidates.add(el);
+            addedElements.add(el);
+            candidates.push(el);
+          } else if (node.nodeType === Node.TEXT_NODE) {
+            seenCandidates.add(node);
+            candidates.push(node);
+          }
+        }
+      } else if (record.type === 'characterData') {
+        const target = record.target;
+        if (
+          target.nodeType === Node.TEXT_NODE &&
+          !seenCandidates.has(target) &&
+          this.scanRoot?.contains(target)
+        ) {
+          seenCandidates.add(target);
+          candidates.push(target);
         }
       }
     }
@@ -493,8 +560,8 @@ export class WordScanner {
     const dueWords = words.filter((w) => ('senses' in w ? isWordDue(w, now) : true));
     if (dueWords.length === 0) return 0;
 
-    this.indexVocabulary(dueWords);
-    if (this.singleWordToLemma.size === 0 && this.phraseByFirstWord.size === 0) {
+    this.compileVocabulary(dueWords);
+    if (!this.acRoot || this.pendingLemmas.size === 0) {
       return 0;
     }
 
@@ -511,7 +578,11 @@ export class WordScanner {
       this.observer = new MutationObserver((records) => {
         this.handleMutations(records);
       });
-      this.observer.observe(root, { childList: true, subtree: true });
+      this.observer.observe(root, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
     }
 
     return this.totalMarks;

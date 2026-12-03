@@ -489,6 +489,136 @@ describe('Phase 5 integration: malicious webpage security & large SPA dynamic DO
         expect(el.outerHTML).toBe(initialSnapshots.get(id));
       }
     });
+
+    it('prunes inline [hidden] and [aria-hidden="true"] descendants from texts, contextBefore, and rendered blocks while preserving hidden DOM spans', async () => {
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <h2 id="mixed-heading">Security Isolation Overview <span id="hd-hidden" hidden>SECRET_HIDDEN_SENTINEL</span><span id="hd-aria" aria-hidden="true">SECRET_ARIA_SENTINEL</span></h2>
+            <p id="mixed-prior">Prior paragraph explains visible prose extraction.<strong><span id="prior-bold-hidden" hidden>SECRET_HIDDEN_SENTINEL</span></strong><span id="prior-aria" aria-hidden="true">SECRET_ARIA_SENTINEL</span></p>
+            <p id="mixed-target">Target paragraph checks <span id="target-hidden" hidden>SECRET_HIDDEN_SENTINEL</span><strong>visible emphasis <span id="target-bold-hidden" hidden>SECRET_HIDDEN_SENTINEL</span></strong> and <span id="target-aria" aria-hidden="true">SECRET_ARIA_SENTINEL</span>clean rendering.</p>
+          </article>
+        </main>
+      `;
+
+      const hiddenSpanIds = [
+        'hd-hidden',
+        'hd-aria',
+        'prior-bold-hidden',
+        'prior-aria',
+        'target-hidden',
+        'target-bold-hidden',
+        'target-aria',
+      ] as const;
+
+      const hiddenSnapshots = new Map<string, string>();
+      for (const id of hiddenSpanIds) {
+        const span = document.getElementById(id);
+        expect(span).not.toBeNull();
+        hiddenSnapshots.set(id, span!.outerHTML);
+      }
+
+      const capturedBatches: Array<{ texts: string[]; contextBefore: string | undefined }> = [];
+      const translateBatch = vi.fn(
+        async (
+          texts: string[],
+          _pageTitle: string,
+          _signal: AbortSignal,
+          options?: { contextBefore?: string },
+        ) => {
+          capturedBatches.push({
+            texts: [...texts],
+            contextBefore: options?.contextBefore,
+          });
+          return texts.map((t, idx) => `安全译文${idx + 1}：${t}`);
+        },
+      );
+
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+      translator.enable();
+
+      expect(ioRecords).toHaveLength(1);
+      const heading = document.getElementById('mixed-heading')!;
+      const priorP = document.getElementById('mixed-prior')!;
+      const targetP = document.getElementById('mixed-target')!;
+      expect(Array.from(ioRecords[0].elements).map((el) => el.id)).toEqual([
+        'mixed-heading',
+        'mixed-prior',
+        'mixed-target',
+      ]);
+
+      // Batch 1: heading + prior paragraph
+      triggerVisible(ioRecords[0], [heading, priorP]);
+      await vi.waitFor(() => {
+        const blocks = Array.from(document.querySelectorAll<HTMLElement>('.lr-bilingual-block'));
+        expect(blocks).toHaveLength(2);
+        expect(blocks.every((b) => b.dataset.lrLoading === 'false')).toBe(true);
+      });
+
+      // Batch 2: target paragraph (receives preceding DOM context from heading + prior paragraph)
+      triggerVisible(ioRecords[0], [targetP]);
+      await vi.waitFor(() => {
+        const blocks = Array.from(document.querySelectorAll<HTMLElement>('.lr-bilingual-block'));
+        expect(blocks).toHaveLength(3);
+        expect(blocks.every((b) => b.dataset.lrLoading === 'false')).toBe(true);
+      });
+
+      expect(capturedBatches).toHaveLength(2);
+      expect(capturedBatches[0].texts).toEqual([
+        'Security Isolation Overview',
+        'Prior paragraph explains visible prose extraction.',
+      ]);
+      expect(capturedBatches[1].texts).toEqual([
+        'Target paragraph checks **visible emphasis** and clean rendering.',
+      ]);
+
+      // Preceding context for batch 2 must include visible heading/prior prose + prior ZH
+      const batch2Context = capturedBatches[1].contextBefore;
+      expect(batch2Context).toBeDefined();
+      expect(batch2Context).toContain('[Heading] Security Isolation Overview');
+      expect(batch2Context).toContain('[Prev] Prior paragraph explains visible prose extraction.');
+      expect(batch2Context).toContain('[Prev ZH]');
+
+      // Hidden sentinels must be 100% absent from every dispatched batch text and contextBefore
+      for (const batch of capturedBatches) {
+        for (const text of batch.texts) {
+          expect(text).not.toContain('SECRET_HIDDEN_SENTINEL');
+          expect(text).not.toContain('SECRET_ARIA_SENTINEL');
+        }
+        if (batch.contextBefore !== undefined) {
+          expect(batch.contextBefore).not.toContain('SECRET_HIDDEN_SENTINEL');
+          expect(batch.contextBefore).not.toContain('SECRET_ARIA_SENTINEL');
+        }
+      }
+
+      // Rendered bilingual blocks contain visible prose and zero hidden sentinels
+      const headingBlock = heading.nextElementSibling as HTMLElement | null;
+      const priorBlock = priorP.nextElementSibling as HTMLElement | null;
+      const targetBlock = targetP.nextElementSibling as HTMLElement | null;
+      expect(headingBlock?.className).toBe('lr-bilingual-block');
+      expect(priorBlock?.className).toBe('lr-bilingual-block');
+      expect(targetBlock?.className).toBe('lr-bilingual-block');
+
+      expect(headingBlock?.textContent).toContain('Security Isolation Overview');
+      expect(priorBlock?.textContent).toContain('Prior paragraph explains visible prose extraction.');
+      expect(targetBlock?.textContent).toContain('Target paragraph checks');
+      expect(targetBlock?.textContent).toContain('visible emphasis');
+      expect(targetBlock?.textContent).toContain('clean rendering.');
+
+      for (const block of [headingBlock, priorBlock, targetBlock]) {
+        expect(block?.textContent).not.toContain('SECRET_HIDDEN_SENTINEL');
+        expect(block?.textContent).not.toContain('SECRET_ARIA_SENTINEL');
+      }
+
+      // Hidden DOM spans inside source elements must remain completely untouched
+      for (const id of hiddenSpanIds) {
+        const span = document.getElementById(id);
+        expect(span).not.toBeNull();
+        expect(span!.outerHTML).toBe(hiddenSnapshots.get(id));
+      }
+    });
   });
 
   describe('Large SPA Compatibility & Dynamic DOM Suite', () => {

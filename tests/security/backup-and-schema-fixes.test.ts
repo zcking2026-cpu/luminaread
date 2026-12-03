@@ -1,5 +1,16 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  makeSentenceDedupeKey,
+  makeSentenceItemId,
+  makeWordSenseDedupeKey,
+  makeWordSenseItemId,
+  type ExportBundleV2,
+  type LearningItem,
+} from '../../src/shared/types/learning';
 import type { FollowUpMessage, SentenceEntry, WordEntry } from '../../src/shared/types/models';
+import type { SentencePuzzle } from '../../src/shared/types/puzzle';
+import { createInitialFsrsCard } from '../../src/shared/srs/fsrs';
+import { listLearningItems } from '../../src/storage/learning-repo';
 import {
   escapeMarkdownText,
   exportToJson,
@@ -935,5 +946,252 @@ describe('Markdown export escaping and safe link formatting (F-006)', () => {
     const container = document.createElement('div');
     container.innerHTML = `<a href="${parsed[0].destination}">link</a>`;
     expect(container.querySelector('a')?.getAttribute('href')).toBe(queryUrl);
+  });
+});
+
+describe('Strict v2 backup reconstruction, cachedPuzzles/imitations validation, and derived key bounds (Phase 4 F-002 / F-004)', () => {
+  beforeEach(async () => {
+    await resetDbForTest();
+  });
+
+  function makeValidPuzzle(sentenceId: string): SentencePuzzle {
+    return {
+      puzzleId: 'puz-valid-1',
+      sentenceId,
+      type: 'structure',
+      prompt: 'Identify the main clause subject.',
+      displaySentence: 'What makes the argument compelling is its restraint.',
+      options: [
+        { id: 'a', label: 'What makes the argument compelling', explanation: 'Nominal clause subject.' },
+        { id: 'b', label: 'the argument', explanation: 'Object inside the clause.' },
+      ],
+      correctOptionId: 'a',
+      hints: ['Find the linking verb is.', 'Look left of is.', 'The entire what-clause is subject.'],
+      walkthrough: 'The whole what-clause acts as subject of is.',
+    };
+  }
+
+  function makeValidV2Bundle(): ExportBundleV2 {
+    const now = 1_700_000_000_000;
+    const word = makeWord();
+    const sense = word.senses[0];
+    const sentence = makeSentence({
+      cachedPuzzles: {
+        structure: {
+          puzzle: makeValidPuzzle('sent_fix_1'),
+          generatedAt: now,
+        },
+      },
+      imitations: [
+        {
+          id: 'imit-1',
+          draft: 'What makes tests reliable is isolation.',
+          feedback: 'Clear contrast structure.',
+          createdAt: now,
+        },
+      ],
+    });
+    const fsrs = createInitialFsrsCard(now);
+
+    const wordItem: LearningItem = {
+      id: makeWordSenseItemId(word.id, sense.senseId),
+      kind: 'word_sense',
+      wordId: word.id,
+      senseId: sense.senseId,
+      senseOrder: 0,
+      lemma: word.lemma,
+      displayWord: word.displayWord,
+      inflections: word.inflections,
+      wordMuted: word.muted,
+      sourceId: sense.sourceUrl,
+      rawSourceUrl: sense.sourceUrl,
+      sourceTitle: sense.sourceTitle,
+      dedupeKey: makeWordSenseDedupeKey(word.lemma, sense.sourceUrl, sense.originalSentence),
+      payload: {
+        kind: 'word_sense',
+        wordForm: sense.wordForm,
+        ...(sense.phonetic !== undefined ? { phonetic: sense.phonetic } : {}),
+        ...(sense.partOfSpeech !== undefined ? { partOfSpeech: sense.partOfSpeech } : {}),
+        contextMeaning: sense.contextMeaning,
+        nuanceNote: sense.nuanceNote,
+        otherSenses: sense.otherSenses,
+        distractors: sense.distractors,
+        originalSentence: sense.originalSentence,
+        surroundingParagraph: sense.surroundingParagraph,
+        followUpHistory: sense.followUpHistory,
+      },
+      fsrs,
+      masteryLevel: sense.masteryLevel,
+      dueAt: fsrs.dueAt,
+      muted: sense.muted,
+      reviewCount: sense.encounterCount,
+      createdAt: sense.createdAt,
+      updatedAt: sense.updatedAt,
+    };
+
+    const sentenceItem: LearningItem = {
+      id: makeSentenceItemId(sentence.id),
+      kind: 'sentence',
+      sentenceId: sentence.id,
+      sourceId: sentence.sourceUrl,
+      rawSourceUrl: sentence.sourceUrl,
+      sourceTitle: sentence.sourceTitle,
+      dedupeKey: makeSentenceDedupeKey(sentence.sourceUrl, sentence.sentence),
+      payload: {
+        kind: 'sentence',
+        sentence: sentence.sentence,
+        translation: sentence.translation,
+        surroundingParagraph: sentence.surroundingParagraph,
+        dissection: sentence.dissection,
+        extensions: sentence.extensions,
+        followUpHistory: sentence.followUpHistory,
+      },
+      fsrs,
+      masteryLevel: sentence.masteryLevel,
+      dueAt: fsrs.dueAt,
+      muted: sentence.muted,
+      reviewCount: sentence.reviewCount,
+      cachedPuzzles: sentence.cachedPuzzles,
+      imitations: sentence.imitations,
+      createdAt: sentence.createdAt,
+      updatedAt: sentence.updatedAt,
+    };
+
+    return {
+      version: 2,
+      exportedAt: now,
+      words: [word],
+      sentences: [sentence],
+      learningItems: [wordItem, sentenceItem],
+      learningSources: [],
+      learningEvents: [],
+    };
+  }
+
+  it('reconstructs v2 learningItems cleanly per-kind without spreading unknown untrusted properties', () => {
+    const base = makeValidV2Bundle();
+    const withExtraProps = JSON.parse(JSON.stringify(base)) as Record<string, unknown>;
+    const items = withExtraProps.learningItems as Array<Record<string, unknown>>;
+    items[0].untrustedExtra = 'should-not-survive';
+    (items[0].payload as Record<string, unknown>).payloadExtra = 'strip-me';
+    items[1].untrustedSentenceExtra = 42;
+
+    const res = validateExportBundleObject(withExtraProps);
+    expect(res.ok).toBe(true);
+    if (res.ok && res.value.bundle.version === 2) {
+      const reconstructedWord = res.value.bundle.learningItems[0] as unknown as Record<string, unknown>;
+      const reconstructedSent = res.value.bundle.learningItems[1] as unknown as Record<string, unknown>;
+      expect('untrustedExtra' in reconstructedWord).toBe(false);
+      expect('payloadExtra' in (reconstructedWord.payload as Record<string, unknown>)).toBe(false);
+      expect('untrustedSentenceExtra' in reconstructedSent).toBe(false);
+      expect(reconstructedSent.cachedPuzzles).toBeDefined();
+      expect(reconstructedSent.imitations).toHaveLength(1);
+    }
+  });
+
+  it('rejects v2 backups with malformed cachedPuzzles, malformed imitations, cross-kind fields, or mismatched derived keys before opening IDB', async () => {
+    const valid = makeValidV2Bundle();
+
+    // 1. cachedPuzzles is an array instead of a PuzzleType-keyed object
+    const arrayPuzzles = structuredClone(valid);
+    (arrayPuzzles.learningItems[1] as unknown as Record<string, unknown>).cachedPuzzles = [];
+    expect(validateExportBundleObject(arrayPuzzles)).toMatchObject({ ok: false, code: 'INVALID_PAYLOAD' });
+
+    // 2. Missing/too few options
+    const badOptions = structuredClone(valid);
+    badOptions.learningItems[1].cachedPuzzles!.structure!.puzzle.options = [
+      { id: 'a', label: 'Only one', explanation: 'Insufficient' },
+    ];
+    expect(validateExportBundleObject(badOptions)).toMatchObject({ ok: false, code: 'INVALID_PAYLOAD' });
+
+    // 3. Duplicate option IDs
+    const dupOptionIds = structuredClone(valid);
+    dupOptionIds.learningItems[1].cachedPuzzles!.structure!.puzzle.options = [
+      { id: 'a', label: 'Opt 1', explanation: 'E1' },
+      { id: 'a', label: 'Opt 2', explanation: 'E2' },
+    ];
+    expect(validateExportBundleObject(dupOptionIds)).toMatchObject({ ok: false, code: 'INVALID_PAYLOAD' });
+
+    // 4. correctOptionId does not match any option id
+    const badCorrectOption = structuredClone(valid);
+    badCorrectOption.learningItems[1].cachedPuzzles!.structure!.puzzle.correctOptionId = 'missing-opt';
+    expect(validateExportBundleObject(badCorrectOption)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    // 5. puzzle.sentenceId mismatches sentenceItem.sentenceId
+    const mismatchedPuzzleSentence = structuredClone(valid);
+    mismatchedPuzzleSentence.learningItems[1].cachedPuzzles!.structure!.puzzle.sentenceId = 'other_sent';
+    expect(validateExportBundleObject(mismatchedPuzzleSentence)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    // 6. Missing / short hints (must be 3 non-empty strings)
+    const missingHints = structuredClone(valid);
+    (missingHints.learningItems[1].cachedPuzzles!.structure!.puzzle as unknown as Record<string, unknown>).hints = [
+      'only one',
+      'only two',
+    ];
+    expect(validateExportBundleObject(missingHints)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    // 7. Malformed cachedPuzzles on bundle.sentences[0] is also rejected
+    const badOnSentenceEntry = structuredClone(valid);
+    badOnSentenceEntry.sentences[0].cachedPuzzles!.structure!.puzzle.correctOptionId = 'nonexistent';
+    expect(validateExportBundleObject(badOnSentenceEntry)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    // 8. Malformed imitations (empty draft / negative createdAt / >50 entries)
+    const emptyDraftImit = structuredClone(valid);
+    emptyDraftImit.learningItems[1].imitations![0].draft = '   ';
+    expect(validateExportBundleObject(emptyDraftImit)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    const tooManyImits = structuredClone(valid);
+    tooManyImits.learningItems[1].imitations = Array.from({ length: 51 }, (_, idx) => ({
+      id: `imit-${idx}`,
+      draft: `Draft ${idx}`,
+      feedback: `Feedback ${idx}`,
+      createdAt: 1_700_000_000_000 + idx,
+    }));
+    expect(validateExportBundleObject(tooManyImits)).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+
+    // 9. Mismatched derived primary key & cross-kind smuggling rejected
+    const mismatchedId = structuredClone(valid);
+    mismatchedId.learningItems[0].id = 'word_sense:wrong:id';
+    expect(validateExportBundleObject(mismatchedId)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    const crossKindField = structuredClone(valid);
+    (crossKindField.learningItems[0] as unknown as Record<string, unknown>).cachedPuzzles =
+      valid.learningItems[1].cachedPuzzles;
+    expect(validateExportBundleObject(crossKindField)).toMatchObject({
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+    });
+
+    // 10. Oversized 2,049-char wordId or >12,300-char derived item.id fails with PAYLOAD_TOO_LARGE
+    const oversizedDerivedId = structuredClone(valid);
+    oversizedDerivedId.learningItems[0].id = `word_sense:${'x'.repeat(12300)}`;
+    expect(validateExportBundleObject(oversizedDerivedId)).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+
+    await expect(importBundleFromJson(JSON.stringify(badCorrectOption))).rejects.toThrow();
+    expect(await listLearningItems()).toHaveLength(0);
   });
 });

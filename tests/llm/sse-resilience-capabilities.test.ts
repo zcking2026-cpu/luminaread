@@ -2,7 +2,11 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { resolveModelCapabilities } from '../../src/llm/capabilities';
 import { readSseStream, type SseFrame } from '../../src/llm/sse-reader';
 import {
+  classifyAttemptFailure,
+  canSafelyAutoRetry,
   isResilientFailure,
+  MAX_RETRY_ATTEMPTS,
+  MAX_RETRY_BUDGET_MS,
   parseRetryAfterMs,
   runWithResilience,
   type AttemptOutcomeClass,
@@ -28,17 +32,10 @@ function makeChunkedSseResponse(chunks: string[], status = 200): Response {
 }
 
 describe('resolveModelCapabilities', () => {
-  it('identifies OpenAI reasoning models with temperature disabled, thinking enabled, and o1-mini system-role restriction', () => {
-    const reasoningModels = [
-      'o1',
-      'o3-mini',
-      'o4-mini',
-      'gpt-5-codex',
-      'deepseek-reasoner',
-      'deepseek-r1',
-    ];
+  it('identifies OpenAI reasoning models with temperature disabled, thinking enabled, decoupled maxTokensParam, and o1-mini system-role restriction', () => {
+    const openAiReasoningModels = ['o1', 'o3-mini', 'o4-mini', 'gpt-5-codex'];
 
-    for (const model of reasoningModels) {
+    for (const model of openAiReasoningModels) {
       const caps = resolveModelCapabilities({
         type: 'openai-compatible',
         baseUrl: 'https://api.openai.com/v1',
@@ -50,7 +47,27 @@ describe('resolveModelCapabilities', () => {
       expect(caps.supportsStreamUsageOptions, model).toBe(true);
       expect(caps.supportsListModels, model).toBe(true);
       expect(caps.maxOutputTokens, model).toBe(8192);
+      expect(caps.maxTokensParam, model).toBe('max_completion_tokens');
     }
+
+    for (const model of ['deepseek-reasoner', 'deepseek-r1']) {
+      const caps = resolveModelCapabilities({
+        type: 'openai-compatible',
+        baseUrl: 'https://api.deepseek.com/v1',
+        model,
+      });
+      expect(caps.supportsTemperature, model).toBe(false);
+      expect(caps.supportsThinking, model).toBe(true);
+      expect(caps.maxTokensParam, model).toBe('max_tokens');
+    }
+
+    const gpt5ChatCaps = resolveModelCapabilities({
+      type: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-5-chat',
+    });
+    expect(gpt5ChatCaps.supportsTemperature).toBe(true);
+    expect(gpt5ChatCaps.maxTokensParam).toBe('max_completion_tokens');
 
     const o1MiniCaps = resolveModelCapabilities({
       type: 'openai-compatible',
@@ -60,6 +77,7 @@ describe('resolveModelCapabilities', () => {
     expect(o1MiniCaps.supportsTemperature).toBe(false);
     expect(o1MiniCaps.supportsThinking).toBe(true);
     expect(o1MiniCaps.supportsSystemRole).toBe(false);
+    expect(o1MiniCaps.maxTokensParam).toBe('max_completion_tokens');
   });
 
   it('identifies standard OpenAI models with temperature and stream usage options enabled', () => {
@@ -75,6 +93,7 @@ describe('resolveModelCapabilities', () => {
         supportsStreamUsageOptions: true,
         supportsThinking: false,
         maxOutputTokens: 8192,
+        maxTokensParam: 'max_tokens',
         supportsSystemRole: true,
         supportsListModels: true,
       });
@@ -88,6 +107,7 @@ describe('resolveModelCapabilities', () => {
       model: 'claude-3-5-sonnet-20241022',
     });
     expect(claude35.maxOutputTokens).toBe(8192);
+    expect(claude35.maxTokensParam).toBe('max_tokens');
     expect(claude35.supportsListModels).toBe(true);
     expect(claude35.supportsThinking).toBe(false);
     expect(claude35.supportsStreamUsageOptions).toBe(false);
@@ -99,6 +119,7 @@ describe('resolveModelCapabilities', () => {
         model: thinkingModel,
       });
       expect(caps.maxOutputTokens, thinkingModel).toBe(8192);
+      expect(caps.maxTokensParam, thinkingModel).toBe('max_tokens');
       expect(caps.supportsListModels, thinkingModel).toBe(true);
       expect(caps.supportsThinking, thinkingModel).toBe(true);
       expect(caps.supportsTemperature, thinkingModel).toBe(true);
@@ -110,6 +131,7 @@ describe('resolveModelCapabilities', () => {
       model: 'claude-3-haiku-20240307',
     });
     expect(claude3Haiku.maxOutputTokens).toBe(4096);
+    expect(claude3Haiku.maxTokensParam).toBe('max_tokens');
     expect(claude3Haiku.supportsListModels).toBe(true);
     expect(claude3Haiku.supportsThinking).toBe(false);
   });
@@ -127,6 +149,7 @@ describe('resolveModelCapabilities', () => {
         supportsStreamUsageOptions: false,
         supportsThinking: true,
         maxOutputTokens: 8192,
+        maxTokensParam: 'max_tokens',
         supportsSystemRole: true,
         supportsListModels: true,
       });
@@ -163,7 +186,7 @@ describe('readSseStream', () => {
     ]);
   });
 
-  it('joins multi-line data fields, preserves event/id/retry, ignores comments, and flushes trailing EOF frame', async () => {
+  it('joins multi-line data fields, preserves event/id/retry, ignores comments, and discards unterminated trailing EOF frames without a blank line', async () => {
     const frames: SseFrame[] = [];
     const response = makeChunkedSseResponse([
       ': keep-alive comment\n',
@@ -174,6 +197,7 @@ describe('readSseStream', () => {
       'data: line 2\n',
       '\n',
       ': another comment\n',
+      'data: trailing-with-single-newline\n',
       'data: trailing-no-newline',
     ]);
 
@@ -188,13 +212,22 @@ describe('readSseStream', () => {
         id: 'evt-1',
         retry: 2500,
       },
-      {
-        event: 'message',
-        data: 'trailing-no-newline',
-        id: 'evt-1',
-        retry: 2500,
-      },
     ]);
+  });
+
+  it('discards buffered data lines at EOF when a terminating blank line never arrives', async () => {
+    const frames: SseFrame[] = [];
+    const response = makeChunkedSseResponse([
+      'data: complete\n\n',
+      'event: message\n',
+      'data: truncated-before-blank-line\n',
+    ]);
+
+    await readSseStream(response, {
+      onFrame: (frame) => frames.push(frame),
+    });
+
+    expect(frames).toEqual([{ event: 'message', data: 'complete' }]);
   });
 
   it('rejects with LlmError(RESPONSE_TOO_LARGE) when stream exceeds maxBytes', async () => {
@@ -569,6 +602,134 @@ describe('resilience (F-011 paid-safe retry boundary)', () => {
     externalController.abort();
     await assertion;
     expect(calls).toBe(1);
+  });
+
+  it('clamps maxRetries to [0, MAX_RETRY_ATTEMPTS] and retryBudgetMs to [0, MAX_RETRY_BUDGET_MS] and enforces remaining budget on Retry-After (F-002)', async () => {
+    vi.useFakeTimers();
+    expect(MAX_RETRY_ATTEMPTS).toBe(2);
+    expect(MAX_RETRY_BUDGET_MS).toBe(8_000);
+
+    // 1) Oversized maxRetries (10 -> 2): at most 3 calls total
+    let cappedCalls = 0;
+    const cappedPromise = runWithResilience({
+      totalTimeoutMs: 30_000,
+      maxRetries: 10,
+      retryBudgetMs: 60_000,
+      baseBackoffMs: 100,
+      isIdempotentMethod: false,
+      execute: async () => {
+        cappedCalls += 1;
+        throw createHttpStatusError('Service Unavailable', 503);
+      },
+    });
+    const cappedAssertion = expect(cappedPromise).rejects.toSatisfy(
+      (err: unknown) => isResilientFailure(err) && err.attempts === 3,
+    );
+    await vi.advanceTimersByTimeAsync(100 + 200);
+    await cappedAssertion;
+    expect(cappedCalls).toBe(3);
+
+    // 2) Negative maxRetries (-3 -> 0): strictly 1 call
+    let negativeCalls = 0;
+    await expect(
+      runWithResilience({
+        totalTimeoutMs: 10_000,
+        maxRetries: -3,
+        isIdempotentMethod: false,
+        execute: async () => {
+          negativeCalls += 1;
+          throw createHttpStatusError('Service Unavailable', 503);
+        },
+      }),
+    ).rejects.toSatisfy((err: unknown) => isResilientFailure(err) && err.attempts === 1);
+    expect(negativeCalls).toBe(1);
+
+    // 3) Oversized retryBudgetMs (99_999 -> 8_000) fails fast when Retry-After = 9_000 > 8_000
+    let overBudgetCalls = 0;
+    await expect(
+      runWithResilience({
+        totalTimeoutMs: 120_000,
+        maxRetries: 2,
+        retryBudgetMs: 99_999,
+        isIdempotentMethod: false,
+        execute: async () => {
+          overBudgetCalls += 1;
+          throw createHttpStatusError('Too Many Requests', 429, 9_000);
+        },
+      }),
+    ).rejects.toSatisfy((err: unknown) => isResilientFailure(err) && err.attempts === 1);
+    expect(overBudgetCalls).toBe(1);
+
+    // 4) Negative retryBudgetMs (-500 -> 0) prevents retry when backoff > 0
+    let negBudgetCalls = 0;
+    await expect(
+      runWithResilience({
+        totalTimeoutMs: 10_000,
+        maxRetries: 2,
+        retryBudgetMs: -500,
+        baseBackoffMs: 100,
+        isIdempotentMethod: false,
+        execute: async () => {
+          negBudgetCalls += 1;
+          throw createHttpStatusError('Service Unavailable', 503);
+        },
+      }),
+    ).rejects.toSatisfy((err: unknown) => isResilientFailure(err) && err.attempts === 1);
+    expect(negBudgetCalls).toBe(1);
+
+    // 5) Retry-After fitting remaining budget retries once, then second Retry-After exceeding remaining fails immediately
+    let budgetStepCalls = 0;
+    const budgetStepPromise = runWithResilience({
+      totalTimeoutMs: 60_000,
+      maxRetries: 2,
+      retryBudgetMs: 8_000,
+      isIdempotentMethod: false,
+      execute: async ({ attempt }) => {
+        budgetStepCalls += 1;
+        if (attempt === 0) {
+          throw createHttpStatusError('Too Many Requests', 429, 5_000);
+        }
+        throw createHttpStatusError('Too Many Requests', 429, 4_000);
+      },
+    });
+    const budgetStepAssertion = expect(budgetStepPromise).rejects.toSatisfy(
+      (err: unknown) => isResilientFailure(err) && err.attempts === 2,
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    await budgetStepAssertion;
+    expect(budgetStepCalls).toBe(2);
+
+    // 6) Non-idempotent helper classification never treats 502/504/timeout/TypeError as confirmed_unexecuted
+    for (const params of [
+      {
+        error: createHttpStatusError('Bad Gateway', 502),
+        status: 502,
+        responseAccepted: false,
+        isIdempotentMethod: false,
+        timedOut: false,
+        abortedByCaller: false,
+      },
+      {
+        error: new TypeError('Failed to fetch'),
+        responseAccepted: false,
+        isIdempotentMethod: false,
+        timedOut: false,
+        abortedByCaller: false,
+      },
+    ]) {
+      const outcome = classifyAttemptFailure(params);
+      expect(outcome).toBe('unknown_outcome');
+      expect(
+        canSafelyAutoRetry({
+          outcome,
+          error: params.error,
+          status: params.status,
+          isIdempotentMethod: false,
+          timedOut: params.timedOut,
+          abortedByCaller: false,
+        }),
+      ).toBe(false);
+    }
   });
 });
 

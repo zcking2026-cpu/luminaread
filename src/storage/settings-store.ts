@@ -289,6 +289,15 @@ function sanitizeCustomModelPricing(raw: unknown): Record<string, ModelPrice> {
       clean[trimmedKey] = {
         inputPerMillionUsd: val.inputPerMillionUsd,
         outputPerMillionUsd: val.outputPerMillionUsd,
+        ...(val.cachedInputPerMillionUsd !== undefined
+          ? { cachedInputPerMillionUsd: val.cachedInputPerMillionUsd }
+          : {}),
+        ...(val.cacheCreationPerMillionUsd !== undefined
+          ? { cacheCreationPerMillionUsd: val.cacheCreationPerMillionUsd }
+          : {}),
+        ...(val.reasoningPerMillionUsd !== undefined
+          ? { reasoningPerMillionUsd: val.reasoningPerMillionUsd }
+          : {}),
       };
       count += 1;
     }

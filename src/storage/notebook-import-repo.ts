@@ -6,11 +6,14 @@ import {
   makeWordSenseItemId,
   UNKNOWN_LEARNING_SOURCE_ID,
   type AnyExportBundle,
+  type CachedSentencePuzzles,
+  type ImitationRecord,
   type LearningEvent,
   type LearningItem,
   type LearningSource,
 } from '../shared/types/learning';
 import type { ImportNotebookResult } from '../shared/types/messages';
+import type { PuzzleType } from '../shared/types/puzzle';
 import { normalizeLemma } from '../shared/utils/text';
 import {
   validateExportBundleJson,
@@ -25,6 +28,86 @@ function makeImportId(prefix: string): string {
     return `${prefix}_${crypto.randomUUID()}`;
   }
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const PUZZLE_TYPE_KEYS: readonly PuzzleType[] = ['structure', 'nuance', 'pivot'];
+const MAX_MERGED_IMITATIONS_PER_SENTENCE = 50;
+
+function rebindCachedPuzzlesSentenceId(
+  cachedPuzzles: CachedSentencePuzzles | undefined,
+  sentenceId: string,
+): CachedSentencePuzzles | undefined {
+  if (!cachedPuzzles) return undefined;
+  const out: CachedSentencePuzzles = {};
+  let hasAny = false;
+  for (const key of PUZZLE_TYPE_KEYS) {
+    const entry = cachedPuzzles[key];
+    if (!entry) continue;
+    hasAny = true;
+    out[key] = {
+      ...entry,
+      puzzle: {
+        ...entry.puzzle,
+        sentenceId,
+      },
+    };
+  }
+  return hasAny ? out : undefined;
+}
+
+function mergeCachedPuzzlesForSentence(
+  existing: CachedSentencePuzzles | undefined,
+  incoming: CachedSentencePuzzles | undefined,
+  resolvedSentenceId: string,
+): { merged: CachedSentencePuzzles | undefined; changed: boolean } {
+  const reboundExisting = rebindCachedPuzzlesSentenceId(existing, resolvedSentenceId);
+  const reboundIncoming = rebindCachedPuzzlesSentenceId(incoming, resolvedSentenceId);
+  if (!reboundExisting && !reboundIncoming) {
+    return { merged: undefined, changed: false };
+  }
+  const merged: CachedSentencePuzzles = {};
+  let changed = false;
+  for (const key of PUZZLE_TYPE_KEYS) {
+    const exEntry = reboundExisting?.[key];
+    const inEntry = reboundIncoming?.[key];
+    if (exEntry) {
+      merged[key] = exEntry;
+      if (existing?.[key]?.puzzle.sentenceId !== resolvedSentenceId) {
+        changed = true;
+      }
+    } else if (inEntry) {
+      merged[key] = inEntry;
+      changed = true;
+    }
+  }
+  return { merged, changed };
+}
+
+function mergeImitationsForSentence(
+  existing: ImitationRecord[] | undefined,
+  incoming: ImitationRecord[] | undefined,
+): { merged: ImitationRecord[] | undefined; changed: boolean } {
+  if (!incoming || incoming.length === 0) {
+    return { merged: existing, changed: false };
+  }
+  const base = existing ? existing.map((rec) => ({ ...rec })) : [];
+  const seenIds = new Set(base.map((rec) => rec.id));
+  let changed = false;
+  for (const rec of incoming) {
+    if (!seenIds.has(rec.id)) {
+      seenIds.add(rec.id);
+      base.push({ ...rec });
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return { merged: existing, changed: false };
+  }
+  base.sort((a, b) => b.createdAt - a.createdAt);
+  return {
+    merged: base.slice(0, MAX_MERGED_IMITATIONS_PER_SENTENCE),
+    changed: true,
+  };
 }
 
 function mergeNormalizedInflections(
@@ -58,7 +141,7 @@ async function importValidatedBundleAtomic(
     const existingItems = await itemStore.getAll();
     const existingWordByLemma = new Map<string, LearningItem[]>();
     const existingWordIds = new Set<string>();
-    const existingSentenceByDedupe = new Set<string>();
+    const existingSentenceByDedupe = new Map<string, LearningItem>();
     const existingSentenceIds = new Set<string>();
 
     for (const item of existingItems) {
@@ -70,7 +153,7 @@ async function importValidatedBundleAtomic(
           else existingWordByLemma.set(item.lemma, [item]);
         }
       } else if (item.kind === 'sentence') {
-        existingSentenceByDedupe.add(item.dedupeKey);
+        existingSentenceByDedupe.set(item.dedupeKey, item);
         if (item.sentenceId) existingSentenceIds.add(item.sentenceId);
       }
     }
@@ -101,12 +184,18 @@ async function importValidatedBundleAtomic(
     if (bundle.version === 2) {
       for (const li of bundle.learningItems) {
         if (li.kind === 'word_sense' && li.wordId && li.senseId) {
-          v2ItemsByWordSense.set(`${li.wordId}::${li.senseId}`, li);
+          v2ItemsByWordSense.set(makeWordSenseItemId(li.wordId, li.senseId), li);
         } else if (li.kind === 'sentence' && li.sentenceId) {
           v2ItemsBySentence.set(li.sentenceId, li);
         }
       }
     }
+
+    const incomingItemIdToResolved = new Map<
+      string,
+      { itemId: string; targetId: string; senseId?: string }
+    >();
+    const incomingSentenceIdToResolved = new Map<string, string>();
 
     for (const word of bundle.words) {
       const normalizedLemma = normalizeLemma(word.lemma);
@@ -125,7 +214,7 @@ async function importValidatedBundleAtomic(
       const existingSiblings = existingWordByLemma.get(normalizedLemma);
       if (existingSiblings && existingSiblings.length > 0) {
         const targetWordId = existingSiblings[0].wordId ?? makeImportId('word');
-        const existingKeys = new Set(existingSiblings.map((s) => s.dedupeKey));
+        const existingByDedupe = new Map(existingSiblings.map((s) => [s.dedupeKey, s]));
         const usedSenseIds = new Set(existingSiblings.map((s) => s.senseId ?? ''));
         const mergedInflections = mergeNormalizedInflections(
           existingSiblings.flatMap((s) => s.inflections ?? []),
@@ -149,20 +238,28 @@ async function importValidatedBundleAtomic(
         let nextSenseOrder =
           existingSiblings.reduce((max, s, idx) => Math.max(max, s.senseOrder ?? idx), -1) + 1;
         for (const s of sanitizedSenses) {
+          const incomingItemId = makeWordSenseItemId(word.id, s.senseId);
           const dedupeKey = makeWordSenseDedupeKey(
             normalizedLemma,
             s.sourceUrl,
             s.originalSentence,
           );
-          if (existingKeys.has(dedupeKey)) continue;
+          const matchedExisting = existingByDedupe.get(dedupeKey);
+          if (matchedExisting) {
+            incomingItemIdToResolved.set(incomingItemId, {
+              itemId: matchedExisting.id,
+              targetId: matchedExisting.wordId ?? targetWordId,
+              senseId: matchedExisting.senseId ?? s.senseId,
+            });
+            continue;
+          }
           let uniqueSenseId = s.senseId;
           while (usedSenseIds.has(uniqueSenseId)) {
             uniqueSenseId = makeImportId('sense');
           }
           usedSenseIds.add(uniqueSenseId);
-          existingKeys.add(dedupeKey);
 
-          const v2Match = v2ItemsByWordSense.get(`${word.id}::${s.senseId}`);
+          const v2Match = v2ItemsByWordSense.get(incomingItemId);
           const sourceId = trackSource(s.sourceUrl, s.sourceTitle, s.createdAt, s.updatedAt);
           const fsrs =
             v2Match?.fsrs ??
@@ -175,8 +272,14 @@ async function importValidatedBundleAtomic(
               createdAt: s.createdAt,
               now: s.updatedAt,
             });
+          const resolvedItemId = makeWordSenseItemId(targetWordId, uniqueSenseId);
+          incomingItemIdToResolved.set(incomingItemId, {
+            itemId: resolvedItemId,
+            targetId: targetWordId,
+            senseId: uniqueSenseId,
+          });
           const item: LearningItem = {
-            id: makeWordSenseItemId(targetWordId, uniqueSenseId),
+            id: resolvedItemId,
             kind: 'word_sense',
             wordId: targetWordId,
             senseId: uniqueSenseId,
@@ -214,6 +317,7 @@ async function importValidatedBundleAtomic(
           };
           await itemStore.put(item);
           existingSiblings.push(item);
+          existingByDedupe.set(dedupeKey, item);
         }
         wordsMerged += 1;
       } else {
@@ -224,12 +328,13 @@ async function importValidatedBundleAtomic(
 
         let freshSenseOrder = 0;
         for (const s of sanitizedSenses) {
+          const incomingItemId = makeWordSenseItemId(word.id, s.senseId);
           let uniqueSenseId = s.senseId;
           while (usedSenseIds.has(uniqueSenseId)) {
             uniqueSenseId = makeImportId('sense');
           }
           usedSenseIds.add(uniqueSenseId);
-          const v2Match = v2ItemsByWordSense.get(`${word.id}::${s.senseId}`);
+          const v2Match = v2ItemsByWordSense.get(incomingItemId);
           const sourceId = trackSource(s.sourceUrl, s.sourceTitle, s.createdAt, s.updatedAt);
           const fsrs =
             v2Match?.fsrs ??
@@ -242,8 +347,14 @@ async function importValidatedBundleAtomic(
               createdAt: s.createdAt,
               now: s.updatedAt,
             });
+          const resolvedItemId = makeWordSenseItemId(targetWordId, uniqueSenseId);
+          incomingItemIdToResolved.set(incomingItemId, {
+            itemId: resolvedItemId,
+            targetId: targetWordId,
+            senseId: uniqueSenseId,
+          });
           const item: LearningItem = {
-            id: makeWordSenseItemId(targetWordId, uniqueSenseId),
+            id: resolvedItemId,
             kind: 'word_sense',
             wordId: targetWordId,
             senseId: uniqueSenseId,
@@ -291,13 +402,52 @@ async function importValidatedBundleAtomic(
       const safeSourceUrl = sanitizeHttpUrl(sentence.sourceUrl) ?? '';
       const trimmedSentence = sentence.sentence.trim();
       const dedupeKey = makeSentenceDedupeKey(safeSourceUrl, trimmedSentence);
-      if (existingSentenceByDedupe.has(dedupeKey)) {
+      const incomingItemId = makeSentenceItemId(sentence.id);
+      const v2Match = v2ItemsBySentence.get(sentence.id);
+      const existingMatch = existingSentenceByDedupe.get(dedupeKey);
+
+      if (existingMatch) {
+        const resolvedSentenceId = existingMatch.sentenceId ?? sentence.id;
+        incomingSentenceIdToResolved.set(sentence.id, resolvedSentenceId);
+        incomingItemIdToResolved.set(incomingItemId, {
+          itemId: existingMatch.id,
+          targetId: resolvedSentenceId,
+        });
+
+        const { merged: mergedPuzzles, changed: puzzlesChanged } = mergeCachedPuzzlesForSentence(
+          existingMatch.cachedPuzzles,
+          v2Match?.cachedPuzzles ?? sentence.cachedPuzzles,
+          resolvedSentenceId,
+        );
+        const { merged: mergedImitations, changed: imitationsChanged } =
+          mergeImitationsForSentence(
+            existingMatch.imitations,
+            v2Match?.imitations ?? sentence.imitations,
+          );
+
+        if (puzzlesChanged || imitationsChanged) {
+          const updatedExisting: LearningItem = {
+            ...existingMatch,
+            ...(mergedPuzzles !== undefined ? { cachedPuzzles: mergedPuzzles } : {}),
+            ...(mergedImitations !== undefined ? { imitations: mergedImitations } : {}),
+            updatedAt: Math.max(existingMatch.updatedAt, sentence.updatedAt),
+          };
+          await itemStore.put(updatedExisting);
+          existingSentenceByDedupe.set(dedupeKey, updatedExisting);
+        }
         continue;
       }
+
       const targetId = existingSentenceIds.has(sentence.id)
         ? makeImportId('sent')
         : sentence.id;
-      const v2Match = v2ItemsBySentence.get(sentence.id);
+      incomingSentenceIdToResolved.set(sentence.id, targetId);
+      const resolvedItemId = makeSentenceItemId(targetId);
+      incomingItemIdToResolved.set(incomingItemId, {
+        itemId: resolvedItemId,
+        targetId,
+      });
+
       const sourceId = trackSource(
         safeSourceUrl,
         sentence.sourceTitle,
@@ -315,12 +465,16 @@ async function importValidatedBundleAtomic(
           createdAt: sentence.createdAt,
           now: sentence.updatedAt,
         });
-      const cachedPuzzles = v2Match?.cachedPuzzles ?? sentence.cachedPuzzles;
+      const resolvedSentenceId = incomingSentenceIdToResolved.get(sentence.id) ?? targetId;
+      const cachedPuzzles = rebindCachedPuzzlesSentenceId(
+        v2Match?.cachedPuzzles ?? sentence.cachedPuzzles,
+        resolvedSentenceId,
+      );
       const imitations = v2Match?.imitations ?? sentence.imitations;
       const item: LearningItem = {
-        id: makeSentenceItemId(targetId),
+        id: resolvedItemId,
         kind: 'sentence',
-        sentenceId: targetId,
+        sentenceId: resolvedSentenceId,
         sourceId,
         rawSourceUrl: safeSourceUrl,
         sourceTitle: sentence.sourceTitle,
@@ -347,8 +501,8 @@ async function importValidatedBundleAtomic(
         updatedAt: sentence.updatedAt,
       };
       await itemStore.put(item);
-      existingSentenceByDedupe.add(dedupeKey);
-      existingSentenceIds.add(targetId);
+      existingSentenceByDedupe.set(dedupeKey, item);
+      existingSentenceIds.add(resolvedSentenceId);
       sentencesAdded += 1;
     }
 
@@ -376,12 +530,21 @@ async function importValidatedBundleAtomic(
       }
     }
 
-    // Restore non-conflicting v2 learningEvents atomically
+    // Restore non-conflicting v2 learningEvents atomically, remapping linked item references
     if (bundle.version === 2 && bundle.learningEvents.length > 0) {
       for (const evt of bundle.learningEvents) {
         const existingEvt = await eventStore.get(evt.id);
         if (!existingEvt) {
-          const toPut: LearningEvent = { ...evt };
+          const resolved =
+            evt.itemId !== null ? incomingItemIdToResolved.get(evt.itemId) : undefined;
+          const toPut: LearningEvent = resolved
+            ? {
+                ...evt,
+                itemId: resolved.itemId,
+                targetId: resolved.targetId,
+                senseId: evt.targetType === 'word' ? (resolved.senseId ?? evt.senseId) : null,
+              }
+            : { ...evt };
           await eventStore.put(toPut);
         }
       }

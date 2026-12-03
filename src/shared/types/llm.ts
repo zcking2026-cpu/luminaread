@@ -41,6 +41,7 @@ export type LlmErrorCode =
   | 'INVALID_URL'
   | 'PERMISSION_DENIED'
   | 'RESPONSE_TOO_LARGE'
+  | 'INVALID_REQUEST'
   | 'AUTH_ERROR'
   | 'FORBIDDEN_ORIGIN'
   | 'RATE_LIMIT'
@@ -55,15 +56,16 @@ export interface LlmModelCapabilities {
   supportsStreamUsageOptions: boolean;
   supportsThinking: boolean;
   maxOutputTokens: number;
+  maxTokensParam: 'max_tokens' | 'max_completion_tokens';
   supportsSystemRole: boolean;
   supportsListModels: boolean;
 }
 
 export type LlmStreamEvent =
-  | { type: 'delta'; text: string }
-  | { type: 'thinking'; text: string }
+  | { type: 'text_delta'; text: string }
+  | { type: 'thinking_delta'; text: string }
   | { type: 'usage'; usage: RawUsage }
-  | { type: 'finish'; reason: LlmFinishReason }
+  | { type: 'done'; reason: LlmFinishReason }
   | { type: 'error'; code: LlmErrorCode; message: string; status?: number };
 
 export interface LlmChatResult {

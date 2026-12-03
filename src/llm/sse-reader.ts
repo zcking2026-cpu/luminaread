@@ -3,7 +3,7 @@ import {
   MAX_STREAM_RESPONSE_BYTES,
   readBoundedText,
 } from './http-safety';
-import { LlmError } from './types';
+import { LlmError, markTransportDisconnectError } from './types';
 
 export interface SseFrame {
   event: string;
@@ -70,11 +70,12 @@ class SseLineDecoder {
   }
 
   finish(): void {
-    if (this.pendingLine.length > 0) {
-      this.processLine(this.pendingLine);
-      this.pendingLine = '';
-    }
-    this.dispatchFrame();
+    // Per WHATWG EventSource spec, events are only dispatched on a blank line.
+    // Discard any unterminated trailing line or buffered fields at EOF.
+    this.pendingLine = '';
+    this.trailingCr = false;
+    this.eventType = 'message';
+    this.dataLines = [];
   }
 
   private processLine(line: string): void {
@@ -231,11 +232,24 @@ export async function readSseStream(
 
   try {
     while (true) {
-      const { done, value } = await readChunkWithGuards(
-        reader,
-        options.signal,
-        options.idleTimeoutMs,
-      );
+      let chunkResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunkResult = await readChunkWithGuards(
+          reader,
+          options.signal,
+          options.idleTimeoutMs,
+        );
+      } catch (readErr) {
+        const isAbort =
+          typeof readErr === 'object' &&
+          readErr !== null &&
+          (readErr as { name?: unknown }).name === 'AbortError';
+        if (!(readErr instanceof LlmError) && !isAbort) {
+          markTransportDisconnectError(readErr);
+        }
+        throw readErr;
+      }
+      const { done, value } = chunkResult;
       if (done) break;
       if (value && value.byteLength > 0) {
         totalBytes += value.byteLength;

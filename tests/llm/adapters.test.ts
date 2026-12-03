@@ -5,7 +5,8 @@ import {
 } from '../../src/llm/adapters/openai-compatible';
 import { geminiAdapter } from '../../src/llm/adapters/gemini';
 import { anthropicAdapter } from '../../src/llm/adapters/anthropic';
-import type { RawUsage } from '../../src/llm/types';
+import { createLlmClient } from '../../src/llm/client';
+import type { LlmFinishReason, RawUsage } from '../../src/llm/types';
 import type { ProviderConfig } from '../../src/shared/types/settings';
 
 function makeSseResponse(chunks: string[], status = 200): Response {
@@ -290,11 +291,11 @@ describe('LLM adapters', () => {
   it('OpenAI-compatible 400->400 and 400->429 do NOT cache stream_options downgrade', async () => {
     const fetchMock = vi
       .fn()
-      // Call 1: 400 -> 400
-      .mockResolvedValueOnce(new Response('bad 1', { status: 400 }))
+      // Call 1: affirmative stream_options 400 -> 400
+      .mockResolvedValueOnce(new Response('unsupported parameter: stream_options', { status: 400 }))
       .mockResolvedValueOnce(new Response('bad 2', { status: 400 }))
-      // Call 2: still sends stream_options -> 400 -> 429
-      .mockResolvedValueOnce(new Response('bad 3', { status: 400 }))
+      // Call 2: still sends stream_options -> affirmative 400 -> 429
+      .mockResolvedValueOnce(new Response('unknown field include_usage', { status: 400 }))
       .mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
       // Call 3: still sends stream_options -> 200
       .mockResolvedValueOnce(
@@ -469,5 +470,234 @@ describe('LLM adapters', () => {
       promptTokens: 80,
       completionTokens: 1,
     });
+  });
+
+  it('OpenAI-compatible refuses stream_options fallback on generic 400s and enforces shared send budget on affirmative 400s (F-004)', async () => {
+    // 1) Generic 400s ('Bad Request', '', invalid model) MUST NOT resend or cache downgrade
+    const genericFetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('Bad Request', { status: 400 }))
+      .mockResolvedValueOnce(new Response('', { status: 400 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: 'invalid model', param: 'model' } }), {
+          status: 400,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeSseResponse(['data: {"choices":[{"delta":{"content":"Still has options"}}]}\n\n', 'data: [DONE]\n\n']),
+      );
+    vi.stubGlobal('fetch', genericFetch);
+
+    for (let i = 0; i < 3; i += 1) {
+      await expect(
+        openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: 'hi' }], {}),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    const afterGeneric = await openAiCompatibleAdapter.streamChat(
+      baseOpenAiConfig,
+      [{ role: 'user', content: 'hi' }],
+      {},
+    );
+    expect(afterGeneric).toBe('Still has options');
+    expect(genericFetch).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(genericFetch.mock.calls[3][1].body).stream_options).toEqual({
+      include_usage: true,
+    });
+
+    // 2) Affirmative structured JSON param 400 counts against shared send budget in createLlmClient:
+    //    400(stream_options) -> fallback(no stream_options) -> 429 -> retry keeps downgraded shape -> 200 (3 total sends)
+    resetStreamOptionsDowngradeCacheForTest();
+    const sharedBudgetFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { message: 'Extra inputs are not permitted', param: 'stream_options.include_usage' },
+          }),
+          { status: 400 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response('slow down', { status: 429, headers: { 'Retry-After': '0' } }),
+      )
+      .mockResolvedValueOnce(
+        makeSseResponse(['data: {"choices":[{"delta":{"content":"Budget OK"}}]}\n\n', 'data: [DONE]\n\n']),
+      );
+    vi.stubGlobal('fetch', sharedBudgetFetch);
+
+    const res = await createLlmClient(baseOpenAiConfig).streamChat(
+      [{ role: 'user', content: 'hi' }],
+    );
+    expect(res).toBe('Budget OK');
+    expect(sharedBudgetFetch).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(sharedBudgetFetch.mock.calls[0][1].body).stream_options).toEqual({
+      include_usage: true,
+    });
+    expect(JSON.parse(sharedBudgetFetch.mock.calls[1][1].body).stream_options).toBeUndefined();
+    expect(JSON.parse(sharedBudgetFetch.mock.calls[2][1].body).stream_options).toBeUndefined();
+
+    // 3) Budget exhaustion: 429 -> 429 -> affirmative 400 does NOT exceed 3 total sends, and maxRetries=0 does not resend
+    resetStreamOptionsDowngradeCacheForTest();
+    const exhaustedFetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('rl 1', { status: 429, headers: { 'Retry-After': '0' } }))
+      .mockResolvedValueOnce(new Response('rl 2', { status: 429, headers: { 'Retry-After': '0' } }))
+      .mockResolvedValueOnce(new Response('unsupported stream_options', { status: 400 }));
+    vi.stubGlobal('fetch', exhaustedFetch);
+
+    await expect(
+      createLlmClient(baseOpenAiConfig).streamChat([{ role: 'user', content: 'hi' }]),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(exhaustedFetch).toHaveBeenCalledTimes(3);
+
+    const zeroRetryFetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('unsupported stream_options', { status: 400 }));
+    vi.stubGlobal('fetch', zeroRetryFetch);
+    await expect(
+      createLlmClient(baseOpenAiConfig).streamChat([{ role: 'user', content: 'hi' }], {
+        maxRetries: 0,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(zeroRetryFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks provider completion strictly across OpenAI, Anthropic, and Gemini without coercing unconfirmed EOF to stop (F-005)', async () => {
+    // OpenAI:
+    //  1) [DONE] without explicit finish_reason -> onFinish('stop')
+    //  2) finish_reason: 'length' + [DONE] -> onFinish('length')
+    //  3) EOF with neither [DONE] nor finish_reason -> onFinish NOT called
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse(['data: {"choices":[{"delta":{"content":"A"}}]}\n\n', 'data: [DONE]\n\n']),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"B"},"finish_reason":"length"}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"C"},"finish_reason":null}]}\n\n',
+          ]),
+        ),
+    );
+
+    const oaiFinish1: LlmFinishReason[] = [];
+    await openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: '1' }], {
+      onFinish: (r) => oaiFinish1.push(r),
+    });
+    expect(oaiFinish1).toEqual(['stop']);
+
+    const oaiFinish2: LlmFinishReason[] = [];
+    await openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: '2' }], {
+      onFinish: (r) => oaiFinish2.push(r),
+    });
+    expect(oaiFinish2).toEqual(['length']);
+
+    const oaiFinish3: LlmFinishReason[] = [];
+    await openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: '3' }], {
+      onFinish: (r) => oaiFinish3.push(r),
+    });
+    expect(oaiFinish3).toEqual([]);
+
+    // Anthropic:
+    //  1) message_stop without stop_reason -> onFinish('stop')
+    //  2) message_delta(max_tokens) + message_stop -> onFinish('length')
+    //  3) EOF without message_stop and without terminal stop_reason -> onFinish NOT called
+    const antCfg: ProviderConfig = {
+      id: 'anthropic',
+      name: 'Claude',
+      type: 'anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'sk-ant',
+      model: 'claude-3-5-sonnet-latest',
+      stripOriginHeader: false,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"A"}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"B"}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"C"}}\n\n',
+          ]),
+        ),
+    );
+
+    const antFinish1: LlmFinishReason[] = [];
+    await anthropicAdapter.streamChat(antCfg, [{ role: 'user', content: '1' }], {
+      onFinish: (r) => antFinish1.push(r),
+    });
+    expect(antFinish1).toEqual(['stop']);
+
+    const antFinish2: LlmFinishReason[] = [];
+    await anthropicAdapter.streamChat(antCfg, [{ role: 'user', content: '2' }], {
+      onFinish: (r) => antFinish2.push(r),
+    });
+    expect(antFinish2).toEqual(['length']);
+
+    const antFinish3: LlmFinishReason[] = [];
+    await anthropicAdapter.streamChat(antCfg, [{ role: 'user', content: '3' }], {
+      onFinish: (r) => antFinish3.push(r),
+    });
+    expect(antFinish3).toEqual([]);
+
+    // Gemini:
+    //  1) explicit MAX_TOKENS -> onFinish('length')
+    //  2) EOF with FINISH_REASON_UNSPECIFIED / missing finishReason -> onFinish NOT called
+    const gemCfg: ProviderConfig = {
+      id: 'gemini',
+      name: 'Gemini',
+      type: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'g-key',
+      model: 'gemini-2.5-flash',
+      stripOriginHeader: false,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"Cut off"}]},"finishReason":"MAX_TOKENS"}]}\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"Partial"}]},"finishReason":"FINISH_REASON_UNSPECIFIED"}]}\n\n',
+          ]),
+        ),
+    );
+
+    const gemFinish1: LlmFinishReason[] = [];
+    await geminiAdapter.streamChat(gemCfg, [{ role: 'user', content: '1' }], {
+      onFinish: (r) => gemFinish1.push(r),
+    });
+    expect(gemFinish1).toEqual(['length']);
+
+    const gemFinish2: LlmFinishReason[] = [];
+    await geminiAdapter.streamChat(gemCfg, [{ role: 'user', content: '2' }], {
+      onFinish: (r) => gemFinish2.push(r),
+    });
+    expect(gemFinish2).toEqual([]);
   });
 });

@@ -67,7 +67,7 @@ export type LearningItemPayload = WordSenseLearningPayload | SentenceLearningPay
 export interface LearningItem {
   /**
    * Deterministic primary key:
-   * - Word sense: `word_sense:${word.id}:${sense.senseId}`
+   * - Word sense: `word_sense:${escapeLearningKeyComponent(word.id)}:${escapeLearningKeyComponent(sense.senseId)}`
    * - Sentence: `sentence:${sentence.id}`
    */
   id: string;
@@ -128,12 +128,24 @@ export type AnyExportBundle = ExportBundle | ExportBundleV2;
 
 export const UNKNOWN_LEARNING_SOURCE_ID = 'source:unknown';
 
+export function escapeLearningKeyComponent(value: string): string {
+  return value.replace(/%/g, '%25').replace(/:/g, '%3A');
+}
+
+export function unescapeLearningKeyComponent(value: string): string {
+  return value.replace(/%3A/gi, ':').replace(/%25/g, '%');
+}
+
 export function makeWordSenseItemId(wordId: string, senseId: string): string {
-  return `word_sense:${wordId}:${senseId}`;
+  return `word_sense:${escapeLearningKeyComponent(wordId)}:${escapeLearningKeyComponent(senseId)}`;
 }
 
 export function makeSentenceItemId(sentenceId: string): string {
   return `sentence:${sentenceId}`;
+}
+
+export function makeEventId(logId: string): string {
+  return `event:${logId}`;
 }
 
 export function makeWordSenseDedupeKey(

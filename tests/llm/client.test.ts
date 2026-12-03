@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createLlmClient } from '../../src/llm/client';
 import { resetStreamOptionsDowngradeCacheForTest } from '../../src/llm/adapters/openai-compatible';
-import { LlmError } from '../../src/llm/types';
+import { LlmError, type LlmFinishReason, type LlmStreamEvent } from '../../src/llm/types';
 import { estimateMessagesTokens, estimateTextTokens } from '../../src/shared/utils/pricing';
 import type { ProviderConfig } from '../../src/shared/types/settings';
 
@@ -402,11 +402,13 @@ describe('LLM client usage normalization and partialUsage', () => {
     }
     expect(caughtAfterUsage).toBeInstanceOf(LlmError);
     expect((caughtAfterUsage as LlmError).code).toBe('NETWORK_ERROR');
+    expect((caughtAfterUsage as LlmError).unknownOutcome).toBe(true);
     expect((caughtAfterUsage as LlmError).partialUsage).toEqual({
       promptTokens: 55,
       completionTokens: 4,
       totalTokens: 59,
       source: 'api',
+      unknownOutcome: true,
     });
 
     // 3) Pre-res.ok HTTP 401 and 429 must NOT attach partialUsage
@@ -462,5 +464,219 @@ describe('LLM client usage normalization and partialUsage', () => {
       totalTokens: 12,
       source: 'api',
     });
+  });
+
+  it('ignores local idempotencyKey for paid POST retries and enforces clamped maxRetries/retryBudgetMs (F-002)', async () => {
+    // 1) Paid POST with idempotencyKey MUST NOT retry on 502, 504, or post-send TypeError
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
+      .mockResolvedValueOnce(new Response('gateway timeout', { status: 504 }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = createLlmClient(localMagpie);
+    await expect(
+      client.complete([{ role: 'user', content: 'paid 502' }], { idempotencyKey: 'local-key-1' }),
+    ).rejects.toMatchObject({ status: 502, unknownOutcome: true });
+    await expect(
+      client.complete([{ role: 'user', content: 'paid 504' }], { idempotencyKey: 'local-key-2' }),
+    ).rejects.toMatchObject({ status: 504, unknownOutcome: true });
+    await expect(
+      client.complete([{ role: 'user', content: 'paid net' }], { idempotencyKey: 'local-key-3' }),
+    ).rejects.toMatchObject({ code: 'NETWORK_ERROR', unknownOutcome: true });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // 2) Oversized retryBudgetMs (60_000 -> 8_000) still rejects Retry-After > 8_000 immediately
+    const fetchRateLimit = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('slow', { status: 429, headers: { 'Retry-After': '9' } }));
+    vi.stubGlobal('fetch', fetchRateLimit);
+
+    await expect(
+      client.complete([{ role: 'user', content: 'cap test' }], {
+        maxRetries: 10,
+        retryBudgetMs: 60_000,
+      }),
+    ).rejects.toMatchObject({ code: 'RATE_LIMIT', status: 429 });
+    expect(fetchRateLimit).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves unknownOutcome on partial-output mid-stream TIMEOUT/disconnect, and avoids false unknownOutcome on explicit provider error or partial ABORTED (F-003)', async () => {
+    const messages = [{ role: 'user' as const, content: 'Translate carefully.' }];
+
+    // 1) Mid-stream TIMEOUT after partial text -> partialUsage retains counts AND unknownOutcome: true on both
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeFailingSseResponse(
+          ['data: {"choices":[{"delta":{"content":"Partial translated"}}]}\n\n'],
+          new LlmError('TIMEOUT', 'idle timeout'),
+        ),
+      ),
+    );
+
+    let caughtTimeout: unknown;
+    try {
+      await createLlmClient(localMagpie).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtTimeout = err;
+    }
+    expect(caughtTimeout).toBeInstanceOf(LlmError);
+    expect((caughtTimeout as LlmError).code).toBe('TIMEOUT');
+    expect((caughtTimeout as LlmError).unknownOutcome).toBe(true);
+    expect((caughtTimeout as LlmError).partialUsage).toEqual({
+      promptTokens: estimateMessagesTokens(messages),
+      completionTokens: estimateTextTokens('Partial translated'),
+      totalTokens: estimateMessagesTokens(messages) + estimateTextTokens('Partial translated'),
+      source: 'estimated',
+      unknownOutcome: true,
+    });
+
+    // 2) Explicit provider terminal error mid-stream (Anthropic event: error after message_start + delta)
+    //    Retains partial usage WITHOUT falsely setting unknownOutcome: true
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeSseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":1}}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Half"}}\n\n',
+          'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+        ]),
+      ),
+    );
+
+    let caughtProviderMid: unknown;
+    try {
+      await createLlmClient(anthropicConfig).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtProviderMid = err;
+    }
+    expect(caughtProviderMid).toBeInstanceOf(LlmError);
+    expect((caughtProviderMid as LlmError).code).toBe('PROVIDER_ERROR');
+    expect((caughtProviderMid as LlmError).unknownOutcome).toBeUndefined();
+    expect((caughtProviderMid as LlmError).partialUsage).toEqual({
+      promptTokens: 50,
+      completionTokens: 1,
+      totalTokens: 51,
+      source: 'api',
+    });
+
+    // 3) Explicit provider terminal error before any output (HTTP 200 { error }) -> no partialUsage, no unknownOutcome
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ error: { type: 'rate_limit_error', message: 'Quota hit' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+
+    let caughtProviderZero: unknown;
+    try {
+      await createLlmClient(localMagpie).complete(messages, { maxRetries: 0 });
+    } catch (err) {
+      caughtProviderZero = err;
+    }
+    expect(caughtProviderZero).toBeInstanceOf(LlmError);
+    expect((caughtProviderZero as LlmError).code).toBe('RATE_LIMIT');
+    expect((caughtProviderZero as LlmError).unknownOutcome).toBeUndefined();
+    expect((caughtProviderZero as LlmError).partialUsage).toBeUndefined();
+
+    // 4) Intentional caller ABORTED AFTER partial text -> retains partialUsage WITHOUT unknownOutcome: true
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeFailingSseResponse(
+          ['data: {"choices":[{"delta":{"content":"Stopped early"}}]}\n\n'],
+          Object.assign(new Error('user aborted'), { name: 'AbortError' }),
+        ),
+      ),
+    );
+
+    let caughtPartialAbort: unknown;
+    try {
+      await createLlmClient(localMagpie).streamChatWithUsage(messages);
+    } catch (err) {
+      caughtPartialAbort = err;
+    }
+    expect(caughtPartialAbort).toBeInstanceOf(LlmError);
+    expect((caughtPartialAbort as LlmError).code).toBe('ABORTED');
+    expect((caughtPartialAbort as LlmError).unknownOutcome).toBeUndefined();
+    expect((caughtPartialAbort as LlmError).partialUsage?.unknownOutcome).toBeUndefined();
+    expect((caughtPartialAbort as LlmError).partialUsage?.completionTokens).toBe(
+      estimateTextTokens('Stopped early'),
+    );
+  });
+
+  it('emits typed LlmStreamEvent with single terminal done event and preserves unknown finishReason on unconfirmed streaming EOF (F-001, F-005)', async () => {
+    // 1) Unconfirmed EOF (no [DONE] and no finish_reason) preserves finishReason='unknown' and emits ONE done event
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeSseResponse(['data: {"choices":[{"delta":{"content":"Truncated stream"}}]}\n\n']),
+      ),
+    );
+
+    const eventsUnknown: LlmStreamEvent[] = [];
+    const finishReasonsUnknown: LlmFinishReason[] = [];
+    const unknownRes = await createLlmClient(localMagpie).stream(
+      [{ role: 'user', content: 'hi' }],
+      {
+        onEvent: (ev) => eventsUnknown.push(ev),
+        onFinish: (r) => finishReasonsUnknown.push(r),
+      },
+    );
+
+    expect(unknownRes.text).toBe('Truncated stream');
+    expect(unknownRes.finishReason).toBe('unknown');
+    expect(finishReasonsUnknown).toEqual(['unknown']);
+    expect(eventsUnknown).toEqual([
+      { type: 'text_delta', text: 'Truncated stream' },
+      { type: 'done', reason: 'unknown' },
+    ]);
+
+    // 2) Confirmed stream with finish_reason + [DONE] emits strictly ONE done event
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+      ),
+    );
+
+    const eventsDone: LlmStreamEvent[] = [];
+    const finishReasonsDone: LlmFinishReason[] = [];
+    const doneRes = await createLlmClient(localMagpie).stream(
+      [{ role: 'user', content: 'hi' }],
+      {
+        onEvent: (ev) => eventsDone.push(ev),
+        onFinish: (r) => finishReasonsDone.push(r),
+      },
+    );
+
+    expect(doneRes.finishReason).toBe('stop');
+    expect(finishReasonsDone).toEqual(['stop']);
+    expect(eventsDone.filter((e) => e.type === 'done')).toEqual([{ type: 'done', reason: 'stop' }]);
+
+    // 3) Non-streaming chat() retains valid JSON finishReason
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'JSON reply' }, finish_reason: 'length' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+    const jsonRes = await createLlmClient(localMagpie).complete([{ role: 'user', content: 'hi' }]);
+    expect(jsonRes.text).toBe('JSON reply');
+    expect(jsonRes.finishReason).toBe('length');
   });
 });

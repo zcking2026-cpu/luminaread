@@ -10,15 +10,20 @@ import {
 import { parseRetryAfterMs } from '../resilience';
 import { readSseStream } from '../sse-reader';
 import {
+  classifyLlmError,
   createHttpStatusError,
   LlmError,
+  normalizeLlmUsage,
+  type ClassifiedLlmError,
   type LlmAdapterChatResult,
   type LlmFinishReason,
   type LlmMessage,
+  type LlmModelCapabilities,
   type LlmProviderAdapter,
   type ModelInfo,
   type RawUsage,
   type StreamOptions,
+  type TokenUsage,
 } from '../types';
 
 interface AnthropicUsagePayload {
@@ -221,7 +226,8 @@ async function parseAnthropicSseResponse(
   let thinking = '';
   const runningUsage: RawUsage = {};
   let hasUsage = false;
-  let finishReason: LlmFinishReason = 'unknown';
+  let seenMessageStop = false;
+  let seenStopReason: LlmFinishReason | undefined;
 
   await readSseStream(res, {
     signal: options.signal,
@@ -278,18 +284,28 @@ async function parseAnthropicSseResponse(
           options.onUsage?.({ ...runningUsage });
         }
         const mapped = mapAnthropicStopReason(parsed.delta?.stop_reason);
-        if (mapped) {
-          finishReason = mapped;
-          options.onFinish?.(mapped);
+        if (mapped !== undefined) {
+          seenStopReason = mapped;
         }
+        return;
+      }
+
+      if (parsed.type === 'message_stop') {
+        seenMessageStop = true;
       }
     },
   });
 
+  const resolvedFinish: LlmFinishReason | undefined =
+    seenStopReason ?? (seenMessageStop ? 'stop' : undefined);
+  if (resolvedFinish !== undefined) {
+    options.onFinish?.(resolvedFinish);
+  }
+
   return {
     text: full,
     ...(thinking ? { thinking } : {}),
-    finishReason,
+    finishReason: resolvedFinish ?? 'unknown',
     ...(hasUsage ? { usage: { ...runningUsage } } : {}),
   };
 }
@@ -340,14 +356,13 @@ async function parseAnthropicJsonResponse(
   }
 
   const mappedFinish = mapAnthropicStopReason(data.stop_reason);
-  if (mappedFinish) {
-    options.onFinish?.(mappedFinish);
-  }
+  const resolvedFinish: LlmFinishReason = mappedFinish ?? 'stop';
+  options.onFinish?.(resolvedFinish);
 
   return {
     text,
     ...(thinking ? { thinking } : {}),
-    finishReason: mappedFinish ?? 'unknown',
+    finishReason: resolvedFinish,
     ...(hasUsage ? { usage } : {}),
   };
 }
@@ -355,10 +370,30 @@ async function parseAnthropicJsonResponse(
 export const anthropicAdapter = {
   id: 'anthropic' as const,
 
+  capabilities(config: ProviderConfig): LlmModelCapabilities {
+    return resolveModelCapabilities(config);
+  },
+
+  classifyError(
+    err: unknown,
+    config: ProviderConfig,
+    timedOut = false,
+  ): ClassifiedLlmError {
+    return classifyLlmError(err, config, timedOut);
+  },
+
+  normalizeUsage(
+    raw: RawUsage | null | undefined,
+    messages: LlmMessage[],
+    outputText: string,
+  ): TokenUsage {
+    return normalizeLlmUsage(raw, messages, outputText);
+  },
+
   async streamChat(
     config: ProviderConfig,
     messages: LlmMessage[],
-    options: StreamOptions,
+    options: StreamOptions = {},
   ): Promise<string> {
     const resolved = resolveAndValidateLlmEndpoint(config.baseUrl, '/messages');
     if (!resolved.ok) {
@@ -392,7 +427,7 @@ export const anthropicAdapter = {
   async chat(
     config: ProviderConfig,
     messages: LlmMessage[],
-    options: Omit<StreamOptions, 'onDelta'>,
+    options: Omit<StreamOptions, 'onDelta'> = {},
   ): Promise<LlmAdapterChatResult> {
     const resolved = resolveAndValidateLlmEndpoint(config.baseUrl, '/messages');
     if (!resolved.ok) {

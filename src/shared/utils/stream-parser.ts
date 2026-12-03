@@ -1,7 +1,14 @@
-import type { ParsedSentencePayload, ParsedWordPayload } from '../types/messages';
+import type {
+  FollowUpMeta,
+  ImitationFeedbackMeta,
+  ParsedSentencePayload,
+  ParsedWordPayload,
+} from '../types/messages';
 import type { SentencePuzzle } from '../types/puzzle';
 import {
-  validateBatchTranslationsArray,
+  validateFollowUpMeta,
+  validateImitationFeedbackMeta,
+  validatePositionalBatchTranslations,
   validateSentenceAnalysisOutput,
   validateSentencePuzzleOutput,
   validateWordAnalysisOutput,
@@ -10,28 +17,45 @@ import {
 export const META_DELIMITER = '<<<LUMINAREAD_JSON>>>';
 export const SECTION_MARKER_PREFIX = '<<<P';
 export const SECTION_MARKER_REGEX = /^[ \t]*<<<P(\d+)>>>[ \t]*/gm;
+const MAX_META_JSON_CHARS = 8_192;
 
-export function splitStreamOutput(raw: string): { prose: string; jsonText: string | null } {
+export function splitStreamProseAndMeta(
+  raw: string,
+  options?: { streaming?: boolean },
+): { prose: string; metaJson: string | null; hasDelimiter: boolean } {
   const exactIdx = raw.indexOf(META_DELIMITER);
   if (exactIdx >= 0) {
     return {
       prose: raw.slice(0, exactIdx).trimEnd(),
-      jsonText: raw.slice(exactIdx + META_DELIMITER.length).trim(),
+      metaJson: raw.slice(exactIdx + META_DELIMITER.length).trim(),
+      hasDelimiter: true,
     };
   }
 
   // Hide any partial prefix of META_DELIMITER accumulating at the tail while streaming
+  // (down to single "<" when streaming=true so split "<" + "<<" + "<LUMINAREAD_JSON>>>" never flashes)
+  const minPrefixLen = options?.streaming ? 1 : 3;
   const maxCheck = Math.min(raw.length, META_DELIMITER.length - 1);
-  for (let len = maxCheck; len >= 3; len--) {
+  for (let len = maxCheck; len >= minPrefixLen; len--) {
     if (raw.endsWith(META_DELIMITER.slice(0, len))) {
       return {
         prose: raw.slice(0, raw.length - len).trimEnd(),
-        jsonText: null,
+        metaJson: null,
+        hasDelimiter: false,
       };
     }
   }
 
-  return { prose: raw, jsonText: null };
+  return { prose: raw, metaJson: null, hasDelimiter: false };
+}
+
+export function getStreamingProsePrefix(raw: string): string {
+  return splitStreamProseAndMeta(raw, { streaming: true }).prose;
+}
+
+export function splitStreamOutput(raw: string): { prose: string; jsonText: string | null } {
+  const { prose, metaJson } = splitStreamProseAndMeta(raw, { streaming: false });
+  return { prose, jsonText: metaJson };
 }
 
 function extractJsonObject(text: string): unknown | null {
@@ -98,6 +122,24 @@ export function parseSentenceAnalysis(
   };
 }
 
+export function parseFollowUpMeta(metaJson: string): FollowUpMeta | null {
+  const trimmed = metaJson.trim();
+  if (!trimmed || trimmed.length > MAX_META_JSON_CHARS) {
+    return null;
+  }
+  const parsed = extractJsonObject(trimmed);
+  return validateFollowUpMeta(parsed);
+}
+
+export function parseImitationFeedbackMeta(metaJson: string): ImitationFeedbackMeta | null {
+  const trimmed = metaJson.trim();
+  if (!trimmed || trimmed.length > MAX_META_JSON_CHARS) {
+    return null;
+  }
+  const parsed = extractJsonObject(trimmed);
+  return validateImitationFeedbackMeta(parsed);
+}
+
 function parseTopLevelJsonArray(text: string): unknown[] | null {
   const cleaned = stripOuterCodeFences(text).trim();
   if (!cleaned.startsWith('[') || !cleaned.endsWith(']')) {
@@ -118,9 +160,11 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
 
   // Only treat as JSON array when the response itself is a top-level JSON array,
   // never plucking an incidental "[1, 2]" array embedded inside translated prose (F-014).
+  // Preserve positional slot alignment so an invalid early element never shifts later indices (F-008).
   const parsedArray = parseTopLevelJsonArray(unwrapped);
   if (parsedArray !== null) {
-    return validateBatchTranslationsArray(parsedArray, expectedCount) ?? [];
+    const slots = validatePositionalBatchTranslations(parsedArray, expectedCount);
+    return slots ? slots.map((slot) => slot ?? '') : [];
   }
 
   // Single-section response without <<<P1>>>: NEVER split on newlines and truncate bullets 2..N.
@@ -170,7 +214,9 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
     }
 
     if (!started || grouped.length === 0) return null;
-    return grouped.map((item) => item.trim()).filter(Boolean).slice(0, expectedCount);
+    const trimmed = grouped.map((item) => item.trim()).slice(0, expectedCount);
+    if (trimmed.every((item) => item.length === 0)) return null;
+    return trimmed;
   };
 
   const bracketed = tryGroupByPattern(/^\[(\d+)\]\s+(.*)$/, false);
@@ -365,7 +411,7 @@ function createSectionMarkerRegex(): RegExp {
 }
 
 export interface SectionedTranslationPushResult {
-  completed: Record<number, string>;
+  completed: Readonly<Record<number, string>>;
   newlyCompleted: Array<{ index: number; text: string }>;
   partial?: { index: number; text: string };
 }
@@ -428,6 +474,11 @@ export class SectionedTranslationStreamParser {
   private activeLeadingState: 'checking' | 'resolved' = 'checking';
   private activeLeadingBuf = '';
   private activeCleanText = '';
+  private activeVisibleEnd = 0;
+  private activeRecentTail = '';
+  private cachedPartialVisibleEnd = -1;
+  private cachedPartialText = '';
+  private readonly wsTrimCache = new Map<number, number>();
 
   constructor(expectedCount: number) {
     this.expectedCount =
@@ -436,7 +487,7 @@ export class SectionedTranslationStreamParser {
 
   push(chunk: string): SectionedTranslationPushResult {
     if (this.expectedCount <= 0) {
-      return { completed: {}, newlyCompleted: [] };
+      return { completed: this.completed, newlyCompleted: [] };
     }
 
     const newlyCompleted: Array<{ index: number; text: string }> = [];
@@ -450,14 +501,14 @@ export class SectionedTranslationStreamParser {
     const partialText = this.getPartialText();
     if (this.activeIndex !== null && partialText) {
       return {
-        completed: { ...this.completed },
+        completed: this.completed,
         newlyCompleted,
         partial: { index: this.activeIndex, text: partialText },
       };
     }
 
     return {
-      completed: { ...this.completed },
+      completed: this.completed,
       newlyCompleted,
     };
   }
@@ -868,6 +919,17 @@ export class SectionedTranslationStreamParser {
     }
   }
 
+  private resetActiveSectionBuffers(): void {
+    this.activeLeadingState = 'checking';
+    this.activeLeadingBuf = '';
+    this.activeCleanText = '';
+    this.activeVisibleEnd = 0;
+    this.activeRecentTail = '';
+    this.cachedPartialVisibleEnd = -1;
+    this.cachedPartialText = '';
+    this.wsTrimCache.clear();
+  }
+
   private handleMarker(
     idx: number,
     newlyCompleted: Array<{ index: number; text: string }>,
@@ -881,9 +943,7 @@ export class SectionedTranslationStreamParser {
         newlyCompleted.push({ index: this.activeIndex, text: body });
       }
       this.activeIndex = null;
-      this.activeLeadingState = 'checking';
-      this.activeLeadingBuf = '';
-      this.activeCleanText = '';
+      this.resetActiveSectionBuffers();
     }
 
     if (idx < 0 || idx >= this.expectedCount) {
@@ -903,9 +963,7 @@ export class SectionedTranslationStreamParser {
 
     this.seenIndices.add(idx);
     this.activeIndex = idx;
-    this.activeLeadingState = 'checking';
-    this.activeLeadingBuf = '';
-    this.activeCleanText = '';
+    this.resetActiveSectionBuffers();
   }
 
   private appendActiveText(text: string): void {
@@ -913,7 +971,19 @@ export class SectionedTranslationStreamParser {
       return;
     }
     if (this.activeLeadingState === 'resolved') {
+      const prevLen = this.activeCleanText.length;
       this.activeCleanText += text;
+      if (text.length >= 32) {
+        this.activeRecentTail = text.slice(-32);
+      } else {
+        const combinedTail = this.activeRecentTail + text;
+        this.activeRecentTail =
+          combinedTail.length > 32 ? combinedTail.slice(-32) : combinedTail;
+      }
+      const trimmedLocalEnd = trimTrailingWhitespaceEnd(text, text.length);
+      if (trimmedLocalEnd > 0) {
+        this.activeVisibleEnd = prevLen + trimmedLocalEnd;
+      }
       return;
     }
     this.activeLeadingBuf += text;
@@ -937,27 +1007,74 @@ export class SectionedTranslationStreamParser {
         return;
       }
       this.activeCleanText = trimmed;
+      this.activeVisibleEnd = trimTrailingWhitespaceEnd(trimmed, trimmed.length);
+      this.activeRecentTail = trimmed.length > 32 ? trimmed.slice(-32) : trimmed;
+      this.cachedPartialVisibleEnd = -1;
+      this.cachedPartialText = '';
+      this.wsTrimCache.clear();
       this.activeLeadingBuf = '';
       this.activeLeadingState = 'resolved';
       return;
     }
   }
 
+  private cachedTrimTrailingWhitespaceEnd(text: string, end: number): number {
+    const cached = this.wsTrimCache.get(end);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const trimmed = trimTrailingWhitespaceEnd(text, end);
+    if (end - trimmed >= 16) {
+      if (this.wsTrimCache.size >= 64) {
+        this.wsTrimCache.clear();
+      }
+      this.wsTrimCache.set(end, trimmed);
+    }
+    return trimmed;
+  }
+
+  private tailMightBeWrapperOrFence(tail: string): boolean {
+    if (this.hasLeadingFence && tail.endsWith('```')) {
+      return true;
+    }
+    const lower = tail.toLowerCase();
+    for (const tag of CLOSING_WRAPPER_TAGS) {
+      const maxCheck = Math.min(lower.length, tag.length);
+      for (let len = maxCheck; len >= 2; len--) {
+        if (lower.endsWith(tag.slice(0, len))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private getPartialText(): string {
     if (this.activeIndex === null || this.activeLeadingState !== 'resolved') {
       return '';
     }
-
-    const text = this.activeCleanText;
-    let end = trimTrailingWhitespaceEnd(text, text.length);
-    if (end === 0) {
+    if (this.activeVisibleEnd === 0) {
       return '';
     }
+    if (this.cachedPartialVisibleEnd === this.activeVisibleEnd) {
+      return this.cachedPartialText;
+    }
 
+    const text = this.activeCleanText;
+    if (
+      this.activeVisibleEnd === text.length &&
+      !this.tailMightBeWrapperOrFence(this.activeRecentTail)
+    ) {
+      this.cachedPartialVisibleEnd = this.activeVisibleEnd;
+      this.cachedPartialText = text;
+      return text;
+    }
+
+    let end = this.activeVisibleEnd;
     while (end > 0) {
       let changed = false;
       if (this.hasLeadingFence && end >= 3 && text.slice(end - 3, end) === '```') {
-        end = trimTrailingWhitespaceEnd(text, end - 3);
+        end = this.cachedTrimTrailingWhitespaceEnd(text, end - 3);
         changed = true;
         continue;
       }
@@ -966,17 +1083,30 @@ export class SectionedTranslationStreamParser {
       const strippedTail = stripTrailingPartialTag(tail, CLOSING_WRAPPER_TAGS);
       if (strippedTail.length < tail.length) {
         const cut = tail.length - strippedTail.length;
-        end = trimTrailingWhitespaceEnd(text, end - cut);
+        end = this.cachedTrimTrailingWhitespaceEnd(text, end - cut);
         changed = true;
       }
       if (!changed) break;
     }
 
-    if (end === 0) {
-      return '';
-    }
-    return end === text.length ? text : text.slice(0, end);
+    const result = end === 0 ? '' : end === text.length ? text : text.slice(0, end);
+    this.cachedPartialVisibleEnd = this.activeVisibleEnd;
+    this.cachedPartialText = result;
+    return result;
   }
+}
+
+export function shouldEmitPartialProgress(
+  nextLength: number,
+  lastEmittedLength: number | undefined,
+): boolean {
+  if (nextLength <= 0) {
+    return false;
+  }
+  if (lastEmittedLength === undefined) {
+    return true;
+  }
+  return nextLength >= Math.max(lastEmittedLength + 32, Math.ceil(lastEmittedLength * 1.5));
 }
 
 export function createSectionedTranslationParser(

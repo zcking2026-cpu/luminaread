@@ -1,12 +1,19 @@
-import type {
-  AnyExportBundle,
-  FsrsCardState,
-  FsrsRating,
-  FsrsState,
-  LearningEvent,
-  LearningItem,
-  LearningItemKind,
-  LearningSource,
+import {
+  makeSentenceItemId,
+  makeWordSenseItemId,
+  type AnyExportBundle,
+  type CachedSentencePuzzles,
+  type FsrsCardState,
+  type FsrsRating,
+  type FsrsState,
+  type ImitationRecord,
+  type LearningEvent,
+  type LearningItem,
+  type LearningItemKind,
+  type LearningSource,
+  type PersistedPuzzle,
+  type SentenceLearningPayload,
+  type WordSenseLearningPayload,
 } from '../types/learning';
 import type {
   ImportNotebookResult,
@@ -28,7 +35,7 @@ import type {
   WordEntry,
   WordSense,
 } from '../types/models';
-import type { PuzzleType } from '../types/puzzle';
+import type { PuzzleOption, PuzzleType, SentencePuzzle } from '../types/puzzle';
 import type {
   ApiKeyAction,
   BilingualStyle,
@@ -83,6 +90,16 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_OBJECT_DEPTH = 24;
 const MAX_ID_CHARS = 128;
 const MAX_PERSISTED_RECORD_ID_CHARS = 2048;
+const MAX_DERIVED_WORD_SENSE_ITEM_ID_CHARS =
+  'word_sense:'.length +
+  MAX_PERSISTED_RECORD_ID_CHARS * 3 +
+  1 +
+  MAX_PERSISTED_RECORD_ID_CHARS * 3;
+const MAX_DERIVED_SENTENCE_ITEM_ID_CHARS =
+  'sentence:'.length + MAX_PERSISTED_RECORD_ID_CHARS;
+const MAX_DERIVED_EVENT_ID_CHARS =
+  'event:'.length + MAX_PERSISTED_RECORD_ID_CHARS;
+const MAX_DERIVED_ITEM_ID_CHARS = MAX_DERIVED_WORD_SENSE_ITEM_ID_CHARS;
 const MAX_TOKEN_CHARS = 256;
 const MAX_URL_CHARS = 2048;
 const MAX_DOMAIN_CHARS = 253;
@@ -91,6 +108,16 @@ const MAX_MODEL_NAME_CHARS = 256;
 const MAX_PROVIDER_NAME_CHARS = 200;
 const MAX_FINGERPRINT_CHARS = 512;
 const MAX_PUZZLE_TYPE_LABEL_CHARS = 64;
+const MIN_PUZZLE_OPTIONS = 2;
+const MAX_PUZZLE_OPTIONS = 6;
+const MAX_PUZZLE_OPTION_ID_CHARS = 128;
+const MAX_PUZZLE_OPTION_LABEL_CHARS = 2000;
+const MAX_PUZZLE_OPTION_EXPLANATION_CHARS = 2000;
+const MAX_PUZZLE_PROMPT_CHARS = 4000;
+const MAX_PUZZLE_DISPLAY_SENTENCE_CHARS = 8000;
+const MAX_PUZZLE_HINT_CHARS = 2000;
+const MAX_PUZZLE_WALKTHROUGH_CHARS = 8000;
+const MAX_PERSISTED_IMITATIONS_PER_SENTENCE = 50;
 const MAX_PHONETIC_CHARS = 120;
 const MAX_POS_CHARS = 64;
 const MAX_MEANING_CHARS = 500;
@@ -628,6 +655,13 @@ function validateWordSense(
   );
   if (!nextEligibleAt.ok) return nextEligibleAt;
 
+  let fsrs: FsrsCardState | undefined;
+  if (forBackup && raw.fsrs !== undefined) {
+    const fsrsRes = validateFsrsCardState(raw.fsrs, `${field}.fsrs`);
+    if (!fsrsRes.ok) return fsrsRes;
+    fsrs = fsrsRes.value;
+  }
+
   const muted = validateBoolean(raw.muted, `${field}.muted`);
   if (!muted.ok) return muted;
 
@@ -658,6 +692,7 @@ function validateWordSense(
       ? { lastEncounteredAt: lastEncounteredAt.value }
       : {}),
     ...(nextEligibleAt.value !== undefined ? { nextEligibleAt: nextEligibleAt.value } : {}),
+    ...(fsrs !== undefined ? { fsrs } : {}),
     muted: muted.value,
     createdAt: createdAt.value,
     updatedAt: updatedAt.value,
@@ -835,6 +870,31 @@ function validateSentenceEntry(
   );
   if (!nextEligibleAt.ok) return nextEligibleAt;
 
+  let fsrs: FsrsCardState | undefined;
+  let cachedPuzzles: CachedSentencePuzzles | undefined;
+  let imitations: ImitationRecord[] | undefined;
+  if (forBackup) {
+    if (raw.fsrs !== undefined) {
+      const fsrsRes = validateFsrsCardState(raw.fsrs, `${field}.fsrs`);
+      if (!fsrsRes.ok) return fsrsRes;
+      fsrs = fsrsRes.value;
+    }
+    if (raw.cachedPuzzles !== undefined) {
+      const puzzlesRes = validateCachedSentencePuzzles(
+        raw.cachedPuzzles,
+        `${field}.cachedPuzzles`,
+        id.value,
+      );
+      if (!puzzlesRes.ok) return puzzlesRes;
+      cachedPuzzles = puzzlesRes.value;
+    }
+    if (raw.imitations !== undefined) {
+      const imitRes = validateImitationRecords(raw.imitations, `${field}.imitations`);
+      if (!imitRes.ok) return imitRes;
+      imitations = imitRes.value;
+    }
+  }
+
   const muted = validateBoolean(raw.muted, `${field}.muted`);
   if (!muted.ok) return muted;
 
@@ -860,6 +920,9 @@ function validateSentenceEntry(
       reviewCount: reviewCount.value,
       ...(lastReviewedAt.value !== undefined ? { lastReviewedAt: lastReviewedAt.value } : {}),
       ...(nextEligibleAt.value !== undefined ? { nextEligibleAt: nextEligibleAt.value } : {}),
+      ...(fsrs !== undefined ? { fsrs } : {}),
+      ...(cachedPuzzles !== undefined ? { cachedPuzzles } : {}),
+      ...(imitations !== undefined ? { imitations } : {}),
       muted: muted.value,
       createdAt: createdAt.value,
       updatedAt: updatedAt.value,
@@ -1091,9 +1154,34 @@ function validateCustomModelPricing(
       { min: 0 },
     );
     if (!output.ok) return output;
+    const cachedInput = validateOptionalFiniteNumber(
+      val.cachedInputPerMillionUsd,
+      `${field}[${key}].cachedInputPerMillionUsd`,
+      { min: 0 },
+    );
+    if (!cachedInput.ok) return cachedInput;
+    const cacheCreation = validateOptionalFiniteNumber(
+      val.cacheCreationPerMillionUsd,
+      `${field}[${key}].cacheCreationPerMillionUsd`,
+      { min: 0 },
+    );
+    if (!cacheCreation.ok) return cacheCreation;
+    const reasoning = validateOptionalFiniteNumber(
+      val.reasoningPerMillionUsd,
+      `${field}[${key}].reasoningPerMillionUsd`,
+      { min: 0 },
+    );
+    if (!reasoning.ok) return reasoning;
     out[key] = {
       inputPerMillionUsd: input.value,
       outputPerMillionUsd: output.value,
+      ...(cachedInput.value !== undefined
+        ? { cachedInputPerMillionUsd: cachedInput.value }
+        : {}),
+      ...(cacheCreation.value !== undefined
+        ? { cacheCreationPerMillionUsd: cacheCreation.value }
+        : {}),
+      ...(reasoning.value !== undefined ? { reasoningPerMillionUsd: reasoning.value } : {}),
     };
   }
   return ok(out);
@@ -2563,25 +2651,356 @@ function validateLearningSourceEntry(
   });
 }
 
+function validateSentencePuzzle(
+  raw: unknown,
+  field: string,
+  expectedType: PuzzleType,
+  expectedSentenceId: string,
+): ValidationResult<SentencePuzzle> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+
+  const puzzleId = validateString(raw.puzzleId, `${field}.puzzleId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!puzzleId.ok) return puzzleId;
+
+  const sentenceId = validateString(raw.sentenceId, `${field}.sentenceId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!sentenceId.ok) return sentenceId;
+  if (sentenceId.value !== expectedSentenceId) {
+    return failInvalid(`字段 ${field}.sentenceId 与所属句子 id 不一致。`);
+  }
+
+  const type = validateEnum(raw.type, `${field}.type`, PUZZLE_TYPES);
+  if (!type.ok) return type;
+  if (type.value !== expectedType) {
+    return failInvalid(`字段 ${field}.type 与缓存键 ${expectedType} 不一致。`);
+  }
+
+  const prompt = validateString(raw.prompt, `${field}.prompt`, {
+    maxLen: MAX_PUZZLE_PROMPT_CHARS,
+    nonEmpty: true,
+  });
+  if (!prompt.ok) return prompt;
+
+  const displaySentence = validateString(raw.displaySentence, `${field}.displaySentence`, {
+    maxLen: MAX_PUZZLE_DISPLAY_SENTENCE_CHARS,
+  });
+  if (!displaySentence.ok) return displaySentence;
+
+  if (!Array.isArray(raw.options)) {
+    return failInvalid(`字段 ${field}.options 必须是数组。`);
+  }
+  if (raw.options.length < MIN_PUZZLE_OPTIONS) {
+    return failInvalid(`字段 ${field}.options 至少需要 ${MIN_PUZZLE_OPTIONS} 个选项。`);
+  }
+  if (raw.options.length > MAX_PUZZLE_OPTIONS) {
+    return failTooLarge(`字段 ${field}.options 项数超过上限（${MAX_PUZZLE_OPTIONS}）。`);
+  }
+
+  const options: PuzzleOption[] = [];
+  const seenOptionIds = new Set<string>();
+  for (let i = 0; i < raw.options.length; i += 1) {
+    const rawOption = raw.options[i];
+    const optField = `${field}.options[${i}]`;
+    if (!isPlainObject(rawOption)) {
+      return failInvalid(`字段 ${optField} 必须是对象。`);
+    }
+    const optId = validateString(rawOption.id, `${optField}.id`, {
+      maxLen: MAX_PUZZLE_OPTION_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!optId.ok) return optId;
+    if (seenOptionIds.has(optId.value)) {
+      return failInvalid(`字段 ${field}.options 包含重复的选项 id：${optId.value}`);
+    }
+    seenOptionIds.add(optId.value);
+
+    const label = validateString(rawOption.label, `${optField}.label`, {
+      maxLen: MAX_PUZZLE_OPTION_LABEL_CHARS,
+      nonEmpty: true,
+    });
+    if (!label.ok) return label;
+
+    const explanation = validateString(rawOption.explanation, `${optField}.explanation`, {
+      maxLen: MAX_PUZZLE_OPTION_EXPLANATION_CHARS,
+    });
+    if (!explanation.ok) return explanation;
+
+    options.push({
+      id: optId.value,
+      label: label.value,
+      explanation: explanation.value,
+    });
+  }
+
+  const correctOptionId = validateString(raw.correctOptionId, `${field}.correctOptionId`, {
+    maxLen: MAX_PUZZLE_OPTION_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!correctOptionId.ok) return correctOptionId;
+  if (!seenOptionIds.has(correctOptionId.value)) {
+    return failInvalid(`字段 ${field}.correctOptionId 必须匹配 options 中的某个选项 id。`);
+  }
+
+  if (!Array.isArray(raw.hints) || raw.hints.length !== 3) {
+    return failInvalid(`字段 ${field}.hints 必须是包含 3 条线索的数组。`);
+  }
+  const h0 = validateString(raw.hints[0], `${field}.hints[0]`, {
+    maxLen: MAX_PUZZLE_HINT_CHARS,
+    nonEmpty: true,
+  });
+  if (!h0.ok) return h0;
+  const h1 = validateString(raw.hints[1], `${field}.hints[1]`, {
+    maxLen: MAX_PUZZLE_HINT_CHARS,
+    nonEmpty: true,
+  });
+  if (!h1.ok) return h1;
+  const h2 = validateString(raw.hints[2], `${field}.hints[2]`, {
+    maxLen: MAX_PUZZLE_HINT_CHARS,
+    nonEmpty: true,
+  });
+  if (!h2.ok) return h2;
+
+  const walkthrough = validateString(raw.walkthrough, `${field}.walkthrough`, {
+    maxLen: MAX_PUZZLE_WALKTHROUGH_CHARS,
+    nonEmpty: true,
+  });
+  if (!walkthrough.ok) return walkthrough;
+
+  return ok({
+    puzzleId: puzzleId.value,
+    sentenceId: sentenceId.value,
+    type: type.value,
+    prompt: prompt.value,
+    displaySentence: displaySentence.value,
+    options,
+    correctOptionId: correctOptionId.value,
+    hints: [h0.value, h1.value, h2.value],
+    walkthrough: walkthrough.value,
+  });
+}
+
+function validatePersistedPuzzle(
+  raw: unknown,
+  field: string,
+  expectedType: PuzzleType,
+  expectedSentenceId: string,
+): ValidationResult<PersistedPuzzle> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const puzzle = validateSentencePuzzle(
+    raw.puzzle,
+    `${field}.puzzle`,
+    expectedType,
+    expectedSentenceId,
+  );
+  if (!puzzle.ok) return puzzle;
+
+  const generatedAt = validateFiniteNumber(raw.generatedAt, `${field}.generatedAt`, { min: 0 });
+  if (!generatedAt.ok) return generatedAt;
+
+  const lastAttemptedAt = validateOptionalFiniteNumber(
+    raw.lastAttemptedAt,
+    `${field}.lastAttemptedAt`,
+    { min: 0 },
+  );
+  if (!lastAttemptedAt.ok) return lastAttemptedAt;
+
+  return ok({
+    puzzle: puzzle.value,
+    generatedAt: generatedAt.value,
+    ...(lastAttemptedAt.value !== undefined ? { lastAttemptedAt: lastAttemptedAt.value } : {}),
+  });
+}
+
+function validateCachedSentencePuzzles(
+  raw: unknown,
+  field: string,
+  expectedSentenceId: string,
+): ValidationResult<CachedSentencePuzzles> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const out: CachedSentencePuzzles = {};
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_KEYS.has(key) || !PUZZLE_TYPES.includes(key as PuzzleType)) {
+      return failInvalid(`字段 ${field} 包含无效的谜题类型键名：${key}`);
+    }
+    const puzzleType = key as PuzzleType;
+    const rawEntry = raw[key];
+    if (rawEntry === undefined) continue;
+    const entryRes = validatePersistedPuzzle(
+      rawEntry,
+      `${field}.${puzzleType}`,
+      puzzleType,
+      expectedSentenceId,
+    );
+    if (!entryRes.ok) return entryRes;
+    out[puzzleType] = entryRes.value;
+  }
+  return ok(out);
+}
+
+function validateImitationRecords(
+  raw: unknown,
+  field: string,
+): ValidationResult<ImitationRecord[]> {
+  if (!Array.isArray(raw)) {
+    return failInvalid(`字段 ${field} 必须是数组。`);
+  }
+  if (raw.length > MAX_PERSISTED_IMITATIONS_PER_SENTENCE) {
+    return failTooLarge(
+      `字段 ${field} 项数超过上限（${MAX_PERSISTED_IMITATIONS_PER_SENTENCE}）。`,
+    );
+  }
+  const out: ImitationRecord[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const rawRec = raw[i];
+    const recField = `${field}[${i}]`;
+    if (!isPlainObject(rawRec)) {
+      return failInvalid(`字段 ${recField} 必须是对象。`);
+    }
+    const id = validateString(rawRec.id, `${recField}.id`, {
+      maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!id.ok) return id;
+    const draft = validateString(rawRec.draft, `${recField}.draft`, {
+      maxLen: MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS,
+      nonEmpty: true,
+    });
+    if (!draft.ok) return draft;
+    const feedback = validateString(rawRec.feedback, `${recField}.feedback`, {
+      maxLen: MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS,
+      nonEmpty: true,
+    });
+    if (!feedback.ok) return feedback;
+    const createdAt = validateFiniteNumber(rawRec.createdAt, `${recField}.createdAt`, { min: 0 });
+    if (!createdAt.ok) return createdAt;
+
+    out.push({
+      id: id.value,
+      draft: draft.value,
+      feedback: feedback.value,
+      createdAt: createdAt.value,
+    });
+  }
+  return ok(out);
+}
+
+function validateWordSenseLearningPayload(
+  raw: unknown,
+  field: string,
+): ValidationResult<WordSenseLearningPayload> {
+  if (!isPlainObject(raw) || raw.kind !== 'word_sense') {
+    return failInvalid(`字段 ${field} 必须是 word_sense payload 对象。`);
+  }
+  const wordForm = validateString(raw.wordForm, `${field}.wordForm`, {});
+  if (!wordForm.ok) return wordForm;
+  const phonetic = validateOptionalString(raw.phonetic, `${field}.phonetic`, {});
+  if (!phonetic.ok) return phonetic;
+  const partOfSpeech = validateOptionalString(raw.partOfSpeech, `${field}.partOfSpeech`, {});
+  if (!partOfSpeech.ok) return partOfSpeech;
+  const contextMeaning = validateString(raw.contextMeaning, `${field}.contextMeaning`, {
+    nonEmpty: true,
+  });
+  if (!contextMeaning.ok) return contextMeaning;
+  const nuanceNote = validateString(raw.nuanceNote, `${field}.nuanceNote`, {});
+  if (!nuanceNote.ok) return nuanceNote;
+  const otherSenses = validateStringArray(raw.otherSenses, `${field}.otherSenses`, {});
+  if (!otherSenses.ok) return otherSenses;
+  const distractors = validateDistractors(raw.distractors, `${field}.distractors`, true);
+  if (!distractors.ok) return distractors;
+  const originalSentence = validateString(raw.originalSentence, `${field}.originalSentence`, {});
+  if (!originalSentence.ok) return originalSentence;
+  const surroundingParagraph = validateString(
+    raw.surroundingParagraph,
+    `${field}.surroundingParagraph`,
+    {},
+  );
+  if (!surroundingParagraph.ok) return surroundingParagraph;
+  const followUpHistory = validateFollowUpMessages(
+    raw.followUpHistory,
+    `${field}.followUpHistory`,
+  );
+  if (!followUpHistory.ok) return followUpHistory;
+  const userNote = validateOptionalString(raw.userNote, `${field}.userNote`, {});
+  if (!userNote.ok) return userNote;
+
+  return ok({
+    kind: 'word_sense',
+    wordForm: wordForm.value,
+    ...(phonetic.value !== undefined ? { phonetic: phonetic.value } : {}),
+    ...(partOfSpeech.value !== undefined ? { partOfSpeech: partOfSpeech.value } : {}),
+    contextMeaning: contextMeaning.value,
+    nuanceNote: nuanceNote.value,
+    otherSenses: otherSenses.value,
+    distractors: distractors.value,
+    originalSentence: originalSentence.value,
+    surroundingParagraph: surroundingParagraph.value,
+    followUpHistory: followUpHistory.value,
+    ...(userNote.value !== undefined ? { userNote: userNote.value } : {}),
+  });
+}
+
+function validateSentenceLearningPayload(
+  raw: unknown,
+  field: string,
+): ValidationResult<SentenceLearningPayload> {
+  if (!isPlainObject(raw) || raw.kind !== 'sentence') {
+    return failInvalid(`字段 ${field} 必须是 sentence payload 对象。`);
+  }
+  const sentence = validateString(raw.sentence, `${field}.sentence`, { nonEmpty: true });
+  if (!sentence.ok) return sentence;
+  const translation = validateString(raw.translation, `${field}.translation`, {});
+  if (!translation.ok) return translation;
+  const surroundingParagraph = validateString(
+    raw.surroundingParagraph,
+    `${field}.surroundingParagraph`,
+    {},
+  );
+  if (!surroundingParagraph.ok) return surroundingParagraph;
+  const dissection = validateSentenceDissection(raw.dissection, `${field}.dissection`, true);
+  if (!dissection.ok) return dissection;
+  const extensions = validateSentenceExtensions(raw.extensions, `${field}.extensions`, true);
+  if (!extensions.ok) return extensions;
+  const followUpHistory = validateFollowUpMessages(
+    raw.followUpHistory,
+    `${field}.followUpHistory`,
+  );
+  if (!followUpHistory.ok) return followUpHistory;
+  const userNote = validateOptionalString(raw.userNote, `${field}.userNote`, {});
+  if (!userNote.ok) return userNote;
+
+  return ok({
+    kind: 'sentence',
+    sentence: sentence.value,
+    translation: translation.value,
+    surroundingParagraph: surroundingParagraph.value,
+    dissection: dissection.value,
+    extensions: extensions.value,
+    followUpHistory: followUpHistory.value,
+    ...(userNote.value !== undefined ? { userNote: userNote.value } : {}),
+  });
+}
+
 function validateLearningEventEntry(
   raw: unknown,
   field: string,
 ): ValidationResult<LearningEvent> {
   if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    maxLen: MAX_DERIVED_EVENT_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
-  let itemId: string | null = null;
-  if (raw.itemId !== null && raw.itemId !== undefined) {
-    const itemIdRes = validateString(raw.itemId, `${field}.itemId`, {
-      maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
-      nonEmpty: true,
-    });
-    if (!itemIdRes.ok) return itemIdRes;
-    itemId = itemIdRes.value;
-  }
   const targetType = validateEnum<'word' | 'sentence'>(raw.targetType, `${field}.targetType`, [
     'word',
     'sentence',
@@ -2600,6 +3019,28 @@ function validateLearningEventEntry(
     });
     if (!senseRes.ok) return senseRes;
     senseId = senseRes.value;
+  }
+  if (targetType.value === 'sentence' && senseId !== null) {
+    return failInvalid(`字段 ${field}.senseId 对句子事件必须为 null。`);
+  }
+  let itemId: string | null = null;
+  if (raw.itemId !== null && raw.itemId !== undefined) {
+    const itemIdRes = validateString(raw.itemId, `${field}.itemId`, {
+      maxLen:
+        targetType.value === 'sentence'
+          ? MAX_DERIVED_SENTENCE_ITEM_ID_CHARS
+          : MAX_DERIVED_ITEM_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!itemIdRes.ok) return itemIdRes;
+    itemId = itemIdRes.value;
+    if (targetType.value === 'sentence') {
+      if (itemId !== makeSentenceItemId(targetId.value)) {
+        return failInvalid(`字段 ${field}.itemId 与句子 targetId 不匹配。`);
+      }
+    } else if (senseId === null || itemId !== makeWordSenseItemId(targetId.value, senseId)) {
+      return failInvalid(`字段 ${field}.itemId 与单词 targetId/senseId 不匹配。`);
+    }
   }
   const puzzleType = validateString(raw.puzzleType, `${field}.puzzleType`, {
     maxLen: MAX_PUZZLE_TYPE_LABEL_CHARS,
@@ -2645,7 +3086,7 @@ function validateLearningItemV2Entry(
 ): ValidationResult<{ item: LearningItem; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    maxLen: MAX_DERIVED_ITEM_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
@@ -2671,8 +3112,14 @@ function validateLearningItemV2Entry(
     max: MASTERY_MAX,
   });
   if (!masteryLevel.ok) return masteryLevel;
-  const dueAt = validateNullableFiniteNumber(raw.dueAt, `${field}.dueAt`);
-  if (!dueAt.ok) return dueAt;
+  let dueAt: number | null;
+  if (raw.dueAt === null) {
+    dueAt = null;
+  } else {
+    const dueAtRes = validateFiniteNumber(raw.dueAt, `${field}.dueAt`);
+    if (!dueAtRes.ok) return dueAtRes;
+    dueAt = dueAtRes.value;
+  }
   const muted = validateBoolean(raw.muted, `${field}.muted`);
   if (!muted.ok) return muted;
   const reviewCount = validateFiniteNumber(raw.reviewCount, `${field}.reviewCount`, {
@@ -2687,43 +3134,142 @@ function validateLearningItemV2Entry(
   const updatedAt = validateFiniteNumber(raw.updatedAt, `${field}.updatedAt`);
   if (!updatedAt.ok) return updatedAt;
 
-  if (!isPlainObject(raw.payload) || raw.payload.kind !== kind.value) {
-    return failInvalid(`字段 ${field}.payload 类型不匹配。`);
+  if (kind.value === 'word_sense') {
+    if (
+      raw.sentenceId !== undefined ||
+      raw.cachedPuzzles !== undefined ||
+      raw.imitations !== undefined
+    ) {
+      return failInvalid(`字段 ${field} 包含与 word_sense 不兼容的句子字段。`);
+    }
+    const wordId = validateString(raw.wordId, `${field}.wordId`, {
+      maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!wordId.ok) return wordId;
+    const senseId = validateString(raw.senseId, `${field}.senseId`, {
+      maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!senseId.ok) return senseId;
+    if (id.value !== makeWordSenseItemId(wordId.value, senseId.value)) {
+      return failInvalid(`字段 ${field}.id 与 wordId/senseId 派生主键不匹配。`);
+    }
+    const senseOrder = validateOptionalFiniteNumber(raw.senseOrder, `${field}.senseOrder`, {
+      integer: true,
+      min: 0,
+    });
+    if (!senseOrder.ok) return senseOrder;
+    const lemma = validateString(raw.lemma, `${field}.lemma`, { nonEmpty: true });
+    if (!lemma.ok) return lemma;
+    const normalizedLemma = normalizeLemma(lemma.value);
+    if (!normalizedLemma) {
+      return failInvalid(`字段 ${field}.lemma 规范化后不能为空。`);
+    }
+    const displayWord = validateString(raw.displayWord, `${field}.displayWord`, {
+      nonEmpty: true,
+    });
+    if (!displayWord.ok) return displayWord;
+    let inflections: string[] | undefined;
+    if (raw.inflections !== undefined) {
+      const infRes = validateStringArray(raw.inflections, `${field}.inflections`, {});
+      if (!infRes.ok) return infRes;
+      inflections = infRes.value;
+    }
+    const wordMuted = validateOptionalBoolean(raw.wordMuted, `${field}.wordMuted`);
+    if (!wordMuted.ok) return wordMuted;
+    const payload = validateWordSenseLearningPayload(raw.payload, `${field}.payload`);
+    if (!payload.ok) return payload;
+
+    const item: LearningItem = {
+      id: id.value,
+      kind: 'word_sense',
+      wordId: wordId.value,
+      senseId: senseId.value,
+      ...(senseOrder.value !== undefined ? { senseOrder: senseOrder.value } : {}),
+      lemma: normalizedLemma,
+      displayWord: displayWord.value,
+      ...(inflections !== undefined ? { inflections } : {}),
+      ...(wordMuted.value !== undefined ? { wordMuted: wordMuted.value } : {}),
+      sourceId: sourceId.value,
+      rawSourceUrl,
+      sourceTitle: sourceTitle.value,
+      dedupeKey: dedupeKey.value,
+      payload: payload.value,
+      fsrs: fsrs.value,
+      masteryLevel: masteryLevel.value,
+      dueAt,
+      muted: muted.value,
+      reviewCount: reviewCount.value,
+      ...(lastReviewedAt.value !== undefined ? { lastReviewedAt: lastReviewedAt.value } : {}),
+      createdAt: createdAt.value,
+      updatedAt: updatedAt.value,
+    };
+    return ok({ item, sanitizedUrlsCount: sanitized ? 1 : 0 });
   }
 
-  const wordId = validateOptionalString(raw.wordId, `${field}.wordId`, {
-    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
-    nonEmpty: true,
-  });
-  if (!wordId.ok) return wordId;
-  const senseId = validateOptionalString(raw.senseId, `${field}.senseId`, {
-    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
-    nonEmpty: true,
-  });
-  if (!senseId.ok) return senseId;
-  const sentenceId = validateOptionalString(raw.sentenceId, `${field}.sentenceId`, {
+  if (
+    raw.wordId !== undefined ||
+    raw.senseId !== undefined ||
+    raw.senseOrder !== undefined ||
+    raw.lemma !== undefined ||
+    raw.displayWord !== undefined ||
+    raw.inflections !== undefined ||
+    raw.wordMuted !== undefined
+  ) {
+    return failInvalid(`字段 ${field} 包含与 sentence 不兼容的生词字段。`);
+  }
+  if (id.value.length > MAX_DERIVED_SENTENCE_ITEM_ID_CHARS) {
+    return failTooLarge(
+      `字段 ${field}.id 长度超过上限（${MAX_DERIVED_SENTENCE_ITEM_ID_CHARS} 字符）。`,
+    );
+  }
+  const sentenceId = validateString(raw.sentenceId, `${field}.sentenceId`, {
     maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
     nonEmpty: true,
   });
   if (!sentenceId.ok) return sentenceId;
+  if (id.value !== makeSentenceItemId(sentenceId.value)) {
+    return failInvalid(`字段 ${field}.id 与 sentenceId 派生主键不匹配。`);
+  }
+  const payload = validateSentenceLearningPayload(raw.payload, `${field}.payload`);
+  if (!payload.ok) return payload;
+
+  let cachedPuzzles: CachedSentencePuzzles | undefined;
+  if (raw.cachedPuzzles !== undefined) {
+    const puzzlesRes = validateCachedSentencePuzzles(
+      raw.cachedPuzzles,
+      `${field}.cachedPuzzles`,
+      sentenceId.value,
+    );
+    if (!puzzlesRes.ok) return puzzlesRes;
+    cachedPuzzles = puzzlesRes.value;
+  }
+
+  let imitations: ImitationRecord[] | undefined;
+  if (raw.imitations !== undefined) {
+    const imitRes = validateImitationRecords(raw.imitations, `${field}.imitations`);
+    if (!imitRes.ok) return imitRes;
+    imitations = imitRes.value;
+  }
 
   const item: LearningItem = {
-    ...(raw as unknown as LearningItem),
     id: id.value,
-    kind: kind.value,
-    ...(wordId.value !== undefined ? { wordId: wordId.value } : {}),
-    ...(senseId.value !== undefined ? { senseId: senseId.value } : {}),
-    ...(sentenceId.value !== undefined ? { sentenceId: sentenceId.value } : {}),
+    kind: 'sentence',
+    sentenceId: sentenceId.value,
     sourceId: sourceId.value,
     rawSourceUrl,
     sourceTitle: sourceTitle.value,
     dedupeKey: dedupeKey.value,
+    payload: payload.value,
     fsrs: fsrs.value,
     masteryLevel: masteryLevel.value,
-    dueAt: dueAt.value ?? null,
+    dueAt,
     muted: muted.value,
     reviewCount: reviewCount.value,
     ...(lastReviewedAt.value !== undefined ? { lastReviewedAt: lastReviewedAt.value } : {}),
+    ...(cachedPuzzles !== undefined ? { cachedPuzzles } : {}),
+    ...(imitations !== undefined ? { imitations } : {}),
     createdAt: createdAt.value,
     updatedAt: updatedAt.value,
   };

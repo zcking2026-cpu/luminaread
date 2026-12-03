@@ -39,6 +39,20 @@ export interface ParsedSentencePayload {
   extensions: SentenceExtensions;
 }
 
+export interface FollowUpMeta {
+  keyTakeaway?: string;
+  relatedTerms?: string[];
+}
+
+export type ImitationVerdict = 'natural' | 'mostly_natural' | 'needs_revision';
+
+export interface ImitationFeedbackMeta {
+  verdict?: ImitationVerdict;
+  naturalRewrite?: string;
+  highlights?: string[];
+  tips?: string[];
+}
+
 export interface UpsertWordSenseInput {
   lemma: string;
   displayWord: string;
@@ -360,6 +374,8 @@ export interface StreamDonePayload {
   structuredWord?: ParsedWordPayload | null;
   structuredSentence?: ParsedSentencePayload | null;
   puzzle?: SentencePuzzle | null;
+  followUpMeta?: FollowUpMeta;
+  imitationMeta?: ImitationFeedbackMeta;
   translations?: string[];
   translationMarkupFormats?: Array<TranslationMarkupFormat | undefined>;
   savedWord?: WordEntry;
