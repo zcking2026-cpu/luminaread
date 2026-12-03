@@ -809,4 +809,42 @@ describe('LLM client & adapters URL validation, redirect rejection, permission c
     ).rejects.toMatchObject({ code: 'PROVIDER_ERROR', status: 500 });
     expect(errCancelled()).toBe(true);
   });
+
+  it('rejects wildcard hostnames before any permission check, DNR rule installation, or fetch (Batch 1 F-003)', async () => {
+    const permissionsContains = vi.fn().mockResolvedValue(true);
+    const updateDynamicRules = vi.fn().mockResolvedValue(undefined);
+    const getDynamicRules = vi.fn().mockResolvedValue([]);
+    vi.stubGlobal('chrome', {
+      runtime: { id: 'ext-test-id' },
+      permissions: { contains: permissionsContains },
+      declarativeNetRequest: {
+        getDynamicRules,
+        updateDynamicRules,
+        RuleActionType: { MODIFY_HEADERS: 'modifyHeaders' },
+        HeaderOperation: { REMOVE: 'remove' },
+        ResourceType: { XMLHTTPREQUEST: 'xmlhttprequest', OTHER: 'other' },
+      },
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wildcardUrl = 'https://*.example.com/v1';
+    expect(extractEndpointUrlFilter(wildcardUrl)).toBeNull();
+
+    await expect(
+      createLlmClient(
+        makeProvider({ baseUrl: wildcardUrl, stripOriginHeader: true }),
+      ).testConnection(),
+    ).rejects.toMatchObject({ code: 'INVALID_URL' });
+
+    const ranInsideTemp = vi.fn().mockResolvedValue('ok');
+    await withTemporaryOriginStripRule(
+      makeProvider({ baseUrl: wildcardUrl, stripOriginHeader: true }),
+      ranInsideTemp,
+    );
+    expect(ranInsideTemp).toHaveBeenCalledTimes(1);
+    expect(permissionsContains).not.toHaveBeenCalled();
+    expect(updateDynamicRules).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

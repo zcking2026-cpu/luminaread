@@ -33,6 +33,25 @@ export async function getDueSentences(now: number = Date.now()): Promise<Sentenc
     });
 }
 
+function mergeFollowUpHistory(
+  existing: SentenceEntry['followUpHistory'],
+  incoming?: SentenceEntry['followUpHistory'],
+): SentenceEntry['followUpHistory'] {
+  if (!incoming || incoming.length === 0) {
+    return existing;
+  }
+  const seen = new Set(existing.map((m) => `${m.role}\u0000${m.createdAt}\u0000${m.content}`));
+  const merged = [...existing];
+  for (const msg of incoming) {
+    const key = `${msg.role}\u0000${msg.createdAt}\u0000${msg.content}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(msg);
+    }
+  }
+  return merged;
+}
+
 export async function upsertSentence(
   input: UpsertSentenceInput,
   now: number = Date.now(),
@@ -55,6 +74,7 @@ export async function upsertSentence(
         input.extensions.patterns.length > 0 || input.extensions.examples.length > 0
           ? input.extensions
           : existing.extensions,
+      followUpHistory: mergeFollowUpHistory(existing.followUpHistory, input.followUpHistory),
       updatedAt: now,
     };
     await db.put('sentences', updated);

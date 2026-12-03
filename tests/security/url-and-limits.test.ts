@@ -406,7 +406,7 @@ describe('sanitizeHttpUrl and normalizeOriginPattern', () => {
     }
   });
 
-  it('normalizes origin patterns cleanly', () => {
+  it('normalizes origin patterns cleanly and rejects wildcard or metacharacter hostnames', () => {
     expect(normalizeOriginPattern('https://Example.COM/docs/page?a=1')).toBe(
       'https://example.com/*',
     );
@@ -415,5 +415,21 @@ describe('sanitizeHttpUrl and normalizeOriginPattern', () => {
     );
     expect(normalizeOriginPattern('javascript:alert(1)')).toBeNull();
     expect(normalizeOriginPattern('file:///tmp/test.html')).toBeNull();
+
+    const badWildcardHosts = [
+      'https://*.example.com/v1',
+      'https://api*.example.com/v1',
+      'https://a|b.example.com/v1',
+      'https://a^b.example.com/v1',
+      'https://%2a.example.com/v1',
+    ];
+    for (const raw of badWildcardHosts) {
+      const checked = validateLlmBaseUrl(raw);
+      expect(checked.ok, `expected wildcard host ${raw} to fail validateLlmBaseUrl`).toBe(false);
+      if (!checked.ok) {
+        expect(checked.code).toBe('INVALID_URL');
+      }
+      expect(normalizeOriginPattern(raw), `expected ${raw} to fail normalizeOriginPattern`).toBeNull();
+    }
   });
 });

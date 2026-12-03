@@ -47,6 +47,25 @@ export async function getDueWords(now: number = Date.now()): Promise<WordEntry[]
   return words.filter((w) => isWordDue(w, now));
 }
 
+function mergeFollowUpHistory(
+  existing: WordSense['followUpHistory'],
+  incoming?: WordSense['followUpHistory'],
+): WordSense['followUpHistory'] {
+  if (!incoming || incoming.length === 0) {
+    return existing;
+  }
+  const seen = new Set(existing.map((m) => `${m.role}\u0000${m.createdAt}\u0000${m.content}`));
+  const merged = [...existing];
+  for (const msg of incoming) {
+    const key = `${msg.role}\u0000${msg.createdAt}\u0000${msg.content}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(msg);
+    }
+  }
+  return merged;
+}
+
 export async function upsertWordSense(
   input: UpsertWordSenseInput,
   now: number = Date.now(),
@@ -77,6 +96,7 @@ export async function upsertWordSense(
         distractors: input.distractors.length > 0 ? input.distractors : prev.distractors,
         surroundingParagraph: input.surroundingParagraph || prev.surroundingParagraph,
         sourceTitle: input.sourceTitle || prev.sourceTitle,
+        followUpHistory: mergeFollowUpHistory(prev.followUpHistory, input.followUpHistory),
         updatedAt: now,
       };
       existing.senses[matchIdx] = updatedSense;

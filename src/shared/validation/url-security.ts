@@ -513,6 +513,10 @@ export function validateLlmBaseUrl(rawUrl: string): ValidateLlmBaseUrlResult {
     return invalidUrl('API Base URL 缺少有效主机名。');
   }
 
+  if (hasDnrFilterMetaChars(rawAuthorityHost) || hasDnrFilterMetaChars(url.hostname)) {
+    return invalidUrl('模型 API 主机名不能包含通配或保留字符（*、|、^）。');
+  }
+
   if (
     parseStrictDottedIpv4(url.hostname) !== null &&
     (!CANONICAL_DOTTED_IPV4_REGEX.test(rawAuthorityHost) || rawAuthorityHost !== url.hostname)
@@ -681,7 +685,7 @@ export function normalizeOriginPattern(rawUrl: string): string | null {
 
   try {
     const parsed = new URL(sanitized);
-    if (!parsed.hostname || parsed.origin === 'null') {
+    if (!parsed.hostname || parsed.origin === 'null' || hasDnrFilterMetaChars(parsed.hostname)) {
       return null;
     }
     return `${parsed.origin}/*`;

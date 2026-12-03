@@ -121,6 +121,9 @@ function buildOriginStripRule(
 }
 
 function formatEndpointUrlFilter(url: URL, pathname: string): string | null {
+  if (!url.hostname || hasDnrFilterMetaChars(url.hostname)) {
+    return null;
+  }
   const origin = `${url.protocol.toLowerCase()}//${url.host.toLowerCase()}`;
   const normalizedPath = pathname.replace(/\/+$/, '');
   if (hasDnrFilterMetaChars(normalizedPath)) {

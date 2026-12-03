@@ -2442,4 +2442,155 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
       await handleRuntimeMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlB }, senderB),
     ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
   });
+
+  it('23. merges submitted followUpHistory when manually saving onto existing word and sentence entries without duplicating retries (Batch 3 F-009)', async () => {
+    const pageUrl = 'https://reader.example.com/dedup-followup';
+    const contentSender = makeContentSender(pageUrl, 12, 'doc-dedup');
+    await recordActiveDocument(12, { documentId: 'doc-dedup', url: pageUrl });
+
+    const oldReply = `old-answer-${'x'.repeat(3400)}`;
+    const newReply = `new-answer-${'y'.repeat(4500)}`;
+
+    // 1) Initial word save with prior follow-up turns
+    const wordInputBase = {
+      lemma: 'tenacious',
+      displayWord: 'tenacious',
+      wordForm: 'tenacious',
+      inflections: ['tenacious'],
+      contextMeaning: '执着的；顽强的',
+      nuanceNote: '强调持续坚持',
+      otherSenses: ['粘附的'],
+      distractors: [{ meaning: '脆弱的', distinctionNote: '语义相反' }],
+      originalSentence: 'A tenacious engineer checks every boundary.',
+      surroundingParagraph: 'A tenacious engineer checks every boundary.',
+      sourceUrl: pageUrl,
+      sourceTitle: 'Dedup FollowUp Article',
+    };
+
+    const firstWordSave = await handleRuntimeMessage(
+      {
+        type: 'UPSERT_WORD_SENSE',
+        input: {
+          ...wordInputBase,
+          followUpHistory: [
+            { role: 'user', content: '第一个追问', createdAt: 1000 },
+            { role: 'assistant', content: oldReply, createdAt: 1001 },
+          ],
+        },
+      },
+      contentSender,
+    );
+    expect(firstWordSave.ok).toBe(true);
+
+    // 2) Second manual save on the existing word entry with a new 4,500-char reply
+    const secondWordPayload = {
+      ...wordInputBase,
+      followUpHistory: [
+        { role: 'user' as const, content: '第二个追问', createdAt: 2000 },
+        { role: 'assistant' as const, content: newReply, createdAt: 2001 },
+      ],
+    };
+    const secondWordSave = await handleRuntimeMessage(
+      { type: 'UPSERT_WORD_SENSE', input: secondWordPayload },
+      contentSender,
+    );
+    expect(secondWordSave.ok).toBe(true);
+    if (secondWordSave.ok) {
+      expect((secondWordSave.data as { deduplicated: boolean }).deduplicated).toBe(true);
+    }
+
+    // 3) Retry identical second save -> must NOT duplicate turns
+    const retryWordSave = await handleRuntimeMessage(
+      { type: 'UPSERT_WORD_SENSE', input: secondWordPayload },
+      contentSender,
+    );
+    expect(retryWordSave.ok).toBe(true);
+
+    const listedWords = await handleRuntimeMessage({ type: 'LIST_WORDS' }, studySender);
+    expect(listedWords.ok).toBe(true);
+    if (listedWords.ok) {
+      const words = listedWords.data as Array<{
+        lemma: string;
+        senses: Array<{ followUpHistory: Array<{ role: string; content: string; createdAt: number }> }>;
+      }>;
+      const word = words.find((w) => w.lemma === 'tenacious');
+      expect(word?.senses[0].followUpHistory).toEqual([
+        { role: 'user', content: '第一个追问', createdAt: 1000 },
+        { role: 'assistant', content: oldReply, createdAt: 1001 },
+        { role: 'user', content: '第二个追问', createdAt: 2000 },
+        { role: 'assistant', content: newReply, createdAt: 2001 },
+      ]);
+    }
+
+    // 4) Same full merge + idempotent retry verification for existing sentence entries
+    const sentInputBase = {
+      sentence: 'What appears redundant at first often protects production under stress.',
+      translation: '起初看似冗余的设计，往往在高压下守护着生产环境。',
+      surroundingParagraph: 'What appears redundant at first often protects production under stress.',
+      sourceUrl: pageUrl,
+      sourceTitle: 'Dedup FollowUp Article',
+      dissection: {
+        coreTrunk: 'What appears redundant protects production.',
+        clauses: [],
+        grammarPoints: ['主语从句'],
+      },
+      extensions: { patterns: [], examples: [] },
+    };
+
+    expect(
+      (
+        await handleRuntimeMessage(
+          {
+            type: 'UPSERT_SENTENCE',
+            input: {
+              ...sentInputBase,
+              followUpHistory: [
+                { role: 'user', content: '长难句旧问', createdAt: 3000 },
+                { role: 'assistant', content: oldReply, createdAt: 3001 },
+              ],
+            },
+          },
+          contentSender,
+        )
+      ).ok,
+    ).toBe(true);
+
+    const secondSentPayload = {
+      ...sentInputBase,
+      followUpHistory: [
+        { role: 'user' as const, content: '长难句新问', createdAt: 4000 },
+        { role: 'assistant' as const, content: newReply, createdAt: 4001 },
+      ],
+    };
+    const secondSentSave = await handleRuntimeMessage(
+      { type: 'UPSERT_SENTENCE', input: secondSentPayload },
+      contentSender,
+    );
+    expect(secondSentSave.ok).toBe(true);
+    if (secondSentSave.ok) {
+      expect((secondSentSave.data as { deduplicated: boolean }).deduplicated).toBe(true);
+    }
+
+    // Retry identical second sentence save -> zero duplicates
+    expect(
+      (await handleRuntimeMessage({ type: 'UPSERT_SENTENCE', input: secondSentPayload }, contentSender))
+        .ok,
+    ).toBe(true);
+
+    const listedSentences = await handleRuntimeMessage({ type: 'LIST_SENTENCES' }, studySender);
+    expect(listedSentences.ok).toBe(true);
+    if (listedSentences.ok) {
+      const sentences = listedSentences.data as Array<{
+        sentence: string;
+        followUpHistory: Array<{ role: string; content: string; createdAt: number }>;
+      }>;
+      expect(sentences).toHaveLength(1);
+      expect(sentences[0].followUpHistory).toEqual([
+        { role: 'user', content: '长难句旧问', createdAt: 3000 },
+        { role: 'assistant', content: oldReply, createdAt: 3001 },
+        { role: 'user', content: '长难句新问', createdAt: 4000 },
+        { role: 'assistant', content: newReply, createdAt: 4001 },
+      ]);
+    }
+  });
 });
