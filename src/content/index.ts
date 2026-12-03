@@ -1,9 +1,14 @@
 import { createElement } from 'react';
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { sendBgMessage } from '../shared/messaging';
-import { DEFAULT_SETTINGS, type Settings } from '../shared/types/settings';
+import type { ContentCommand } from '../shared/types/messages';
+import {
+  DEFAULT_PUBLIC_SETTINGS,
+  type ContentPublicSettings,
+} from '../shared/types/settings';
+import { normalizePageUrl } from '../shared/utils/url';
 import { BilingualTranslator, type BatchUsageCallbackPayload } from './bilingual-translator';
-import { ContentApp } from './components/ContentApp';
+import { ContentApp, type ContentCommandHandler } from './components/ContentApp';
 import pageMarkersCss from './styles/page-markers.css?inline';
 import shadowCss from './styles/shadow.css?inline';
 import { createTranslateBatchStreamBridge } from './translate-batch-bridge';
@@ -11,6 +16,102 @@ import { WordScanner } from './word-scanner';
 
 const ROOT_ID = 'luminaread-root';
 const MARKER_STYLE_ID = 'luminaread-page-markers-style';
+const MAX_PENDING_COMMANDS = 50;
+
+export const CONTENT_RUNTIME_KEY = Symbol.for('luminaread.content.runtime.v1');
+
+export const DEFAULT_CONTENT_PUBLIC_SETTINGS: ContentPublicSettings = {
+  settingsSyncVersion: DEFAULT_PUBLIC_SETTINGS.settingsSyncVersion,
+  profileGeneration: DEFAULT_PUBLIC_SETTINGS.profileGeneration,
+  activeProviderFingerprint: '',
+  activeModelLabel:
+    DEFAULT_PUBLIC_SETTINGS.primaryProvider.model.trim() ||
+    DEFAULT_PUBLIC_SETTINGS.primaryProvider.name ||
+    '未配置模型',
+  autoSaveLookups: DEFAULT_PUBLIC_SETTINGS.autoSaveLookups,
+  showSelectionTrigger: DEFAULT_PUBLIC_SETTINGS.showSelectionTrigger,
+  globalDoNotDisturb: DEFAULT_PUBLIC_SETTINGS.globalDoNotDisturb,
+  theme: DEFAULT_PUBLIC_SETTINGS.theme,
+  bilingualStyle: DEFAULT_PUBLIC_SETTINGS.bilingualStyle,
+  preferredTranslationMode: DEFAULT_PUBLIC_SETTINGS.preferredTranslationMode,
+  translationStyle: DEFAULT_PUBLIC_SETTINGS.translationStyle,
+  highlightKeyPoints: DEFAULT_PUBLIC_SETTINGS.highlightKeyPoints,
+  showFloatingDock: DEFAULT_PUBLIC_SETTINGS.showFloatingDock,
+  floatingDockTopRatio: DEFAULT_PUBLIC_SETTINGS.floatingDockTopRatio,
+  autoRestorePageTranslation: DEFAULT_PUBLIC_SETTINGS.autoRestorePageTranslation,
+  isCurrentDomainMuted: false,
+  isDockHiddenOnCurrentDomain: false,
+};
+
+const QUEUEABLE_COMMANDS = new Set<ContentCommand['type']>([
+  'OPEN_DIALOG_BUBBLE',
+  'TOGGLE_BILINGUAL',
+  'SET_TRANSLATION_MODE',
+  'CONTINUE_LIVE_TRANSLATION',
+  'GET_PAGE_STATE',
+  'REFRESH_WORD_SCAN',
+  'SET_BILINGUAL_STYLE',
+]);
+
+interface QueuedCommand {
+  msg: ContentCommand;
+  sendResponse: (response?: unknown) => void;
+}
+
+export interface ContentRuntimeState {
+  phase: 'booting' | 'mounted';
+  aborted: boolean;
+  pendingCommands: QueuedCommand[];
+  latestPushedSettings: ContentPublicSettings | null;
+  mountedHandler: ContentCommandHandler | null;
+  teardown: () => void;
+}
+
+function getRuntimeStore(): Record<PropertyKey, unknown> {
+  return globalThis as unknown as Record<PropertyKey, unknown>;
+}
+
+export function getContentRuntimeState(): ContentRuntimeState | undefined {
+  return getRuntimeStore()[CONTENT_RUNTIME_KEY] as ContentRuntimeState | undefined;
+}
+
+function isValidContentPublicSettings(val: unknown): val is ContentPublicSettings {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    typeof (val as ContentPublicSettings).settingsSyncVersion === 'number' &&
+    typeof (val as ContentPublicSettings).theme === 'string' &&
+    typeof (val as ContentPublicSettings).bilingualStyle === 'string'
+  );
+}
+
+function getSyncVersion(settings: ContentPublicSettings | null): number {
+  if (!settings || typeof settings.settingsSyncVersion !== 'number') return -1;
+  return Number.isFinite(settings.settingsSyncVersion)
+    ? Math.floor(settings.settingsSyncVersion)
+    : -1;
+}
+
+function pickNewerSettings(
+  fetched: ContentPublicSettings | null,
+  pushed: ContentPublicSettings | null,
+): ContentPublicSettings {
+  if (fetched && pushed) {
+    return getSyncVersion(pushed) >= getSyncVersion(fetched) ? pushed : fetched;
+  }
+  return pushed ?? fetched ?? DEFAULT_CONTENT_PUBLIC_SETTINGS;
+}
+
+function isExpectedUrlMismatched(msg: ContentCommand): boolean {
+  if (
+    'expectedUrl' in msg &&
+    typeof msg.expectedUrl === 'string' &&
+    msg.expectedUrl.length > 0
+  ) {
+    return normalizePageUrl(msg.expectedUrl) !== normalizePageUrl(window.location.href);
+  }
+  return false;
+}
 
 function injectPageMarkerStyles(): void {
   if (document.getElementById(MARKER_STYLE_ID)) return;
@@ -20,24 +121,203 @@ function injectPageMarkerStyles(): void {
   (document.head ?? document.documentElement).appendChild(style);
 }
 
-async function bootstrap(): Promise<void> {
-  if (document.getElementById(ROOT_ID)) return;
+export async function bootstrapContentRuntime(): Promise<void> {
+  const existing = getContentRuntimeState();
+  if (existing && (existing.phase === 'booting' || existing.phase === 'mounted')) {
+    return;
+  }
 
-  injectPageMarkerStyles();
+  let root: Root | null = null;
+  let host: HTMLDivElement | null = null;
+  let translator: BilingualTranslator | null = null;
+  let scanner: WordScanner | null = null;
+  let registeredListener:
+    | ((
+        rawMsg: unknown,
+        sender: chrome.runtime.MessageSender,
+        sendResponse: (response?: unknown) => void,
+      ) => boolean | void)
+    | null = null;
 
-  let initialSettings: Settings = DEFAULT_SETTINGS;
+  const runtimeState: ContentRuntimeState = {
+    phase: 'booting',
+    aborted: false,
+    pendingCommands: [],
+    latestPushedSettings: null,
+    mountedHandler: null,
+    teardown: () => {},
+  };
+
+  const teardown = (): void => {
+    runtimeState.aborted = true;
+
+    if (
+      registeredListener &&
+      typeof chrome !== 'undefined' &&
+      chrome.runtime?.onMessage?.removeListener
+    ) {
+      try {
+        chrome.runtime.onMessage.removeListener(registeredListener);
+      } catch {
+        // ignore listener removal error
+      }
+      registeredListener = null;
+    }
+
+    const pending = runtimeState.pendingCommands.splice(0, runtimeState.pendingCommands.length);
+    for (const item of pending) {
+      try {
+        item.sendResponse({ ok: false, code: 'TEARDOWN' });
+      } catch {
+        // ignore response callback error
+      }
+    }
+
+    runtimeState.mountedHandler = null;
+
+    if (root) {
+      try {
+        root.unmount();
+      } catch {
+        // ignore unmount error
+      }
+      root = null;
+    }
+
+    if (translator) {
+      try {
+        translator.setMode('off');
+        translator.resetForNavigation();
+        translator.destroy();
+      } catch {
+        // ignore translator teardown error
+      }
+      translator = null;
+    }
+
+    if (scanner) {
+      try {
+        scanner.clear();
+      } catch {
+        // ignore scanner clear error
+      }
+      scanner = null;
+    }
+
+    if (host) {
+      host.remove();
+      host = null;
+    }
+    document.getElementById(ROOT_ID)?.remove();
+    document.getElementById(MARKER_STYLE_ID)?.remove();
+
+    const store = getRuntimeStore();
+    if (store[CONTENT_RUNTIME_KEY] === runtimeState) {
+      delete store[CONTENT_RUNTIME_KEY];
+    }
+  };
+
+  runtimeState.teardown = teardown;
+  getRuntimeStore()[CONTENT_RUNTIME_KEY] = runtimeState;
+
+  const messageListener = (
+    rawMsg: unknown,
+    sender: chrome.runtime.MessageSender,
+    sendResponse: (response?: unknown) => void,
+  ): boolean | void => {
+    const ownExtId = typeof chrome !== 'undefined' ? chrome.runtime?.id : undefined;
+    if (ownExtId && sender?.id !== ownExtId) {
+      return false;
+    }
+
+    if (
+      !rawMsg ||
+      typeof rawMsg !== 'object' ||
+      typeof (rawMsg as { type?: unknown }).type !== 'string'
+    ) {
+      return false;
+    }
+
+    const msg = rawMsg as ContentCommand;
+
+    if (msg.type === 'PING_CONTENT_READY') {
+      if (isExpectedUrlMismatched(msg)) {
+        sendResponse({ ok: false, ready: false });
+        return false;
+      }
+      sendResponse({ ok: true, ready: true });
+      return false;
+    }
+
+    if (msg.type === 'TEARDOWN_CONTENT_INSTANCE') {
+      teardown();
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (msg.type === 'PUBLIC_SETTINGS_UPDATED') {
+      if (isValidContentPublicSettings(msg.settings)) {
+        if (getSyncVersion(msg.settings) >= getSyncVersion(runtimeState.latestPushedSettings)) {
+          runtimeState.latestPushedSettings = msg.settings;
+        }
+      }
+      if (runtimeState.phase === 'mounted' && runtimeState.mountedHandler) {
+        return runtimeState.mountedHandler(msg, sendResponse) === true;
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (!QUEUEABLE_COMMANDS.has(msg.type)) {
+      return false;
+    }
+
+    if (isExpectedUrlMismatched(msg)) {
+      sendResponse({ ok: false, code: 'PAGE_MISMATCH' });
+      return false;
+    }
+
+    if (runtimeState.phase === 'booting' || !runtimeState.mountedHandler) {
+      if (runtimeState.pendingCommands.length >= MAX_PENDING_COMMANDS) {
+        sendResponse({ ok: false, code: 'QUEUE_FULL' });
+        return false;
+      }
+      runtimeState.pendingCommands.push({ msg, sendResponse });
+      return true;
+    }
+
+    return runtimeState.mountedHandler(msg, sendResponse) === true;
+  };
+
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
+    registeredListener = messageListener;
+    chrome.runtime.onMessage.addListener(messageListener);
+  }
+
+  let fetchedSettings: ContentPublicSettings | null = null;
   try {
-    initialSettings = await sendBgMessage<Settings>({ type: 'GET_SETTINGS' });
+    const res = await sendBgMessage<ContentPublicSettings>({ type: 'GET_PUBLIC_SETTINGS' });
+    if (isValidContentPublicSettings(res)) {
+      fetchedSettings = res;
+    }
   } catch {
     // Keep defaults if background is still waking
   }
+
+  if (runtimeState.aborted || getContentRuntimeState() !== runtimeState) {
+    return;
+  }
+
+  const initialSettings = pickNewerSettings(fetchedSettings, runtimeState.latestPushedSettings);
+
+  injectPageMarkerStyles();
 
   let translatorCallbacks: {
     onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
     onBatchSettled: (info: BatchUsageCallbackPayload) => void;
   } | null = null;
 
-  const translator = new BilingualTranslator({
+  translator = new BilingualTranslator({
     style: initialSettings.bilingualStyle,
     translationStyle: initialSettings.translationStyle,
     highlightKeyPoints: initialSettings.highlightKeyPoints,
@@ -53,9 +333,12 @@ async function bootstrap(): Promise<void> {
     }),
   });
 
-  const scanner = new WordScanner();
+  scanner = new WordScanner();
 
-  const host = document.createElement('div');
+  const activeTranslator = translator;
+  const activeScanner = scanner;
+
+  host = document.createElement('div');
   host.id = ROOT_ID;
   document.documentElement.appendChild(host);
 
@@ -67,22 +350,64 @@ async function bootstrap(): Promise<void> {
   const mountEl = document.createElement('div');
   shadowRoot.appendChild(mountEl);
 
-  createRoot(mountEl).render(
+  const registerCommandHandler = (handler: ContentCommandHandler): (() => void) => {
+    if (runtimeState.aborted || getContentRuntimeState() !== runtimeState) {
+      return () => {};
+    }
+    runtimeState.mountedHandler = handler;
+
+    if (runtimeState.phase === 'booting') {
+      runtimeState.phase = 'mounted';
+
+      if (
+        runtimeState.latestPushedSettings &&
+        getSyncVersion(runtimeState.latestPushedSettings) > getSyncVersion(initialSettings)
+      ) {
+        handler(
+          { type: 'PUBLIC_SETTINGS_UPDATED', settings: runtimeState.latestPushedSettings },
+          () => {},
+        );
+      }
+
+      const queued = runtimeState.pendingCommands.splice(0, runtimeState.pendingCommands.length);
+      for (const item of queued) {
+        if (runtimeState.aborted || getContentRuntimeState() !== runtimeState) {
+          item.sendResponse({ ok: false, code: 'TEARDOWN' });
+          continue;
+        }
+        if (isExpectedUrlMismatched(item.msg)) {
+          item.sendResponse({ ok: false, code: 'PAGE_MISMATCH' });
+          continue;
+        }
+        handler(item.msg, item.sendResponse);
+      }
+    }
+
+    return () => {
+      if (runtimeState.mountedHandler === handler) {
+        runtimeState.mountedHandler = null;
+      }
+    };
+  };
+
+  root = createRoot(mountEl);
+  root.render(
     createElement(ContentApp, {
       initialSettings,
-      onToggleBilingual: (preferred) => translator.toggle(preferred) !== 'off',
-      isBilingualEnabled: () => translator.isEnabled(),
-      onSetTranslationMode: (mode) => translator.setMode(mode),
-      getTranslationMode: () => translator.getMode(),
-      onSetBilingualStyle: (style) => translator.setStyle(style),
-      onSetTranslationStyle: (style, opts) => translator.setTranslationStyle(style, opts),
-      onSetHighlightKeyPoints: (enabled) => translator.setHighlightKeyPoints(enabled),
-      onRestoreCachedMode: (mode) => translator.restoreCachedMode(mode),
-      onContinueLiveTranslation: () => translator.continueLiveTranslation(),
-      onRetranslatePage: (mode, intent) => translator.retranslateCurrentPage(mode, intent),
-      onClearMemoryCache: () => translator.clearMemoryCache(),
-      onResetForNavigation: () => translator.resetForNavigation(),
-      getRestoreState: () => translator.getRestoreState(),
+      registerCommandHandler,
+      onToggleBilingual: (preferred) => activeTranslator.toggle(preferred) !== 'off',
+      isBilingualEnabled: () => activeTranslator.isEnabled(),
+      onSetTranslationMode: (mode) => activeTranslator.setMode(mode),
+      getTranslationMode: () => activeTranslator.getMode(),
+      onSetBilingualStyle: (style) => activeTranslator.setStyle(style),
+      onSetTranslationStyle: (style, opts) => activeTranslator.setTranslationStyle(style, opts),
+      onSetHighlightKeyPoints: (enabled) => activeTranslator.setHighlightKeyPoints(enabled),
+      onRestoreCachedMode: (mode) => activeTranslator.restoreCachedMode(mode),
+      onContinueLiveTranslation: () => activeTranslator.continueLiveTranslation(),
+      onRetranslatePage: (mode, intent) => activeTranslator.retranslateCurrentPage(mode, intent),
+      onClearMemoryCache: () => activeTranslator.clearMemoryCache(),
+      onResetForNavigation: () => activeTranslator.resetForNavigation(),
+      getRestoreState: () => activeTranslator.getRestoreState(),
       registerTranslatorCallbacks: (cbs) => {
         translatorCallbacks = cbs;
         return () => {
@@ -91,12 +416,22 @@ async function bootstrap(): Promise<void> {
           }
         };
       },
-      onRunWordScan: (dueWords) => scanner.scan(dueWords, document.body),
-      onClearWordScan: () => scanner.clear(),
-      onWordSolvedOnPage: (lemma) => scanner.markSolved(lemma),
-      registerMarkClickHandler: (cb) => scanner.onMarkClick(cb),
+      onRunWordScan: (vocab) => activeScanner.scan(vocab, document.body),
+      onClearWordScan: () => activeScanner.clear(),
+      onWordSolvedOnPage: (lemma) => activeScanner.markSolved(lemma),
+      registerMarkClickHandler: (cb) => activeScanner.onMarkClick(cb),
     }),
   );
 }
 
-void bootstrap();
+export function teardownContentRuntime(): void {
+  getContentRuntimeState()?.teardown();
+}
+
+const isTestRuntime =
+  (typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test') ||
+  (typeof process !== 'undefined' && Boolean(process.env?.VITEST));
+
+if (!isTestRuntime) {
+  void bootstrapContentRuntime();
+}

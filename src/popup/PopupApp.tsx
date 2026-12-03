@@ -1,15 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { sendBgMessage } from '../shared/messaging';
-import type { PageStateResponse, PageTranslationMode } from '../shared/types/messages';
+import type {
+  PageStateResponse,
+  PageTranslationMode,
+  PermissionStateSnapshot,
+} from '../shared/types/messages';
 import {
-  DEFAULT_SETTINGS,
-  type Settings,
+  DEFAULT_PUBLIC_SETTINGS,
+  PUBLIC_SETTINGS_STORAGE_KEY,
+  type AdminSettingsView,
+  type PublicSettings,
   type TranslationStyle,
 } from '../shared/types/settings';
 import { formatPricingCostLabel, formatTokenCount } from '../shared/utils/pricing';
+import { normalizeOriginPattern } from '../shared/validation/url-security';
 import { createEmptyPageUsageSummary, type PageUsageSummary } from '../storage/usage-repo';
 
-const SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
+const DEFAULT_ADMIN_SETTINGS: AdminSettingsView = {
+  ...DEFAULT_PUBLIC_SETTINGS,
+  activeProviderFingerprint: '',
+  activeModelLabel: DEFAULT_PUBLIC_SETTINGS.primaryProvider.model || '未配置模型',
+  storageAccessRestricted: true,
+};
 
 interface Stats {
   wordCount: number;
@@ -20,18 +32,93 @@ interface Stats {
 
 function isRestrictedUrl(url?: string): boolean {
   if (!url) return true;
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'chromewebstore.google.com') return true;
+    if (host === 'chrome.google.com' && parsed.pathname.startsWith('/webstore')) return true;
+    if (host === 'microsoftedge.microsoft.com' && parsed.pathname.startsWith('/addons')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isPermissionStateSnapshot(value: unknown): value is PermissionStateSnapshot {
   return (
-    url.startsWith('chrome://') ||
-    url.startsWith('edge://') ||
-    url.startsWith('about:') ||
-    url.startsWith('chrome-extension://') ||
-    url.startsWith('https://chrome.google.com/webstore') ||
-    url.startsWith('https://chromewebstore.google.com')
+    typeof value === 'object' &&
+    value !== null &&
+    'hasActiveTabSitePermission' in value &&
+    'allSitesEnabled' in value
   );
 }
 
+function mergeAdminSettings(
+  prev: AdminSettingsView,
+  incoming: Partial<AdminSettingsView> | Partial<PublicSettings>,
+): AdminSettingsView {
+  const mergedPrimary = incoming.primaryProvider
+    ? { ...prev.primaryProvider, ...incoming.primaryProvider }
+    : prev.primaryProvider;
+  const mergedFast =
+    incoming.fastTranslationProvider === undefined
+      ? prev.fastTranslationProvider
+      : incoming.fastTranslationProvider;
+  const effectiveProvider = mergedFast ?? mergedPrimary;
+  const nextAsAdmin = incoming as Partial<AdminSettingsView>;
+  const activeModelLabel =
+    typeof nextAsAdmin.activeModelLabel === 'string' && nextAsAdmin.activeModelLabel.trim()
+      ? nextAsAdmin.activeModelLabel
+      : effectiveProvider.model?.trim() || mergedPrimary.model?.trim() || '未配置模型';
+
+  return {
+    ...prev,
+    ...incoming,
+    primaryProvider: mergedPrimary,
+    fastTranslationProvider: mergedFast,
+    mutedDomains: Array.isArray(incoming.mutedDomains) ? incoming.mutedDomains : prev.mutedDomains,
+    hiddenDockDomains: Array.isArray(incoming.hiddenDockDomains)
+      ? incoming.hiddenDockDomains
+      : prev.hiddenDockDomains,
+    translationStyle:
+      incoming.translationStyle === 'concise' || incoming.translationStyle === 'standard'
+        ? incoming.translationStyle
+        : prev.translationStyle,
+    highlightKeyPoints:
+      typeof incoming.highlightKeyPoints === 'boolean'
+        ? incoming.highlightKeyPoints
+        : prev.highlightKeyPoints,
+    siteAutoAttach: incoming.siteAutoAttach
+      ? {
+          allSites:
+            typeof incoming.siteAutoAttach.allSites === 'boolean'
+              ? incoming.siteAutoAttach.allSites
+              : prev.siteAutoAttach.allSites,
+          origins: Array.isArray(incoming.siteAutoAttach.origins)
+            ? incoming.siteAutoAttach.origins
+            : prev.siteAutoAttach.origins,
+        }
+      : prev.siteAutoAttach,
+    activeProviderFingerprint:
+      typeof nextAsAdmin.activeProviderFingerprint === 'string'
+        ? nextAsAdmin.activeProviderFingerprint
+        : prev.activeProviderFingerprint,
+    activeModelLabel,
+    storageAccessRestricted:
+      typeof nextAsAdmin.storageAccessRestricted === 'boolean'
+        ? nextAsAdmin.storageAccessRestricted
+        : prev.storageAccessRestricted,
+  };
+}
+
 export function PopupApp() {
-  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<AdminSettingsView>(DEFAULT_ADMIN_SETTINGS);
   const settingsVersionRef = useRef<number>(0);
   const [stats, setStats] = useState<Stats>({
     wordCount: 0,
@@ -41,6 +128,10 @@ export function PopupApp() {
   });
   const [activeTabId, setActiveTabId] = useState<number | null>(null);
   const [restricted, setRestricted] = useState(false);
+  const [, setContentMounted] = useState(false);
+  const contentMountedRef = useRef(false);
+  const [permissionState, setPermissionState] = useState<PermissionStateSnapshot | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [translationMode, setTranslationMode] = useState<PageTranslationMode>('off');
   const [domain, setDomain] = useState('');
   const [pageUrl, setPageUrl] = useState('');
@@ -49,46 +140,55 @@ export function PopupApp() {
   const [pageUsage, setPageUsage] = useState<PageUsageSummary>(() => createEmptyPageUsageSummary());
   const [shortcuts, setShortcuts] = useState<Array<{ name: string; shortcut: string }>>([]);
 
-  const applyGuardedSettingsResponse = useCallback((next: Settings, reqVersion: number) => {
-    if (settingsVersionRef.current !== reqVersion) return;
-    setSettings(next);
+  const applyGuardedSettingsResponse = useCallback(
+    (next: PublicSettings | AdminSettingsView, reqVersion: number) => {
+      if (settingsVersionRef.current !== reqVersion) return;
+      setSettings((prev) => mergeAdminSettings(prev, next));
+    },
+    [],
+  );
+
+  const refreshPermissionState = useCallback(async (tabId?: number) => {
+    try {
+      const snap = await sendBgMessage<PermissionStateSnapshot>({
+        type: 'GET_PERMISSION_STATE',
+        ...(tabId !== undefined ? { targetTabId: tabId } : {}),
+      });
+      if (isPermissionStateSnapshot(snap)) {
+        setPermissionState(snap);
+      }
+    } catch {
+      // ignore transient permission snapshot errors
+    }
   }, []);
 
-  // Subscribe to chrome.storage.onChanged BEFORE firing the initial GET_SETTINGS load (F-012)
+  const ensureContentMounted = useCallback(async (tabId: number): Promise<boolean> => {
+    if (contentMountedRef.current) return true;
+    if (typeof chrome === 'undefined' || typeof chrome.scripting?.executeScript !== 'function') {
+      return false;
+    }
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      files: ['content.js'],
+    });
+    contentMountedRef.current = true;
+    setContentMounted(true);
+    return true;
+  }, []);
+
+  // Subscribe to chrome.storage.onChanged BEFORE firing the initial GET_ADMIN_SETTINGS load (F-012)
   useEffect(() => {
     const handleStorageChange = (
       changes: Record<string, chrome.storage.StorageChange>,
       areaName: string,
     ) => {
       if (areaName !== 'local') return;
-      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
+      const rawNew = changes[PUBLIC_SETTINGS_STORAGE_KEY]?.newValue as
+        | Partial<PublicSettings>
+        | undefined;
       if (!rawNew || typeof rawNew !== 'object') return;
       settingsVersionRef.current += 1;
-      setSettings((prev) => ({
-        ...prev,
-        ...rawNew,
-        primaryProvider: rawNew.primaryProvider
-          ? { ...prev.primaryProvider, ...rawNew.primaryProvider }
-          : prev.primaryProvider,
-        fastTranslationProvider:
-          rawNew.fastTranslationProvider === undefined
-            ? prev.fastTranslationProvider
-            : rawNew.fastTranslationProvider,
-        mutedDomains: Array.isArray(rawNew.mutedDomains)
-          ? rawNew.mutedDomains
-          : prev.mutedDomains,
-        hiddenDockDomains: Array.isArray(rawNew.hiddenDockDomains)
-          ? rawNew.hiddenDockDomains
-          : prev.hiddenDockDomains,
-        translationStyle:
-          rawNew.translationStyle === 'concise' || rawNew.translationStyle === 'standard'
-            ? rawNew.translationStyle
-            : prev.translationStyle,
-        highlightKeyPoints:
-          typeof rawNew.highlightKeyPoints === 'boolean'
-            ? rawNew.highlightKeyPoints
-            : prev.highlightKeyPoints,
-      }));
+      setSettings((prev) => mergeAdminSettings(prev, rawNew));
     };
 
     const hasStorageEvents =
@@ -102,7 +202,7 @@ export function PopupApp() {
     void (async () => {
       try {
         const [loadedSettings, loadedStats] = await Promise.all([
-          sendBgMessage<Settings>({ type: 'GET_SETTINGS' }),
+          sendBgMessage<AdminSettingsView>({ type: 'GET_ADMIN_SETTINGS' }),
           sendBgMessage<Stats>({ type: 'GET_STATS' }),
         ]);
         applyGuardedSettingsResponse(loadedSettings, mountSettingsVersion);
@@ -129,6 +229,8 @@ export function PopupApp() {
           const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
           if (!tab?.id || isRestrictedUrl(tab.url)) {
             setRestricted(true);
+            contentMountedRef.current = false;
+            setContentMounted(false);
             return;
           }
           setActiveTabId(tab.id);
@@ -140,11 +242,17 @@ export function PopupApp() {
           }
 
           let resolvedPageUrl = tab.url ?? '';
+          setPageUrl(resolvedPageUrl);
+
+          const permPromise = refreshPermissionState(tab.id);
+
           try {
             const state = (await chrome.tabs.sendMessage(tab.id, {
               type: 'GET_PAGE_STATE',
             })) as PageStateResponse | undefined;
             if (state) {
+              contentMountedRef.current = true;
+              setContentMounted(true);
               setTranslationMode(
                 state.translationMode ?? (state.bilingualEnabled ? 'bilingual' : 'off'),
               );
@@ -155,10 +263,18 @@ export function PopupApp() {
               setUncachedRestoredCount(
                 typeof state.uncachedRestoredCount === 'number' ? state.uncachedRestoredCount : 0,
               );
+            } else {
+              contentMountedRef.current = false;
+              setContentMounted(false);
+              setTranslationMode('off');
             }
           } catch {
-            setRestricted(true);
-            return;
+            // Normal http(s) page without pre-injected content script (MV3 Option A on-demand injection)
+            contentMountedRef.current = false;
+            setContentMounted(false);
+            setTranslationMode('off');
+            setIsCacheOnlyRestored(false);
+            setUncachedRestoredCount(0);
           }
 
           if (resolvedPageUrl) {
@@ -167,12 +283,15 @@ export function PopupApp() {
               const usage = await sendBgMessage<PageUsageSummary>({
                 type: 'GET_PAGE_USAGE',
                 pageUrl: resolvedPageUrl,
+                targetTabId: tab.id,
               });
               setPageUsage(usage ?? createEmptyPageUsageSummary(resolvedPageUrl));
             } catch {
               setPageUsage(createEmptyPageUsageSummary(resolvedPageUrl));
             }
           }
+
+          await permPromise;
         } catch {
           setRestricted(true);
         }
@@ -184,32 +303,95 @@ export function PopupApp() {
         chrome.storage.onChanged.removeListener(handleStorageChange);
       }
     };
-  }, [applyGuardedSettingsResponse]);
+  }, [applyGuardedSettingsResponse, refreshPermissionState]);
 
   const isDomainMuted = domain ? settings.mutedDomains.includes(domain) : false;
   const isDockDomainHidden = domain ? settings.hiddenDockDomains.includes(domain) : false;
 
+  const activeTabOriginPattern =
+    permissionState?.activeTabOrigin ?? normalizeOriginPattern(pageUrl);
+  const allSitesEffective = Boolean(
+    settings.siteAutoAttach.allSites &&
+      (permissionState ? permissionState.allSitesGranted : true),
+  );
+  const siteOriginEnabled = Boolean(
+    activeTabOriginPattern &&
+      (settings.siteAutoAttach.origins.includes(activeTabOriginPattern) ||
+        permissionState?.enabledSiteOrigins.includes(activeTabOriginPattern)),
+  );
+  const isSiteAutoAttachOn = Boolean(
+    allSitesEffective ||
+      (siteOriginEnabled && (permissionState ? permissionState.hasActiveTabSitePermission : true)),
+  );
+  const showAllSitesUpgradeBanner = Boolean(
+    !restricted &&
+      permissionState?.hasStoredPageCache &&
+      !permissionState.allSitesEnabled &&
+      !settings.siteAutoAttach.allSites &&
+      !permissionState.hasActiveTabSitePermission,
+  );
+
   const handleSelectTranslationMode = async (mode: PageTranslationMode) => {
     if (!activeTabId || restricted) return;
+    setActionNotice(null);
+
+    if (mode === 'off' && !contentMountedRef.current) {
+      setTranslationMode('off');
+      setIsCacheOnlyRestored(false);
+      setUncachedRestoredCount(0);
+      return;
+    }
+
     try {
-      const res = (await chrome.tabs.sendMessage(activeTabId, {
-        type: 'SET_TRANSLATION_MODE',
-        mode,
-      })) as { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      if (!contentMountedRef.current) {
+        const mounted = await ensureContentMounted(activeTabId);
+        if (!mounted) {
+          setActionNotice('当前页面暂不支持按需注入翻译脚本，请刷新页面后重试。');
+          return;
+        }
+      }
+
+      let res: { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      try {
+        res = (await chrome.tabs.sendMessage(activeTabId, {
+          type: 'SET_TRANSLATION_MODE',
+          mode,
+        })) as { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      } catch {
+        // Recover if page navigated after mount while popup stayed open
+        contentMountedRef.current = false;
+        setContentMounted(false);
+        if (mode === 'off') {
+          setTranslationMode('off');
+          return;
+        }
+        const remounted = await ensureContentMounted(activeTabId);
+        if (!remounted) {
+          setActionNotice('无法连接当前页面翻译脚本，请刷新页面后重试。');
+          return;
+        }
+        res = (await chrome.tabs.sendMessage(activeTabId, {
+          type: 'SET_TRANSLATION_MODE',
+          mode,
+        })) as { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      }
+
       setTranslationMode(res?.mode ?? mode);
       setIsCacheOnlyRestored(false);
       setUncachedRestoredCount(0);
     } catch {
-      setRestricted(true);
+      contentMountedRef.current = false;
+      setContentMounted(false);
+      setActionNotice('无法在当前页面启动翻译，请刷新页面后重试。');
       return;
     }
 
     if (mode === 'bilingual' || mode === 'chinese') {
       const reqVersion = settingsVersionRef.current;
       try {
-        const next = await sendBgMessage<Settings>({
-          type: 'SAVE_SETTINGS',
-          patch: { preferredTranslationMode: mode },
+        const next = await sendBgMessage<PublicSettings>({
+          type: 'SET_PREFERRED_TRANSLATION_MODE',
+          mode,
         });
         applyGuardedSettingsResponse(next, reqVersion);
       } catch {
@@ -218,10 +400,166 @@ export function PopupApp() {
     }
   };
 
+  const handleToggleSiteAutoAttach = async () => {
+    if (!activeTabOriginPattern || restricted) return;
+    setActionNotice(null);
+
+    if (allSitesEffective) {
+      const reqVersion = settingsVersionRef.current;
+      try {
+        const next = await sendBgMessage<PublicSettings>({
+          type: 'SET_SITE_AUTO_ATTACH',
+          allSites: false,
+        });
+        applyGuardedSettingsResponse(next, reqVersion);
+        if (!siteOriginEnabled) {
+          contentMountedRef.current = false;
+          setContentMounted(false);
+          setTranslationMode('off');
+        }
+        setPermissionState((prev) =>
+          prev
+            ? {
+                ...prev,
+                allSitesEnabled: false,
+              }
+            : prev,
+        );
+        await refreshPermissionState(activeTabId ?? undefined);
+      } catch {
+        setActionNotice('更新全局自动开启状态失败，请重试。');
+      }
+      return;
+    }
+
+    if (!isSiteAutoAttachOn) {
+      // Request Chrome host permission directly from the user click gesture!
+      if (typeof chrome !== 'undefined' && typeof chrome.permissions?.request === 'function') {
+        try {
+          const granted = await chrome.permissions.request({
+            origins: [activeTabOriginPattern],
+          });
+          if (!granted) {
+            setActionNotice('未授予当前站点权限，仍可通过上方按钮按需翻译当前页。');
+            return;
+          }
+        } catch {
+          setActionNotice('申请当前站点权限失败，请重试。');
+          return;
+        }
+      }
+
+      const reqVersion = settingsVersionRef.current;
+      try {
+        const next = await sendBgMessage<PublicSettings>({
+          type: 'SET_SITE_AUTO_ATTACH',
+          origin: activeTabOriginPattern,
+          enabled: true,
+        });
+        applyGuardedSettingsResponse(next, reqVersion);
+        setPermissionState((prev) =>
+          prev
+            ? {
+                ...prev,
+                hasActiveTabSitePermission: true,
+                enabledSiteOrigins: Array.from(
+                  new Set([...prev.enabledSiteOrigins, activeTabOriginPattern]),
+                ),
+              }
+            : prev,
+        );
+        if (!contentMountedRef.current && activeTabId !== null) {
+          try {
+            await ensureContentMounted(activeTabId);
+          } catch {
+            // Best-effort immediate attach on current tab
+          }
+        }
+        await refreshPermissionState(activeTabId ?? undefined);
+      } catch {
+        setActionNotice('保存当前站点自动开启设置失败，请重试。');
+      }
+      return;
+    }
+
+    const reqVersion = settingsVersionRef.current;
+    try {
+      const next = await sendBgMessage<PublicSettings>({
+        type: 'SET_SITE_AUTO_ATTACH',
+        origin: activeTabOriginPattern,
+        enabled: false,
+      });
+      applyGuardedSettingsResponse(next, reqVersion);
+      contentMountedRef.current = false;
+      setContentMounted(false);
+      setTranslationMode('off');
+      setPermissionState((prev) =>
+        prev
+          ? {
+              ...prev,
+              enabledSiteOrigins: prev.enabledSiteOrigins.filter(
+                (o) => o !== activeTabOriginPattern,
+              ),
+            }
+          : prev,
+      );
+      await refreshPermissionState(activeTabId ?? undefined);
+    } catch {
+      setActionNotice('关闭当前站点自动开启失败，请重试。');
+    }
+  };
+
+  const handleEnableAllSitesAutoRestore = async () => {
+    setActionNotice(null);
+    if (typeof chrome !== 'undefined' && typeof chrome.permissions?.request === 'function') {
+      try {
+        const granted = await chrome.permissions.request({
+          origins: ['http://*/*', 'https://*/*'],
+        });
+        if (!granted) {
+          setActionNotice('未授予全部网页权限，你仍可按站点单独授权或点击翻译。');
+          return;
+        }
+      } catch {
+        setActionNotice('申请全部网页权限失败，请重试。');
+        return;
+      }
+    }
+
+    const reqVersion = settingsVersionRef.current;
+    try {
+      const next = await sendBgMessage<PublicSettings>({
+        type: 'SET_SITE_AUTO_ATTACH',
+        allSites: true,
+      });
+      applyGuardedSettingsResponse(next, reqVersion);
+      setPermissionState((prev) =>
+        prev
+          ? {
+              ...prev,
+              allSitesGranted: true,
+              allSitesEnabled: true,
+              hasActiveTabSitePermission: true,
+            }
+          : prev,
+      );
+      if (!contentMountedRef.current && activeTabId !== null) {
+        try {
+          await ensureContentMounted(activeTabId);
+        } catch {
+          // Best-effort attach
+        }
+      }
+      await refreshPermissionState(activeTabId ?? undefined);
+    } catch {
+      setActionNotice('启用全部网页自动恢复失败，请重试。');
+    }
+  };
+
   const handleSelectTranslationStyle = async (style: TranslationStyle) => {
     const reqVersion = settingsVersionRef.current;
     try {
-      const next = await sendBgMessage<Settings>({
+      const next = await sendBgMessage<PublicSettings>({
         type: 'SET_TRANSLATION_STYLE',
         style,
       });
@@ -234,7 +572,7 @@ export function PopupApp() {
   const handleToggleHighlightKeyPoints = async () => {
     const reqVersion = settingsVersionRef.current;
     try {
-      const next = await sendBgMessage<Settings>({
+      const next = await sendBgMessage<PublicSettings>({
         type: 'SET_HIGHLIGHT_KEY_POINTS',
         enabled: !settings.highlightKeyPoints,
       });
@@ -264,7 +602,7 @@ export function PopupApp() {
     const reqVersion = settingsVersionRef.current;
     try {
       if (!settings.showFloatingDock) {
-        const next = await sendBgMessage<Settings>({
+        const next = await sendBgMessage<PublicSettings>({
           type: 'SET_SHOW_FLOATING_DOCK',
           show: true,
         });
@@ -272,10 +610,11 @@ export function PopupApp() {
         return;
       }
       if (!domain) return;
-      const next = await sendBgMessage<Settings>({
+      const next = await sendBgMessage<PublicSettings>({
         type: 'SET_DOCK_DOMAIN_HIDDEN',
         domain,
         hidden: !isDockDomainHidden,
+        ...(activeTabId !== null ? { targetTabId: activeTabId } : {}),
       });
       applyGuardedSettingsResponse(next, reqVersion);
     } catch {
@@ -289,24 +628,24 @@ export function PopupApp() {
     const nextMuted = isDomainMuted
       ? settings.mutedDomains.filter((d) => d !== domain)
       : [...settings.mutedDomains, domain];
-    const next = await sendBgMessage<Settings>({
+    const next = await sendBgMessage<AdminSettingsView>({
       type: 'SAVE_SETTINGS',
       patch: { mutedDomains: nextMuted },
     });
     applyGuardedSettingsResponse(next, reqVersion);
-    if (activeTabId && !restricted) {
+    if (activeTabId && !restricted && contentMountedRef.current) {
       await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
     }
   };
 
   const handleToggleGlobalDnd = async () => {
     const reqVersion = settingsVersionRef.current;
-    const next = await sendBgMessage<Settings>({
+    const next = await sendBgMessage<AdminSettingsView>({
       type: 'SAVE_SETTINGS',
       patch: { globalDoNotDisturb: !settings.globalDoNotDisturb },
     });
     applyGuardedSettingsResponse(next, reqVersion);
-    if (activeTabId && !restricted) {
+    if (activeTabId && !restricted && contentMountedRef.current) {
       await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
     }
   };
@@ -315,6 +654,8 @@ export function PopupApp() {
     shortcuts.find((s) => s.name === 'open-dialog-bubble')?.shortcut ?? 'Alt+Q';
   const toggleBilingualShortcut =
     shortcuts.find((s) => s.name === 'toggle-bilingual')?.shortcut ?? 'Alt+T';
+  const modelPillLabel =
+    settings.activeModelLabel || settings.primaryProvider.model || '未配置模型';
 
   return (
     <div className="popup-shell" data-theme={settings.theme}>
@@ -324,7 +665,7 @@ export function PopupApp() {
           <span>LuminaRead</span>
         </div>
         <span className="popup-model-pill" title={settings.primaryProvider.baseUrl}>
-          {settings.primaryProvider.model || '未配置模型'}
+          {modelPillLabel}
         </span>
       </header>
 
@@ -334,6 +675,21 @@ export function PopupApp() {
         </div>
       ) : (
         <section className="popup-controls">
+          {showAllSitesUpgradeBanner && (
+            <div className="popup-upgrade-banner">
+              <span className="popup-upgrade-text">
+                检测到已有历史译文缓存：现已改为按需授权模式，可一键开启全部网页自动恢复与悬浮球。
+              </span>
+              <button
+                type="button"
+                className="popup-upgrade-btn"
+                onClick={() => void handleEnableAllSitesAutoRestore()}
+              >
+                在所有网页启用自动恢复
+              </button>
+            </div>
+          )}
+
           <div className="popup-mode-card">
             <div className="popup-mode-head">
               <span>页面翻译</span>
@@ -362,6 +718,8 @@ export function PopupApp() {
               })}
             </div>
           </div>
+
+          {actionNotice && <div className="popup-inline-notice">{actionNotice}</div>}
 
           <div className="popup-pref-row">
             <span>译文风格</span>
@@ -422,6 +780,24 @@ export function PopupApp() {
               <span>缓存命中 {pageUsage.cacheHitCount} 段</span>
             </div>
           </div>
+
+          {activeTabOriginPattern && (
+            <button
+              type="button"
+              className={`popup-toggle ${isSiteAutoAttachOn ? 'popup-toggle--on' : ''}`}
+              aria-pressed={isSiteAutoAttachOn}
+              onClick={() => void handleToggleSiteAutoAttach()}
+            >
+              <span>此站点自动开启悬浮球与重遇</span>
+              <span className="popup-toggle-meta">
+                {allSitesEffective
+                  ? '全站已开启 · 点此关闭'
+                  : isSiteAutoAttachOn
+                    ? '已授权 · 自动开启'
+                    : '授权当前站点'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

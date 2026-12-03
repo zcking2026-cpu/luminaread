@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openBgStream, sendBgMessage } from '../../shared/messaging';
-import type { ContentCommand, PageStateResponse, PageTranslationMode } from '../../shared/types/messages';
-import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
-import type { Settings, TranslationStyle } from '../../shared/types/settings';
-import { selectDueSense } from '../../shared/utils/mastery';
+import type {
+  ContentCommand,
+  PageStateResponse,
+  PageTranslationMode,
+  ScanVocabularyEntry,
+  TabSentenceSaveReceipt,
+  TabWordSaveReceipt,
+  TabWordView,
+} from '../../shared/types/messages';
+import type { ContentPublicSettings, TranslationStyle } from '../../shared/types/settings';
 import { classifySelection, normalizeLemma } from '../../shared/utils/text';
-import {
-  makeProviderFingerprint,
-  makeTranslationCacheProfile,
-  normalizePageUrl,
-} from '../../shared/utils/url';
+import { normalizePageUrl } from '../../shared/utils/url';
+import { MAX_PAGE_TITLE_CHARS } from '../../shared/validation/limits';
 import type { PageTranslationStateSnapshot } from '../../storage/page-state-repo';
-import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../storage/usage-repo';
+import type { PageUsageSummary } from '../../storage/usage-repo';
 import type {
   BatchUsageCallbackPayload,
   ForcedRetranslateIntent,
@@ -23,15 +26,19 @@ import { FloatingDock } from './FloatingDock';
 import { SelectionTrigger } from './SelectionTrigger';
 import { WordEncounterBubble } from './WordEncounterBubble';
 
-const SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
+export type ContentCommandHandler = (
+  msg: ContentCommand,
+  sendResponse: (response?: unknown) => void,
+) => boolean | void;
 
 export interface ContentAppProps {
-  initialSettings: Settings;
+  initialSettings: ContentPublicSettings;
+  registerCommandHandler?: (handler: ContentCommandHandler) => () => void;
   onToggleBilingual?: (preferred?: 'bilingual' | 'chinese') => boolean;
   isBilingualEnabled?: () => boolean;
   onSetTranslationMode?: (mode: PageTranslationMode) => void;
   getTranslationMode?: () => PageTranslationMode;
-  onSetBilingualStyle?: (style: Settings['bilingualStyle']) => void;
+  onSetBilingualStyle?: (style: ContentPublicSettings['bilingualStyle']) => void;
   onSetTranslationStyle?: (
     style: TranslationStyle,
     options?: { allowLiveFromCacheOnly?: boolean },
@@ -51,18 +58,37 @@ export interface ContentAppProps {
     onBatchSettled: (info: BatchUsageCallbackPayload) => void;
   }) => () => void;
   requireTrustedDockEvents?: boolean;
-  onRunWordScan: (dueWords: WordEntry[]) => number;
+  onRunWordScan: (vocab: ScanVocabularyEntry[]) => number;
   onClearWordScan: () => void;
   onWordSolvedOnPage: (lemma: string) => void;
   registerMarkClickHandler: (cb: (payload: WordMarkClickPayload) => void) => void;
 }
 
 interface ActiveEncounter {
-  word: WordEntry;
-  sense: WordSense;
+  lemma: string;
+  wordView: TabWordView;
   sentence: string;
   wordForm: string;
   rect: DOMRect;
+}
+
+function createEmptyPageUsageSummary(pageUrl = ''): PageUsageSummary {
+  return {
+    pageUrl,
+    pageTitle: '',
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    pricingStatus: 'none',
+    requestCount: 0,
+    cacheHitCount: 0,
+    savedEstimatedTokens: 0,
+    usageSource: 'none',
+    unknownOutcomeCount: 0,
+    lastModel: '',
+    lastUpdatedAt: 0,
+  };
 }
 
 function isValidPageUsageSummary(val: unknown): val is PageUsageSummary {
@@ -84,8 +110,19 @@ function isValidPageStateSnapshot(val: unknown): val is PageTranslationStateSnap
   );
 }
 
+function isValidTabWordView(val: unknown): val is TabWordView {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    typeof (val as TabWordView).wordId === 'string' &&
+    typeof (val as TabWordView).senseId === 'string' &&
+    typeof (val as TabWordView).contextMeaning === 'string'
+  );
+}
+
 export function ContentApp({
   initialSettings,
+  registerCommandHandler,
   onToggleBilingual,
   isBilingualEnabled,
   onSetTranslationMode,
@@ -106,7 +143,7 @@ export function ContentApp({
   onWordSolvedOnPage,
   registerMarkClickHandler,
 }: ContentAppProps) {
-  const [settings, setSettings] = useState<Settings>(initialSettings);
+  const [settings, setSettings] = useState<ContentPublicSettings>(initialSettings);
   const [translationMode, setTranslationMode] = useState<PageTranslationMode>(
     () => getTranslationMode?.() ?? (isBilingualEnabled?.() ? 'bilingual' : 'off'),
   );
@@ -114,11 +151,16 @@ export function ContentApp({
   const pageGenerationRef = useRef<number>(0);
   const intentSeqRef = useRef<number>(0);
   const pendingAutoRestoreBaselineIntentRef = useRef<number | null>(null);
-  const settingsSyncVersionRef = useRef<number>(0);
+  const settingsSyncVersionRef = useRef<number>(
+    typeof initialSettings.settingsSyncVersion === 'number' &&
+      Number.isFinite(initialSettings.settingsSyncVersion)
+      ? Math.floor(initialSettings.settingsSyncVersion)
+      : 0,
+  );
   const profileVersionRef = useRef<number>(0);
   const autoRestorePendingRef = useRef<boolean>(false);
   const localStyleSeqRef = useRef<number>(0);
-  const settingsRef = useRef<Settings>(settings);
+  const settingsRef = useRef<ContentPublicSettings>(settings);
   const translationModeRef = useRef<PageTranslationMode>(translationMode);
   const offRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -148,14 +190,14 @@ export function ContentApp({
   const [dialogState, setDialogState] = useState<{
     snapshot: SelectionSnapshot;
     mode: BubbleMode;
-    existingWord: WordEntry | null;
+    existingWord: TabWordView | null;
   } | null>(null);
   const [encounter, setEncounter] = useState<ActiveEncounter | null>(null);
 
   const currentDomain = window.location.hostname;
   const normalizedDomain = currentDomain.trim().toLowerCase();
 
-  const commitSettings = useCallback((next: Settings) => {
+  const commitSettings = useCallback((next: ContentPublicSettings) => {
     settingsRef.current = next;
     setSettings(next);
   }, []);
@@ -324,24 +366,23 @@ export function ContentApp({
   );
 
   const refreshWordScan = useCallback(
-    async (activeSettings: Settings) => {
-      if (
-        activeSettings.globalDoNotDisturb ||
-        activeSettings.mutedDomains.includes(currentDomain)
-      ) {
+    async (activeSettings: ContentPublicSettings) => {
+      if (activeSettings.globalDoNotDisturb || activeSettings.isCurrentDomainMuted) {
         onClearWordScan();
         setScannedCount(0);
         return;
       }
       try {
-        const dueWords = await sendBgMessage<WordEntry[]>({ type: 'GET_DUE_WORDS' });
-        const count = onRunWordScan(dueWords);
+        const vocab = await sendBgMessage<ScanVocabularyEntry[]>({
+          type: 'GET_SCAN_VOCABULARY',
+        });
+        const count = onRunWordScan(Array.isArray(vocab) ? vocab : []);
         setScannedCount(count);
       } catch {
         // Ignore transient background wake errors
       }
     },
-    [currentDomain, onClearWordScan, onRunWordScan],
+    [onClearWordScan, onRunWordScan],
   );
 
   // Initial scan, page state auto-restore, and usage load on mount
@@ -416,14 +457,33 @@ export function ContentApp({
 
   const applyIncomingSettingsSnapshot = useCallback(
     (
-      rawNext: Partial<Settings>,
-      source: 'storage' | 'rpc',
-      options?: { expectedSyncVersion?: number; skipStyleCallback?: boolean },
+      rawNext: Partial<ContentPublicSettings>,
+      source: 'push' | 'rpc',
+      options?: {
+        expectedSyncVersion?: number;
+        skipStyleCallback?: boolean;
+        skipWordScan?: boolean;
+      },
     ): boolean => {
+      const incomingSyncVersion =
+        typeof rawNext.settingsSyncVersion === 'number' &&
+        Number.isFinite(rawNext.settingsSyncVersion)
+          ? Math.floor(rawNext.settingsSyncVersion)
+          : undefined;
+
+      if (
+        incomingSyncVersion !== undefined &&
+        incomingSyncVersion < settingsSyncVersionRef.current
+      ) {
+        return false;
+      }
+
       if (source === 'rpc') {
         if (
           options?.expectedSyncVersion !== undefined &&
-          settingsSyncVersionRef.current !== options.expectedSyncVersion
+          settingsSyncVersionRef.current !== options.expectedSyncVersion &&
+          (incomingSyncVersion === undefined ||
+            incomingSyncVersion <= settingsSyncVersionRef.current)
         ) {
           return false;
         }
@@ -433,25 +493,40 @@ export function ContentApp({
         ) {
           return false;
         }
+      } else if (
+        typeof rawNext.profileGeneration === 'number' &&
+        rawNext.profileGeneration < settingsRef.current.profileGeneration
+      ) {
+        return false;
       }
 
       const prev = settingsRef.current;
-      const next: Settings = {
+      const nextSyncVersion =
+        incomingSyncVersion !== undefined
+          ? Math.max(settingsSyncVersionRef.current, incomingSyncVersion)
+          : source === 'push'
+            ? settingsSyncVersionRef.current + 1
+            : settingsSyncVersionRef.current;
+
+      settingsSyncVersionRef.current = nextSyncVersion;
+
+      const next: ContentPublicSettings = {
         ...prev,
         ...rawNext,
-        primaryProvider: rawNext.primaryProvider
-          ? { ...prev.primaryProvider, ...rawNext.primaryProvider }
-          : prev.primaryProvider,
-        fastTranslationProvider:
-          rawNext.fastTranslationProvider === undefined
-            ? prev.fastTranslationProvider
-            : rawNext.fastTranslationProvider,
-        mutedDomains: Array.isArray(rawNext.mutedDomains)
-          ? rawNext.mutedDomains
-          : prev.mutedDomains,
-        hiddenDockDomains: Array.isArray(rawNext.hiddenDockDomains)
-          ? rawNext.hiddenDockDomains
-          : prev.hiddenDockDomains,
+        settingsSyncVersion: nextSyncVersion,
+        profileGeneration:
+          typeof rawNext.profileGeneration === 'number' &&
+          Number.isFinite(rawNext.profileGeneration)
+            ? Math.max(prev.profileGeneration, Math.floor(rawNext.profileGeneration))
+            : prev.profileGeneration,
+        activeProviderFingerprint:
+          typeof rawNext.activeProviderFingerprint === 'string'
+            ? rawNext.activeProviderFingerprint
+            : prev.activeProviderFingerprint,
+        activeModelLabel:
+          typeof rawNext.activeModelLabel === 'string'
+            ? rawNext.activeModelLabel
+            : prev.activeModelLabel,
         translationStyle:
           rawNext.translationStyle === 'concise' || rawNext.translationStyle === 'standard'
             ? rawNext.translationStyle
@@ -460,23 +535,22 @@ export function ContentApp({
           typeof rawNext.highlightKeyPoints === 'boolean'
             ? rawNext.highlightKeyPoints
             : prev.highlightKeyPoints,
-        profileGeneration:
-          typeof rawNext.profileGeneration === 'number' &&
-          Number.isFinite(rawNext.profileGeneration)
-            ? Math.max(prev.profileGeneration, Math.floor(rawNext.profileGeneration))
-            : prev.profileGeneration,
+        isCurrentDomainMuted:
+          typeof rawNext.isCurrentDomainMuted === 'boolean'
+            ? rawNext.isCurrentDomainMuted
+            : prev.isCurrentDomainMuted,
+        isDockHiddenOnCurrentDomain:
+          typeof rawNext.isDockHiddenOnCurrentDomain === 'boolean'
+            ? rawNext.isDockHiddenOnCurrentDomain
+            : prev.isDockHiddenOnCurrentDomain,
       };
 
-      const prevProvider = prev.fastTranslationProvider ?? prev.primaryProvider;
-      const nextProvider = next.fastTranslationProvider ?? next.primaryProvider;
       const providerChanged =
-        makeProviderFingerprint(prevProvider) !== makeProviderFingerprint(nextProvider);
+        next.activeProviderFingerprint !== prev.activeProviderFingerprint;
       const styleChanged = next.translationStyle !== prev.translationStyle;
       const profileChanged =
         providerChanged ||
         styleChanged ||
-        makeTranslationCacheProfile(prevProvider, prev.translationStyle) !==
-          makeTranslationCacheProfile(nextProvider, next.translationStyle) ||
         next.profileGeneration !== prev.profileGeneration;
 
       if (profileChanged) {
@@ -503,10 +577,9 @@ export function ContentApp({
 
       const dndChanged =
         prev.globalDoNotDisturb !== next.globalDoNotDisturb ||
-        prev.mutedDomains.length !== next.mutedDomains.length ||
-        prev.mutedDomains.some((domain, i) => domain !== next.mutedDomains[i]);
+        prev.isCurrentDomainMuted !== next.isCurrentDomainMuted;
 
-      if (dndChanged) {
+      if (dndChanged && !options?.skipWordScan) {
         void refreshWordScan(next);
       }
 
@@ -537,25 +610,6 @@ export function ContentApp({
     ],
   );
 
-  // Keep settings live-synced across open tabs via chrome.storage.onChanged
-  useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged) return;
-
-    const onStorageChange = (
-      changes: Record<string, chrome.storage.StorageChange>,
-      areaName: string,
-    ) => {
-      if (areaName !== 'local') return;
-      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
-      if (!rawNew || typeof rawNew !== 'object') return;
-      settingsSyncVersionRef.current += 1;
-      applyIncomingSettingsSnapshot(rawNew, 'storage');
-    };
-
-    chrome.storage.onChanged.addListener(onStorageChange);
-    return () => chrome.storage.onChanged.removeListener(onStorageChange);
-  }, [applyIncomingSettingsSnapshot]);
-
   // Register click handler for subtle word encounter underlines
   useEffect(() => {
     registerMarkClickHandler((payload) => {
@@ -564,8 +618,8 @@ export function ContentApp({
         const startGen = pageGenerationRef.current;
         const startUrl = activePageUrlRef.current;
         try {
-          const word = await sendBgMessage<WordEntry | null>({
-            type: 'GET_WORD_BY_LEMMA',
+          const wordView = await sendBgMessage<TabWordView | null>({
+            type: 'GET_WORD_FOR_TAB',
             lemma: payload.lemma,
           });
           if (
@@ -575,13 +629,12 @@ export function ContentApp({
           ) {
             return;
           }
-          if (!word || word.senses.length === 0) return;
-          const dueSense = selectDueSense(word) ?? word.senses[0];
+          if (!isValidTabWordView(wordView)) return;
           setSelectionTrigger(null);
           setDialogState(null);
           setEncounter({
-            word,
-            sense: dueSense,
+            lemma: payload.lemma,
+            wordView,
             sentence: payload.sentence,
             wordForm: payload.wordForm,
             rect: payload.rect,
@@ -620,13 +673,14 @@ export function ContentApp({
       const mode: BubbleMode =
         forcedMode ?? (effectiveSnap.text ? classifySelection(effectiveSnap.text) : 'free');
 
-      let existingWord: WordEntry | null = null;
+      let existingWord: TabWordView | null = null;
       if (mode === 'word' && effectiveSnap.text) {
         try {
-          existingWord = await sendBgMessage<WordEntry | null>({
-            type: 'GET_WORD_BY_LEMMA',
+          const res = await sendBgMessage<TabWordView | null>({
+            type: 'GET_WORD_FOR_TAB',
             lemma: normalizeLemma(effectiveSnap.text),
           });
+          existingWord = isValidTabWordView(res) ? res : null;
         } catch {
           existingWord = null;
         }
@@ -704,22 +758,37 @@ export function ContentApp({
           ...settingsRef.current,
           preferredTranslationMode: nextMode,
         });
-        void sendBgMessage<Settings>({
-          type: 'SAVE_SETTINGS',
-          patch: { preferredTranslationMode: nextMode },
-        }).catch(() => {});
+        const reqSyncVersion = settingsSyncVersionRef.current;
+        void sendBgMessage<ContentPublicSettings>({
+          type: 'SET_PREFERRED_TRANSLATION_MODE',
+          mode: nextMode,
+        })
+          .then((updated) => {
+            if (
+              updated &&
+              typeof updated === 'object' &&
+              typeof updated.settingsSyncVersion === 'number'
+            ) {
+              applyIncomingSettingsSnapshot(updated, 'rpc', {
+                expectedSyncVersion: reqSyncVersion,
+              });
+            }
+          })
+          .catch(() => {});
       }
 
       if (activePageUrlRef.current) {
         void sendBgMessage({
           type: 'SAVE_PAGE_TRANSLATION_STATE',
           pageUrl: activePageUrlRef.current,
-          pageTitle: document.title || '',
+          expectedPageUrl: activePageUrlRef.current,
+          pageTitle: (document.title || '').slice(0, MAX_PAGE_TITLE_CHARS),
           mode: nextMode,
         }).catch(() => {});
       }
     },
     [
+      applyIncomingSettingsSnapshot,
       bumpUserModeIntent,
       commitRestoreCounts,
       commitSettings,
@@ -748,9 +817,9 @@ export function ContentApp({
       const reqSyncVersion = settingsSyncVersionRef.current;
       const seq = (localStyleSeqRef.current += 1);
 
-      let committed: Settings;
+      let committed: ContentPublicSettings;
       try {
-        committed = await sendBgMessage<Settings>({
+        committed = await sendBgMessage<ContentPublicSettings>({
           type: 'SET_TRANSLATION_STYLE',
           style: nextStyle,
         });
@@ -770,27 +839,41 @@ export function ContentApp({
         return;
       }
 
+      const committedSyncVersion =
+        typeof committed.settingsSyncVersion === 'number' &&
+        Number.isFinite(committed.settingsSyncVersion)
+          ? Math.floor(committed.settingsSyncVersion)
+          : settingsRef.current.settingsSyncVersion;
       const committedStyle: TranslationStyle =
         committed.translationStyle === 'concise' ? 'concise' : 'standard';
       const committedGen =
-        typeof committed.profileGeneration === 'number' && Number.isFinite(committed.profileGeneration)
+        typeof committed.profileGeneration === 'number' &&
+        Number.isFinite(committed.profileGeneration)
           ? Math.floor(committed.profileGeneration)
           : settingsRef.current.profileGeneration;
       const currentGen = settingsRef.current.profileGeneration;
-      const storageUnchanged = settingsSyncVersionRef.current === reqSyncVersion;
+      const currentSyncVersion = settingsSyncVersionRef.current;
+      const syncUnchanged = currentSyncVersion === reqSyncVersion;
       const matchesObservedCurrent =
-        currentGen === committedGen && settingsRef.current.translationStyle === committedStyle;
+        currentGen === committedGen &&
+        settingsRef.current.translationStyle === committedStyle &&
+        committedSyncVersion >= currentSyncVersion;
 
       // Apply freshness guard to BOTH settings assignment AND live authorization (F-003):
-      // A newer conflicting storage generation (e.g. gen 3 arriving before gen 2 dock reply) blocks stale live upgrade.
-      if (committedGen < currentGen || (!storageUnchanged && !matchesObservedCurrent)) {
+      // A newer conflicting broadcast (e.g. gen 3 arriving before gen 2 dock reply) blocks stale live upgrade.
+      if (
+        committedGen < currentGen ||
+        committedSyncVersion < currentSyncVersion ||
+        (!syncUnchanged && !matchesObservedCurrent)
+      ) {
         return;
       }
 
-      if (storageUnchanged) {
+      if (syncUnchanged) {
         const applied = applyIncomingSettingsSnapshot(
           {
             ...committed,
+            settingsSyncVersion: committedSyncVersion,
             translationStyle: committedStyle,
             profileGeneration: committedGen,
           },
@@ -825,7 +908,7 @@ export function ContentApp({
       commitSettings({ ...settingsRef.current, highlightKeyPoints: nextEnabled });
       onSetHighlightKeyPoints?.(nextEnabled);
       const reqSyncVersion = settingsSyncVersionRef.current;
-      void sendBgMessage<Settings>({
+      void sendBgMessage<ContentPublicSettings>({
         type: 'SET_HIGHLIGHT_KEY_POINTS',
         enabled: nextEnabled,
       })
@@ -833,18 +916,23 @@ export function ContentApp({
           if (
             updated &&
             typeof updated === 'object' &&
-            typeof updated.highlightKeyPoints === 'boolean' &&
-            settingsSyncVersionRef.current === reqSyncVersion
+            typeof updated.highlightKeyPoints === 'boolean'
           ) {
-            commitSettings({
-              ...settingsRef.current,
-              highlightKeyPoints: updated.highlightKeyPoints,
-            });
+            if (typeof updated.settingsSyncVersion === 'number') {
+              applyIncomingSettingsSnapshot(updated, 'rpc', {
+                expectedSyncVersion: reqSyncVersion,
+              });
+            } else if (settingsSyncVersionRef.current === reqSyncVersion) {
+              commitSettings({
+                ...settingsRef.current,
+                highlightKeyPoints: updated.highlightKeyPoints,
+              });
+            }
           }
         })
         .catch(() => {});
     },
-    [commitSettings, onSetHighlightKeyPoints],
+    [applyIncomingSettingsSnapshot, commitSettings, onSetHighlightKeyPoints],
   );
 
   const handleContinueLive = useCallback(() => {
@@ -863,9 +951,7 @@ export function ContentApp({
     const startProfileVersion = profileVersionRef.current;
     const targetUrl = activePageUrlRef.current;
     const capturedStyle = settingsRef.current.translationStyle;
-    const capturedProvider =
-      settingsRef.current.fastTranslationProvider ?? settingsRef.current.primaryProvider;
-    const capturedBaseProviderFp = makeProviderFingerprint(capturedProvider);
+    const capturedBaseProviderFp = settingsRef.current.activeProviderFingerprint;
     const capturedProfileGeneration = settingsRef.current.profileGeneration;
 
     if (targetUrl) {
@@ -924,7 +1010,7 @@ export function ContentApp({
         type: 'SAVE_PAGE_TRANSLATION_STATE',
         pageUrl: targetUrl,
         expectedPageUrl: targetUrl,
-        pageTitle: document.title || '',
+        pageTitle: (document.title || '').slice(0, MAX_PAGE_TITLE_CHARS),
         mode: targetMode,
         translationStyle: capturedStyle,
         expectedProviderFingerprint: capturedBaseProviderFp,
@@ -943,32 +1029,41 @@ export function ContentApp({
 
   const handleHideDockOnSite = useCallback(() => {
     if (!normalizedDomain) return;
-    const nextHidden = settingsRef.current.hiddenDockDomains.includes(normalizedDomain)
-      ? settingsRef.current.hiddenDockDomains
-      : [...settingsRef.current.hiddenDockDomains, normalizedDomain];
-    commitSettings({ ...settingsRef.current, hiddenDockDomains: nextHidden });
+    commitSettings({ ...settingsRef.current, isDockHiddenOnCurrentDomain: true });
+    const reqSyncVersion = settingsSyncVersionRef.current;
 
-    void sendBgMessage<Settings>({
+    void sendBgMessage<ContentPublicSettings>({
       type: 'SET_DOCK_DOMAIN_HIDDEN',
       domain: normalizedDomain,
       hidden: true,
     })
       .then((updated) => {
-        if (updated && typeof updated === 'object' && Array.isArray(updated.hiddenDockDomains)) {
-          commitSettings({
-            ...settingsRef.current,
-            hiddenDockDomains: updated.hiddenDockDomains,
-          });
+        if (
+          updated &&
+          typeof updated === 'object' &&
+          typeof updated.isDockHiddenOnCurrentDomain === 'boolean'
+        ) {
+          if (typeof updated.settingsSyncVersion === 'number') {
+            applyIncomingSettingsSnapshot(updated, 'rpc', {
+              expectedSyncVersion: reqSyncVersion,
+            });
+          } else if (settingsSyncVersionRef.current === reqSyncVersion) {
+            commitSettings({
+              ...settingsRef.current,
+              isDockHiddenOnCurrentDomain: updated.isDockHiddenOnCurrentDomain,
+            });
+          }
         }
       })
       .catch(() => {});
-  }, [commitSettings, normalizedDomain]);
+  }, [applyIncomingSettingsSnapshot, commitSettings, normalizedDomain]);
 
   const handleDockDragCommit = useCallback(
     (ratio: number) => {
       const clamped = Math.min(0.9, Math.max(0.08, ratio));
       commitSettings({ ...settingsRef.current, floatingDockTopRatio: clamped });
-      void sendBgMessage<Settings>({
+      const reqSyncVersion = settingsSyncVersionRef.current;
+      void sendBgMessage<ContentPublicSettings>({
         type: 'SET_FLOATING_DOCK_TOP_RATIO',
         ratio: clamped,
       })
@@ -978,15 +1073,21 @@ export function ContentApp({
             typeof updated === 'object' &&
             typeof updated.floatingDockTopRatio === 'number'
           ) {
-            commitSettings({
-              ...settingsRef.current,
-              floatingDockTopRatio: updated.floatingDockTopRatio,
-            });
+            if (typeof updated.settingsSyncVersion === 'number') {
+              applyIncomingSettingsSnapshot(updated, 'rpc', {
+                expectedSyncVersion: reqSyncVersion,
+              });
+            } else if (settingsSyncVersionRef.current === reqSyncVersion) {
+              commitSettings({
+                ...settingsRef.current,
+                floatingDockTopRatio: updated.floatingDockTopRatio,
+              });
+            }
           }
         })
         .catch(() => {});
     },
-    [commitSettings],
+    [applyIncomingSettingsSnapshot, commitSettings],
   );
 
   const handleDockExpandChange = useCallback(
@@ -999,15 +1100,16 @@ export function ContentApp({
     [refreshPageUsage, syncPageUrlIfChanged],
   );
 
-  // Listen for background commands (Alt+Q, Alt+T, Popup toggles, continuation)
-  useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
+  const handleCommand = useCallback<ContentCommandHandler>(
+    (msg, sendResponse) => {
+      if (msg.type === 'PUBLIC_SETTINGS_UPDATED') {
+        if (msg.settings && typeof msg.settings === 'object') {
+          applyIncomingSettingsSnapshot(msg.settings, 'push');
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
 
-    const listener = (
-      msg: ContentCommand,
-      _sender: chrome.runtime.MessageSender,
-      sendResponse: (response?: unknown) => void,
-    ) => {
       if (msg.type === 'OPEN_DIALOG_BUBBLE') {
         const snap = captureSelectionSnapshot(document);
         void openDialogFromSnapshot(snap);
@@ -1072,15 +1174,16 @@ export function ContentApp({
 
       if (msg.type === 'REFRESH_WORD_SCAN') {
         const reqSyncVersion = settingsSyncVersionRef.current;
-        void sendBgMessage<Settings>({ type: 'GET_SETTINGS' })
+        void sendBgMessage<ContentPublicSettings>({ type: 'GET_PUBLIC_SETTINGS' })
           .then((latest) => {
             if (latest && typeof latest === 'object') {
               const applied = applyIncomingSettingsSnapshot(latest, 'rpc', {
                 expectedSyncVersion: reqSyncVersion,
+                skipWordScan: true,
               });
               if (applied) {
                 onSetBilingualStyle?.(latest.bilingualStyle);
-                void refreshWordScan(latest);
+                void refreshWordScan(settingsRef.current);
               } else {
                 void refreshWordScan(settingsRef.current);
               }
@@ -1094,31 +1197,72 @@ export function ContentApp({
       }
 
       return false;
+    },
+    [
+      applyIncomingSettingsSnapshot,
+      applyTranslationMode,
+      bumpUserModeIntent,
+      commitRestoreCounts,
+      currentDomain,
+      getRestoreState,
+      onContinueLiveTranslation,
+      onSetBilingualStyle,
+      openDialogFromSnapshot,
+      refreshWordScan,
+      scannedCount,
+      syncPageUrlIfChanged,
+    ],
+  );
+
+  const commandHandlerRef = useRef<ContentCommandHandler>(handleCommand);
+  commandHandlerRef.current = handleCommand;
+
+  // Wire into the single content runtime listener when provided, or fall back to chrome.runtime.onMessage in standalone tests
+  useEffect(() => {
+    const stableHandler: ContentCommandHandler = (msg, sendResponse) =>
+      commandHandlerRef.current(msg, sendResponse);
+
+    if (registerCommandHandler) {
+      return registerCommandHandler(stableHandler);
+    }
+
+    if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
+
+    const fallbackListener = (
+      rawMsg: unknown,
+      sender: chrome.runtime.MessageSender,
+      sendResponse: (response?: unknown) => void,
+    ) => {
+      const ownExtId = typeof chrome !== 'undefined' ? chrome.runtime?.id : undefined;
+      if (ownExtId && sender?.id !== ownExtId) {
+        return false;
+      }
+      if (
+        !rawMsg ||
+        typeof rawMsg !== 'object' ||
+        typeof (rawMsg as { type?: unknown }).type !== 'string'
+      ) {
+        return false;
+      }
+      const msg = rawMsg as ContentCommand;
+      if (
+        'expectedUrl' in msg &&
+        typeof msg.expectedUrl === 'string' &&
+        msg.expectedUrl.length > 0 &&
+        normalizePageUrl(msg.expectedUrl) !== normalizePageUrl(window.location.href)
+      ) {
+        sendResponse({ ok: false, code: 'PAGE_MISMATCH' });
+        return false;
+      }
+      return stableHandler(msg, sendResponse) === true;
     };
 
-    chrome.runtime.onMessage.addListener(listener);
-    return () => chrome.runtime.onMessage.removeListener(listener);
-  }, [
-    applyIncomingSettingsSnapshot,
-    applyTranslationMode,
-    bumpUserModeIntent,
-    commitRestoreCounts,
-    currentDomain,
-    getRestoreState,
-    onContinueLiveTranslation,
-    onSetBilingualStyle,
-    openDialogFromSnapshot,
-    refreshWordScan,
-    scannedCount,
-    syncPageUrlIfChanged,
-  ]);
+    chrome.runtime.onMessage.addListener(fallbackListener);
+    return () => chrome.runtime.onMessage.removeListener(fallbackListener);
+  }, [registerCommandHandler]);
 
-  const showDock =
-    settings.showFloatingDock &&
-    !settings.hiddenDockDomains.some((d) => d.trim().toLowerCase() === normalizedDomain);
-  const activeTranslationProvider = settings.fastTranslationProvider ?? settings.primaryProvider;
-  const activeModelLabel =
-    activeTranslationProvider.model.trim() || activeTranslationProvider.name || '未配置模型';
+  const showDock = settings.showFloatingDock && !settings.isDockHiddenOnCurrentDomain;
+  const activeModelLabel = settings.activeModelLabel.trim() || '未配置模型';
 
   return (
     <div className="lr-root" data-theme={settings.theme}>
@@ -1180,30 +1324,26 @@ export function ContentApp({
           }}
           onUsageUpdated={handleUsageUpdated}
           onSaveWordSense={(input) =>
-            sendBgMessage<{ word: WordEntry; sense: WordSense; deduplicated: boolean }>({
+            sendBgMessage<TabWordSaveReceipt>({
               type: 'UPSERT_WORD_SENSE',
               input,
             })
           }
-          onRemoveWordSense={async (wordId, senseId) => {
-            await sendBgMessage({ type: 'REMOVE_WORD_SENSE', wordId, senseId });
-          }}
           onSaveSentence={(input) =>
-            sendBgMessage<{ entry: SentenceEntry; deduplicated: boolean }>({
+            sendBgMessage<TabSentenceSaveReceipt>({
               type: 'UPSERT_SENTENCE',
               input,
             })
           }
-          onDeleteSentence={async (id) => {
-            await sendBgMessage({ type: 'DELETE_SENTENCE', id });
+          onUndoTabSave={async (undoToken) => {
+            await sendBgMessage({ type: 'UNDO_TAB_SAVE', undoToken });
           }}
         />
       )}
 
       {encounter && (
         <WordEncounterBubble
-          word={encounter.word}
-          initialSense={encounter.sense}
+          wordView={encounter.wordView}
           encounterSentence={encounter.sentence}
           wordForm={encounter.wordForm}
           anchorRect={encounter.rect}
@@ -1213,9 +1353,12 @@ export function ContentApp({
               wordId,
               senseId,
               solved: true,
-            }).then(() => {
-              onWordSolvedOnPage(encounter.word.lemma);
-            });
+              encounterToken: encounter.wordView.encounterToken,
+            })
+              .then(() => {
+                onWordSolvedOnPage(encounter.lemma);
+              })
+              .catch(() => {});
           }}
           onMissed={(wordId, senseId) => {
             void sendBgMessage({
@@ -1223,7 +1366,8 @@ export function ContentApp({
               wordId,
               senseId,
               solved: false,
-            });
+              encounterToken: encounter.wordView.encounterToken,
+            }).catch(() => {});
           }}
           onReExplainWithAi={(wordForm, sentence) => {
             const snap: SelectionSnapshot = {

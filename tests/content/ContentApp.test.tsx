@@ -3,36 +3,68 @@ import { resolve } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { ContentApp } from '../../src/content/components/ContentApp';
-import { DEFAULT_SETTINGS, type Settings } from '../../src/shared/types/settings';
-import type { ContentCommand, PageTranslationMode } from '../../src/shared/types/messages';
+import { DEFAULT_CONTENT_PUBLIC_SETTINGS } from '../../src/content/index';
+import type { ContentPublicSettings } from '../../src/shared/types/settings';
+import type {
+  ContentCommand,
+  PageTranslationMode,
+  TabWordView,
+} from '../../src/shared/types/messages';
 import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../src/storage/usage-repo';
 import { normalizePageUrl } from '../../src/shared/utils/url';
 
+const TEST_EXT_ID = 'luminaread-test-ext-id';
+const TEST_PROVIDER_FP = 'fp:0123456789abcdef0123456789abcdef';
+
+const BASE_CONTENT_SETTINGS: ContentPublicSettings = {
+  ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+  activeProviderFingerprint: TEST_PROVIDER_FP,
+  activeModelLabel: 'codex/gpt-6.2-sol',
+};
+
 describe('ContentApp controller', () => {
   let commandListener:
-    | ((msg: ContentCommand, sender: unknown, sendResponse: (res: unknown) => void) => void)
-    | null = null;
-  let storageChangeListener:
     | ((
-        changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
-        areaName: string,
+        msg: ContentCommand,
+        sender: { id?: string },
+        sendResponse: (res: unknown) => void,
       ) => void)
     | null = null;
+  let storageOnChangedAddListener: ReturnType<typeof vi.fn>;
   let sendMessageMock: ReturnType<typeof vi.fn>;
   let postMessageMock: ReturnType<typeof vi.fn>;
 
+  const dispatchCmd = (msg: ContentCommand, sendResponse: (res: unknown) => void = vi.fn()) => {
+    commandListener?.(msg, { id: TEST_EXT_ID }, sendResponse);
+  };
+
   beforeEach(() => {
     commandListener = null;
-    storageChangeListener = null;
+    storageOnChangedAddListener = vi.fn();
     window.history.replaceState(null, '', '/article');
     document.body.innerHTML = '<p>A calm paragraph for testing commands.</p>';
     postMessageMock = vi.fn();
     sendMessageMock = vi.fn(
-      async (req: { type: string; pageUrl?: string; domain?: string; hidden?: boolean; ratio?: number }) => {
-        if (req.type === 'GET_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
-        if (req.type === 'GET_DUE_WORDS') return { ok: true, data: [] };
-        if (req.type === 'GET_WORD_BY_LEMMA') return { ok: true, data: null };
-        if (req.type === 'SAVE_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+      async (req: {
+        type: string;
+        pageUrl?: string;
+        domain?: string;
+        hidden?: boolean;
+        ratio?: number;
+        mode?: 'bilingual' | 'chinese';
+      }) => {
+        if (req.type === 'GET_PUBLIC_SETTINGS') return { ok: true, data: BASE_CONTENT_SETTINGS };
+        if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+        if (req.type === 'GET_WORD_FOR_TAB') return { ok: true, data: null };
+        if (req.type === 'SET_PREFERRED_TRANSLATION_MODE') {
+          return {
+            ok: true,
+            data: {
+              ...BASE_CONTENT_SETTINGS,
+              preferredTranslationMode: req.mode ?? BASE_CONTENT_SETTINGS.preferredTranslationMode,
+            },
+          };
+        }
         if (req.type === 'GET_PAGE_USAGE') {
           return { ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') };
         }
@@ -45,8 +77,8 @@ describe('ContentApp controller', () => {
           return {
             ok: true,
             data: {
-              ...DEFAULT_SETTINGS,
-              hiddenDockDomains: req.hidden && req.domain ? [req.domain] : [],
+              ...BASE_CONTENT_SETTINGS,
+              isDockHiddenOnCurrentDomain: Boolean(req.hidden),
             },
           };
         }
@@ -54,8 +86,8 @@ describe('ContentApp controller', () => {
           return {
             ok: true,
             data: {
-              ...DEFAULT_SETTINGS,
-              floatingDockTopRatio: req.ratio ?? DEFAULT_SETTINGS.floatingDockTopRatio,
+              ...BASE_CONTENT_SETTINGS,
+              floatingDockTopRatio: req.ratio ?? BASE_CONTENT_SETTINGS.floatingDockTopRatio,
             },
           };
         }
@@ -65,6 +97,7 @@ describe('ContentApp controller', () => {
 
     vi.stubGlobal('chrome', {
       runtime: {
+        id: TEST_EXT_ID,
         onMessage: {
           addListener: vi.fn((fn) => {
             commandListener = fn;
@@ -81,9 +114,7 @@ describe('ContentApp controller', () => {
       },
       storage: {
         onChanged: {
-          addListener: vi.fn((fn) => {
-            storageChangeListener = fn;
-          }),
+          addListener: storageOnChangedAddListener,
           removeListener: vi.fn(),
         },
       },
@@ -94,14 +125,14 @@ describe('ContentApp controller', () => {
     vi.useRealTimers();
   });
 
-  it('opens free-ask DialogBubble when OPEN_DIALOG_BUBBLE command arrives with no text selected', async () => {
+  it('opens free-ask DialogBubble when OPEN_DIALOG_BUBBLE command arrives with no text selected and never registers chrome.storage.onChanged', async () => {
     const scanFn = vi.fn().mockReturnValue(0);
     const toggleBilingual = vi.fn().mockReturnValue(true);
 
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           onToggleBilingual={toggleBilingual}
           isBilingualEnabled={() => false}
           onRunWordScan={scanFn}
@@ -112,20 +143,34 @@ describe('ContentApp controller', () => {
       );
     });
 
+    expect(storageOnChangedAddListener).not.toHaveBeenCalled();
+    expect(sendMessageMock).toHaveBeenCalledWith({ type: 'GET_SCAN_VOCABULARY' });
+
+    // Foreign sender id is ignored in fallback listener
+    const foreignRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
+      commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, { id: 'evil-ext' }, foreignRes);
+    });
+    expect(foreignRes).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).not.toBeInTheDocument();
+
+    await act(async () => {
+      dispatchCmd({ type: 'OPEN_DIALOG_BUBBLE' });
     });
 
     expect(screen.getByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).toBeInTheDocument();
     expect(screen.getByText(/当前未选中特定词句/)).toBeInTheDocument();
   });
 
-  it('skips word scanning when globalDoNotDisturb is enabled', async () => {
+  it('skips word scanning when globalDoNotDisturb or isCurrentDomainMuted is enabled', async () => {
     const scanFn = vi.fn().mockReturnValue(0);
     const clearFn = vi.fn();
-    const dndSettings: Settings = { ...DEFAULT_SETTINGS, globalDoNotDisturb: true };
+    const dndSettings: ContentPublicSettings = {
+      ...BASE_CONTENT_SETTINGS,
+      globalDoNotDisturb: true,
+    };
 
-    await act(async () => {
+    const { unmount } = await act(async () =>
       render(
         <ContentApp
           initialSettings={dndSettings}
@@ -136,11 +181,31 @@ describe('ContentApp controller', () => {
           onWordSolvedOnPage={vi.fn()}
           registerMarkClickHandler={vi.fn()}
         />,
-      );
-    });
+      ),
+    );
 
     expect(scanFn).not.toHaveBeenCalled();
     expect(clearFn).toHaveBeenCalled();
+    unmount();
+
+    const mutedSettings: ContentPublicSettings = {
+      ...BASE_CONTENT_SETTINGS,
+      isCurrentDomainMuted: true,
+    };
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={mutedSettings}
+          onToggleBilingual={vi.fn().mockReturnValue(false)}
+          isBilingualEnabled={() => false}
+          onRunWordScan={scanFn}
+          onClearWordScan={clearFn}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+    expect(scanFn).not.toHaveBeenCalled();
   });
 
   it('renders persistent FloatingDock and switches between modes and off on SET_TRANSLATION_MODE and panel clicks', async () => {
@@ -152,7 +217,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           onToggleBilingual={vi.fn(() => {
             currentMode = currentMode === 'off' ? 'bilingual' : 'off';
@@ -175,18 +240,19 @@ describe('ContentApp controller', () => {
 
     const setRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'SET_TRANSLATION_MODE', mode: 'chinese' }, {}, setRes);
+      dispatchCmd({ type: 'SET_TRANSLATION_MODE', mode: 'chinese' }, setRes);
     });
 
     expect(onSetTranslationMode).toHaveBeenCalledWith('chinese');
     expect(setRes).toHaveBeenCalledWith({ ok: true, mode: 'chinese' });
     expect(sendMessageMock).toHaveBeenCalledWith({
-      type: 'SAVE_SETTINGS',
-      patch: { preferredTranslationMode: 'chinese' },
+      type: 'SET_PREFERRED_TRANSLATION_MODE',
+      mode: 'chinese',
     });
     expect(sendMessageMock).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'SAVE_PAGE_TRANSLATION_STATE',
+        expectedPageUrl: normalizePageUrl(window.location.href),
         mode: 'chinese',
       }),
     );
@@ -205,15 +271,15 @@ describe('ContentApp controller', () => {
     });
     expect(onSetTranslationMode).toHaveBeenCalledWith('bilingual');
     expect(sendMessageMock).toHaveBeenCalledWith({
-      type: 'SAVE_SETTINGS',
-      patch: { preferredTranslationMode: 'bilingual' },
+      type: 'SET_PREFERRED_TRANSLATION_MODE',
+      mode: 'bilingual',
     });
     expect(screen.getByRole('button', { name: '双语' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText('双')).toBeInTheDocument();
 
     const stateRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'GET_PAGE_STATE' }, {}, stateRes);
+      dispatchCmd({ type: 'GET_PAGE_STATE' }, stateRes);
     });
     expect(stateRes).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -232,7 +298,7 @@ describe('ContentApp controller', () => {
 
     const offStateRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'GET_PAGE_STATE' }, {}, offStateRes);
+      dispatchCmd({ type: 'GET_PAGE_STATE' }, offStateRes);
     });
     expect(offStateRes).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -242,7 +308,7 @@ describe('ContentApp controller', () => {
     );
   });
 
-  it('toggles between off and preferredTranslationMode on TOGGLE_BILINGUAL command and persists mode off', async () => {
+  it('toggles between off and preferredTranslationMode on TOGGLE_BILINGUAL command and persists mode off with expectedPageUrl', async () => {
     let currentMode: PageTranslationMode = 'off';
     const onSetTranslationMode = vi.fn((mode: PageTranslationMode) => {
       currentMode = mode;
@@ -255,7 +321,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'chinese' }}
+          initialSettings={{ ...BASE_CONTENT_SETTINGS, preferredTranslationMode: 'chinese' }}
           requireTrustedDockEvents={false}
           onToggleBilingual={onToggleBilingual}
           isBilingualEnabled={() => currentMode !== 'off'}
@@ -271,26 +337,28 @@ describe('ContentApp controller', () => {
 
     const onRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'TOGGLE_BILINGUAL' }, {}, onRes);
+      dispatchCmd({ type: 'TOGGLE_BILINGUAL' }, onRes);
     });
     expect(onRes).toHaveBeenCalledWith({ ok: true, enabled: true, mode: 'chinese' });
     expect(screen.getByText('中')).toBeInTheDocument();
     expect(sendMessageMock).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'SAVE_PAGE_TRANSLATION_STATE',
+        expectedPageUrl: normalizePageUrl(window.location.href),
         mode: 'chinese',
       }),
     );
 
     const offRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'TOGGLE_BILINGUAL' }, {}, offRes);
+      dispatchCmd({ type: 'TOGGLE_BILINGUAL' }, offRes);
     });
     expect(offRes).toHaveBeenCalledWith({ ok: true, enabled: false, mode: 'off' });
     expect(screen.getByText('译')).toBeInTheDocument();
     expect(sendMessageMock).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'SAVE_PAGE_TRANSLATION_STATE',
+        expectedPageUrl: normalizePageUrl(window.location.href),
         mode: 'off',
       }),
     );
@@ -321,7 +389,7 @@ describe('ContentApp controller', () => {
       await act(async () => {
         render(
           <ContentApp
-            initialSettings={DEFAULT_SETTINGS}
+            initialSettings={BASE_CONTENT_SETTINGS}
             onToggleBilingual={vi.fn().mockReturnValue(false)}
             isBilingualEnabled={() => false}
             onRunWordScan={vi.fn().mockReturnValue(0)}
@@ -357,7 +425,7 @@ describe('ContentApp controller', () => {
     }
   });
 
-  it('live-syncs preferredTranslationMode and DND settings via chrome.storage.onChanged so Alt+T uses latest mode without double-invoking callbacks', async () => {
+  it('live-syncs preferredTranslationMode and DND settings via PUBLIC_SETTINGS_UPDATED monotonically and ignores stale settingsSyncVersion', async () => {
     let currentMode: PageTranslationMode = 'off';
     const onSetTranslationMode = vi.fn((mode: PageTranslationMode) => {
       currentMode = mode;
@@ -372,7 +440,11 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'bilingual' }}
+          initialSettings={{
+            ...BASE_CONTENT_SETTINGS,
+            settingsSyncVersion: 1,
+            preferredTranslationMode: 'bilingual',
+          }}
           requireTrustedDockEvents={false}
           onToggleBilingual={onToggleBilingual}
           isBilingualEnabled={() => currentMode !== 'off'}
@@ -387,31 +459,39 @@ describe('ContentApp controller', () => {
       );
     });
 
-    expect(storageChangeListener).not.toBeNull();
-
     await act(async () => {
-      storageChangeListener?.(
-        {
-          luminaread_settings_v1: {
-            oldValue: { ...DEFAULT_SETTINGS, preferredTranslationMode: 'bilingual' },
-            newValue: {
-              ...DEFAULT_SETTINGS,
-              preferredTranslationMode: 'chinese',
-              bilingualStyle: 'bordered',
-              globalDoNotDisturb: true,
-            },
-          },
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 3,
+          preferredTranslationMode: 'chinese',
+          bilingualStyle: 'bordered',
+          globalDoNotDisturb: true,
         },
-        'local',
-      );
+      });
     });
 
     expect(onSetBilingualStyle).toHaveBeenCalledWith('bordered');
     expect(onClearWordScan).toHaveBeenCalled();
 
+    // Out-of-order stale version 2 must be ignored
+    await act(async () => {
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 2,
+          preferredTranslationMode: 'bilingual',
+          bilingualStyle: 'subtle',
+        },
+      });
+    });
+    expect(onSetBilingualStyle).toHaveBeenCalledTimes(1);
+
     const onRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'TOGGLE_BILINGUAL' }, {}, onRes);
+      dispatchCmd({ type: 'TOGGLE_BILINGUAL' }, onRes);
     });
 
     expect(onSetTranslationMode).toHaveBeenCalledTimes(1);
@@ -428,7 +508,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       const rendered = render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           onSetTranslationMode={onSetTranslationMode}
           getTranslationMode={() => 'off'}
           onRunWordScan={vi.fn().mockReturnValue(0)}
@@ -461,7 +541,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           onSetTranslationMode={onSetTranslationMode}
           getTranslationMode={() => 'off'}
@@ -490,7 +570,7 @@ describe('ContentApp controller', () => {
             pageUrl: normalizePageUrl(window.location.href),
             pageTitle: 'Article',
             mode: 'chinese',
-            providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+            providerFingerprint: TEST_PROVIDER_FP,
             model: 'codex/gpt-6.2-sol',
             cacheEpoch: 1,
             cachedKeys: ['k1'],
@@ -505,8 +585,8 @@ describe('ContentApp controller', () => {
       if (req.type === 'GET_PAGE_USAGE') {
         return { ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') };
       }
-      if (req.type === 'GET_DUE_WORDS') return { ok: true, data: [] };
-      return { ok: true, data: DEFAULT_SETTINGS };
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      return { ok: true, data: BASE_CONTENT_SETTINGS };
     });
 
     const onRestoreCachedMode = vi.fn();
@@ -514,7 +594,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       const res = render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           onRestoreCachedMode={onRestoreCachedMode}
           onRunWordScan={vi.fn().mockReturnValue(0)}
           onClearWordScan={vi.fn()}
@@ -539,15 +619,15 @@ describe('ContentApp controller', () => {
       if (req.type === 'GET_PAGE_USAGE') {
         return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
       }
-      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
-      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+      if (req.type === 'GET_SCAN_VOCABULARY') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: BASE_CONTENT_SETTINGS });
     });
 
     const onRestoreSkipped = vi.fn();
     const onSetMode = vi.fn();
     render(
       <ContentApp
-        initialSettings={DEFAULT_SETTINGS}
+        initialSettings={BASE_CONTENT_SETTINGS}
         onSetTranslationMode={onSetMode}
         onRestoreCachedMode={onRestoreSkipped}
         onRunWordScan={vi.fn().mockReturnValue(0)}
@@ -558,7 +638,7 @@ describe('ContentApp controller', () => {
     );
 
     await act(async () => {
-      commandListener?.({ type: 'SET_TRANSLATION_MODE', mode: 'bilingual' }, {}, vi.fn());
+      dispatchCmd({ type: 'SET_TRANSLATION_MODE', mode: 'bilingual' });
     });
     expect(onSetMode).toHaveBeenCalledWith('bilingual');
 
@@ -569,7 +649,7 @@ describe('ContentApp controller', () => {
           pageUrl: normalizePageUrl(window.location.href),
           pageTitle: 'Article',
           mode: 'chinese',
-          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          providerFingerprint: TEST_PROVIDER_FP,
           model: 'codex/gpt-6.2-sol',
           cacheEpoch: 1,
           cachedKeys: ['k1'],
@@ -586,14 +666,14 @@ describe('ContentApp controller', () => {
     expect(screen.getByText('双')).toBeInTheDocument();
   });
 
-  it('validates expectedPageUrl on CONTINUE_LIVE_TRANSLATION and clears memory cache on provider change', async () => {
+  it('validates expectedPageUrl on CONTINUE_LIVE_TRANSLATION and clears memory cache on activeProviderFingerprint change', async () => {
     const onContinueLiveTranslation = vi.fn();
     const onClearMemoryCache = vi.fn();
 
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           onContinueLiveTranslation={onContinueLiveTranslation}
           onClearMemoryCache={onClearMemoryCache}
           onRunWordScan={vi.fn().mockReturnValue(0)}
@@ -606,12 +686,11 @@ describe('ContentApp controller', () => {
 
     const mismatchRes = vi.fn();
     await act(async () => {
-      commandListener?.(
+      dispatchCmd(
         {
           type: 'CONTINUE_LIVE_TRANSLATION',
           expectedPageUrl: 'https://example.com/other-page',
         },
-        {},
         mismatchRes,
       );
     });
@@ -620,12 +699,11 @@ describe('ContentApp controller', () => {
 
     const matchRes = vi.fn();
     await act(async () => {
-      commandListener?.(
+      dispatchCmd(
         {
           type: 'CONTINUE_LIVE_TRANSLATION',
           expectedPageUrl: `${window.location.origin}/article?utm_source=ignore#section-2`,
         },
-        {},
         matchRes,
       );
     });
@@ -633,32 +711,25 @@ describe('ContentApp controller', () => {
     expect(onContinueLiveTranslation).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      storageChangeListener?.(
-        {
-          luminaread_settings_v1: {
-            oldValue: DEFAULT_SETTINGS,
-            newValue: {
-              ...DEFAULT_SETTINGS,
-              primaryProvider: {
-                ...DEFAULT_SETTINGS.primaryProvider,
-                baseUrl: 'https://api.openai.com/v1',
-              },
-            },
-          },
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 2,
+          activeProviderFingerprint: 'fp:fedcba9876543210fedcba9876543210',
         },
-        'local',
-      );
+      });
     });
     expect(onClearMemoryCache).toHaveBeenCalledTimes(1);
   });
 
-  it('supports FloatingDock retranslate and hide-on-site actions and refreshes usage on expand', async () => {
+  it('supports FloatingDock retranslate with opaque activeProviderFingerprint and hide-on-site actions, and refreshes usage on expand', async () => {
     const onRetranslatePage = vi.fn();
 
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={{ ...DEFAULT_SETTINGS, preferredTranslationMode: 'chinese' }}
+          initialSettings={{ ...BASE_CONTENT_SETTINGS, preferredTranslationMode: 'chinese' }}
           requireTrustedDockEvents={false}
           onRetranslatePage={onRetranslatePage}
           onRunWordScan={vi.fn().mockReturnValue(0)}
@@ -685,14 +756,12 @@ describe('ContentApp controller', () => {
       pageUrl: normalizePageUrl(window.location.href),
       expectedPageUrl: normalizePageUrl(window.location.href),
       translationStyle: 'standard',
-      expectedProviderFingerprint:
-        'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+      expectedProviderFingerprint: TEST_PROVIDER_FP,
       expectedProfileGeneration: 0,
     });
     expect(onRetranslatePage).toHaveBeenCalledWith('chinese', {
       expectedPageUrl: normalizePageUrl(window.location.href),
-      expectedProviderFingerprint:
-        'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+      expectedProviderFingerprint: TEST_PROVIDER_FP,
       translationStyle: 'standard',
       expectedProfileGeneration: 0,
     });
@@ -733,8 +802,8 @@ describe('ContentApp controller', () => {
         return Promise.resolve({ ok: true, data: newSummary });
       }
       if (req.type === 'GET_PAGE_TRANSLATION_STATE') return Promise.resolve({ ok: true, data: null });
-      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
-      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+      if (req.type === 'GET_SCAN_VOCABULARY') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: BASE_CONTENT_SETTINGS });
     });
 
     const onResetForNavigation = vi.fn();
@@ -742,7 +811,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           onResetForNavigation={onResetForNavigation}
           onRunWordScan={vi.fn().mockReturnValue(0)}
@@ -754,7 +823,7 @@ describe('ContentApp controller', () => {
     });
 
     await act(async () => {
-      commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
+      dispatchCmd({ type: 'OPEN_DIALOG_BUBBLE' });
     });
     expect(screen.getByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).toBeInTheDocument();
 
@@ -802,7 +871,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           registerTranslatorCallbacks={(cbs) => {
             registeredCbs = cbs;
@@ -837,7 +906,7 @@ describe('ContentApp controller', () => {
     ).length;
 
     await act(async () => {
-      commandListener?.({ type: 'SET_TRANSLATION_MODE', mode: 'off' }, {}, vi.fn());
+      dispatchCmd({ type: 'SET_TRANSLATION_MODE', mode: 'off' });
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(250);
@@ -849,21 +918,55 @@ describe('ContentApp controller', () => {
     expect(usageCallsAfterOff).toBe(usageCallsBeforeOff + 1);
   });
 
-  it('uses closed Shadow DOM in src/content/index.ts', () => {
+  it('uses closed Shadow DOM in src/content/index.ts and never imports settings-store or secret-vault', () => {
     const indexPath = resolve(__dirname, '../../src/content/index.ts');
     const source = readFileSync(indexPath, 'utf8');
     expect(source).toContain("attachShadow({ mode: 'closed' })");
     expect(source).not.toContain("attachShadow({ mode: 'open' })");
+    expect(source).not.toContain('settings-store');
+    expect(source).not.toContain('secret-vault');
   });
 
-  it('drops pending GET_WORD_BY_LEMMA overlay opens after SPA navigation (F-003) and aborts retranslate if clear fails (F-009)', async () => {
+  it('uses GET_WORD_FOR_TAB + encounterToken for word encounters, drops pending lookups after SPA navigation (F-003), and aborts retranslate if clear fails (F-009)', async () => {
     let resolveWordLookup!: (res: unknown) => void;
-    let markClickCb: ((payload: { lemma: string; wordForm: string; sentence: string; rect: DOMRect; el: HTMLElement }) => void) | null = null;
+    const markClickHolder: {
+      cb:
+        | ((payload: {
+            lemma: string;
+            wordForm: string;
+            sentence: string;
+            rect: DOMRect;
+            el: HTMLElement;
+          }) => void)
+        | null;
+    } = { cb: null };
+    const onWordSolvedOnPage = vi.fn();
+
+    const tabWord: TabWordView = {
+      wordId: 'w1',
+      senseId: 's1',
+      displayWord: 'resilient',
+      contextMeaning: '有韧性的',
+      nuanceNote: '强调在压力下迅速恢复',
+      distractors: [{ meaning: '脆弱的', distinctionNote: '含义相反' }],
+      masteryLevel: 1,
+      isSavedOnCurrentOrigin: false,
+      encounterToken: 'enc_tok_resilient',
+    };
+
+    let lookupCount = 0;
     sendMessageMock.mockImplementation((req: { type: string }) => {
-      if (req.type === 'GET_WORD_BY_LEMMA') {
+      if (req.type === 'GET_WORD_FOR_TAB') {
+        lookupCount += 1;
+        if (lookupCount === 1) {
+          return Promise.resolve({ ok: true, data: tabWord });
+        }
         return new Promise((resolve) => {
           resolveWordLookup = resolve;
         });
+      }
+      if (req.type === 'RECORD_WORD_ENCOUNTER') {
+        return Promise.resolve({ ok: true, data: { senseId: 's1', masteryLevel: 2 } });
       }
       if (req.type === 'CLEAR_PAGE_TRANSLATION_CACHE') {
         return Promise.resolve({ ok: false, error: 'IDB write failed' });
@@ -872,8 +975,8 @@ describe('ContentApp controller', () => {
         return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(window.location.href) });
       }
       if (req.type === 'GET_PAGE_TRANSLATION_STATE') return Promise.resolve({ ok: true, data: null });
-      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
-      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+      if (req.type === 'GET_SCAN_VOCABULARY') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: BASE_CONTENT_SETTINGS });
     });
 
     const onRetranslatePage = vi.fn();
@@ -881,17 +984,43 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           onRetranslatePage={onRetranslatePage}
           onRunWordScan={vi.fn().mockReturnValue(0)}
           onClearWordScan={vi.fn()}
-          onWordSolvedOnPage={vi.fn()}
+          onWordSolvedOnPage={onWordSolvedOnPage}
           registerMarkClickHandler={(cb) => {
-            markClickCb = cb;
+            markClickHolder.cb = cb;
           }}
         />,
       );
+    });
+
+    // Happy path: word click fetches GET_WORD_FOR_TAB and passes encounterToken on solve
+    await act(async () => {
+      markClickHolder.cb?.({
+        lemma: 'resilient',
+        wordForm: 'resilient',
+        sentence: 'A resilient system.',
+        rect: { top: 10, left: 10, bottom: 20, right: 50, width: 40, height: 10 } as DOMRect,
+        el: document.createElement('span'),
+      });
+    });
+    expect(screen.getByRole('button', { name: '有韧性的' })).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '有韧性的' }));
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'RECORD_WORD_ENCOUNTER',
+      wordId: 'w1',
+      senseId: 's1',
+      solved: true,
+      encounterToken: 'enc_tok_resilient',
+    });
+    expect(onWordSolvedOnPage).toHaveBeenCalledWith('resilient');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '关闭重遇卡片' }));
     });
 
     // F-009: Failed CLEAR_PAGE_TRANSLATION_CACHE must NOT invoke onRetranslatePage
@@ -904,7 +1033,7 @@ describe('ContentApp controller', () => {
     expect(onRetranslatePage).not.toHaveBeenCalled();
 
     // F-003: Start word encounter lookup on old route, navigate via hashchange, then resolve lookup -> must NOT open encounter bubble
-    (markClickCb as ((payload: { lemma: string; wordForm: string; sentence: string; rect: DOMRect; el: HTMLElement }) => void) | null)?.({
+    markClickHolder.cb?.({
       lemma: 'resilient',
       wordForm: 'resilient',
       sentence: 'A resilient system.',
@@ -921,34 +1050,7 @@ describe('ContentApp controller', () => {
     });
 
     await act(async () => {
-      resolveWordLookup({
-        ok: true,
-        data: {
-          id: 'w1',
-          lemma: 'resilient',
-          displayWord: 'resilient',
-          inflections: [],
-          senses: [
-            {
-              id: 's1',
-              contextMeaning: '有韧性的',
-              nuanceNote: '',
-              otherSenses: [],
-              distractors: [],
-              originalSentence: 'A resilient system.',
-              surroundingParagraph: '',
-              sourceUrl: 'http://localhost/',
-              sourceTitle: '',
-              mastery: { encounters: 1, solvedCount: 0, streak: 0, nextDueAt: 0 },
-              followUpHistory: [],
-              createdAt: 1,
-              updatedAt: 1,
-            },
-          ],
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      });
+      resolveWordLookup({ ok: true, data: tabWord });
     });
 
     expect(screen.queryByText('有韧性的')).not.toBeInTheDocument();
@@ -966,7 +1068,7 @@ describe('ContentApp controller', () => {
           resolveMountState = resolve;
         });
       }
-      if (req.type === 'GET_WORD_BY_LEMMA') {
+      if (req.type === 'GET_WORD_FOR_TAB') {
         return new Promise((resolve) => {
           resolveWordLookup = resolve;
         });
@@ -979,8 +1081,8 @@ describe('ContentApp controller', () => {
       if (req.type === 'GET_PAGE_USAGE') {
         return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
       }
-      if (req.type === 'GET_DUE_WORDS') return Promise.resolve({ ok: true, data: [] });
-      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+      if (req.type === 'GET_SCAN_VOCABULARY') return Promise.resolve({ ok: true, data: [] });
+      return Promise.resolve({ ok: true, data: BASE_CONTENT_SETTINGS });
     });
 
     const onRestoreCachedMode = vi.fn();
@@ -989,7 +1091,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           onRestoreCachedMode={onRestoreCachedMode}
           onRetranslatePage={onRetranslatePage}
@@ -1010,7 +1112,7 @@ describe('ContentApp controller', () => {
           pageUrl: 'http://localhost/article',
           pageTitle: 'Old Article',
           mode: 'chinese',
-          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          providerFingerprint: TEST_PROVIDER_FP,
           model: 'codex/gpt-6.2-sol',
           cacheEpoch: 1,
           cachedKeys: ['k1'],
@@ -1024,7 +1126,7 @@ describe('ContentApp controller', () => {
     });
     expect(onRestoreCachedMode).not.toHaveBeenCalled();
 
-    // Sync via timer to /silent-route-1, then test openDialogFromSnapshot with silent pushState mid-GET_WORD_BY_LEMMA
+    // Sync via timer to /silent-route-1, then test openDialogFromSnapshot with silent pushState mid-GET_WORD_FOR_TAB
     await act(async () => {
       await vi.advanceTimersByTimeAsync(550);
     });
@@ -1050,7 +1152,7 @@ describe('ContentApp controller', () => {
 
     try {
       await act(async () => {
-        commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
+        dispatchCmd({ type: 'OPEN_DIALOG_BUBBLE' });
         await Promise.resolve();
       });
 
@@ -1086,7 +1188,7 @@ describe('ContentApp controller', () => {
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           onRunWordScan={vi.fn().mockReturnValue(0)}
           onClearWordScan={vi.fn()}
@@ -1097,7 +1199,7 @@ describe('ContentApp controller', () => {
     });
 
     await act(async () => {
-      commandListener?.({ type: 'OPEN_DIALOG_BUBBLE' }, {}, vi.fn());
+      dispatchCmd({ type: 'OPEN_DIALOG_BUBBLE' });
     });
     expect(screen.getByRole('dialog', { name: /LuminaRead AI 学习对话气泡/ })).toBeInTheDocument();
 
@@ -1131,7 +1233,7 @@ describe('ContentApp controller', () => {
       if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
         return Promise.resolve({ ok: true, data: null });
       }
-      if (req.type === 'GET_DUE_WORDS') {
+      if (req.type === 'GET_SCAN_VOCABULARY') {
         return Promise.resolve({ ok: true, data: [] });
       }
       if (req.type === 'SET_TRANSLATION_STYLE') {
@@ -1145,16 +1247,20 @@ describe('ContentApp controller', () => {
       if (req.type === 'SET_HIGHLIGHT_KEY_POINTS') {
         return Promise.resolve({
           ok: true,
-          data: { ...DEFAULT_SETTINGS, highlightKeyPoints: Boolean(req.enabled) },
+          data: {
+            ...BASE_CONTENT_SETTINGS,
+            settingsSyncVersion: 1,
+            highlightKeyPoints: Boolean(req.enabled),
+          },
         });
       }
-      return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+      return Promise.resolve({ ok: true, data: BASE_CONTENT_SETTINGS });
     });
 
     await act(async () => {
       render(
         <ContentApp
-          initialSettings={DEFAULT_SETTINGS}
+          initialSettings={BASE_CONTENT_SETTINGS}
           requireTrustedDockEvents={false}
           onSetTranslationMode={onSetTranslationMode}
           onSetTranslationStyle={onSetTranslationStyle}
@@ -1204,50 +1310,51 @@ describe('ContentApp controller', () => {
     });
     expect(onSetTranslationStyle).not.toHaveBeenCalled();
 
-    // 4. Newer conflicting storage generation (gen 3 standard) arriving BEFORE dock's gen 2 concise reply blocks stale live authorization (F-003)
+    // 4. Newer conflicting broadcast (gen 3 standard, sync 3) arriving BEFORE dock's gen 2 concise reply blocks stale live authorization (F-003)
     styleRpcShouldFail = false;
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '精简' }));
     });
     await act(async () => {
-      storageChangeListener?.(
-        {
-          luminaread_settings_v1: {
-            oldValue: DEFAULT_SETTINGS,
-            newValue: {
-              ...DEFAULT_SETTINGS,
-              translationStyle: 'standard',
-              profileGeneration: 3,
-            },
-          },
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 3,
+          translationStyle: 'standard',
+          profileGeneration: 3,
         },
-        'local',
-      );
+      });
     });
     await act(async () => {
       resolveStyleRpc({
         ok: true,
-        data: { ...DEFAULT_SETTINGS, translationStyle: 'concise', profileGeneration: 2 },
+        data: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 2,
+          translationStyle: 'concise',
+          profileGeneration: 2,
+        },
       });
     });
     expect(onSetTranslationStyle).not.toHaveBeenCalledWith('concise', {
       allowLiveFromCacheOnly: true,
     });
 
-    // 5. Matching storage event arriving BEFORE RPC reply still authorizes local live upgrade (F-003)
+    // 5. Matching broadcast arriving BEFORE RPC reply still authorizes local live upgrade (F-003)
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '精简' }));
     });
     await act(async () => {
-      storageChangeListener?.(
-        {
-          luminaread_settings_v1: {
-            oldValue: { ...DEFAULT_SETTINGS, translationStyle: 'standard', profileGeneration: 3 },
-            newValue: { ...DEFAULT_SETTINGS, translationStyle: 'concise', profileGeneration: 4 },
-          },
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 4,
+          translationStyle: 'concise',
+          profileGeneration: 4,
         },
-        'local',
-      );
+      });
     });
     expect(onSetTranslationStyle).toHaveBeenCalledWith('concise', {
       allowLiveFromCacheOnly: false,
@@ -1255,7 +1362,12 @@ describe('ContentApp controller', () => {
     await act(async () => {
       resolveStyleRpc({
         ok: true,
-        data: { ...DEFAULT_SETTINGS, translationStyle: 'concise', profileGeneration: 4 },
+        data: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 4,
+          translationStyle: 'concise',
+          profileGeneration: 4,
+        },
       });
     });
     expect(onSetTranslationStyle).toHaveBeenCalledWith('concise', {
@@ -1263,7 +1375,7 @@ describe('ContentApp controller', () => {
     });
   });
 
-  it('restarts pending zero-token auto-restore on RPC-first dock style commit, invokes onSetTranslationStyle once, and skips double-restore on matching storage event (F-004)', async () => {
+  it('restarts pending zero-token auto-restore on RPC-first dock style commit, invokes onSetTranslationStyle once, and skips double-restore on matching PUBLIC_SETTINGS_UPDATED broadcast (F-004)', async () => {
     const stateRequests: Array<{
       translationStyle?: string;
       pageUrl?: string;
@@ -1275,7 +1387,7 @@ describe('ContentApp controller', () => {
         if (req.type === 'GET_PAGE_USAGE') {
           return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
         }
-        if (req.type === 'GET_DUE_WORDS') {
+        if (req.type === 'GET_SCAN_VOCABULARY') {
           return Promise.resolve({ ok: true, data: [] });
         }
         if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
@@ -1292,14 +1404,15 @@ describe('ContentApp controller', () => {
           return Promise.resolve({
             ok: true,
             data: {
-              ...DEFAULT_SETTINGS,
+              ...BASE_CONTENT_SETTINGS,
+              settingsSyncVersion: nextGen,
               autoRestorePageTranslation: true,
               translationStyle: req.style === 'concise' ? 'concise' : 'standard',
               profileGeneration: nextGen,
             },
           });
         }
-        return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+        return Promise.resolve({ ok: true, data: BASE_CONTENT_SETTINGS });
       },
     );
 
@@ -1311,7 +1424,8 @@ describe('ContentApp controller', () => {
       render(
         <ContentApp
           initialSettings={{
-            ...DEFAULT_SETTINGS,
+            ...BASE_CONTENT_SETTINGS,
+            settingsSyncVersion: 1,
             autoRestorePageTranslation: true,
             translationStyle: 'standard',
             profileGeneration: 1,
@@ -1333,7 +1447,7 @@ describe('ContentApp controller', () => {
     expect(screen.getByText('译')).toBeInTheDocument();
 
     // Switch style in dock while initial 'standard' auto-restore lookup is still pending;
-    // SET_TRANSLATION_STYLE RPC resolves BEFORE chrome.storage.onChanged fires.
+    // SET_TRANSLATION_STYLE RPC resolves BEFORE PUBLIC_SETTINGS_UPDATED arrives.
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /展开/ }));
     });
@@ -1356,7 +1470,7 @@ describe('ContentApp controller', () => {
           pageUrl: normalizePageUrl(window.location.href),
           pageTitle: 'Article',
           mode: 'bilingual',
-          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          providerFingerprint: TEST_PROVIDER_FP,
           model: 'codex/gpt-6.2-sol',
           cacheEpoch: 1,
           cachedKeys: ['k1'],
@@ -1379,7 +1493,7 @@ describe('ContentApp controller', () => {
           pageUrl: normalizePageUrl(window.location.href),
           pageTitle: 'Article',
           mode: 'chinese',
-          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          providerFingerprint: TEST_PROVIDER_FP,
           model: 'codex/gpt-6.2-sol',
           cacheEpoch: 1,
           cachedKeys: ['k2'],
@@ -1396,27 +1510,18 @@ describe('ContentApp controller', () => {
     expect(onSetTranslationMode).not.toHaveBeenCalled();
     expect(screen.getByText('中')).toBeInTheDocument();
 
-    // Matching storage broadcast arriving AFTER RPC reply must not re-query, double-restore, or double-callback
+    // Matching PUBLIC_SETTINGS_UPDATED arriving AFTER RPC reply must not re-query, double-restore, or double-callback
     await act(async () => {
-      storageChangeListener?.(
-        {
-          luminaread_settings_v1: {
-            oldValue: {
-              ...DEFAULT_SETTINGS,
-              autoRestorePageTranslation: true,
-              translationStyle: 'standard',
-              profileGeneration: 1,
-            },
-            newValue: {
-              ...DEFAULT_SETTINGS,
-              autoRestorePageTranslation: true,
-              translationStyle: 'concise',
-              profileGeneration: 2,
-            },
-          },
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 2,
+          autoRestorePageTranslation: true,
+          translationStyle: 'concise',
+          profileGeneration: 2,
         },
-        'local',
-      );
+      });
     });
 
     expect(stateRequests).toHaveLength(2);
@@ -1424,7 +1529,7 @@ describe('ContentApp controller', () => {
     expect(onSetTranslationStyle).toHaveBeenCalledTimes(1);
     expect(onSetTranslationMode).not.toHaveBeenCalled();
 
-    // Also verify SPA navigation + RPC-first commit where matching storage event arrives BEFORE restarted lookup resolves
+    // Also verify SPA navigation + RPC-first commit where matching broadcast arrives BEFORE restarted lookup resolves
     window.history.pushState(null, '', '/article-next');
     await act(async () => {
       window.dispatchEvent(new PopStateEvent('popstate'));
@@ -1442,27 +1547,18 @@ describe('ContentApp controller', () => {
       allowLiveFromCacheOnly: true,
     });
 
-    // Matching storage event arrives while restarted lookup #4 is still in flight
+    // Matching broadcast arrives while restarted lookup #4 is still in flight
     await act(async () => {
-      storageChangeListener?.(
-        {
-          luminaread_settings_v1: {
-            oldValue: {
-              ...DEFAULT_SETTINGS,
-              autoRestorePageTranslation: true,
-              translationStyle: 'concise',
-              profileGeneration: 2,
-            },
-            newValue: {
-              ...DEFAULT_SETTINGS,
-              autoRestorePageTranslation: true,
-              translationStyle: 'standard',
-              profileGeneration: 3,
-            },
-          },
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 3,
+          autoRestorePageTranslation: true,
+          translationStyle: 'standard',
+          profileGeneration: 3,
         },
-        'local',
-      );
+      });
     });
     expect(stateRequests).toHaveLength(4);
     expect(onSetTranslationStyle).toHaveBeenCalledTimes(2);
@@ -1474,7 +1570,7 @@ describe('ContentApp controller', () => {
           pageUrl: normalizePageUrl(window.location.href),
           pageTitle: 'Article Next',
           mode: 'bilingual',
-          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          providerFingerprint: TEST_PROVIDER_FP,
           model: 'codex/gpt-6.2-sol',
           cacheEpoch: 1,
           cachedKeys: ['k3'],
@@ -1502,7 +1598,7 @@ describe('ContentApp controller', () => {
         if (req.type === 'GET_PAGE_USAGE') {
           return Promise.resolve({ ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') });
         }
-        if (req.type === 'GET_DUE_WORDS') {
+        if (req.type === 'GET_SCAN_VOCABULARY') {
           return Promise.resolve({ ok: true, data: [] });
         }
         if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
@@ -1517,14 +1613,15 @@ describe('ContentApp controller', () => {
           return Promise.resolve({
             ok: true,
             data: {
-              ...DEFAULT_SETTINGS,
+              ...BASE_CONTENT_SETTINGS,
+              settingsSyncVersion: 2,
               autoRestorePageTranslation: true,
               translationStyle: req.style === 'concise' ? 'concise' : 'standard',
               profileGeneration: 2,
             },
           });
         }
-        return Promise.resolve({ ok: true, data: DEFAULT_SETTINGS });
+        return Promise.resolve({ ok: true, data: BASE_CONTENT_SETTINGS });
       },
     );
 
@@ -1536,7 +1633,8 @@ describe('ContentApp controller', () => {
       const rendered = render(
         <ContentApp
           initialSettings={{
-            ...DEFAULT_SETTINGS,
+            ...BASE_CONTENT_SETTINGS,
+            settingsSyncVersion: 1,
             autoRestorePageTranslation: true,
             translationStyle: 'standard',
             profileGeneration: 1,
@@ -1564,27 +1662,18 @@ describe('ContentApp controller', () => {
     });
     expect(onSetTranslationMode).toHaveBeenCalledWith('off');
 
-    // Subsequent profile/style change arrives via chrome.storage.onChanged
+    // Subsequent profile/style change arrives via PUBLIC_SETTINGS_UPDATED
     await act(async () => {
-      storageChangeListener?.(
-        {
-          luminaread_settings_v1: {
-            oldValue: {
-              ...DEFAULT_SETTINGS,
-              autoRestorePageTranslation: true,
-              translationStyle: 'standard',
-              profileGeneration: 1,
-            },
-            newValue: {
-              ...DEFAULT_SETTINGS,
-              autoRestorePageTranslation: true,
-              translationStyle: 'concise',
-              profileGeneration: 2,
-            },
-          },
+      dispatchCmd({
+        type: 'PUBLIC_SETTINGS_UPDATED',
+        settings: {
+          ...BASE_CONTENT_SETTINGS,
+          settingsSyncVersion: 2,
+          autoRestorePageTranslation: true,
+          translationStyle: 'concise',
+          profileGeneration: 2,
         },
-        'local',
-      );
+      });
     });
 
     // No replacement auto-restore lookup may start
@@ -1597,7 +1686,7 @@ describe('ContentApp controller', () => {
           pageUrl: normalizePageUrl(window.location.href),
           pageTitle: 'Article',
           mode: 'bilingual',
-          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          providerFingerprint: TEST_PROVIDER_FP,
           model: 'codex/gpt-6.2-sol',
           cacheEpoch: 1,
           cachedKeys: ['k1'],
@@ -1619,7 +1708,8 @@ describe('ContentApp controller', () => {
       render(
         <ContentApp
           initialSettings={{
-            ...DEFAULT_SETTINGS,
+            ...BASE_CONTENT_SETTINGS,
+            settingsSyncVersion: 1,
             autoRestorePageTranslation: true,
             translationStyle: 'standard',
             profileGeneration: 1,
@@ -1639,7 +1729,7 @@ describe('ContentApp controller', () => {
 
     const setOffRes = vi.fn();
     await act(async () => {
-      commandListener?.({ type: 'SET_TRANSLATION_MODE', mode: 'off' }, {}, setOffRes);
+      dispatchCmd({ type: 'SET_TRANSLATION_MODE', mode: 'off' }, setOffRes);
     });
     expect(setOffRes).toHaveBeenCalledWith({ ok: true, mode: 'off' });
 
@@ -1659,7 +1749,7 @@ describe('ContentApp controller', () => {
           pageUrl: normalizePageUrl(window.location.href),
           pageTitle: 'Article',
           mode: 'chinese',
-          providerFingerprint: 'openai-compatible|http://127.0.0.1:3425/v1|codex/gpt-6.2-sol',
+          providerFingerprint: TEST_PROVIDER_FP,
           model: 'codex/gpt-6.2-sol',
           cacheEpoch: 1,
           cachedKeys: ['k2'],
@@ -1674,5 +1764,60 @@ describe('ContentApp controller', () => {
 
     expect(onRestoreCachedMode).not.toHaveBeenCalled();
     expect(screen.getByText('译')).toBeInTheDocument();
+  });
+
+  it('handles REFRESH_WORD_SCAN via GET_PUBLIC_SETTINGS instead of GET_SETTINGS', async () => {
+    const scanFn = vi.fn().mockReturnValue(2);
+    const onSetBilingualStyle = vi.fn();
+
+    sendMessageMock.mockImplementation(async (req: { type: string; pageUrl?: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        return {
+          ok: true,
+          data: {
+            ...BASE_CONTENT_SETTINGS,
+            settingsSyncVersion: 2,
+            bilingualStyle: 'bordered',
+          },
+        };
+      }
+      if (req.type === 'GET_SCAN_VOCABULARY') {
+        return {
+          ok: true,
+          data: [{ lemma: 'calm', inflections: ['calmly'] }],
+        };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return { ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      return { ok: true, data: true };
+    });
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={BASE_CONTENT_SETTINGS}
+          onSetBilingualStyle={onSetBilingualStyle}
+          onRunWordScan={scanFn}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    const refreshRes = vi.fn();
+    await act(async () => {
+      dispatchCmd({ type: 'REFRESH_WORD_SCAN' }, refreshRes);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledWith({ type: 'GET_PUBLIC_SETTINGS' });
+    expect(sendMessageMock).not.toHaveBeenCalledWith({ type: 'GET_SETTINGS' });
+    expect(onSetBilingualStyle).toHaveBeenCalledWith('bordered');
+    expect(refreshRes).toHaveBeenCalledWith({ ok: true });
+    expect(scanFn).toHaveBeenCalledWith([{ lemma: 'calm', inflections: ['calmly'] }]);
   });
 });

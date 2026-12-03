@@ -6,8 +6,34 @@ import { upsertSentence } from '../../src/storage/sentence-repo';
 import { NotebookView } from '../../src/study/components/NotebookView';
 
 describe('NotebookView', () => {
+  let sendMessageMock: ReturnType<typeof vi.fn>;
+
   beforeEach(async () => {
     await resetDbForTest();
+    sendMessageMock = vi.fn(async (req: { type: string; rawJson?: string }) => {
+      if (req.type === 'IMPORT_NOTEBOOK_BUNDLE') {
+        try {
+          JSON.parse(req.rawJson ?? '');
+          return {
+            ok: true,
+            data: {
+              wordsAdded: 2,
+              wordsMerged: 1,
+              sentencesAdded: 3,
+              sanitizedUrlsCount: 1,
+            },
+          };
+        } catch {
+          return { ok: false, error: 'JSON 格式无效', code: 'INVALID_PAYLOAD' };
+        }
+      }
+      return { ok: true, data: true };
+    });
+
+    vi.stubGlobal('chrome', {
+      runtime: { sendMessage: sendMessageMock },
+    });
+
     await upsertWordSense({
       lemma: 'address',
       displayWord: 'address',
@@ -89,6 +115,28 @@ describe('NotebookView', () => {
     expect(screen.queryByText('Shared Essay')).not.toBeInTheDocument();
   });
 
+  it('sends IMPORT_NOTEBOOK_BUNDLE to background and displays added, merged, and sanitized counts', async () => {
+    render(<NotebookView onPracticeSentence={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByText('address')).toBeInTheDocument();
+    });
+
+    const payload = JSON.stringify({ version: 1, exportedAt: 1700000000000, words: [], sentences: [] });
+    const fileInput = screen.getByLabelText(/导入 JSON 备份/);
+    const validFile = new File([payload], 'backup.json', { type: 'application/json' });
+    fireEvent.change(fileInput, { target: { files: [validFile] } });
+
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'IMPORT_NOTEBOOK_BUNDLE',
+        rawJson: payload,
+      });
+      expect(
+        screen.getByText(/新增 2 个生词、合并 1 个生词、导入 3 条长难句.*过滤 1 条/),
+      ).toBeInTheDocument();
+    });
+  });
+
   it('shows clear error when importing invalid JSON backup', async () => {
     render(<NotebookView onPracticeSentence={vi.fn()} />);
     await waitFor(() => {
@@ -102,5 +150,83 @@ describe('NotebookView', () => {
     await waitFor(() => {
       expect(screen.getByText(/导入失败/)).toBeInTheDocument();
     });
+  });
+
+  it('sanitizes javascript:/data: sourceUrls to plain spans while rendering safe https links with noopener noreferrer across words, sentences, and articles views', async () => {
+    await upsertWordSense({
+      lemma: 'xssword',
+      displayWord: 'xssword',
+      wordForm: 'xssword',
+      inflections: ['xssword'],
+      partOfSpeech: 'n.',
+      contextMeaning: '测试危险链接',
+      nuanceNote: 'xss test',
+      otherSenses: [],
+      distractors: [],
+      originalSentence: 'Testing xssword link safety.',
+      surroundingParagraph: 'Testing xssword link safety.',
+      sourceUrl: 'javascript:alert(1)',
+      sourceTitle: 'Evil JS Article',
+    });
+    await upsertSentence({
+      sentence: 'Data URLs must never become clickable links.',
+      translation: 'Data URL 绝不能成为可点击链接。',
+      surroundingParagraph: 'Data URLs must never become clickable links.',
+      sourceUrl: 'data:text/html,<script>alert(1)</script>',
+      sourceTitle: 'Evil Data Article',
+      dissection: { coreTrunk: 'Data URLs must never...', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    const { container } = render(<NotebookView onPracticeSentence={vi.fn()} />);
+
+    // 1. Words view
+    await waitFor(() => {
+      expect(screen.getByText('Evil JS Article')).toBeInTheDocument();
+    });
+    const evilWordEl = screen.getByText('Evil JS Article');
+    expect(evilWordEl.tagName).toBe('SPAN');
+    expect(evilWordEl.closest('a')).toBeNull();
+
+    const safeWordLink = screen.getByRole('link', { name: 'Shared Essay' });
+    expect(safeWordLink).toHaveAttribute('href', 'https://example.com/shared');
+    expect(safeWordLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    // Verify no anchor in words view has javascript: or data: href
+    for (const anchor of Array.from(container.querySelectorAll('a'))) {
+      expect(anchor.getAttribute('href')).toMatch(/^https?:\/\//);
+    }
+
+    // 2. Sentences view
+    fireEvent.click(screen.getByRole('button', { name: /长难句本/ }));
+    const evilSentEl = await screen.findByText('来源：Evil Data Article');
+    expect(evilSentEl.tagName).toBe('SPAN');
+    expect(evilSentEl.closest('a')).toBeNull();
+
+    const safeSentLink = screen.getByRole('link', { name: '来源：Shared Essay' });
+    expect(safeSentLink).toHaveAttribute('href', 'https://example.com/shared');
+    expect(safeSentLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    for (const anchor of Array.from(container.querySelectorAll('a'))) {
+      expect(anchor.getAttribute('href')).toMatch(/^https?:\/\//);
+    }
+
+    // 3. Articles view
+    fireEvent.click(screen.getByRole('button', { name: /按文章浏览/ }));
+    const evilJsUrlText = await screen.findByText('javascript:alert(1)');
+    expect(evilJsUrlText.tagName).toBe('SPAN');
+    expect(evilJsUrlText.closest('a')).toBeNull();
+
+    const evilDataUrlText = screen.getByText('data:text/html,<script>alert(1)</script>');
+    expect(evilDataUrlText.tagName).toBe('SPAN');
+    expect(evilDataUrlText.closest('a')).toBeNull();
+
+    const safeArticleLink = screen.getByRole('link', { name: 'https://example.com/shared' });
+    expect(safeArticleLink).toHaveAttribute('href', 'https://example.com/shared');
+    expect(safeArticleLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    for (const anchor of Array.from(container.querySelectorAll('a'))) {
+      expect(anchor.getAttribute('href')).toMatch(/^https?:\/\//);
+    }
   });
 });

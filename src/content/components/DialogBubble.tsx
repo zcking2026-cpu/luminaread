@@ -4,17 +4,25 @@ import type {
   ParsedSentencePayload,
   ParsedWordPayload,
   StreamRequest,
+  TabSentenceSaveReceipt,
+  TabWordSaveReceipt,
+  TabWordView,
   UpsertSentenceInput,
   UpsertWordSenseInput,
 } from '../../shared/types/messages';
-import type { FollowUpMessage, SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
+import type { FollowUpMessage } from '../../shared/types/models';
 import type { TranslationStyle } from '../../shared/types/settings';
 import {
   parseSafeInlineMarkup,
   stripSafeInlineMarkup,
 } from '../../shared/utils/inline-markup';
-import type { SelectionSnapshot } from '../selection';
 import { normalizePageUrl } from '../../shared/utils/url';
+import {
+  MAX_FOLLOWUP_HISTORY_TURNS,
+  MAX_PAGE_TITLE_CHARS,
+  MAX_PERSISTED_FOLLOWUP_TURNS,
+} from '../../shared/validation/limits';
+import type { SelectionSnapshot } from '../selection';
 import { SentenceCard } from './SentenceCard';
 import { WordCard } from './WordCard';
 
@@ -26,20 +34,30 @@ export interface DialogBubbleProps {
   autoSave: boolean;
   translationStyle?: TranslationStyle;
   highlightKeyPoints?: boolean;
-  existingWord: WordEntry | null;
+  existingWord: TabWordView | null;
   onClose: () => void;
   onOpenSettings: () => void;
   openStream: OpenStreamFn;
   isPageStillCurrent?: () => boolean;
   onUsageUpdated?: (info: { usagePersisted?: boolean }) => void;
-  onSaveWordSense: (
-    input: UpsertWordSenseInput,
-  ) => Promise<{ word: WordEntry; sense: WordSense; deduplicated: boolean }>;
-  onRemoveWordSense: (wordId: string, senseId: string) => Promise<void>;
-  onSaveSentence: (
-    input: UpsertSentenceInput,
-  ) => Promise<{ entry: SentenceEntry; deduplicated: boolean }>;
-  onDeleteSentence: (sentenceId: string) => Promise<void>;
+  onSaveWordSense: (input: UpsertWordSenseInput) => Promise<TabWordSaveReceipt>;
+  onSaveSentence: (input: UpsertSentenceInput) => Promise<TabSentenceSaveReceipt>;
+  onUndoTabSave: (undoToken: string) => Promise<void>;
+}
+
+interface SavedWordState {
+  wordId: string;
+  senseId: string;
+  deduplicated: boolean;
+  undoToken?: string;
+  followUpWriteToken?: string;
+}
+
+interface SavedSentenceState {
+  sentenceId: string;
+  deduplicated: boolean;
+  undoToken?: string;
+  followUpWriteToken?: string;
 }
 
 function computeInitialPos(rect: SelectionSnapshot['rect']) {
@@ -88,9 +106,8 @@ export function DialogBubble({
   isPageStillCurrent,
   onUsageUpdated,
   onSaveWordSense,
-  onRemoveWordSense,
   onSaveSentence,
-  onDeleteSentence,
+  onUndoTabSave,
 }: DialogBubbleProps) {
   const [mode, setMode] = useState<BubbleMode>(initialMode);
   const [pos, setPos] = useState(() => computeInitialPos(snapshot.rect));
@@ -103,8 +120,8 @@ export function DialogBubble({
   const [parseFallback, setParseFallback] = useState(false);
   const [error, setError] = useState<{ message: string; code: string } | null>(null);
 
-  const [savedWordRef, setSavedWordRef] = useState<{ wordId: string; senseId: string } | null>(null);
-  const [savedSentenceId, setSavedSentenceId] = useState<string | null>(null);
+  const [savedWordRef, setSavedWordRef] = useState<SavedWordState | null>(null);
+  const [savedSentenceRef, setSavedSentenceRef] = useState<SavedSentenceState | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -118,6 +135,8 @@ export function DialogBubble({
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const mountedPageUrlRef = useRef(normalizePageUrl(window.location.href));
   const dragStateRef = useRef<{ startX: number; startY: number; origLeft: number; origTop: number } | null>(null);
+
+  const boundedSourceTitle = snapshot.sourceTitle.slice(0, MAX_PAGE_TITLE_CHARS);
 
   const ensurePageStillCurrent = (): boolean => {
     if (isPageStillCurrent && !isPageStillCurrent()) {
@@ -152,7 +171,7 @@ export function DialogBubble({
     setStructuredSentence(null);
     setParseFallback(false);
     setSavedWordRef(null);
-    setSavedSentenceId(null);
+    setSavedSentenceRef(null);
     setSaveFeedback(null);
     setCopied(false);
 
@@ -170,7 +189,7 @@ export function DialogBubble({
             sentence: snapshot.sentence,
             paragraph: snapshot.paragraph,
             sourceUrl: snapshot.sourceUrl,
-            sourceTitle: snapshot.sourceTitle,
+            sourceTitle: boundedSourceTitle,
             autoSave,
           }
         : targetMode === 'sentence'
@@ -179,14 +198,14 @@ export function DialogBubble({
               sentence: snapshot.text,
               paragraph: snapshot.paragraph,
               sourceUrl: snapshot.sourceUrl,
-              sourceTitle: snapshot.sourceTitle,
+              sourceTitle: boundedSourceTitle,
               autoSave,
             }
           : {
               kind: 'QUICK_TRANSLATE',
               text: snapshot.text,
               paragraph: snapshot.paragraph,
-              sourceTitle: snapshot.sourceTitle,
+              sourceTitle: boundedSourceTitle,
               sourceUrl: snapshot.sourceUrl,
               translationStyle,
             };
@@ -201,17 +220,40 @@ export function DialogBubble({
         if (targetMode === 'word') {
           setStructuredWord(payload.structuredWord ?? null);
           setParseFallback(!payload.structuredWord);
-          if (payload.savedWord && payload.savedSense) {
+          if (payload.tabWordReceipt) {
+            setSavedWordRef({
+              wordId: payload.tabWordReceipt.wordId,
+              senseId: payload.tabWordReceipt.senseId,
+              deduplicated: payload.tabWordReceipt.deduplicated,
+              undoToken: payload.tabWordReceipt.undoToken,
+              followUpWriteToken:
+                payload.tabWordReceipt.followUpWriteToken ?? payload.followUpWriteToken,
+            });
+          } else if (payload.savedWord && payload.savedSense) {
             setSavedWordRef({
               wordId: payload.savedWord.id,
               senseId: payload.savedSense.senseId,
+              deduplicated: Boolean(payload.deduplicated),
+              followUpWriteToken: payload.followUpWriteToken,
             });
           }
         } else if (targetMode === 'sentence') {
           setStructuredSentence(payload.structuredSentence ?? null);
           setParseFallback(!payload.structuredSentence);
-          if (payload.savedSentence) {
-            setSavedSentenceId(payload.savedSentence.id);
+          if (payload.tabSentenceReceipt) {
+            setSavedSentenceRef({
+              sentenceId: payload.tabSentenceReceipt.sentenceId,
+              deduplicated: payload.tabSentenceReceipt.deduplicated,
+              undoToken: payload.tabSentenceReceipt.undoToken,
+              followUpWriteToken:
+                payload.tabSentenceReceipt.followUpWriteToken ?? payload.followUpWriteToken,
+            });
+          } else if (payload.savedSentence) {
+            setSavedSentenceRef({
+              sentenceId: payload.savedSentence.id,
+              deduplicated: Boolean(payload.deduplicated),
+              followUpWriteToken: payload.followUpWriteToken,
+            });
           }
         }
         onUsageUpdated?.({ usagePersisted: payload.usagePersisted });
@@ -315,48 +357,77 @@ export function DialogBubble({
     if (mode !== 'word' && mode !== 'sentence') return;
     if (mode === 'word') {
       if (savedWordRef) {
-        await onRemoveWordSense(savedWordRef.wordId, savedWordRef.senseId);
-        setSavedWordRef(null);
-        setSaveFeedback('已撤销本次收录');
+        if (!savedWordRef.undoToken) return;
+        try {
+          await onUndoTabSave(savedWordRef.undoToken);
+          setSavedWordRef(null);
+          setSaveFeedback('已撤销本次收录');
+        } catch {
+          setSaveFeedback('撤销失败，请在安静书房管理该条记录');
+        }
       } else if (structuredWord) {
-        const res = await onSaveWordSense({
-          lemma: structuredWord.lemma,
-          displayWord: structuredWord.displayWord,
-          wordForm: snapshot.text,
-          inflections: structuredWord.inflections,
-          phonetic: structuredWord.phonetic,
-          partOfSpeech: structuredWord.partOfSpeech,
-          contextMeaning: structuredWord.contextMeaning,
-          nuanceNote: structuredWord.nuanceNote,
-          otherSenses: structuredWord.otherSenses,
-          distractors: structuredWord.distractors,
-          originalSentence: snapshot.sentence,
-          surroundingParagraph: snapshot.paragraph,
-          sourceUrl: snapshot.sourceUrl,
-          sourceTitle: snapshot.sourceTitle,
-          followUpHistory: followUps,
-        });
-        setSavedWordRef({ wordId: res.word.id, senseId: res.sense.senseId });
-        setSaveFeedback(null);
+        try {
+          const receipt = await onSaveWordSense({
+            lemma: structuredWord.lemma,
+            displayWord: structuredWord.displayWord,
+            wordForm: snapshot.text,
+            inflections: structuredWord.inflections,
+            phonetic: structuredWord.phonetic,
+            partOfSpeech: structuredWord.partOfSpeech,
+            contextMeaning: structuredWord.contextMeaning,
+            nuanceNote: structuredWord.nuanceNote,
+            otherSenses: structuredWord.otherSenses,
+            distractors: structuredWord.distractors,
+            originalSentence: snapshot.sentence,
+            surroundingParagraph: snapshot.paragraph,
+            sourceUrl: snapshot.sourceUrl,
+            sourceTitle: boundedSourceTitle,
+            followUpHistory: followUps.slice(-MAX_PERSISTED_FOLLOWUP_TURNS),
+          });
+          setSavedWordRef({
+            wordId: receipt.wordId,
+            senseId: receipt.senseId,
+            deduplicated: receipt.deduplicated,
+            undoToken: receipt.undoToken,
+            followUpWriteToken: receipt.followUpWriteToken,
+          });
+          setSaveFeedback(null);
+        } catch {
+          setSaveFeedback('收录失败，请稍后重试');
+        }
       }
     } else if (mode === 'sentence') {
-      if (savedSentenceId) {
-        await onDeleteSentence(savedSentenceId);
-        setSavedSentenceId(null);
-        setSaveFeedback('已撤销本次收录');
+      if (savedSentenceRef) {
+        if (!savedSentenceRef.undoToken) return;
+        try {
+          await onUndoTabSave(savedSentenceRef.undoToken);
+          setSavedSentenceRef(null);
+          setSaveFeedback('已撤销本次收录');
+        } catch {
+          setSaveFeedback('撤销失败，请在安静书房管理该条记录');
+        }
       } else if (structuredSentence) {
-        const res = await onSaveSentence({
-          sentence: snapshot.text,
-          translation: structuredSentence.translation,
-          surroundingParagraph: snapshot.paragraph,
-          sourceUrl: snapshot.sourceUrl,
-          sourceTitle: snapshot.sourceTitle,
-          dissection: structuredSentence.dissection,
-          extensions: structuredSentence.extensions,
-          followUpHistory: followUps,
-        });
-        setSavedSentenceId(res.entry.id);
-        setSaveFeedback(null);
+        try {
+          const receipt = await onSaveSentence({
+            sentence: snapshot.text,
+            translation: structuredSentence.translation,
+            surroundingParagraph: snapshot.paragraph,
+            sourceUrl: snapshot.sourceUrl,
+            sourceTitle: boundedSourceTitle,
+            dissection: structuredSentence.dissection,
+            extensions: structuredSentence.extensions,
+            followUpHistory: followUps.slice(-MAX_PERSISTED_FOLLOWUP_TURNS),
+          });
+          setSavedSentenceRef({
+            sentenceId: receipt.sentenceId,
+            deduplicated: receipt.deduplicated,
+            undoToken: receipt.undoToken,
+            followUpWriteToken: receipt.followUpWriteToken,
+          });
+          setSaveFeedback(null);
+        } catch {
+          setSaveFeedback('收录失败，请稍后重试');
+        }
       }
     }
   };
@@ -386,6 +457,7 @@ export function DialogBubble({
     const question = followUpDraft.trim();
     if (!question || followUpStreaming) return;
 
+    const outgoingHistory = followUps.slice(-MAX_FOLLOWUP_HISTORY_TURNS);
     const userMsg: FollowUpMessage = { role: 'user', content: question, createdAt: Date.now() };
     const nextHistory = [...followUps, userMsg];
     setFollowUps(nextHistory);
@@ -394,6 +466,21 @@ export function DialogBubble({
     setFollowUpLive('');
     setError(null);
 
+    const activeWordTarget = mode === 'word' ? savedWordRef : null;
+    const activeSentenceTarget = mode === 'sentence' ? savedSentenceRef : null;
+    const persistenceBinding = activeWordTarget?.followUpWriteToken
+      ? {
+          savedWordId: activeWordTarget.wordId,
+          savedSenseId: activeWordTarget.senseId,
+          followUpWriteToken: activeWordTarget.followUpWriteToken,
+        }
+      : activeSentenceTarget?.followUpWriteToken
+        ? {
+            savedSentenceId: activeSentenceTarget.sentenceId,
+            followUpWriteToken: activeSentenceTarget.followUpWriteToken,
+          }
+        : {};
+
     activeStreamRef.current?.abort();
     activeStreamRef.current = openStream(
       {
@@ -401,13 +488,11 @@ export function DialogBubble({
         mode: mode === 'translate' ? 'free' : mode,
         targetText: snapshot.text,
         paragraph: snapshot.paragraph,
-        sourceTitle: snapshot.sourceTitle,
+        sourceTitle: boundedSourceTitle,
         sourceUrl: snapshot.sourceUrl,
-        history: followUps,
+        history: outgoingHistory,
         question,
-        savedWordId: savedWordRef?.wordId,
-        savedSenseId: savedWordRef?.senseId,
-        savedSentenceId: savedSentenceId ?? undefined,
+        ...persistenceBinding,
       },
       {
         onDelta(chunk) {
@@ -432,7 +517,10 @@ export function DialogBubble({
     );
   };
 
-  const isSaved = Boolean(savedWordRef || savedSentenceId);
+  const activeSaved = mode === 'word' ? savedWordRef : mode === 'sentence' ? savedSentenceRef : null;
+  const isSaved = Boolean(activeSaved);
+  const canUndo = Boolean(activeSaved?.undoToken);
+  const isNonUndoableSaved = isSaved && !canUndo;
   const canSave = mode !== 'translate' && Boolean(structuredWord || structuredSentence);
 
   return (
@@ -477,16 +565,26 @@ export function DialogBubble({
             </>
           )}
 
-          {canSave && (
-            <button
-              type="button"
-              className={`lr-chip-btn ${isSaved ? 'lr-chip-btn--active' : ''}`}
-              onClick={() => void handleToggleSave()}
-              title={isSaved ? '点击撤销收录' : '收录到学习本'}
-            >
-              {isSaved ? '已收录 ✓' : '+ 收录'}
-            </button>
-          )}
+          {canSave &&
+            (isNonUndoableSaved ? (
+              <button
+                type="button"
+                className="lr-chip-btn lr-chip-btn--active"
+                disabled
+                title="该条记录已存在于学习本中，请在安静书房管理"
+              >
+                已在学习本 ✓
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={`lr-chip-btn ${isSaved ? 'lr-chip-btn--active' : ''}`}
+                onClick={() => void handleToggleSave()}
+                title={canUndo ? '点击撤销收录' : '收录到学习本'}
+              >
+                {canUndo ? '已收录 ✓' : '+ 收录'}
+              </button>
+            ))}
 
           <button
             type="button"
@@ -520,19 +618,13 @@ export function DialogBubble({
           <div className="lr-muted">当前未选中特定词句，可直接结合本页内容在下方提问。</div>
         )}
 
-        {mode === 'word' && existingWord && existingWord.senses.length > 0 && (
-          <details className="lr-past-badge">
-            <summary>
-              曾收录过该词的 {existingWord.senses.length} 个语境义项（点击对照）
-            </summary>
-            <ul className="lr-past-list">
-              {existingWord.senses.map((s) => (
-                <li key={s.senseId}>
-                  <strong>{s.contextMeaning}</strong> — “{s.originalSentence}”（{s.sourceTitle}）
-                </li>
-              ))}
-            </ul>
-          </details>
+        {mode === 'word' && existingWord && (
+          <div className="lr-past-badge">
+            学习本中已收录该词当前义项：<strong>{existingWord.contextMeaning}</strong>
+            {existingWord.nuanceNote ? (
+              <span className="lr-muted">（{existingWord.nuanceNote}）</span>
+            ) : null}
+          </div>
         )}
 
         {saveFeedback && <div className="lr-muted">{saveFeedback}</div>}

@@ -1,11 +1,77 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { SettingsView } from '../../src/study/components/SettingsView';
-import { DEFAULT_SETTINGS, type Settings } from '../../src/shared/types/settings';
+import {
+  DEFAULT_PUBLIC_SETTINGS,
+  PUBLIC_SETTINGS_STORAGE_KEY,
+  type AdminSettingsView,
+  type ApiKeyAction,
+  type PublicProviderConfig,
+  type PublicSettingsPatch,
+} from '../../src/shared/types/settings';
+import type { PermissionStateSnapshot } from '../../src/shared/types/messages';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
 import type { GlobalUsageSummary } from '../../src/storage/usage-repo';
 
-describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
+function makeAdminSettings(overrides: Partial<AdminSettingsView> = {}): AdminSettingsView {
+  return {
+    ...DEFAULT_PUBLIC_SETTINGS,
+    activeProviderFingerprint: 'fp:default',
+    activeModelLabel: DEFAULT_PUBLIC_SETTINGS.primaryProvider.model,
+    storageAccessRestricted: true,
+    ...overrides,
+  };
+}
+
+function makePermissionSnapshot(
+  overrides: Partial<PermissionStateSnapshot> = {},
+): PermissionStateSnapshot {
+  return {
+    hasActiveTabSitePermission: false,
+    allSitesGranted: false,
+    allSitesEnabled: false,
+    enabledSiteOrigins: [],
+    primaryProviderOrigin: 'http://127.0.0.1:3425/*',
+    primaryProviderGranted: true,
+    fastProviderOrigin: null,
+    fastProviderGranted: false,
+    hasStoredPageCache: false,
+    ...overrides,
+  };
+}
+
+function applyMockApiKeyAction(
+  prev: PublicProviderConfig,
+  action?: ApiKeyAction,
+): PublicProviderConfig {
+  if (!action || action.mode === 'keep') return prev;
+  if (action.mode === 'clear') {
+    return {
+      ...prev,
+      hasApiKey: false,
+      apiKeyHint: '',
+      credentialRevision: prev.credentialRevision + 1,
+    };
+  }
+  const key = action.apiKey.trim();
+  if (!key) {
+    return {
+      ...prev,
+      hasApiKey: false,
+      apiKeyHint: '',
+      credentialRevision: prev.credentialRevision + 1,
+    };
+  }
+  const hint = key.length > 8 ? `${key.slice(0, 3)}…${key.slice(-4)}` : '****';
+  return {
+    ...prev,
+    hasApiKey: true,
+    apiKeyHint: hint,
+    credentialRevision: prev.credentialRevision + 1,
+  };
+}
+
+describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', () => {
   let sendMessageMock: ReturnType<typeof vi.fn>;
   let tabsCreateMock: ReturnType<typeof vi.fn>;
   let storageListeners: Array<
@@ -52,18 +118,53 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     };
 
     let mockCacheCount = 24;
-    let storedSettings: Settings = { ...DEFAULT_SETTINGS };
+    let storedSettings: AdminSettingsView = makeAdminSettings();
+    let permSnapshot: PermissionStateSnapshot = makePermissionSnapshot();
+
     sendMessageMock = vi.fn(
       async (req: {
         type: string;
-        patch?: Partial<Settings>;
+        patch?: PublicSettingsPatch;
         domain?: string;
         hidden?: boolean;
         show?: boolean;
+        allSites?: boolean;
+        origin?: string;
+        enabled?: boolean;
       }) => {
-        if (req.type === 'GET_SETTINGS') return { ok: true, data: storedSettings };
-        if (req.type === 'SAVE_SETTINGS') {
-          storedSettings = { ...storedSettings, ...req.patch };
+        if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: storedSettings };
+        if (req.type === 'GET_PERMISSION_STATE') return { ok: true, data: permSnapshot };
+        if (req.type === 'SAVE_SETTINGS' && req.patch) {
+          const nextPrimaryBase: PublicProviderConfig = req.patch.primaryProvider
+            ? { ...storedSettings.primaryProvider, ...req.patch.primaryProvider }
+            : storedSettings.primaryProvider;
+          const nextPrimary = applyMockApiKeyAction(nextPrimaryBase, req.patch.primaryApiKeyAction);
+
+          let nextFast: PublicProviderConfig | null = storedSettings.fastTranslationProvider;
+          if (req.patch.fastTranslationProvider === null) {
+            nextFast = null;
+          } else if (req.patch.fastTranslationProvider) {
+            const baseFast: PublicProviderConfig = storedSettings.fastTranslationProvider ?? {
+              ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+              id: 'fast-model',
+              name: '整页翻译快模型',
+              hasApiKey: false,
+              apiKeyHint: '',
+              credentialRevision: 0,
+            };
+            nextFast = applyMockApiKeyAction(
+              { ...baseFast, ...req.patch.fastTranslationProvider },
+              req.patch.fastApiKeyAction,
+            );
+          }
+
+          storedSettings = {
+            ...storedSettings,
+            ...req.patch,
+            primaryProvider: nextPrimary,
+            fastTranslationProvider: nextFast,
+            siteAutoAttach: storedSettings.siteAutoAttach,
+          };
           return { ok: true, data: storedSettings };
         }
         if (req.type === 'SET_SHOW_FLOATING_DOCK' && typeof req.show === 'boolean') {
@@ -75,6 +176,27 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
             ? Array.from(new Set([...storedSettings.hiddenDockDomains, req.domain]))
             : storedSettings.hiddenDockDomains.filter((d) => d !== req.domain);
           storedSettings = { ...storedSettings, hiddenDockDomains: nextHidden };
+          return { ok: true, data: storedSettings };
+        }
+        if (req.type === 'SET_SITE_AUTO_ATTACH') {
+          const nextOrigins =
+            req.origin && req.enabled !== undefined
+              ? req.enabled
+                ? Array.from(new Set([...storedSettings.siteAutoAttach.origins, req.origin]))
+                : storedSettings.siteAutoAttach.origins.filter((o) => o !== req.origin)
+              : storedSettings.siteAutoAttach.origins;
+          const nextAllSites =
+            req.allSites !== undefined ? req.allSites : storedSettings.siteAutoAttach.allSites;
+          storedSettings = {
+            ...storedSettings,
+            siteAutoAttach: { allSites: nextAllSites, origins: nextOrigins },
+          };
+          permSnapshot = {
+            ...permSnapshot,
+            allSitesEnabled: nextAllSites,
+            allSitesGranted: nextAllSites ? true : permSnapshot.allSitesGranted,
+            enabledSiteOrigins: nextOrigins,
+          };
           return { ok: true, data: storedSettings };
         }
         if (req.type === 'LIST_MODELS') {
@@ -122,7 +244,7 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     });
   });
 
-  it('saves local Magpie codex/gpt-6.2-sol with blank API key, lists /models, tests connection, and links to chrome shortcuts', async () => {
+  it('saves local Magpie codex/gpt-6.2-sol with blank API key using ApiKeyAction, lists /models, tests connection, and links to chrome shortcuts', async () => {
     const onSettingsChanged = vi.fn();
     render(<SettingsView onSettingsChanged={onSettingsChanged} />);
 
@@ -135,12 +257,26 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     await waitFor(() => {
       expect(screen.getByText('qwen2.5-local')).toBeInTheDocument();
     });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'LIST_MODELS',
+        slot: 'primary',
+        apiKeyAction: { mode: 'keep' },
+      }),
+    );
 
     // Test connection
     fireEvent.click(screen.getByRole('button', { name: /测试连接/ }));
     await waitFor(() => {
       expect(screen.getByText(/连接成功.*42/)).toBeInTheDocument();
     });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'TEST_CONNECTION',
+        slot: 'primary',
+        apiKeyAction: { mode: 'keep' },
+      }),
+    );
 
     // Update port and save with blank API key
     const urlInput = screen.getByLabelText(/接口地址/);
@@ -148,19 +284,18 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => {
-      expect(sendMessageMock).toHaveBeenCalledWith(
+      const saveCall = sendMessageMock.mock.calls.find((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCall).toBeDefined();
+      const patch = saveCall![0].patch as PublicSettingsPatch;
+      expect(patch.primaryProvider).toEqual(
         expect.objectContaining({
-          type: 'SAVE_SETTINGS',
-          patch: expect.objectContaining({
-            primaryProvider: expect.objectContaining({
-              baseUrl: 'http://127.0.0.1:8088/v1',
-              apiKey: '',
-              model: 'codex/gpt-6.2-sol',
-              stripOriginHeader: true,
-            }),
-          }),
+          baseUrl: 'http://127.0.0.1:8088/v1',
+          model: 'codex/gpt-6.2-sol',
+          stripOriginHeader: true,
         }),
       );
+      expect('apiKey' in (patch.primaryProvider as Record<string, unknown>)).toBe(false);
+      expect(patch.primaryApiKeyAction).toEqual({ mode: 'keep' });
     });
 
     // Displays live chrome.commands read-only and jumps to chrome://extensions/shortcuts
@@ -169,7 +304,7 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     expect(tabsCreateMock).toHaveBeenCalledWith({ url: 'chrome://extensions/shortcuts' });
   });
 
-  it('clears previous apiKey when switching provider presets so credentials never leak across endpoints', async () => {
+  it('clears previous apiKey input when switching provider presets so credentials never leak across endpoints', async () => {
     render(<SettingsView />);
 
     await waitFor(() => {
@@ -182,9 +317,269 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     fireEvent.change(apiKeyInput, { target: { value: 'sk-secret-openai-key' } });
     expect(apiKeyInput).toHaveValue('sk-secret-openai-key');
 
-    // Switch back to local Magpie -> old OpenAI key must be cleared!
+    // Switch back to local Magpie -> old OpenAI key input must be cleared!
     fireEvent.change(presetSelect, { target: { value: 'local-magpie' } });
     expect(apiKeyInput).toHaveValue('');
+  });
+
+  it('supports masked apiKeyHint and explicit keep / replace / clear ApiKeyAction transitions without keeping plaintext keys in state', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    let stored = makeAdminSettings({
+      primaryProvider: {
+        ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+        id: 'openai',
+        name: 'OpenAI',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        stripOriginHeader: false,
+        hasApiKey: true,
+        apiKeyHint: 'sk-…9876',
+        credentialRevision: 2,
+      },
+    });
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: stored };
+      if (req.type === 'SAVE_SETTINGS' && req.patch) {
+        const nextPrimary = applyMockApiKeyAction(
+          { ...stored.primaryProvider, ...req.patch.primaryProvider },
+          req.patch.primaryApiKeyAction,
+        );
+        stored = { ...stored, ...req.patch, primaryProvider: nextPrimary };
+        return { ok: true, data: stored };
+      }
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    // Renders masked apiKeyHint and empty password input
+    await waitFor(() => {
+      expect(screen.getByText(/已安全保存：sk-…9876/)).toBeInTheDocument();
+    });
+    const apiKeyInput = screen.getByLabelText(/API Key/) as HTMLInputElement;
+    expect(apiKeyInput.value).toBe('');
+    expect(apiKeyInput.placeholder).toContain('sk-…9876');
+
+    // 1. Untouched save -> keep
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(1);
+      expect(saveCalls[0][0].patch.primaryApiKeyAction).toEqual({ mode: 'keep' });
+      expect('apiKey' in saveCalls[0][0].patch.primaryProvider).toBe(false);
+    });
+
+    // 2. Typing a new key -> replace, and clears input immediately after save
+    fireEvent.change(apiKeyInput, { target: { value: 'sk-brand-new-secret-key-4321' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(2);
+      expect(saveCalls[1][0].patch.primaryApiKeyAction).toEqual({
+        mode: 'replace',
+        apiKey: 'sk-brand-new-secret-key-4321',
+      });
+      expect(apiKeyInput.value).toBe('');
+      expect(screen.getByText(/已安全保存：sk-…4321/)).toBeInTheDocument();
+    });
+
+    // 3. Changing baseUrl origin shows re-enter warning when hasApiKey is true
+    const urlInput = screen.getByLabelText(/接口地址/);
+    fireEvent.change(urlInput, { target: { value: 'https://api.deepseek.com/v1' } });
+    expect(screen.getByText(/旧地址绑定的 API Key 不会自动迁移/)).toBeInTheDocument();
+
+    // Restore origin and click clear button -> clear
+    fireEvent.change(urlInput, { target: { value: 'https://api.openai.com/v1' } });
+    fireEvent.click(screen.getByRole('button', { name: '清除已保存密钥' }));
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(3);
+      expect(saveCalls[2][0].patch.primaryApiKeyAction).toEqual({ mode: 'clear' });
+      expect(screen.queryByText(/已安全保存：/)).not.toBeInTheDocument();
+    });
+  });
+
+  it('persists fast model stripOriginHeader toggle and fastApiKeyAction in SAVE_SETTINGS', async () => {
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByLabelText(/单独配置“整页双语翻译”轻量快模型/));
+    fireEvent.change(screen.getByLabelText('翻译接口地址'), {
+      target: { value: 'https://api.deepseek.com/v1' },
+    });
+    fireEvent.change(screen.getByLabelText('翻译模型名称'), {
+      target: { value: 'deepseek-chat' },
+    });
+
+    const fastStripCheckbox = screen.getByLabelText(/快模型自动剥离 Origin 请求头/) as HTMLInputElement;
+    expect(fastStripCheckbox.checked).toBe(true);
+    fireEvent.click(fastStripCheckbox);
+    expect(fastStripCheckbox.checked).toBe(false);
+
+    const fastKeyInput = screen.getByLabelText('API Key（可选）') as HTMLInputElement;
+    fireEvent.change(fastKeyInput, { target: { value: 'sk-fast-key-9999' } });
+
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => {
+      const saveCall = sendMessageMock.mock.calls.find((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCall).toBeDefined();
+      const patch = saveCall![0].patch as PublicSettingsPatch;
+      expect(patch.fastTranslationProvider).toEqual(
+        expect.objectContaining({
+          baseUrl: 'https://api.deepseek.com/v1',
+          model: 'deepseek-chat',
+          stripOriginHeader: false,
+        }),
+      );
+      expect('apiKey' in (patch.fastTranslationProvider as Record<string, unknown>)).toBe(false);
+      expect(patch.fastApiKeyAction).toEqual({ mode: 'replace', apiKey: 'sk-fast-key-9999' });
+      expect(fastKeyInput.value).toBe('');
+    });
+  });
+
+  it('requests chrome.permissions.request for model origin before TEST_CONNECTION/SAVE_SETTINGS and blocks invalid metadata URL upfront', async () => {
+    const permissionsContainsMock = vi.fn().mockResolvedValue(false);
+    const permissionsRequestMock = vi.fn().mockResolvedValue(true);
+
+    vi.stubGlobal('chrome', {
+      runtime: { sendMessage: sendMessageMock },
+      tabs: { create: tabsCreateMock },
+      permissions: {
+        contains: permissionsContainsMock,
+        request: permissionsRequestMock,
+      },
+      commands: { getAll: vi.fn().mockResolvedValue([]) },
+      storage: {
+        onChanged: {
+          addListener: vi.fn((fn) => storageListeners.push(fn)),
+          removeListener: vi.fn((fn) => {
+            storageListeners = storageListeners.filter((l) => l !== fn);
+          }),
+        },
+      },
+    });
+
+    render(<SettingsView />);
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
+    });
+
+    // 1. Metadata IP 169.254.169.254 must be blocked upfront with NO permission prompt and NO background call
+    const urlInput = screen.getByLabelText(/接口地址/);
+    fireEvent.change(urlInput, { target: { value: 'http://169.254.169.254/v1' } });
+    fireEvent.click(screen.getByRole('button', { name: /测试连接/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/禁止访问云元数据/)).toBeInTheDocument();
+    });
+    expect(permissionsRequestMock).not.toHaveBeenCalled();
+    expect(sendMessageMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'TEST_CONNECTION' }),
+    );
+
+    // 2. Valid public HTTPS origin requests chrome.permissions.request before TEST_CONNECTION and SAVE_SETTINGS
+    fireEvent.change(urlInput, { target: { value: 'https://api.openai.com/v1' } });
+    fireEvent.click(screen.getByRole('button', { name: /测试连接/ }));
+
+    await waitFor(() => {
+      expect(permissionsContainsMock).toHaveBeenCalledWith({
+        origins: ['https://api.openai.com/*'],
+      });
+      expect(permissionsRequestMock).toHaveBeenCalledWith({
+        origins: ['https://api.openai.com/*'],
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'TEST_CONNECTION', slot: 'primary' }),
+      );
+    });
+
+    permissionsRequestMock.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => {
+      expect(permissionsRequestMock).toHaveBeenCalledWith({
+        origins: ['https://api.openai.com/*'],
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'SAVE_SETTINGS' }),
+      );
+    });
+  });
+
+  it('renders permissions card with provider authorization, all-sites toggle, and storageAccessRestricted warning', async () => {
+    const permissionsRequestMock = vi.fn().mockResolvedValue(true);
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'GET_ADMIN_SETTINGS') {
+        return {
+          ok: true,
+          data: makeAdminSettings({
+            storageAccessRestricted: false,
+            siteAutoAttach: { allSites: false, origins: ['https://docs.example.com/*'] },
+          }),
+        };
+      }
+      if (req.type === 'GET_PERMISSION_STATE') {
+        return {
+          ok: true,
+          data: makePermissionSnapshot({
+            primaryProviderOrigin: 'https://api.openai.com/*',
+            primaryProviderGranted: false,
+            enabledSiteOrigins: ['https://docs.example.com/*'],
+          }),
+        };
+      }
+      return baseImpl(req);
+    });
+
+    vi.stubGlobal('chrome', {
+      runtime: { sendMessage: sendMessageMock },
+      tabs: { create: tabsCreateMock },
+      permissions: {
+        contains: vi.fn().mockResolvedValue(false),
+        request: permissionsRequestMock,
+      },
+      commands: { getAll: vi.fn().mockResolvedValue([]) },
+      storage: {
+        onChanged: {
+          addListener: vi.fn((fn) => storageListeners.push(fn)),
+          removeListener: vi.fn((fn) => {
+            storageListeners = storageListeners.filter((l) => l !== fn);
+          }),
+        },
+      },
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/storage\.local accessLevel/)).toBeInTheDocument();
+      expect(screen.getByText('https://docs.example.com/*')).toBeInTheDocument();
+    });
+
+    // 1-click authorize model endpoint
+    fireEvent.click(screen.getByRole('button', { name: '授权主模型接口' }));
+    await waitFor(() => {
+      expect(permissionsRequestMock).toHaveBeenCalledWith({
+        origins: ['https://api.openai.com/*'],
+      });
+    });
+
+    // All-sites auto-attach toggle requests broad origins then calls SET_SITE_AUTO_ATTACH
+    const allSitesCheckbox = screen.getByLabelText(/在所有网页自动开启悬浮球/);
+    fireEvent.click(allSitesCheckbox);
+    await waitFor(() => {
+      expect(permissionsRequestMock).toHaveBeenCalledWith({
+        origins: ['http://*/*', 'https://*/*'],
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_SITE_AUTO_ATTACH',
+        allSites: true,
+      });
+    });
   });
 
   it('saves independent fingerprint pricing overrides for primary and fast providers with same model ID and rejects negative price', async () => {
@@ -260,7 +655,9 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
     await waitFor(() => {
-      expect(sendMessageMock).toHaveBeenLastCalledWith({
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls.length).toBeGreaterThanOrEqual(2);
+      expect(saveCalls[saveCalls.length - 1][0]).toEqual({
         type: 'SAVE_SETTINGS',
         patch: expect.objectContaining({
           customModelPricing: {
@@ -295,9 +692,9 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 hiddenDockDomains: ['news.ycombinator.com'],
                 showFloatingDock: false,
                 floatingDockTopRatio: 0.35,
@@ -349,15 +746,15 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
               oldValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 hiddenDockDomains: [],
                 showFloatingDock: false,
                 floatingDockTopRatio: 0.35,
               },
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 hiddenDockDomains: [],
                 showFloatingDock: false,
                 floatingDockTopRatio: 0.62,
@@ -431,10 +828,10 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
-              oldValue: DEFAULT_SETTINGS,
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
+              oldValue: DEFAULT_PUBLIC_SETTINGS,
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'concise',
                 highlightKeyPoints: false,
                 profileGeneration: 2,
@@ -461,24 +858,28 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     });
   });
 
-  it('preserves newer chrome.storage.onChanged updates when initial mount GET_SETTINGS resolves late with stale values', async () => {
+  it('preserves newer chrome.storage.onChanged updates when initial mount GET_ADMIN_SETTINGS resolves late with stale values', async () => {
     const baseImpl = sendMessageMock.getMockImplementation()!;
-    let resolveGetSettings!: (res: { ok: true; data: Settings }) => void;
-    const getSettingsPromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+    let resolveGetSettings!: (res: { ok: true; data: AdminSettingsView }) => void;
+    const getSettingsPromise = new Promise<{ ok: true; data: AdminSettingsView }>((resolve) => {
       resolveGetSettings = resolve;
     });
     sendMessageMock.mockImplementation((req) => {
-      if (req.type === 'GET_SETTINGS') return getSettingsPromise;
+      if (req.type === 'GET_ADMIN_SETTINGS') return getSettingsPromise;
       if (req.type === 'SAVE_SETTINGS') {
         return Promise.resolve({
           ok: true,
-          data: {
-            ...DEFAULT_SETTINGS,
+          data: makeAdminSettings({
             ...req.patch,
+            primaryProvider: {
+              ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+              ...(req.patch?.primaryProvider ?? {}),
+            },
+            fastTranslationProvider: null,
             translationStyle: 'standard',
             highlightKeyPoints: true,
             profileGeneration: 1,
-          },
+          }),
         });
       }
       return baseImpl(req);
@@ -487,27 +888,27 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     const onSettingsChanged = vi.fn();
     render(<SettingsView onSettingsChanged={onSettingsChanged} />);
 
-    // chrome.storage.onChanged listener must already be subscribed before GET_SETTINGS resolves
+    // chrome.storage.onChanged listener must already be subscribed before GET_ADMIN_SETTINGS resolves
     expect(storageListeners.length).toBeGreaterThan(0);
 
     const styleSelect = screen.getByLabelText(/默认译文风格/) as HTMLSelectElement;
     const hlCheckbox = screen.getByLabelText(/译文重点信息标记/) as HTMLInputElement;
     const themeSelect = screen.getByLabelText(/界面主题/) as HTMLSelectElement;
 
-    // External storage change arrives BEFORE initial GET_SETTINGS resolves
+    // External storage change arrives BEFORE initial GET_ADMIN_SETTINGS resolves
     await act(async () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
               oldValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'standard',
                 highlightKeyPoints: true,
                 profileGeneration: 1,
               },
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'concise',
                 highlightKeyPoints: false,
                 profileGeneration: 5,
@@ -521,17 +922,16 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     expect(styleSelect.value).toBe('concise');
     expect(hlCheckbox.checked).toBe(false);
 
-    // Delayed mount GET_SETTINGS resolves with stale snapshot (except non-live theme='dark')
+    // Delayed mount GET_ADMIN_SETTINGS resolves with stale snapshot (except non-live theme='dark')
     await act(async () => {
       resolveGetSettings({
         ok: true,
-        data: {
-          ...DEFAULT_SETTINGS,
+        data: makeAdminSettings({
           theme: 'dark',
           translationStyle: 'standard',
           highlightKeyPoints: true,
           profileGeneration: 1,
-        },
+        }),
       });
     });
 
@@ -554,8 +954,8 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
 
   it('preserves newer external storage updates that arrive while SAVE_SETTINGS is pending', async () => {
     const baseImpl = sendMessageMock.getMockImplementation()!;
-    let resolveSave!: (res: { ok: true; data: Settings }) => void;
-    const savePromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+    let resolveSave!: (res: { ok: true; data: AdminSettingsView }) => void;
+    const savePromise = new Promise<{ ok: true; data: AdminSettingsView }>((resolve) => {
       resolveSave = resolve;
     });
     sendMessageMock.mockImplementation((req) => {
@@ -592,15 +992,15 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
               oldValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'standard',
                 highlightKeyPoints: true,
                 profileGeneration: 1,
               },
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'concise',
                 highlightKeyPoints: false,
                 profileGeneration: 4,
@@ -618,13 +1018,12 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     await act(async () => {
       resolveSave({
         ok: true,
-        data: {
-          ...DEFAULT_SETTINGS,
+        data: makeAdminSettings({
           theme: 'dark',
           translationStyle: 'standard',
           highlightKeyPoints: true,
           profileGeneration: 1,
-        },
+        }),
       });
     });
 
@@ -646,8 +1045,8 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
   it('preserves a newer local edit and its dirty flag when made before a pending save storage notification and reply', async () => {
     const baseImpl = sendMessageMock.getMockImplementation()!;
     let saveCount = 0;
-    let resolveFirstSave!: (res: { ok: true; data: Settings }) => void;
-    const firstSavePromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+    let resolveFirstSave!: (res: { ok: true; data: AdminSettingsView }) => void;
+    const firstSavePromise = new Promise<{ ok: true; data: AdminSettingsView }>((resolve) => {
       resolveFirstSave = resolve;
     });
     sendMessageMock.mockImplementation((req) => {
@@ -687,14 +1086,14 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
               oldValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'standard',
                 profileGeneration: 0,
               },
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'concise',
                 profileGeneration: 1,
               },
@@ -710,11 +1109,10 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     await act(async () => {
       resolveFirstSave({
         ok: true,
-        data: {
-          ...DEFAULT_SETTINGS,
+        data: makeAdminSettings({
           translationStyle: 'concise',
           profileGeneration: 1,
-        },
+        }),
       });
     });
 
@@ -741,8 +1139,8 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
   it('preserves a newer local edit even when pending save reply resolves before its delayed storage echo arrives', async () => {
     const baseImpl = sendMessageMock.getMockImplementation()!;
     let saveCount = 0;
-    let resolveFirstSave!: (res: { ok: true; data: Settings }) => void;
-    const firstSavePromise = new Promise<{ ok: true; data: Settings }>((resolve) => {
+    let resolveFirstSave!: (res: { ok: true; data: AdminSettingsView }) => void;
+    const firstSavePromise = new Promise<{ ok: true; data: AdminSettingsView }>((resolve) => {
       resolveFirstSave = resolve;
     });
     sendMessageMock.mockImplementation((req) => {
@@ -778,11 +1176,10 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
     await act(async () => {
       resolveFirstSave({
         ok: true,
-        data: {
-          ...DEFAULT_SETTINGS,
+        data: makeAdminSettings({
           translationStyle: 'concise',
           profileGeneration: 1,
-        },
+        }),
       });
     });
 
@@ -796,14 +1193,14 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands)', () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
               oldValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'standard',
                 profileGeneration: 0,
               },
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'concise',
                 profileGeneration: 1,
               },

@@ -32,16 +32,19 @@ export function createTranslateBatchStreamBridge(
         reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
       };
       signal.addEventListener('abort', onAbort, { once: true });
+      const resolvedPageUrl = options?.pageUrl ?? getPageUrl();
+      const resolvedExpectedPageUrl =
+        options?.expectedPageUrl ?? (resolvedPageUrl ? resolvedPageUrl : undefined);
       handle = openBgStream(
         {
           kind: 'TRANSLATE_BATCH',
           texts,
           ...(options?.legacyTexts ? { legacyTexts: options.legacyTexts } : {}),
           pageTitle,
-          pageUrl: options?.pageUrl ?? getPageUrl(),
+          pageUrl: resolvedPageUrl,
           ...(options?.contextBefore ? { contextBefore: options.contextBefore } : {}),
-          ...(options?.expectedPageUrl !== undefined
-            ? { expectedPageUrl: options.expectedPageUrl }
+          ...(resolvedExpectedPageUrl !== undefined
+            ? { expectedPageUrl: resolvedExpectedPageUrl }
             : {}),
           ...(options?.cacheOnly ? { cacheOnly: true } : {}),
           ...(options?.bypassCache ? { bypassCache: true } : {}),

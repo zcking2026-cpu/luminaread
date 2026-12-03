@@ -1,3 +1,4 @@
+import type { ScanVocabularyEntry } from '../shared/types/messages';
 import type { WordEntry } from '../shared/types/models';
 import { isWordDue } from '../shared/utils/mastery';
 import { extractEnclosingSentence } from './selection';
@@ -52,16 +53,23 @@ export class WordScanner {
     this.marks = remaining;
   }
 
-  scan(words: WordEntry[], root: HTMLElement = document.body): number {
+  scan(
+    words: Array<WordEntry | ScanVocabularyEntry>,
+    root: HTMLElement = document.body,
+  ): number {
     this.clear();
     if (!root) return 0;
 
-    const dueWords = words.filter((w) => isWordDue(w));
+    const dueWords = words.filter((w) => ('senses' in w ? isWordDue(w) : true));
     if (dueWords.length === 0) return 0;
 
     const formToLemma = new Map<string, string>();
     for (const w of dueWords) {
-      const forms = new Set([w.lemma, w.displayWord, ...w.inflections]);
+      const forms = new Set<string>([
+        w.lemma,
+        ...('displayWord' in w ? [w.displayWord] : []),
+        ...w.inflections,
+      ]);
       for (const f of forms) {
         const clean = f.trim().toLowerCase();
         if (clean.length >= 2) {

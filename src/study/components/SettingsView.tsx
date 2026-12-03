@@ -1,11 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ModelInfo } from '../../llm/types';
 import { sendBgMessage } from '../../shared/messaging';
+import type { PermissionStateSnapshot } from '../../shared/types/messages';
 import {
-  DEFAULT_SETTINGS,
+  DEFAULT_PUBLIC_SETTINGS,
   PROVIDER_PRESETS,
-  type ProviderConfig,
-  type Settings,
+  PUBLIC_SETTINGS_STORAGE_KEY,
+  type AdminSettingsView,
+  type ApiKeyAction,
+  type ProviderType,
+  type PublicProviderConfig,
+  type PublicProviderPatch,
+  type PublicSettings,
+  type PublicSettingsPatch,
+  type SiteAutoAttachSettings,
 } from '../../shared/types/settings';
 import {
   formatPricingCostLabel,
@@ -14,13 +22,14 @@ import {
   type ModelPrice,
 } from '../../shared/utils/pricing';
 import { makeProviderFingerprint } from '../../shared/utils/url';
+import { validateLlmBaseUrl } from '../../shared/validation/url-security';
 import {
   createEmptyPageUsageSummary,
   type GlobalUsageSummary,
 } from '../../storage/usage-repo';
 
 export interface SettingsViewProps {
-  onSettingsChanged?: (settings: Settings) => void;
+  onSettingsChanged?: (settings: AdminSettingsView | PublicSettings) => void;
 }
 
 interface PriceDraft {
@@ -35,12 +44,13 @@ type LiveSyncedField =
   | 'highlightKeyPoints'
   | 'profileGeneration'
   | 'floatingDockTopRatio'
-  | 'preferredTranslationMode';
+  | 'preferredTranslationMode'
+  | 'siteAutoAttach';
 
 type DirtyField = 'showFloatingDock' | 'translationStyle' | 'highlightKeyPoints';
 
 type DirtyFieldValues = {
-  [K in DirtyField]: Settings[K];
+  [K in DirtyField]: PublicSettings[K];
 };
 
 const DIRTY_FIELDS: readonly DirtyField[] = [
@@ -55,7 +65,7 @@ interface ExternalFieldRecord<T> {
 }
 
 type LatestExternalFields = {
-  [K in LiveSyncedField]?: ExternalFieldRecord<Settings[K]>;
+  [K in LiveSyncedField]?: ExternalFieldRecord<PublicSettings[K]>;
 };
 
 interface EditRevs {
@@ -68,12 +78,17 @@ interface PendingSaveEcho {
   id: number;
   startStorageVersion: number;
   startEditRevs: EditRevs;
-  patchSent: Partial<Pick<Settings, DirtyField>>;
+  patchSent: Partial<Pick<PublicSettings, DirtyField>>;
   consumedEchoFields: Partial<Record<DirtyField, boolean>>;
   completed: boolean;
 }
 
-const SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
+const DEFAULT_ADMIN_SETTINGS: AdminSettingsView = {
+  ...DEFAULT_PUBLIC_SETTINGS,
+  activeProviderFingerprint: '',
+  activeModelLabel: DEFAULT_PUBLIC_SETTINGS.primaryProvider.model || '未配置模型',
+  storageAccessRestricted: true,
+};
 
 function areStringArraysEqual(a: unknown, b: readonly string[]): boolean {
   if (!Array.isArray(a) || a.length !== b.length) return false;
@@ -83,14 +98,135 @@ function areStringArraysEqual(a: unknown, b: readonly string[]): boolean {
   return true;
 }
 
-const DEFAULT_FAST_DRAFT: ProviderConfig = {
-  ...DEFAULT_SETTINGS.primaryProvider,
+function areSiteAutoAttachEqual(
+  a: Partial<SiteAutoAttachSettings> | undefined,
+  b: SiteAutoAttachSettings,
+): boolean {
+  if (!a || typeof a !== 'object') return false;
+  return a.allSites === b.allSites && areStringArraysEqual(a.origins, b.origins);
+}
+
+function extractOriginSafe(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+function computeApiKeyAction(input: string, clearRequested: boolean): ApiKeyAction {
+  const trimmed = input.trim();
+  if (trimmed.length > 0) {
+    return { mode: 'replace', apiKey: trimmed };
+  }
+  if (clearRequested) {
+    return { mode: 'clear' };
+  }
+  return { mode: 'keep' };
+}
+
+function toPublicProviderPatch(
+  provider: Pick<
+    PublicProviderConfig,
+    'id' | 'name' | 'type' | 'baseUrl' | 'model' | 'stripOriginHeader'
+  >,
+): Omit<PublicProviderPatch, 'apiKey'> {
+  return {
+    id: provider.id,
+    name: provider.name,
+    type: provider.type,
+    baseUrl: provider.baseUrl,
+    model: provider.model,
+    stripOriginHeader: provider.stripOriginHeader,
+  };
+}
+
+function isPermissionStateSnapshot(value: unknown): value is PermissionStateSnapshot {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'allSitesEnabled' in value &&
+    'primaryProviderGranted' in value
+  );
+}
+
+async function ensureProviderOriginsPermission(
+  entries: ReadonlyArray<{ baseUrl: string; label: string }>,
+): Promise<{ ok: true; originPatterns: string[] } | { ok: false; error: string }> {
+  const uniqueOrigins: Array<{ originPattern: string; label: string }> = [];
+  const seen = new Set<string>();
+
+  for (const entry of entries) {
+    const urlCheck = validateLlmBaseUrl(entry.baseUrl);
+    if (!urlCheck.ok) {
+      return { ok: false, error: `${entry.label}：${urlCheck.error}` };
+    }
+    if (!seen.has(urlCheck.originPattern)) {
+      seen.add(urlCheck.originPattern);
+      uniqueOrigins.push({ originPattern: urlCheck.originPattern, label: entry.label });
+    }
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.permissions) {
+    const missingOrigins: string[] = [];
+    for (const item of uniqueOrigins) {
+      let alreadyGranted = false;
+      if (typeof chrome.permissions.contains === 'function') {
+        try {
+          alreadyGranted = await chrome.permissions.contains({ origins: [item.originPattern] });
+        } catch {
+          alreadyGranted = false;
+        }
+      }
+      if (!alreadyGranted) {
+        missingOrigins.push(item.originPattern);
+      }
+    }
+
+    if (missingOrigins.length > 0 && typeof chrome.permissions.request === 'function') {
+      try {
+        const granted = await chrome.permissions.request({ origins: missingOrigins });
+        if (!granted) {
+          return {
+            ok: false,
+            error: `需要授权访问 ${missingOrigins.join('、')} 后才能连接该模型接口。`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          error: `申请访问 ${missingOrigins.join('、')} 权限失败，请重试。`,
+        };
+      }
+    }
+  }
+
+  return { ok: true, originPatterns: uniqueOrigins.map((o) => o.originPattern) };
+}
+
+async function ensureProviderOriginPermission(
+  baseUrl: string,
+  label: string,
+): Promise<{ ok: true; originPattern: string } | { ok: false; error: string }> {
+  const res = await ensureProviderOriginsPermission([{ baseUrl, label }]);
+  if (!res.ok) return res;
+  return { ok: true, originPattern: res.originPatterns[0] };
+}
+
+const DEFAULT_FAST_DRAFT: PublicProviderConfig = {
+  ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
   id: 'fast-model',
   name: '整页翻译快模型',
+  hasApiKey: false,
+  apiKeyHint: '',
+  credentialRevision: 0,
 };
 
 function buildPriceDraft(
-  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
+  provider: Pick<PublicProviderConfig, 'type' | 'baseUrl' | 'model'>,
   customPricing: Record<string, ModelPrice>,
 ): PriceDraft {
   const fp = makeProviderFingerprint(provider);
@@ -135,7 +271,7 @@ function parsePriceDraft(
 
 interface ProviderPricingEditorProps {
   title: string;
-  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>;
+  provider: Pick<PublicProviderConfig, 'type' | 'baseUrl' | 'model'>;
   customPricing: Record<string, ModelPrice>;
   draft: PriceDraft;
   onChange: (next: PriceDraft) => void;
@@ -204,9 +340,22 @@ function ProviderPricingEditor({
 }
 
 export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
-  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<AdminSettingsView>(DEFAULT_ADMIN_SETTINGS);
   const [enableFastModel, setEnableFastModel] = useState(false);
-  const [fastDraft, setFastDraft] = useState<ProviderConfig>(DEFAULT_FAST_DRAFT);
+  const [fastDraft, setFastDraft] = useState<PublicProviderConfig>(DEFAULT_FAST_DRAFT);
+  const [primaryApiKeyInput, setPrimaryApiKeyInput] = useState('');
+  const [primaryApiKeyClearRequested, setPrimaryApiKeyClearRequested] = useState(false);
+  const [fastApiKeyInput, setFastApiKeyInput] = useState('');
+  const [fastApiKeyClearRequested, setFastApiKeyClearRequested] = useState(false);
+  const [savedPrimaryOrigin, setSavedPrimaryOrigin] = useState<string>(() =>
+    extractOriginSafe(DEFAULT_PUBLIC_SETTINGS.primaryProvider.baseUrl),
+  );
+  const [savedFastOrigin, setSavedFastOrigin] = useState<string>('');
+  const [permissionState, setPermissionState] = useState<PermissionStateSnapshot | null>(null);
+  const [permissionNotice, setPermissionNotice] = useState<{
+    kind: 'calm' | 'warn';
+    text: string;
+  } | null>(null);
   const [primaryPriceDraft, setPrimaryPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
   const [fastPriceDraft, setFastPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -239,15 +388,28 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   const translationStyleEditRevRef = useRef(0);
   const highlightKeyPointsEditRevRef = useRef(0);
   const latestLocalDirtyValuesRef = useRef<DirtyFieldValues>({
-    showFloatingDock: DEFAULT_SETTINGS.showFloatingDock,
-    translationStyle: DEFAULT_SETTINGS.translationStyle,
-    highlightKeyPoints: DEFAULT_SETTINGS.highlightKeyPoints,
+    showFloatingDock: DEFAULT_PUBLIC_SETTINGS.showFloatingDock,
+    translationStyle: DEFAULT_PUBLIC_SETTINGS.translationStyle,
+    highlightKeyPoints: DEFAULT_PUBLIC_SETTINGS.highlightKeyPoints,
   });
   const storageVersionRef = useRef(0);
   const latestExternalFieldsRef = useRef<LatestExternalFields>({});
-  const maxProfileGenerationRef = useRef(DEFAULT_SETTINGS.profileGeneration);
+  const maxProfileGenerationRef = useRef(DEFAULT_PUBLIC_SETTINGS.profileGeneration);
   const saveSeqRef = useRef(0);
   const pendingSaveEchoesRef = useRef<PendingSaveEcho[]>([]);
+
+  const refreshPermissionState = useCallback(async () => {
+    try {
+      const snap = await sendBgMessage<PermissionStateSnapshot>({
+        type: 'GET_PERMISSION_STATE',
+      });
+      if (isPermissionStateSnapshot(snap)) {
+        setPermissionState(snap);
+      }
+    } catch {
+      // Gracefully keep previous snapshot
+    }
+  }, []);
 
   const pruneCompletedSaveEchoes = () => {
     const dirtyState: Record<DirtyField, { dirty: boolean; editRev: number }> = {
@@ -282,11 +444,11 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   };
 
   const resolveLiveSyncedOverrides = (
-    incoming: Settings,
+    incoming: PublicSettings,
     startStorageVersion: number,
     startEditRevs: EditRevs,
   ): {
-    overrides: Pick<Settings, LiveSyncedField>;
+    overrides: Pick<PublicSettings, LiveSyncedField>;
     keepDirty: Record<DirtyField, boolean>;
   } => {
     const ext = latestExternalFieldsRef.current;
@@ -295,8 +457,8 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       field: K,
       dirty: boolean,
       currentEditRev: number,
-      localValue: Settings[K],
-    ): { value: Settings[K]; keepDirty: boolean } => {
+      localValue: PublicSettings[K],
+    ): { value: PublicSettings[K]; keepDirty: boolean } => {
       if (dirty && currentEditRev > startEditRevs[field]) {
         return {
           value: localValue,
@@ -350,6 +512,11 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         ? ext.preferredTranslationMode.value
         : incoming.preferredTranslationMode;
 
+    const siteAutoAttach =
+      ext.siteAutoAttach && ext.siteAutoAttach.version > startStorageVersion
+        ? ext.siteAutoAttach.value
+        : incoming.siteAutoAttach ?? DEFAULT_PUBLIC_SETTINGS.siteAutoAttach;
+
     const profileGeneration = Math.max(
       maxProfileGenerationRef.current,
       incoming.profileGeneration,
@@ -365,6 +532,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         profileGeneration,
         floatingDockTopRatio,
         preferredTranslationMode,
+        siteAutoAttach,
       },
       keepDirty: {
         showFloatingDock: showFloatingDockRes.keepDirty,
@@ -385,14 +553,14 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
     setFastPriceDraft(buildPriceDraft(fastDraft, settings.customModelPricing));
   }, [fastFp, settings.customModelPricing]);
 
-  // Subscribe to chrome.storage.onChanged BEFORE issuing the initial GET_SETTINGS request
-  // so external updates arriving while GET_SETTINGS is in flight are always observed.
+  // Subscribe to chrome.storage.onChanged BEFORE issuing the initial GET_ADMIN_SETTINGS request
+  // so external updates arriving while GET_ADMIN_SETTINGS is in flight are always observed.
   useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.storage?.onChanged?.addListener) return;
 
     const isSupersededOwnSaveEcho = <K extends DirtyField>(
       field: K,
-      incomingValue: Settings[K],
+      incomingValue: PublicSettings[K],
       currentDirty: boolean,
       currentEditRev: number,
     ): boolean => {
@@ -414,10 +582,14 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       areaName: string,
     ) => {
       if (areaName !== 'local') return;
-      const rawNew = changes[SETTINGS_STORAGE_KEY]?.newValue as Partial<Settings> | undefined;
+      const rawNew = changes[PUBLIC_SETTINGS_STORAGE_KEY]?.newValue as
+        | Partial<PublicSettings>
+        | undefined;
       if (!rawNew || typeof rawNew !== 'object') return;
 
-      const rawOld = changes[SETTINGS_STORAGE_KEY]?.oldValue as Partial<Settings> | undefined;
+      const rawOld = changes[PUBLIC_SETTINGS_STORAGE_KEY]?.oldValue as
+        | Partial<PublicSettings>
+        | undefined;
       const nextVersion = ++storageVersionRef.current;
 
       const hiddenDockDomainsChanged =
@@ -446,6 +618,19 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           rawNew.preferredTranslationMode === 'chinese') &&
         (rawOld === undefined ||
           rawNew.preferredTranslationMode !== rawOld.preferredTranslationMode);
+      const incomingSiteAutoAttach =
+        rawNew.siteAutoAttach &&
+        typeof rawNew.siteAutoAttach === 'object' &&
+        typeof rawNew.siteAutoAttach.allSites === 'boolean' &&
+        Array.isArray(rawNew.siteAutoAttach.origins)
+          ? {
+              allSites: rawNew.siteAutoAttach.allSites,
+              origins: rawNew.siteAutoAttach.origins,
+            }
+          : null;
+      const siteAutoAttachChanged =
+        incomingSiteAutoAttach !== null &&
+        (rawOld === undefined || !areSiteAutoAttachEqual(rawOld.siteAutoAttach, incomingSiteAutoAttach));
 
       const applyShowFloatingDock =
         showFloatingDockRawChanged &&
@@ -459,7 +644,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         translationStyleRawChanged &&
         !isSupersededOwnSaveEcho(
           'translationStyle',
-          rawNew.translationStyle as Settings['translationStyle'],
+          rawNew.translationStyle as PublicSettings['translationStyle'],
           translationStyleDirtyRef.current,
           translationStyleEditRevRef.current,
         );
@@ -489,7 +674,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       if (applyTranslationStyle) {
         translationStyleDirtyRef.current = false;
         ext.translationStyle = {
-          value: rawNew.translationStyle as Settings['translationStyle'],
+          value: rawNew.translationStyle as PublicSettings['translationStyle'],
           version: nextVersion,
         };
       }
@@ -519,7 +704,13 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       }
       if (preferredTranslationModeChanged) {
         ext.preferredTranslationMode = {
-          value: rawNew.preferredTranslationMode as Settings['preferredTranslationMode'],
+          value: rawNew.preferredTranslationMode as PublicSettings['preferredTranslationMode'],
+          version: nextVersion,
+        };
+      }
+      if (siteAutoAttachChanged && incomingSiteAutoAttach) {
+        ext.siteAutoAttach = {
+          value: incomingSiteAutoAttach,
           version: nextVersion,
         };
       }
@@ -535,7 +726,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           ? (rawNew.showFloatingDock as boolean)
           : prev.showFloatingDock,
         translationStyle: applyTranslationStyle
-          ? (rawNew.translationStyle as Settings['translationStyle'])
+          ? (rawNew.translationStyle as PublicSettings['translationStyle'])
           : prev.translationStyle,
         highlightKeyPoints: applyHighlightKeyPoints
           ? (rawNew.highlightKeyPoints as boolean)
@@ -547,8 +738,12 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           ? (rawNew.floatingDockTopRatio as number)
           : prev.floatingDockTopRatio,
         preferredTranslationMode: preferredTranslationModeChanged
-          ? (rawNew.preferredTranslationMode as Settings['preferredTranslationMode'])
+          ? (rawNew.preferredTranslationMode as PublicSettings['preferredTranslationMode'])
           : prev.preferredTranslationMode,
+        siteAutoAttach:
+          siteAutoAttachChanged && incomingSiteAutoAttach
+            ? incomingSiteAutoAttach
+            : prev.siteAutoAttach,
       }));
     };
 
@@ -569,7 +764,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
 
     void (async () => {
       try {
-        const loaded = await sendBgMessage<Settings>({ type: 'GET_SETTINGS' });
+        const loaded = await sendBgMessage<AdminSettingsView>({ type: 'GET_ADMIN_SETTINGS' });
         if (cancelled) return;
         maxProfileGenerationRef.current = Math.max(
           maxProfileGenerationRef.current,
@@ -581,22 +776,28 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           loadStartEditRevs,
         );
         setSettings((prev) => ({
+          ...DEFAULT_ADMIN_SETTINGS,
           ...loaded,
           ...overrides,
           profileGeneration: Math.max(prev.profileGeneration, overrides.profileGeneration),
         }));
+        setSavedPrimaryOrigin(extractOriginSafe(loaded.primaryProvider.baseUrl));
         if (loaded.fastTranslationProvider) {
           setEnableFastModel(true);
           setFastDraft(loaded.fastTranslationProvider);
+          setSavedFastOrigin(extractOriginSafe(loaded.fastTranslationProvider.baseUrl));
+        } else {
+          setSavedFastOrigin('');
         }
       } catch {
         // Keep defaults
       }
 
       try {
-        const [summary, cacheStats] = await Promise.all([
+        const [summary, cacheStats, permSnap] = await Promise.all([
           sendBgMessage<GlobalUsageSummary>({ type: 'GET_USAGE_SUMMARY', limit: 10 }),
           sendBgMessage<{ count: number }>({ type: 'GET_TRANSLATION_CACHE_STATS' }),
+          sendBgMessage<PermissionStateSnapshot>({ type: 'GET_PERMISSION_STATE' }).catch(() => null),
         ]);
         if (cancelled) return;
         if (summary) {
@@ -604,6 +805,9 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         }
         if (typeof cacheStats?.count === 'number') {
           setCacheCount(cacheStats.count);
+        }
+        if (isPermissionStateSnapshot(permSnap)) {
+          setPermissionState(permSnap);
         }
       } catch {
         // Gracefully keep empty summary / 0 cache count
@@ -636,6 +840,10 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   const applyPreset = (presetId: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
+    if (preset.id !== settings.primaryProvider.id) {
+      setPrimaryApiKeyInput('');
+      setPrimaryApiKeyClearRequested(false);
+    }
     setSettings((prev) => ({
       ...prev,
       primaryProvider: {
@@ -644,7 +852,6 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         name: preset.label,
         type: preset.type,
         baseUrl: preset.defaultBaseUrl,
-        apiKey: preset.id !== prev.primaryProvider.id ? '' : prev.primaryProvider.apiKey,
         model: preset.defaultModel,
         stripOriginHeader: preset.defaultStripOriginHeader,
       },
@@ -652,7 +859,11 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
     setStatusMessage(null);
   };
 
-  const updatePrimary = (patch: Partial<ProviderConfig>) => {
+  const updatePrimary = (
+    patch: Partial<
+      Pick<PublicProviderConfig, 'id' | 'name' | 'type' | 'baseUrl' | 'model' | 'stripOriginHeader'>
+    >,
+  ) => {
     setSettings((prev) => ({
       ...prev,
       primaryProvider: { ...prev.primaryProvider, ...patch },
@@ -660,12 +871,24 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   };
 
   const handleListModels = async () => {
-    setLoadingModels(true);
     setStatusMessage(null);
+    const perm = await ensureProviderOriginPermission(
+      settings.primaryProvider.baseUrl,
+      '主模型接口',
+    );
+    if (!perm.ok) {
+      setStatusMessage({ kind: 'warn', text: perm.error });
+      return;
+    }
+
+    setLoadingModels(true);
     try {
+      const apiKeyAction = computeApiKeyAction(primaryApiKeyInput, primaryApiKeyClearRequested);
       const list = await sendBgMessage<ModelInfo[]>({
         type: 'LIST_MODELS',
-        provider: settings.primaryProvider,
+        provider: toPublicProviderPatch(settings.primaryProvider),
+        slot: 'primary',
+        apiKeyAction,
       });
       setModels(list);
       if (list.length === 0) {
@@ -674,6 +897,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
           text: '接口未返回模型列表（部分服务不支持 /models），直接手动输入模型名即可。',
         });
       }
+      void refreshPermissionState();
     } catch (err) {
       setStatusMessage({
         kind: 'warn',
@@ -685,17 +909,30 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   };
 
   const handleTestConnection = async () => {
-    setTesting(true);
     setStatusMessage(null);
+    const perm = await ensureProviderOriginPermission(
+      settings.primaryProvider.baseUrl,
+      '主模型接口',
+    );
+    if (!perm.ok) {
+      setStatusMessage({ kind: 'warn', text: perm.error });
+      return;
+    }
+
+    setTesting(true);
     try {
+      const apiKeyAction = computeApiKeyAction(primaryApiKeyInput, primaryApiKeyClearRequested);
       const res = await sendBgMessage<{ ok: true; latencyMs: number }>({
         type: 'TEST_CONNECTION',
-        provider: settings.primaryProvider,
+        provider: toPublicProviderPatch(settings.primaryProvider),
+        slot: 'primary',
+        apiKeyAction,
       });
       setStatusMessage({
         kind: 'calm',
         text: `连接成功，响应耗时 ${res.latencyMs} ms（模型：${settings.primaryProvider.model}）`,
       });
+      void refreshPermissionState();
     } catch (err) {
       setStatusMessage({
         kind: 'warn',
@@ -737,9 +974,27 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       }
     }
 
-    const patch: Partial<Settings> = {
-      primaryProvider: settings.primaryProvider,
-      fastTranslationProvider: enableFastModel ? fastDraft : null,
+    // Validate all configured provider URLs and request any missing origin permissions in one gesture
+    const permTargets: Array<{ baseUrl: string; label: string }> = [
+      { baseUrl: settings.primaryProvider.baseUrl, label: '主模型接口' },
+    ];
+    if (enableFastModel) {
+      permTargets.push({ baseUrl: fastDraft.baseUrl, label: '快模型接口' });
+    }
+    const permCheck = await ensureProviderOriginsPermission(permTargets);
+    if (!permCheck.ok) {
+      setStatusMessage({ kind: 'warn', text: permCheck.error });
+      return;
+    }
+
+    const primaryApiKeyAction = computeApiKeyAction(primaryApiKeyInput, primaryApiKeyClearRequested);
+    const fastApiKeyAction = computeApiKeyAction(fastApiKeyInput, fastApiKeyClearRequested);
+
+    const patch: PublicSettingsPatch = {
+      primaryProvider: toPublicProviderPatch(settings.primaryProvider),
+      primaryApiKeyAction,
+      fastTranslationProvider: enableFastModel ? toPublicProviderPatch(fastDraft) : null,
+      ...(enableFastModel ? { fastApiKeyAction } : {}),
       autoSaveLookups: settings.autoSaveLookups,
       showSelectionTrigger: settings.showSelectionTrigger,
       globalDoNotDisturb: settings.globalDoNotDisturb,
@@ -749,7 +1004,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       autoRestorePageTranslation: settings.autoRestorePageTranslation,
       customModelPricing: nextCustomModelPricing,
     };
-    const dirtyPatch: Partial<Pick<Settings, DirtyField>> = {};
+    const dirtyPatch: Partial<Pick<PublicSettings, DirtyField>> = {};
     if (showFloatingDockDirtyRef.current) {
       patch.showFloatingDock = latestLocalDirtyValuesRef.current.showFloatingDock;
       dirtyPatch.showFloatingDock = patch.showFloatingDock;
@@ -781,7 +1036,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
     pendingSaveEchoesRef.current.push(saveRecord);
 
     try {
-      const saved = await sendBgMessage<Settings>({
+      const saved = await sendBgMessage<AdminSettingsView>({
         type: 'SAVE_SETTINGS',
         patch,
       });
@@ -805,7 +1060,8 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
       highlightKeyPointsDirtyRef.current = keepDirty.highlightKeyPoints;
       pruneCompletedSaveEchoes();
 
-      const merged: Settings = {
+      const merged: AdminSettingsView = {
+        ...DEFAULT_ADMIN_SETTINGS,
         ...saved,
         ...overrides,
       };
@@ -813,13 +1069,128 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         ...merged,
         profileGeneration: Math.max(prev.profileGeneration, merged.profileGeneration),
       }));
+      setSavedPrimaryOrigin(extractOriginSafe(merged.primaryProvider.baseUrl));
+      if (merged.fastTranslationProvider) {
+        setFastDraft(merged.fastTranslationProvider);
+        setSavedFastOrigin(extractOriginSafe(merged.fastTranslationProvider.baseUrl));
+      } else {
+        setFastDraft((prev) => ({
+          ...prev,
+          hasApiKey: false,
+          apiKeyHint: '',
+          credentialRevision: 0,
+        }));
+        setSavedFastOrigin('');
+      }
+      // Clear local secret buffers immediately after a successful save
+      setPrimaryApiKeyInput('');
+      setPrimaryApiKeyClearRequested(false);
+      setFastApiKeyInput('');
+      setFastApiKeyClearRequested(false);
+
       onSettingsChanged?.(merged);
       setStatusMessage({ kind: 'calm', text: '配置已保存并同步到本地请求规则。' });
+      void refreshPermissionState();
     } catch (err) {
       pendingSaveEchoesRef.current = pendingSaveEchoesRef.current.filter((s) => s !== saveRecord);
       setStatusMessage({
         kind: 'warn',
         text: err instanceof Error ? err.message : '保存失败',
+      });
+    }
+  };
+
+  const handleAuthorizeProviderOrigin = async (originPattern: string, label: string) => {
+    setPermissionNotice(null);
+    if (typeof chrome !== 'undefined' && typeof chrome.permissions?.request === 'function') {
+      try {
+        const granted = await chrome.permissions.request({ origins: [originPattern] });
+        if (!granted) {
+          setPermissionNotice({
+            kind: 'warn',
+            text: `未授予 ${label}（${originPattern}）访问权限。`,
+          });
+          return;
+        }
+      } catch {
+        setPermissionNotice({
+          kind: 'warn',
+          text: `申请 ${label}（${originPattern}）访问权限失败。`,
+        });
+        return;
+      }
+    }
+    setPermissionNotice({
+      kind: 'calm',
+      text: `已授权访问 ${label}（${originPattern}）。`,
+    });
+    await refreshPermissionState();
+  };
+
+  const handleToggleAllSitesAutoAttach = async (enable: boolean) => {
+    setPermissionNotice(null);
+    if (enable) {
+      if (typeof chrome !== 'undefined' && typeof chrome.permissions?.request === 'function') {
+        try {
+          const granted = await chrome.permissions.request({
+            origins: ['http://*/*', 'https://*/*'],
+          });
+          if (!granted) {
+            setPermissionNotice({
+              kind: 'warn',
+              text: '未授予全部网页权限，当前仍保持按需授权模式。',
+            });
+            return;
+          }
+        } catch {
+          setPermissionNotice({
+            kind: 'warn',
+            text: '申请全部网页权限失败，请重试。',
+          });
+          return;
+        }
+      }
+    }
+
+    try {
+      const updated = await sendBgMessage<PublicSettings>({
+        type: 'SET_SITE_AUTO_ATTACH',
+        allSites: enable,
+      });
+      if (updated?.siteAutoAttach) {
+        setSettings((prev) => ({ ...prev, siteAutoAttach: updated.siteAutoAttach }));
+      }
+      setPermissionNotice({
+        kind: 'calm',
+        text: enable
+          ? '已开启全部网页自动挂载悬浮球与历史译文恢复。'
+          : '已切换回按需激活模式（仍可按单个站点开启）。',
+      });
+      await refreshPermissionState();
+    } catch (err) {
+      setPermissionNotice({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '更新站点自动开启模式失败',
+      });
+    }
+  };
+
+  const handleRemoveSiteAutoAttachOrigin = async (origin: string) => {
+    setPermissionNotice(null);
+    try {
+      const updated = await sendBgMessage<PublicSettings>({
+        type: 'SET_SITE_AUTO_ATTACH',
+        origin,
+        enabled: false,
+      });
+      if (updated?.siteAutoAttach) {
+        setSettings((prev) => ({ ...prev, siteAutoAttach: updated.siteAutoAttach }));
+      }
+      await refreshPermissionState();
+    } catch (err) {
+      setPermissionNotice({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '移除站点授权失败',
       });
     }
   };
@@ -889,14 +1260,58 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
   const selectedPreset = PROVIDER_PRESETS.find((p) => p.id === settings.primaryProvider.id);
   const { totals, pages } = usageSummary;
 
+  const currentPrimaryOrigin = extractOriginSafe(settings.primaryProvider.baseUrl);
+  const primaryOriginChangedWithKey = Boolean(
+    settings.primaryProvider.hasApiKey &&
+      savedPrimaryOrigin &&
+      currentPrimaryOrigin !== savedPrimaryOrigin &&
+      primaryApiKeyInput.trim() === '' &&
+      !primaryApiKeyClearRequested,
+  );
+  const currentFastOrigin = extractOriginSafe(fastDraft.baseUrl);
+  const fastOriginChangedWithKey = Boolean(
+    enableFastModel &&
+      fastDraft.hasApiKey &&
+      savedFastOrigin &&
+      currentFastOrigin !== savedFastOrigin &&
+      fastApiKeyInput.trim() === '' &&
+      !fastApiKeyClearRequested,
+  );
+
+  const primaryApiKeyPlaceholder = primaryApiKeyClearRequested
+    ? '保存后将清除已保存密钥（也可直接输入新密钥）'
+    : settings.primaryProvider.hasApiKey
+      ? `已安全保存 (${settings.primaryProvider.apiKeyHint || '****'})，留空保持不变`
+      : '本地 Magpie / Ollama 可留空';
+
+  const fastApiKeyPlaceholder = fastApiKeyClearRequested
+    ? '保存后将清除已保存密钥（也可直接输入新密钥）'
+    : fastDraft.hasApiKey
+      ? `已安全保存 (${fastDraft.apiKeyHint || '****'})，留空保持不变`
+      : '本地映射接口可留空';
+
+  const primaryUrlCheck = validateLlmBaseUrl(settings.primaryProvider.baseUrl);
+  const displayedPrimaryOrigin =
+    permissionState?.primaryProviderOrigin ?? (primaryUrlCheck.ok ? primaryUrlCheck.originPattern : null);
+  const fastUrlCheck = enableFastModel ? validateLlmBaseUrl(fastDraft.baseUrl) : null;
+  const displayedFastOrigin =
+    permissionState?.fastProviderOrigin ?? (fastUrlCheck?.ok ? fastUrlCheck.originPattern : null);
+  const effectiveAllSitesChecked = Boolean(
+    settings.siteAutoAttach.allSites && (permissionState ? permissionState.allSitesGranted : true),
+  );
+  const enabledSiteOrigins =
+    settings.siteAutoAttach.origins.length > 0
+      ? settings.siteAutoAttach.origins
+      : (permissionState?.enabledSiteOrigins ?? []);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <section className="study-card">
         <div>
           <h2 className="study-card-title">主 AI 大模型配置（划词讲解 · 长难句拆解 · 冷静出题）</h2>
           <p className="study-muted" style={{ margin: '4px 0 0' }}>
-            所有请求由插件后台直连，API Key 仅保存在你的本机浏览器中。使用本地 Magpie 网关（
-            codex/gpt-6.2-sol）或 Ollama 时，API Key 可留空。
+            所有请求由插件后台直连，API Key 仅保存在本机扩展后台密钥库中，不会回传给网页脚本。使用本地
+            Magpie 网关（codex/gpt-6.2-sol）或 Ollama 时，API Key 可留空。
           </p>
         </div>
 
@@ -946,9 +1361,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
             <select
               className="study-select"
               value={settings.primaryProvider.type}
-              onChange={(e) =>
-                updatePrimary({ type: e.target.value as ProviderConfig['type'] })
-              }
+              onChange={(e) => updatePrimary({ type: e.target.value as ProviderType })}
             >
               <option value="openai-compatible">OpenAI 兼容（Magpie / Ollama / DeepSeek 等）</option>
               <option value="gemini">Google Gemini 原生</option>
@@ -956,17 +1369,62 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
             </select>
           </label>
 
-          <label className="study-field">
-            <span className="study-label">API Key（本地映射接口可留空）</span>
-            <input
-              type="password"
-              className="study-input"
-              value={settings.primaryProvider.apiKey}
-              onChange={(e) => updatePrimary({ apiKey: e.target.value })}
-              placeholder="本地 Magpie / Ollama 可留空"
-            />
-          </label>
+          <div className="study-field">
+            <label className="study-field">
+              <span className="study-label">API Key（本地映射接口可留空）</span>
+              <input
+                type="password"
+                className="study-input"
+                value={primaryApiKeyInput}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setPrimaryApiKeyInput(val);
+                  if (val.trim().length > 0) {
+                    setPrimaryApiKeyClearRequested(false);
+                  }
+                }}
+                placeholder={primaryApiKeyPlaceholder}
+                autoComplete="off"
+              />
+            </label>
+            {settings.primaryProvider.hasApiKey && !primaryApiKeyClearRequested && (
+              <div className="study-row study-row--between">
+                <span className="study-muted">
+                  已安全保存：{settings.primaryProvider.apiKeyHint || '****'}
+                </span>
+                <button
+                  type="button"
+                  className="study-btn study-btn--danger"
+                  onClick={() => {
+                    setPrimaryApiKeyInput('');
+                    setPrimaryApiKeyClearRequested(true);
+                  }}
+                >
+                  清除已保存密钥
+                </button>
+              </div>
+            )}
+            {primaryApiKeyClearRequested && (
+              <div className="study-row study-row--between">
+                <span className="study-muted">已标记清空：点击保存后将移除主模型密钥</span>
+                <button
+                  type="button"
+                  className="study-btn"
+                  onClick={() => setPrimaryApiKeyClearRequested(false)}
+                >
+                  取消清除
+                </button>
+              </div>
+            )}
+          </div>
         </div>
+
+        {primaryOriginChangedWithKey && (
+          <div className="study-notice study-notice--warn">
+            检测到主模型接口来源地址已变更：旧地址绑定的 API Key 不会自动迁移到新地址。请为新地址重新输入
+            API Key，否则保存时将自动清除旧密钥。
+          </div>
+        )}
 
         <label className="study-checkbox">
           <input
@@ -1063,16 +1521,73 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
                   onChange={(e) => setFastDraft((p) => ({ ...p, model: e.target.value }))}
                 />
               </label>
-              <label className="study-field">
-                <span className="study-label">API Key（可选）</span>
-                <input
-                  type="password"
-                  className="study-input"
-                  value={fastDraft.apiKey}
-                  onChange={(e) => setFastDraft((p) => ({ ...p, apiKey: e.target.value }))}
-                />
-              </label>
+              <div className="study-field">
+                <label className="study-field">
+                  <span className="study-label">API Key（可选）</span>
+                  <input
+                    type="password"
+                    className="study-input"
+                    value={fastApiKeyInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFastApiKeyInput(val);
+                      if (val.trim().length > 0) {
+                        setFastApiKeyClearRequested(false);
+                      }
+                    }}
+                    placeholder={fastApiKeyPlaceholder}
+                    autoComplete="off"
+                  />
+                </label>
+                {fastDraft.hasApiKey && !fastApiKeyClearRequested && (
+                  <div className="study-row study-row--between">
+                    <span className="study-muted">
+                      已安全保存：{fastDraft.apiKeyHint || '****'}
+                    </span>
+                    <button
+                      type="button"
+                      className="study-btn study-btn--danger"
+                      onClick={() => {
+                        setFastApiKeyInput('');
+                        setFastApiKeyClearRequested(true);
+                      }}
+                    >
+                      清除快模型密钥
+                    </button>
+                  </div>
+                )}
+                {fastApiKeyClearRequested && (
+                  <div className="study-row study-row--between">
+                    <span className="study-muted">已标记清空：点击保存后将移除快模型密钥</span>
+                    <button
+                      type="button"
+                      className="study-btn"
+                      onClick={() => setFastApiKeyClearRequested(false)}
+                    >
+                      取消清除
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
+
+            {fastOriginChangedWithKey && (
+              <div className="study-notice study-notice--warn">
+                检测到快模型接口来源地址已变更：旧地址绑定的 API Key 不会自动迁移。请重新填写新地址对应的
+                API Key，否则保存时将自动清除旧密钥。
+              </div>
+            )}
+
+            <label className="study-checkbox">
+              <input
+                type="checkbox"
+                checked={fastDraft.stripOriginHeader}
+                onChange={(e) =>
+                  setFastDraft((p) => ({ ...p, stripOriginHeader: e.target.checked }))
+                }
+              />
+              <span>快模型自动剥离 Origin 请求头（直连本地 Magpie / Ollama 避免 403 拦截）</span>
+            </label>
 
             <ProviderPricingEditor
               title="快模型自定义单价（与主模型按指纹隔离，互不干扰）"
@@ -1082,6 +1597,124 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
               onChange={setFastPriceDraft}
             />
           </>
+        )}
+      </section>
+
+      <section className="study-card">
+        <div>
+          <h2 className="study-card-title">权限与安全状态</h2>
+          <p className="study-muted" style={{ margin: '4px 0 0' }}>
+            最小权限模式：仅向你显式授权的模型接口和网页域名申请主机权限。
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {displayedPrimaryOrigin && (
+            <div className="study-row study-row--between">
+              <div className="study-row">
+                <span className="study-label">主模型接口权限</span>
+                <span className="study-muted">{displayedPrimaryOrigin}</span>
+                <span
+                  className={`study-pill ${permissionState?.primaryProviderGranted ? 'study-pill--accent' : ''}`}
+                >
+                  {permissionState?.primaryProviderGranted ? '已授权' : '未授权'}
+                </span>
+              </div>
+              {permissionState && !permissionState.primaryProviderGranted && (
+                <button
+                  type="button"
+                  className="study-btn study-btn--soft"
+                  onClick={() => void handleAuthorizeProviderOrigin(displayedPrimaryOrigin, '主模型接口')}
+                >
+                  授权主模型接口
+                </button>
+              )}
+            </div>
+          )}
+
+          {displayedFastOrigin && (
+            <div className="study-row study-row--between">
+              <div className="study-row">
+                <span className="study-label">快模型接口权限</span>
+                <span className="study-muted">{displayedFastOrigin}</span>
+                <span
+                  className={`study-pill ${permissionState?.fastProviderGranted ? 'study-pill--accent' : ''}`}
+                >
+                  {permissionState?.fastProviderGranted ? '已授权' : '未授权'}
+                </span>
+              </div>
+              {permissionState && !permissionState.fastProviderGranted && (
+                <button
+                  type="button"
+                  className="study-btn study-btn--soft"
+                  onClick={() => void handleAuthorizeProviderOrigin(displayedFastOrigin, '快模型接口')}
+                >
+                  授权快模型接口
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="study-divider" />
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={effectiveAllSitesChecked}
+            onChange={(e) => void handleToggleAllSitesAutoAttach(e.target.checked)}
+          />
+          <span>在所有网页自动开启悬浮球、旧词重遇与 0-token 译文恢复</span>
+        </label>
+
+        {permissionState?.hasStoredPageCache &&
+          !effectiveAllSitesChecked &&
+          enabledSiteOrigins.length === 0 && (
+            <div className="study-notice">
+              检测到本地已有历史译文缓存：当前为按需激活模式，勾选上方选项可一键恢复所有网页的自动译文还原，或在弹窗中按站点单独授权。
+            </div>
+          )}
+
+        <div className="study-field">
+          <span className="study-label">已单独授权自动开启的站点</span>
+          {enabledSiteOrigins.length > 0 ? (
+            <div className="study-row">
+              {enabledSiteOrigins.map((origin) => (
+                <span key={origin} className="study-pill study-pill--accent">
+                  {origin}
+                  <button
+                    type="button"
+                    className="study-pill-remove"
+                    onClick={() => void handleRemoveSiteAutoAttachOrigin(origin)}
+                    aria-label={`移除自动开启站点 ${origin}`}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span className="study-muted">
+              {effectiveAllSitesChecked
+                ? '已对全部网页生效，无需逐站添加。'
+                : '暂未单独授权站点（点击浏览器扩展图标或按快捷键即可按需激活当前标签页）。'}
+            </span>
+          )}
+        </div>
+
+        {settings.storageAccessRestricted === false && (
+          <div className="study-notice study-notice--warn">
+            当前浏览器暂不支持将扩展本地存储限制为仅受信任上下文（storage.local accessLevel）。API Key
+            已独立存放于后台密钥库，建议保持浏览器更新以获得更强隔离能力。
+          </div>
+        )}
+
+        {permissionNotice && (
+          <div
+            className={`study-notice ${permissionNotice.kind === 'warn' ? 'study-notice--warn' : ''}`}
+          >
+            {permissionNotice.text}
+          </div>
         )}
       </section>
 
@@ -1168,7 +1801,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
               className="study-select"
               value={settings.translationStyle}
               onChange={(e) => {
-                const next = e.target.value as Settings['translationStyle'];
+                const next = e.target.value as PublicSettings['translationStyle'];
                 translationStyleDirtyRef.current = true;
                 translationStyleEditRevRef.current += 1;
                 latestLocalDirtyValuesRef.current.translationStyle = next;
@@ -1191,7 +1824,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
               onChange={(e) =>
                 setSettings((p) => ({
                   ...p,
-                  bilingualStyle: e.target.value as Settings['bilingualStyle'],
+                  bilingualStyle: e.target.value as PublicSettings['bilingualStyle'],
                 }))
               }
             >
@@ -1206,7 +1839,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
               className="study-select"
               value={settings.theme}
               onChange={(e) =>
-                setSettings((p) => ({ ...p, theme: e.target.value as Settings['theme'] }))
+                setSettings((p) => ({ ...p, theme: e.target.value as PublicSettings['theme'] }))
               }
             >
               <option value="system">跟随系统</option>
@@ -1309,7 +1942,7 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
                         ...p,
                         hiddenDockDomains: p.hiddenDockDomains.filter((item) => item !== d),
                       }));
-                      void sendBgMessage<Settings>({
+                      void sendBgMessage<PublicSettings>({
                         type: 'SET_DOCK_DOMAIN_HIDDEN',
                         domain: d,
                         hidden: false,

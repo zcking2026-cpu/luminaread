@@ -116,4 +116,24 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
     document.body.innerHTML = `<p>${words.map((w) => w.lemma).join(' and ')}.</p>`;
     expect(scanner.scan(words)).toBeLessThanOrEqual(15);
   });
+
+  it('accepts minimal ScanVocabularyEntry[] without requiring full WordEntry senses', () => {
+    const scanner = new WordScanner();
+    const onClick = vi.fn();
+    scanner.onMarkClick(onClick);
+
+    const count = scanner.scan([
+      { lemma: 'address', inflections: ['addressed', 'addressing'] },
+      { lemma: 'nuance', inflections: ['nuances'] },
+    ]);
+
+    expect(count).toBe(2);
+    const marks = document.querySelectorAll<HTMLElement>('.lr-encounter-mark');
+    expect(marks).toHaveLength(2);
+    expect(marks[0].dataset.lrLemma).toBe('address');
+    expect(marks[1].dataset.lrLemma).toBe('nuance');
+    marks[0].click();
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(onClick.mock.calls[0][0].lemma).toBe('address');
+  });
 });

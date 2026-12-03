@@ -1,8 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { DialogBubble } from '../../src/content/components/DialogBubble';
-import type { StreamDonePayload, StreamRequest } from '../../src/shared/types/messages';
-import type { WordEntry } from '../../src/shared/types/models';
+import type {
+  StreamDonePayload,
+  StreamRequest,
+  TabWordSaveReceipt,
+  TabWordView,
+} from '../../src/shared/types/messages';
+import { MAX_FOLLOWUP_HISTORY_TURNS } from '../../src/shared/validation/limits';
 import type { SelectionSnapshot } from '../../src/content/selection';
 
 const sampleSnapshot: SelectionSnapshot = {
@@ -14,38 +19,20 @@ const sampleSnapshot: SelectionSnapshot = {
   sourceTitle: 'Policy Notes',
 };
 
-const existingWord: WordEntry = {
-  id: 'w_existing',
-  lemma: 'address',
+const existingWordView: TabWordView = {
+  wordId: 'w_existing',
+  senseId: 's_old',
   displayWord: 'address',
-  inflections: ['address', 'addressed'],
-  muted: false,
-  createdAt: 1000,
-  updatedAt: 1000,
-  senses: [
-    {
-      senseId: 's_old',
-      wordForm: 'address',
-      contextMeaning: '正式演讲',
-      nuanceNote: '用于公开场合致辞',
-      otherSenses: [],
-      distractors: [],
-      originalSentence: 'Her keynote address moved the room.',
-      surroundingParagraph: 'Her keynote address moved the room.',
-      sourceUrl: 'https://example.com/old',
-      sourceTitle: 'Summit',
-      followUpHistory: [],
-      masteryLevel: 1,
-      encounterCount: 1,
-      muted: false,
-      createdAt: 1000,
-      updatedAt: 1000,
-    },
-  ],
+  contextMeaning: '正式演讲',
+  nuanceNote: '用于公开场合致辞',
+  distractors: [],
+  masteryLevel: 1,
+  isSavedOnCurrentOrigin: false,
+  encounterToken: 'enc_existing_1',
 };
 
 describe('DialogBubble', () => {
-  it('streams word context guidance, shows existing senses badge, supports undo save and follow-up chat', async () => {
+  it('streams word context guidance, shows minimal existing-sense badge without cross-origin leaks, supports token-scoped undo and followUpWriteToken chat', async () => {
     const abortFn = vi.fn();
     let activeHandlers: {
       onDelta: (t: string) => void;
@@ -56,7 +43,7 @@ describe('DialogBubble', () => {
       activeHandlers = handlers;
       return { abort: abortFn };
     });
-    const onRemoveWordSense = vi.fn().mockResolvedValue(undefined);
+    const onUndoTabSave = vi.fn().mockResolvedValue(undefined);
     const onClose = vi.fn();
 
     render(
@@ -64,26 +51,37 @@ describe('DialogBubble', () => {
         snapshot={sampleSnapshot}
         initialMode="word"
         autoSave={true}
-        existingWord={existingWord}
+        existingWord={existingWordView}
         onClose={onClose}
         onOpenSettings={vi.fn()}
         openStream={openStream}
-        onRemoveWordSense={onRemoveWordSense}
+        onUndoTabSave={onUndoTabSave}
         onSaveWordSense={vi.fn()}
         onSaveSentence={vi.fn()}
-        onDeleteSentence={vi.fn()}
       />,
     );
 
-    // Past senses badge shown immediately
-    expect(screen.getByText(/曾收录过该词的 1 个语境义项/)).toBeInTheDocument();
+    // Minimal existing sense badge shown immediately without cross-origin URLs/sentences
+    expect(screen.getByText(/学习本中已收录该词当前义项/)).toBeInTheDocument();
+    expect(screen.getByText('正式演讲')).toBeInTheDocument();
     expect(openStream).toHaveBeenCalledTimes(1);
 
-    // Stream prose then complete with structured data
+    // Stream prose then complete with structured data + TabWordSaveReceipt
     act(() => {
       activeHandlers!.onDelta('这里的 address 强调正面应对。');
     });
     expect(screen.getByText(/这里的 address 强调正面应对/)).toBeInTheDocument();
+
+    const tabWordReceipt: TabWordSaveReceipt = {
+      wordId: 'w_existing',
+      senseId: 's_new',
+      displayWord: 'address',
+      contextMeaning: '处理；解决',
+      masteryLevel: 0,
+      deduplicated: false,
+      undoToken: 'undo_tok_word_1',
+      followUpWriteToken: 'fu_tok_word_1',
+    };
 
     act(() => {
       activeHandlers!.onDone({
@@ -99,19 +97,14 @@ describe('DialogBubble', () => {
           otherSenses: ['演讲', '地址'],
           distractors: [{ meaning: '回避', distinctionNote: '语义相反' }],
         },
-        savedWord: existingWord,
-        savedSense: { ...existingWord.senses[0], senseId: 's_new', contextMeaning: '处理；解决' },
+        tabWordReceipt,
+        followUpWriteToken: 'fu_tok_word_1',
       });
     });
 
     expect(screen.getByText('处理；解决')).toBeInTheDocument();
-    const undoBtn = screen.getByRole('button', { name: /已收录/ });
-    await act(async () => {
-      fireEvent.click(undoBtn);
-    });
-    expect(onRemoveWordSense).toHaveBeenCalledWith('w_existing', 's_new');
 
-    // Follow-up chat
+    // Follow-up chat BEFORE undo includes savedWordId, savedSenseId, and followUpWriteToken
     const input = screen.getByPlaceholderText(/继续追问/);
     fireEvent.change(input, { target: { value: '可以替换成 tackle 吗？' } });
     fireEvent.submit(input.closest('form')!);
@@ -119,15 +112,111 @@ describe('DialogBubble', () => {
     expect(openStream.mock.calls[1][0]).toMatchObject({
       kind: 'FOLLOW_UP',
       question: '可以替换成 tackle 吗？',
+      savedWordId: 'w_existing',
+      savedSenseId: 's_new',
+      followUpWriteToken: 'fu_tok_word_1',
     });
     act(() => {
       activeHandlers!.onDone({ fullProse: '可以，tackle 语气更积极果断。' });
     });
     expect(screen.getByText(/tackle 语气更积极果断/)).toBeInTheDocument();
 
+    // Undo uses token-scoped onUndoTabSave(undoToken)
+    const undoBtn = screen.getByRole('button', { name: /已收录/ });
+    await act(async () => {
+      fireEvent.click(undoBtn);
+    });
+    expect(onUndoTabSave).toHaveBeenCalledWith('undo_tok_word_1');
+
+    // Follow-up AFTER undo omits savedWordId/followUpWriteToken cleanly
+    fireEvent.change(input, { target: { value: '撤销后还能继续问吗？' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(openStream).toHaveBeenCalledTimes(3);
+    expect(openStream.mock.calls[2][0]).toMatchObject({
+      kind: 'FOLLOW_UP',
+      question: '撤销后还能继续问吗？',
+    });
+    expect(openStream.mock.calls[2][0]).not.toHaveProperty('savedWordId');
+    expect(openStream.mock.calls[2][0]).not.toHaveProperty('followUpWriteToken');
+
     // Esc closes bubble
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows non-undoable saved badge when receipt is deduplicated (no undoToken) and caps FOLLOW_UP history to 12 turns', async () => {
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onUndoTabSave = vi.fn();
+
+    render(
+      <DialogBubble
+        snapshot={sampleSnapshot}
+        initialMode="word"
+        autoSave={true}
+        existingWord={existingWordView}
+        onClose={vi.fn()}
+        onOpenSettings={vi.fn()}
+        openStream={openStream}
+        onUndoTabSave={onUndoTabSave}
+        onSaveWordSense={vi.fn()}
+        onSaveSentence={vi.fn()}
+      />,
+    );
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '说明',
+        structuredWord: {
+          lemma: 'address',
+          displayWord: 'address',
+          inflections: ['addressed'],
+          contextMeaning: '处理；解决',
+          nuanceNote: '强调正视问题',
+          otherSenses: [],
+          distractors: [],
+        },
+        tabWordReceipt: {
+          wordId: 'w_existing',
+          senseId: 's_old',
+          displayWord: 'address',
+          contextMeaning: '处理；解决',
+          masteryLevel: 1,
+          deduplicated: true,
+          followUpWriteToken: 'fu_tok_dedup',
+        },
+      });
+    });
+
+    const dedupBtn = screen.getByRole('button', { name: /已在学习本/ });
+    expect(dedupBtn).toBeDisabled();
+    fireEvent.click(dedupBtn);
+    expect(onUndoTabSave).not.toHaveBeenCalled();
+
+    // Submit 8 Q&A pairs (16 messages in state), verify outgoing history is capped at MAX_FOLLOWUP_HISTORY_TURNS (12)
+    const input = screen.getByPlaceholderText(/继续追问/);
+    for (let i = 1; i <= 8; i += 1) {
+      fireEvent.change(input, { target: { value: `追问 ${i}` } });
+      fireEvent.submit(input.closest('form')!);
+      act(() => {
+        activeHandlers!.onDone({ fullProse: `回答 ${i}` });
+      });
+    }
+
+    const lastCallReq = openStream.mock.calls[openStream.mock.calls.length - 1][0];
+    expect(lastCallReq.kind).toBe('FOLLOW_UP');
+    if (lastCallReq.kind === 'FOLLOW_UP') {
+      expect(lastCallReq.history.length).toBe(MAX_FOLLOWUP_HISTORY_TURNS);
+      expect(lastCallReq.history[lastCallReq.history.length - 1].content).toBe('回答 7');
+      expect(lastCallReq.followUpWriteToken).toBe('fu_tok_dedup');
+    }
   });
 
   it('gracefully shows prose and retry when structured payload is null (malformed LLM JSON) and supports mode switch', () => {
@@ -155,10 +244,9 @@ describe('DialogBubble', () => {
         onClose={vi.fn()}
         onOpenSettings={onOpenSettings}
         openStream={openStream}
-        onRemoveWordSense={vi.fn()}
+        onUndoTabSave={vi.fn()}
         onSaveWordSense={vi.fn()}
         onSaveSentence={vi.fn()}
-        onDeleteSentence={vi.fn()}
       />,
     );
 
@@ -216,14 +304,13 @@ describe('DialogBubble', () => {
           }}
           initialMode="translate"
           autoSave={true}
-          existingWord={existingWord}
+          existingWord={existingWordView}
           onClose={vi.fn()}
           onOpenSettings={vi.fn()}
           openStream={openStream}
-          onRemoveWordSense={vi.fn()}
+          onUndoTabSave={vi.fn()}
           onSaveWordSense={onSaveWordSense}
           onSaveSentence={onSaveSentence}
-          onDeleteSentence={vi.fn()}
         />,
       );
 
@@ -308,10 +395,9 @@ describe('DialogBubble', () => {
         onOpenSettings={vi.fn()}
         openStream={openStream}
         onUsageUpdated={onUsageUpdated}
-        onRemoveWordSense={vi.fn()}
+        onUndoTabSave={vi.fn()}
         onSaveWordSense={vi.fn()}
         onSaveSentence={vi.fn()}
-        onDeleteSentence={vi.fn()}
       />,
     );
 
@@ -365,10 +451,9 @@ describe('DialogBubble', () => {
           onClose={vi.fn()}
           onOpenSettings={vi.fn()}
           openStream={openStream}
-          onRemoveWordSense={vi.fn()}
+          onUndoTabSave={vi.fn()}
           onSaveWordSense={vi.fn()}
           onSaveSentence={vi.fn()}
-          onDeleteSentence={vi.fn()}
         />,
       );
 

@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
 import type { SentencePuzzle } from '../../shared/types/puzzle';
-import { DEFAULT_SETTINGS, type Settings } from '../../shared/types/settings';
+import {
+  DEFAULT_PUBLIC_SETTINGS,
+  type AdminSettingsView,
+  type PublicSettings,
+} from '../../shared/types/settings';
 import { getDueSentences } from '../../storage/sentence-repo';
 import { NotebookView } from './NotebookView';
 import { PuzzleStudio } from './PuzzleStudio';
@@ -22,7 +26,7 @@ export function StudyApp() {
   const [focusedSentenceId, setFocusedSentenceId] = useState<string | null>(null);
   const puzzleSessionCacheRef = useRef<Map<string, SentencePuzzle>>(new Map());
 
-  const applyTheme = (theme: Settings['theme']) => {
+  const applyTheme = (theme: PublicSettings['theme']) => {
     document.documentElement.dataset.theme = theme;
   };
 
@@ -37,9 +41,9 @@ export function StudyApp() {
 
   useEffect(() => {
     void refreshDueCount();
-    void sendBgMessage<Settings>({ type: 'GET_SETTINGS' })
+    void sendBgMessage<AdminSettingsView>({ type: 'GET_ADMIN_SETTINGS' })
       .then((s) => applyTheme(s.theme))
-      .catch(() => applyTheme(DEFAULT_SETTINGS.theme));
+      .catch(() => applyTheme(DEFAULT_PUBLIC_SETTINGS.theme));
 
     const onHashChange = () => setActiveTab(readTabFromHash());
     window.addEventListener('hashchange', onHashChange);
@@ -84,7 +88,7 @@ export function StudyApp() {
 
         {activeTab === 'settings' && (
           <SettingsView
-            onSettingsChanged={(next) => {
+            onSettingsChanged={(next: Pick<PublicSettings, 'theme'>) => {
               applyTheme(next.theme);
             }}
           />

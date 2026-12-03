@@ -1,12 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { sendBgMessage } from '../../shared/messaging';
+import type { ImportNotebookResult } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
-import {
-  exportToJson,
-  exportToMarkdown,
-  importBundle,
-  parseImportJson,
-} from '../../shared/utils/export';
+import { exportToJson, exportToMarkdown } from '../../shared/utils/export';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
+import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 import {
   deleteSentence,
   listSentences,
@@ -26,6 +24,33 @@ export interface NotebookViewProps {
 }
 
 type SubView = 'words' | 'sentences' | 'articles';
+
+function SafeExternalLink({
+  url,
+  label,
+}: {
+  url: string | undefined | null;
+  label: string;
+}) {
+  const safeHref = sanitizeHttpUrl(url);
+  if (!safeHref) {
+    return (
+      <span className="study-muted" style={{ fontSize: 12.5 }}>
+        {label}
+      </span>
+    );
+  }
+  return (
+    <a
+      href={safeHref}
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{ color: 'var(--accent-ink)', fontSize: 12.5 }}
+    >
+      {label}
+    </a>
+  );
+}
 
 function triggerDownload(content: string, filename: string, mime: string) {
   const blob = new Blob([content], { type: mime });
@@ -183,17 +208,29 @@ function readFileAsText(file: File): Promise<string> {
     if (!file) return;
     try {
       const text = await readFileAsText(file);
-      const bundle = parseImportJson(text);
-      const res = await importBundle(bundle);
+      const res = await sendBgMessage<ImportNotebookResult>({
+        type: 'IMPORT_NOTEBOOK_BUNDLE',
+        rawJson: text,
+      });
       await reload();
+      const sanitizedHint =
+        res.sanitizedUrlsCount > 0
+          ? `（已安全过滤 ${res.sanitizedUrlsCount} 条无效来源链接）`
+          : '';
       setStatusMsg({
         kind: 'calm',
-        text: `恢复成功：导入 ${res.wordsImported} 个生词、${res.sentencesImported} 条长难句。`,
+        text: `恢复成功：新增 ${res.wordsAdded} 个生词、合并 ${res.wordsMerged} 个生词、导入 ${res.sentencesAdded} 条长难句。${sanitizedHint}`,
       });
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      const text = rawMsg
+        ? rawMsg.startsWith('导入失败')
+          ? rawMsg
+          : `导入失败：${rawMsg}`
+        : '导入失败，请检查文件格式。';
       setStatusMsg({
         kind: 'warn',
-        text: err instanceof Error ? err.message : '导入失败，请检查文件格式。',
+        text,
       });
     }
   };
@@ -379,14 +416,10 @@ function readFileAsText(file: File): Promise<string> {
                     </div>
 
                     <div className="study-row study-row--between">
-                      <a
-                        href={sense.sourceUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        style={{ color: 'var(--accent-ink)', fontSize: 12.5 }}
-                      >
-                        {sense.sourceTitle || sense.sourceUrl}
-                      </a>
+                      <SafeExternalLink
+                        url={sense.sourceUrl}
+                        label={sense.sourceTitle || sense.sourceUrl || '未记录来源'}
+                      />
                       <div className="study-row">
                         <button
                           type="button"
@@ -603,14 +636,10 @@ function readFileAsText(file: File): Promise<string> {
                   </div>
                 )}
 
-                <a
-                  href={s.sourceUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{ color: 'var(--accent-ink)', fontSize: 12.5 }}
-                >
-                  来源：{s.sourceTitle || s.sourceUrl}
-                </a>
+                <SafeExternalLink
+                  url={s.sourceUrl}
+                  label={`来源：${s.sourceTitle || s.sourceUrl || '未记录来源'}`}
+                />
               </article>
             );
           })
@@ -626,14 +655,7 @@ function readFileAsText(file: File): Promise<string> {
                 <div>
                   <h3 className="study-card-title">{group.sourceTitle}</h3>
                   {group.sourceUrl && (
-                    <a
-                      href={group.sourceUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ color: 'var(--accent-ink)', fontSize: 12.5 }}
-                    >
-                      {group.sourceUrl}
-                    </a>
+                    <SafeExternalLink url={group.sourceUrl} label={group.sourceUrl} />
                   )}
                 </div>
                 <span className="study-pill study-pill--accent">

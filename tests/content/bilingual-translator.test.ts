@@ -2,7 +2,18 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { BilingualTranslator, type BatchTranslateOptions } from '../../src/content/bilingual-translator';
+import {
+  BilingualTranslator,
+  LONG_BLOCK_SPLIT_TARGET,
+  splitLongBlockText,
+  type BatchTranslateOptions,
+} from '../../src/content/bilingual-translator';
+import {
+  MAX_BATCH_ITEM_CHARS,
+  MAX_BATCH_TEXTS,
+  MAX_BATCH_TOTAL_CHARS,
+  MAX_CACHE_LOOKUP_ITEM_CHARS,
+} from '../../src/shared/validation/limits';
 import { getDb, resetDbForTest } from '../../src/storage/db';
 import { getPageScopedCachedTranslations } from '../../src/storage/page-state-repo';
 import { makeCacheKey, makeLegacyCacheKey, makeModernCacheKey } from '../../src/storage/translation-cache-repo';
@@ -3249,6 +3260,299 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     expect(cot2Ctx).toContain('[Prev ZH] 思维链提示（Chain-of-Thought）要求模型先写出推理步骤。');
     expect(cot2Ctx).toContain('[Terms] Chain-of-Thought => 思维链提示');
     expect(cot2Ctx).not.toContain('Temperature controls how randomly');
+
+    translator.destroy();
+  });
+
+  it('always passes expectedPageUrl on cacheOnly, live, and bypassCache TRANSLATE_BATCH calls', async () => {
+    const pageUrl = 'https://example.com/security/binding?page=2&utm_source=noise';
+    const expectedNorm = 'https://example.com/security/binding?page=2';
+    const seenCalls: Array<{ options?: BatchTranslateOptions }> = [];
+
+    const translateBatch = vi.fn(
+      async (texts: string[], _title: string, _signal: AbortSignal, options?: BatchTranslateOptions) => {
+        seenCalls.push({ options: { ...(options ?? {}) } });
+        if (options?.cacheOnly) {
+          return texts.map(() => '');
+        }
+        return texts.map((t) => `译：${t.slice(0, 8)}`);
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatch,
+      style: 'subtle',
+      getPageUrl: () => pageUrl,
+    });
+
+    // 1. cacheOnly restore
+    translator.restoreCachedMode('bilingual');
+    let obs = observers[observers.length - 1];
+    obs.callback(
+      [{ target: document.getElementById('p1')!, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(seenCalls).toHaveLength(1);
+    });
+    expect(seenCalls[0].options?.cacheOnly).toBe(true);
+    expect(seenCalls[0].options?.expectedPageUrl).toBe(expectedNorm);
+
+    // 2. live continuation
+    translator.continueLiveTranslation();
+    obs = observers[observers.length - 1];
+    obs.callback(
+      [{ target: document.getElementById('p1')!, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(seenCalls).toHaveLength(2);
+    });
+    expect(seenCalls[1].options?.cacheOnly).toBeUndefined();
+    expect(seenCalls[1].options?.bypassCache).toBeUndefined();
+    expect(seenCalls[1].options?.expectedPageUrl).toBe(expectedNorm);
+
+    // 3. forced bypassCache retranslate
+    translator.retranslateCurrentPage('bilingual');
+    obs = observers[observers.length - 1];
+    obs.callback(
+      [{ target: document.getElementById('p1')!, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(seenCalls).toHaveLength(3);
+    });
+    expect(seenCalls[2].options?.bypassCache).toBe(true);
+    expect(seenCalls[2].options?.expectedPageUrl).toBe(expectedNorm);
+
+    translator.destroy();
+  });
+
+  it('deterministically splits long text preferring paragraph -> newline -> sentence -> whitespace -> hard cut', () => {
+    const sentences = Array.from(
+      { length: 80 },
+      (_, i) => `Sentence number ${i + 1} explains how deterministic chunking preserves meaning cleanly.`,
+    ).join(' ');
+    expect(sentences.length).toBeGreaterThan(LONG_BLOCK_SPLIT_TARGET);
+
+    const chunks = splitLongBlockText(sentences, LONG_BLOCK_SPLIT_TARGET);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) {
+      expect(c.length).toBeGreaterThan(0);
+      expect(c.length).toBeLessThanOrEqual(LONG_BLOCK_SPLIT_TARGET);
+    }
+    expect(chunks.join(' ')).toBe(sentences);
+
+    // Paragraph breaks take priority
+    const paraText = `${'Alpha sentence. '.repeat(120).trim()}\n\n${'Beta sentence. '.repeat(120).trim()}`;
+    const paraChunks = splitLongBlockText(paraText, 2500);
+    expect(paraChunks).toHaveLength(2);
+    expect(paraChunks[0].endsWith('Alpha sentence.')).toBe(true);
+    expect(paraChunks[1].startsWith('Beta sentence.')).toBe(true);
+
+    // Continuous unspaced string falls back to hard cut cleanly
+    const continuous = 'A'.repeat(7500);
+    const hardChunks = splitLongBlockText(continuous, 3500);
+    expect(hardChunks.map((c) => c.length)).toEqual([3500, 3500, 500]);
+    expect(hardChunks.join('')).toBe(continuous);
+  });
+
+  it('hits legacy whole-block cacheOnly cache BEFORE splitting for long blocks (> 3500 and <= 24000 chars) and skips > 24000 on cacheOnly', async () => {
+    const longText = Array.from(
+      { length: 70 },
+      (_, i) => `Legacy cached paragraph sentence ${i + 1} with plenty of English words for testing.`,
+    ).join(' ');
+    expect(longText.length).toBeGreaterThan(LONG_BLOCK_SPLIT_TARGET);
+    expect(longText.length).toBeLessThanOrEqual(MAX_CACHE_LOOKUP_ITEM_CHARS);
+
+    const hugeText = 'Oversized word '.repeat(1800).trim();
+    expect(hugeText.length).toBeGreaterThan(MAX_CACHE_LOOKUP_ITEM_CHARS);
+
+    document.body.innerHTML = `
+      <article>
+        <p id="p-long">${longText}</p>
+        <p id="p-huge">${hugeText}</p>
+      </article>
+    `;
+
+    const calls: Array<{ texts: string[]; options?: BatchTranslateOptions }> = [];
+    const translateBatch = vi.fn(
+      async (texts: string[], _title: string, _signal: AbortSignal, options?: BatchTranslateOptions) => {
+        calls.push({ texts: [...texts], options: { ...(options ?? {}) } });
+        if (options?.cacheOnly && texts[0] === longText) {
+          return ['【旧版整段缓存命中译文】'];
+        }
+        return texts.map(() => '不应触发拆分重译');
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatch,
+      style: 'subtle',
+      getPageUrl: () => 'https://example.com/long-cache',
+    });
+
+    translator.enable();
+    const obs = observers[observers.length - 1];
+    obs.callback(
+      [{ target: document.getElementById('p-long')!, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.getElementById('p-long')?.nextElementSibling?.textContent).toBe(
+        '【旧版整段缓存命中译文】',
+      );
+    });
+
+    // Only ONE cacheOnly whole-block lookup occurred; ZERO live split calls!
+    expect(calls).toHaveLength(1);
+    expect(calls[0].options?.cacheOnly).toBe(true);
+    expect(calls[0].options?.expectedPageUrl).toBe('https://example.com/long-cache');
+    expect(calls[0].texts).toEqual([longText]);
+
+    translator.destroy();
+
+    // Verify cacheOnly skips astronomical > 24000 block without sending it or failing the batch
+    calls.length = 0;
+    const cacheOnlyTranslator = new BilingualTranslator({
+      translateBatch,
+      style: 'subtle',
+      getPageUrl: () => 'https://example.com/long-cache',
+    });
+    cacheOnlyTranslator.restoreCachedMode('bilingual');
+    const cacheObs = observers[observers.length - 1];
+    cacheObs.callback(
+      [
+        { target: document.getElementById('p-long')!, isIntersecting: true } as unknown as IntersectionObserverEntry,
+        { target: document.getElementById('p-huge')!, isIntersecting: true } as unknown as IntersectionObserverEntry,
+      ],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.getElementById('p-long')?.nextElementSibling?.textContent).toBe(
+        '【旧版整段缓存命中译文】',
+      );
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].texts).toEqual([longText]);
+    expect(calls[0].texts.every((t) => t.length <= MAX_CACHE_LOOKUP_ITEM_CHARS)).toBe(true);
+    expect(cacheOnlyTranslator.getRestoreState().uncachedCount).toBe(1);
+
+    cacheOnlyTranslator.destroy();
+  });
+
+  it('splits uncached long blocks (> 3500 chars) into bounded chunks <= 3500 and batches <= 16000 total chars and reassembles cleanly into one DOM block', async () => {
+    // Construct an 18,000+ char single paragraph so chunks span MULTIPLE bounded live sub-batches (> 16,000 total chars)
+    const sentences = Array.from(
+      { length: 240 },
+      (_, i) => `Section sentence ${i + 1} describes resilient distributed protocol verification details.`,
+    );
+    const veryLongText = sentences.join(' ');
+    expect(veryLongText.length).toBeGreaterThan(MAX_BATCH_TOTAL_CHARS);
+    expect(veryLongText.length).toBeLessThanOrEqual(MAX_CACHE_LOOKUP_ITEM_CHARS);
+
+    document.body.innerHTML = `<article><p id="p-very-long">${veryLongText}</p></article>`;
+
+    const calls: Array<{ texts: string[]; options?: BatchTranslateOptions }> = [];
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: (index: number, text: string, done: boolean, markupFormat?: 'v1-hl') => void,
+        options?: BatchTranslateOptions,
+      ) => {
+        calls.push({ texts: [...texts], options: { ...(options ?? {}) } });
+        if (options?.cacheOnly) {
+          return texts.map(() => '');
+        }
+        const results = texts.map((chunk, idx) => {
+          const out = `[块${calls.length - 1}-${idx}:${chunk.length}]`;
+          onProgress(idx, out, true, 'v1-hl');
+          return out;
+        });
+        return { translations: results, markupFormats: texts.map(() => 'v1-hl' as const) };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => 'https://example.com/long-split',
+    });
+
+    translator.enable();
+    const obs = observers[observers.length - 1];
+    obs.callback(
+      [
+        {
+          target: document.getElementById('p-very-long')!,
+          isIntersecting: true,
+        } as unknown as IntersectionObserverEntry,
+      ],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      const block = document.getElementById('p-very-long')?.nextElementSibling as HTMLElement | null;
+      expect(block?.classList.contains('lr-bilingual-block')).toBe(true);
+      expect(block?.dataset.lrLoading).toBe('false');
+      expect(block?.dataset.lrStreaming).toBe('false');
+      expect(block?.dataset.lrError).toBe('false');
+    });
+
+    // Call 0: whole-block cacheOnly lookup (miss)
+    expect(calls[0].options?.cacheOnly).toBe(true);
+    expect(calls[0].options?.expectedPageUrl).toBe('https://example.com/long-split');
+    expect(calls[0].texts).toEqual([veryLongText]);
+
+    // Calls 1..N: bounded live sub-batches strictly respecting limits.ts
+    const liveCalls = calls.slice(1);
+    expect(liveCalls.length).toBeGreaterThanOrEqual(2);
+    const allChunks: string[] = [];
+    for (const call of liveCalls) {
+      expect(call.options?.cacheOnly).toBeUndefined();
+      expect(call.options?.expectedPageUrl).toBe('https://example.com/long-split');
+      expect(call.texts.length).toBeLessThanOrEqual(MAX_BATCH_TEXTS);
+      const totalChars = call.texts.reduce((sum, c) => sum + c.length, 0);
+      expect(totalChars).toBeLessThanOrEqual(MAX_BATCH_TOTAL_CHARS);
+      for (const chunk of call.texts) {
+        expect(chunk.length).toBeGreaterThan(0);
+        expect(chunk.length).toBeLessThanOrEqual(LONG_BLOCK_SPLIT_TARGET);
+        expect(chunk.length).toBeLessThanOrEqual(MAX_BATCH_ITEM_CHARS);
+        allChunks.push(chunk);
+      }
+    }
+
+    // Reconstructed source chunks equal original text losslessly
+    expect(allChunks.join(' ')).toBe(veryLongText);
+
+    // Exactly ONE DOM bilingual block rendered with all translated chunks reassembled with '\n'
+    const blocks = document.querySelectorAll('.lr-bilingual-block');
+    expect(blocks).toHaveLength(1);
+    const lines = (blocks[0].textContent ?? '').split('\n');
+    expect(lines).toHaveLength(allChunks.length);
+
+    // Disable and re-enable serves full reassembled block from memory cache with ZERO extra calls
+    const totalCallsAfterFirst = calls.length;
+    translator.disable();
+    translator.enable();
+    const obs2 = observers[observers.length - 1];
+    obs2.callback(
+      [
+        {
+          target: document.getElementById('p-very-long')!,
+          isIntersecting: true,
+        } as unknown as IntersectionObserverEntry,
+      ],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(1);
+    });
+    expect(calls.length).toBe(totalCallsAfterFirst);
 
     translator.destroy();
   });

@@ -13,6 +13,156 @@ import {
 import { parseSafeInlineMarkup } from '../shared/utils/inline-markup';
 import { isTranslatableProseText, isTranslatableTableCellText } from '../shared/utils/text';
 import { normalizePageUrl } from '../shared/utils/url';
+import {
+  MAX_BATCH_ITEM_CHARS,
+  MAX_BATCH_TEXTS,
+  MAX_BATCH_TOTAL_CHARS,
+  MAX_CACHE_LOOKUP_ITEM_CHARS,
+  MAX_PAGE_TITLE_CHARS,
+} from '../shared/validation/limits';
+
+export const LONG_BLOCK_SPLIT_TARGET = 3_500;
+
+function findLastParagraphBreak(text: string, minPos: number, limit: number): number {
+  const searchWindow = text.slice(0, Math.min(text.length, limit + 2));
+  let idx = searchWindow.lastIndexOf('\n\n');
+  while (idx >= minPos) {
+    if (idx <= limit) {
+      return idx;
+    }
+    idx = searchWindow.lastIndexOf('\n\n', idx - 1);
+  }
+  return -1;
+}
+
+function findLastNewlineBreak(text: string, minPos: number, limit: number): number {
+  const searchWindow = text.slice(0, Math.min(text.length, limit + 1));
+  let idx = searchWindow.lastIndexOf('\n');
+  while (idx >= minPos) {
+    if (idx <= limit) {
+      return idx;
+    }
+    idx = searchWindow.lastIndexOf('\n', idx - 1);
+  }
+  return -1;
+}
+
+function findLastSentenceBoundary(text: string, minPos: number, limit: number): number {
+  const upper = Math.min(text.length, limit);
+  for (let end = upper; end >= Math.max(1, minPos); end -= 1) {
+    const ch = text[end - 1];
+    if (ch === '。' || ch === '！' || ch === '？') {
+      return end;
+    }
+    if (ch === '.' || ch === '?' || ch === '!') {
+      if (end >= text.length || /\s/.test(text[end])) {
+        return end;
+      }
+    }
+  }
+  return -1;
+}
+
+function findLastWhitespaceBoundary(text: string, minPos: number, limit: number): number {
+  const upper = Math.min(text.length, limit);
+  for (let end = upper; end >= Math.max(1, minPos); end -= 1) {
+    if (end < text.length && /\s/.test(text[end]) && !/\s/.test(text[end - 1])) {
+      return end;
+    }
+  }
+  return -1;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Deterministically splits oversized text blocks into chunks <= `maxChunkChars`,
+ * preferring paragraph breaks -> line breaks -> sentence punctuation -> whitespace -> hard cut.
+ */
+export function splitLongBlockText(
+  text: string,
+  maxChunkChars: number = LONG_BLOCK_SPLIT_TARGET,
+): string[] {
+  const limit = Math.max(1, Math.floor(maxChunkChars));
+  let remaining = text.trim();
+  if (!remaining) return [];
+  if (remaining.length <= limit) return [remaining];
+
+  const chunks: string[] = [];
+  const minPreferred = Math.max(1, Math.floor(limit * 0.25));
+
+  while (remaining.length > 0) {
+    remaining = remaining.trimStart();
+    if (!remaining) break;
+    if (remaining.length <= limit) {
+      const tail = remaining.trimEnd();
+      if (tail) chunks.push(tail);
+      break;
+    }
+
+    let cut = -1;
+    let nextOffset = -1;
+
+    const tryPick = (minPos: number): boolean => {
+      const paraIdx = findLastParagraphBreak(remaining, minPos, limit);
+      if (paraIdx > 0) {
+        cut = paraIdx;
+        nextOffset = paraIdx + 2;
+        return true;
+      }
+      const lineIdx = findLastNewlineBreak(remaining, minPos, limit);
+      if (lineIdx > 0) {
+        cut = lineIdx;
+        nextOffset = lineIdx + 1;
+        return true;
+      }
+      const sentEnd = findLastSentenceBoundary(remaining, minPos, limit);
+      if (sentEnd > 0) {
+        cut = sentEnd;
+        nextOffset = sentEnd;
+        return true;
+      }
+      const wsEnd = findLastWhitespaceBoundary(remaining, minPos, limit);
+      if (wsEnd > 0) {
+        cut = wsEnd;
+        nextOffset = wsEnd;
+        return true;
+      }
+      return false;
+    };
+
+    if (!tryPick(minPreferred)) {
+      tryPick(1);
+    }
+
+    if (cut <= 0) {
+      cut = limit;
+      if (
+        cut > 1 &&
+        cut < remaining.length &&
+        isHighSurrogate(remaining.charCodeAt(cut - 1)) &&
+        isLowSurrogate(remaining.charCodeAt(cut))
+      ) {
+        cut -= 1;
+      }
+      nextOffset = cut;
+    }
+
+    const chunk = remaining.slice(0, cut).trimEnd();
+    if (chunk) {
+      chunks.push(chunk);
+    }
+    remaining = remaining.slice(Math.max(cut, nextOffset));
+  }
+
+  return chunks;
+}
 
 export type BatchProgressCallback = (
   index: number,
@@ -896,8 +1046,14 @@ export class BilingualTranslator {
     this.translationStyle = options.translationStyle ?? 'standard';
     this.sessionTranslationStyle = this.translationStyle;
     this.highlightKeyPoints = options.highlightKeyPoints ?? true;
-    this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
-    this.maxBatchChars = options.maxBatchChars ?? DEFAULT_MAX_BATCH_CHARS;
+    this.batchSize = Math.min(
+      MAX_BATCH_TEXTS,
+      Math.max(1, options.batchSize ?? DEFAULT_BATCH_SIZE),
+    );
+    this.maxBatchChars = Math.min(
+      MAX_BATCH_TOTAL_CHARS,
+      Math.max(1, options.maxBatchChars ?? DEFAULT_MAX_BATCH_CHARS),
+    );
     this.maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
   }
 
@@ -1784,7 +1940,7 @@ export class BilingualTranslator {
     const batchCacheGen = this.cacheGeneration;
     const signal = this.controller.signal;
     const capturedPageUrl = this.sessionPageUrl || liveUrl;
-    const capturedTitle = document.title || '';
+    const capturedTitle = (document.title || '').slice(0, MAX_PAGE_TITLE_CHARS);
     const texts = batch.map((el) => extractFormattedSourceText(el));
     const legacyIdentities = batch.map((el, i) => this.getLegacySourceIdentity(el, texts[i]));
     const batchRevisions = batch.map((_, i) => makeSourceRevisionKey(texts[i], legacyIdentities[i]));
@@ -1796,12 +1952,17 @@ export class BilingualTranslator {
     const isBypass = Boolean(batchOpts.bypassCache);
     const forcedIntent = isBypass ? this.forcedRetranslateIntent : null;
     const effectiveStyle = forcedIntent?.translationStyle ?? this.sessionTranslationStyle;
+    const resolvedExpectedPageUrl =
+      forcedIntent?.expectedPageUrl ?? (capturedPageUrl ? capturedPageUrl : undefined);
     const legacyTexts =
       effectiveStyle === 'standard'
         ? batch.map((_, idx) => {
             const legacy = legacyIdentities[idx];
+            if (legacy === undefined || legacy.length > MAX_CACHE_LOOKUP_ITEM_CHARS) {
+              return undefined;
+            }
             const collapsedNew = texts[idx].replace(/\s+/g, ' ').trim();
-            return legacy !== undefined && legacy !== collapsedNew ? legacy : undefined;
+            return legacy !== collapsedNew ? legacy : undefined;
           })
         : undefined;
     const hasLegacyTexts = Boolean(legacyTexts && legacyTexts.some((t) => t !== undefined));
@@ -1833,12 +1994,12 @@ export class BilingualTranslator {
       ...(isCacheOnly ? { cacheOnly: true } : {}),
       ...(isBypass ? { bypassCache: true } : {}),
       pageUrl: capturedPageUrl,
+      ...(resolvedExpectedPageUrl !== undefined
+        ? { expectedPageUrl: resolvedExpectedPageUrl }
+        : {}),
       ...(contextBefore ? { contextBefore } : {}),
       translationStyle: effectiveStyle,
       ...(hasLegacyTexts ? { legacyTexts } : {}),
-      ...(forcedIntent?.expectedPageUrl !== undefined
-        ? { expectedPageUrl: forcedIntent.expectedPageUrl }
-        : {}),
       ...(forcedIntent?.expectedProviderFingerprint !== undefined
         ? { expectedProviderFingerprint: forcedIntent.expectedProviderFingerprint }
         : {}),
@@ -1849,170 +2010,525 @@ export class BilingualTranslator {
     this.activeBatches += 1;
     let hadError = false;
 
-    try {
-      const rawBatchResult = this.translateBatchStream
-        ? await this.translateBatchStream(
-            texts,
-            capturedTitle,
-            signal,
-            (
-              ...progressArgs: [
-                index: number,
-                text: string,
-                done: boolean,
-                markupFormat?: TranslationMarkupFormat,
-              ]
-            ) => {
-              const [idx, text, done, progressMarkupFormat] = progressArgs;
-              if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
-              const el = batch[idx];
-              if (!el) return;
+    const finalizeBlock = (
+      idx: number,
+      rawText: string,
+      resolvedFormat: TranslationMarkupFormat | undefined,
+      opts?: { cacheable?: boolean; treatEmptyAsCacheMiss?: boolean },
+    ): boolean => {
+      const el = batch[idx];
+      if (!el || completedIndices.has(idx)) return false;
+      completedIndices.add(idx);
+      this.inFlightSet.delete(el);
+      if (!isEligibleReadableElement(el)) {
+        this.removeBlockAndResetSource(el);
+        this.clearTrackedSource(el);
+        return false;
+      }
+      const liveRevision = this.getElementSourceSnapshot(el).revision;
+      const trimmed = rawText.trim();
+      const enableHighlights = resolvedFormat === 'v1-hl';
+      if (trimmed) {
+        if (opts?.cacheable !== false && batchCacheGen === this.cacheGeneration) {
+          this.setMemoryCacheEntry(texts[idx], legacyIdentities[idx], {
+            text: trimmed,
+            markupFormat: resolvedFormat,
+          });
+        }
+        if (
+          this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
+          liveRevision !== batchRevisions[idx]
+        ) {
+          return false;
+        }
+        const restoreChanged = this.uncachedRestoredSet.delete(el);
+        this.setRenderedSource(el, texts[idx], batchRevisions[idx]);
+        this.renderTranslation(el, trimmed, {
+          loading: false,
+          streaming: false,
+          isError: false,
+          enableHighlights,
+        });
+        return restoreChanged;
+      }
+      if (opts?.treatEmptyAsCacheMiss ?? isCacheOnly) {
+        if (!this.uncachedRestoredSet.has(el)) {
+          this.uncachedRestoredSet.add(el);
+          return true;
+        }
+        return false;
+      }
+      if (
+        this.sourceRevisionByElement.get(el) === batchRevisions[idx] &&
+        liveRevision === batchRevisions[idx]
+      ) {
+        this.renderTranslation(el, '（该段译文暂缺，可重试）', {
+          loading: false,
+          streaming: false,
+          isError: true,
+          enableHighlights: false,
+        });
+      }
+      return false;
+    };
 
-              // Preserve explicit legacy `undefined` when progress callback passed a 4th argument;
-              // default to 'v1-hl' only for legacy 3-argument test mocks.
+    const renderStreamingBlock = (idx: number, text: string, enableHighlights: boolean): void => {
+      const el = batch[idx];
+      if (!el || !isEligibleReadableElement(el) || isCacheOnly) return;
+      const liveRevision = this.getElementSourceSnapshot(el).revision;
+      if (
+        this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
+        liveRevision !== batchRevisions[idx]
+      ) {
+        return;
+      }
+      if (!completedIndices.has(idx) && text.trim().length > 0) {
+        this.renderTranslation(el, text, {
+          loading: false,
+          streaming: true,
+          isError: false,
+          enableHighlights,
+        });
+      }
+    };
+
+    const invokeProvider = async (
+      callTexts: string[],
+      onProgress: BatchProgressCallback,
+      callOptions: BatchTranslateOptions,
+    ): Promise<{
+      translations: string[];
+      markupFormats?: Array<TranslationMarkupFormat | undefined>;
+    }> => {
+      const rawResult = this.translateBatchStream
+        ? await this.translateBatchStream(callTexts, capturedTitle, signal, onProgress, callOptions)
+        : await this.translateBatch!(callTexts, capturedTitle, signal, callOptions);
+      return Array.isArray(rawResult)
+        ? { translations: rawResult, markupFormats: undefined }
+        : { translations: rawResult.translations, markupFormats: rawResult.markupFormats };
+    };
+
+    try {
+      const totalBatchChars = texts.reduce((sum, t) => sum + t.length, 0);
+      const hasLongBlock = texts.some(
+        (t) => t.length > LONG_BLOCK_SPLIT_TARGET || t.length > MAX_BATCH_ITEM_CHARS,
+      );
+      const hasOversizedCacheBlock = texts.some((t) => t.length > MAX_CACHE_LOOKUP_ITEM_CHARS);
+      const exceedsLiveLimits =
+        !isCacheOnly &&
+        (hasLongBlock || texts.length > MAX_BATCH_TEXTS || totalBatchChars > MAX_BATCH_TOTAL_CHARS);
+      const exceedsCacheLimits =
+        isCacheOnly && (hasOversizedCacheBlock || texts.length > MAX_BATCH_TEXTS);
+
+      if (!exceedsLiveLimits && !exceedsCacheLimits) {
+        const { translations, markupFormats: batchMarkupFormats } = await invokeProvider(
+          texts,
+          (
+            ...progressArgs: [
+              index: number,
+              text: string,
+              done: boolean,
+              markupFormat?: TranslationMarkupFormat,
+            ]
+          ) => {
+            const [idx, text, done, progressMarkupFormat] = progressArgs;
+            if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+            if (!batch[idx]) return;
+
+            // Preserve explicit legacy `undefined` when progress callback passed a 4th argument;
+            // default to 'v1-hl' only for legacy 3-argument test mocks.
+            const resolvedFormat: TranslationMarkupFormat | undefined =
+              progressArgs.length >= 4 ? (progressMarkupFormat ?? undefined) : 'v1-hl';
+            const enableHighlights = resolvedFormat === 'v1-hl';
+
+            if (done) {
+              if (finalizeBlock(idx, text, resolvedFormat)) {
+                this.emitRestoreState();
+              }
+              return;
+            }
+            renderStreamingBlock(idx, text, enableHighlights);
+          },
+          requestOptions,
+        );
+
+        if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+
+        let restoreStateChanged = false;
+        batch.forEach((_el, idx) => {
+          if (completedIndices.has(idx)) return;
+          const resolvedFormat: TranslationMarkupFormat | undefined = batchMarkupFormats
+            ? (batchMarkupFormats[idx] ?? undefined)
+            : 'v1-hl';
+          if (finalizeBlock(idx, translations[idx] ?? '', resolvedFormat)) {
+            restoreStateChanged = true;
+          }
+        });
+        if (restoreStateChanged) {
+          this.emitRestoreState();
+        }
+      } else if (exceedsCacheLimits) {
+        // Bounded cacheOnly lookup: skip astronomical blocks > MAX_CACHE_LOOKUP_ITEM_CHARS without failing batch
+        const eligibleIndices: number[] = [];
+        let restoreStateChanged = false;
+        for (let i = 0; i < batch.length; i += 1) {
+          if (texts[i].length > MAX_CACHE_LOOKUP_ITEM_CHARS) {
+            if (finalizeBlock(i, '', undefined, { treatEmptyAsCacheMiss: true })) {
+              restoreStateChanged = true;
+            }
+          } else {
+            eligibleIndices.push(i);
+          }
+        }
+        if (restoreStateChanged) {
+          this.emitRestoreState();
+        }
+
+        for (let start = 0; start < eligibleIndices.length; start += MAX_BATCH_TEXTS) {
+          if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+          const subIndices = eligibleIndices.slice(start, start + MAX_BATCH_TEXTS);
+          const subTexts = subIndices.map((idx) => texts[idx]);
+          const subLegacy = legacyTexts ? subIndices.map((idx) => legacyTexts[idx]) : undefined;
+          const hasSubLegacy = Boolean(subLegacy && subLegacy.some((t) => t !== undefined));
+          const subOptions: BatchTranslateOptions = {
+            cacheOnly: true,
+            pageUrl: capturedPageUrl,
+            ...(resolvedExpectedPageUrl !== undefined
+              ? { expectedPageUrl: resolvedExpectedPageUrl }
+              : {}),
+            translationStyle: effectiveStyle,
+            ...(hasSubLegacy ? { legacyTexts: subLegacy } : {}),
+          };
+
+          const { translations, markupFormats: subMarkupFormats } = await invokeProvider(
+            subTexts,
+            (...progressArgs) => {
+              const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+              if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+              const origIdx = subIndices[subIdx];
+              if (origIdx === undefined || !done) return;
               const resolvedFormat: TranslationMarkupFormat | undefined =
                 progressArgs.length >= 4 ? (progressMarkupFormat ?? undefined) : 'v1-hl';
-              const enableHighlights = resolvedFormat === 'v1-hl';
-
-              if (done) {
-                completedIndices.add(idx);
-                this.inFlightSet.delete(el);
-                if (!isEligibleReadableElement(el)) {
-                  this.removeBlockAndResetSource(el);
-                  this.clearTrackedSource(el);
-                  return;
-                }
-                const liveRevision = this.getElementSourceSnapshot(el).revision;
-                const trimmed = text.trim();
-                if (trimmed) {
-                  if (batchCacheGen === this.cacheGeneration) {
-                    this.setMemoryCacheEntry(texts[idx], legacyIdentities[idx], {
-                      text: trimmed,
-                      markupFormat: resolvedFormat,
-                    });
-                  }
-                  if (
-                    this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
-                    liveRevision !== batchRevisions[idx]
-                  ) {
-                    return;
-                  }
-                  if (this.uncachedRestoredSet.delete(el)) {
-                    this.emitRestoreState();
-                  }
-                  this.setRenderedSource(el, texts[idx], batchRevisions[idx]);
-                  this.renderTranslation(el, trimmed, {
-                    loading: false,
-                    streaming: false,
-                    isError: false,
-                    enableHighlights,
-                  });
-                } else if (isCacheOnly) {
-                  if (!this.uncachedRestoredSet.has(el)) {
-                    this.uncachedRestoredSet.add(el);
-                    this.emitRestoreState();
-                  }
-                } else if (
-                  this.sourceRevisionByElement.get(el) === batchRevisions[idx] &&
-                  liveRevision === batchRevisions[idx]
-                ) {
-                  this.renderTranslation(el, '（该段译文暂缺，可重试）', {
-                    loading: false,
-                    streaming: false,
-                    isError: true,
-                    enableHighlights: false,
-                  });
-                }
-                return;
-              }
-
-              if (!isEligibleReadableElement(el) || isCacheOnly) return;
-              const liveRevision = this.getElementSourceSnapshot(el).revision;
-              if (
-                this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
-                liveRevision !== batchRevisions[idx]
-              ) {
-                return;
-              }
-              if (!completedIndices.has(idx) && text.trim().length > 0) {
-                this.renderTranslation(el, text, {
-                  loading: false,
-                  streaming: true,
-                  isError: false,
-                  enableHighlights,
-                });
+              if (finalizeBlock(origIdx, text, resolvedFormat, { treatEmptyAsCacheMiss: true })) {
+                this.emitRestoreState();
               }
             },
-            requestOptions,
-          )
-        : await this.translateBatch!(texts, capturedTitle, signal, requestOptions);
+            subOptions,
+          );
 
-      const translations = Array.isArray(rawBatchResult)
-        ? rawBatchResult
-        : rawBatchResult.translations;
-      const batchMarkupFormats = Array.isArray(rawBatchResult)
-        ? undefined
-        : rawBatchResult.markupFormats;
+          if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
 
-      if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
-
-      let restoreStateChanged = false;
-      batch.forEach((el, idx) => {
-        if (completedIndices.has(idx)) return;
-        this.inFlightSet.delete(el);
-        if (!isEligibleReadableElement(el)) {
-          this.removeBlockAndResetSource(el);
-          this.clearTrackedSource(el);
-          return;
+          let subRestoreChanged = false;
+          subIndices.forEach((origIdx, subIdx) => {
+            if (completedIndices.has(origIdx)) return;
+            const resolvedFormat: TranslationMarkupFormat | undefined = subMarkupFormats
+              ? (subMarkupFormats[subIdx] ?? undefined)
+              : 'v1-hl';
+            if (
+              finalizeBlock(origIdx, translations[subIdx] ?? '', resolvedFormat, {
+                treatEmptyAsCacheMiss: true,
+              })
+            ) {
+              subRestoreChanged = true;
+            }
+          });
+          if (subRestoreChanged) {
+            this.emitRestoreState();
+          }
         }
-        const liveRevision = this.getElementSourceSnapshot(el).revision;
-        const translated = translations[idx]?.trim();
-        const resolvedFormat: TranslationMarkupFormat | undefined = batchMarkupFormats
-          ? (batchMarkupFormats[idx] ?? undefined)
-          : 'v1-hl';
-        const enableHighlights = resolvedFormat === 'v1-hl';
-        if (translated) {
-          if (batchCacheGen === this.cacheGeneration) {
-            this.setMemoryCacheEntry(texts[idx], legacyIdentities[idx], {
-              text: translated,
-              markupFormat: resolvedFormat,
+      } else {
+        // Live / bypassCache path with long-block Cache-Then-Split + strict limits.ts bounds
+        if (!isBypass) {
+          const longCacheIndices: number[] = [];
+          for (let i = 0; i < batch.length; i += 1) {
+            if (
+              texts[i].length > LONG_BLOCK_SPLIT_TARGET &&
+              texts[i].length <= MAX_CACHE_LOOKUP_ITEM_CHARS
+            ) {
+              longCacheIndices.push(i);
+            }
+          }
+
+          for (let start = 0; start < longCacheIndices.length; start += MAX_BATCH_TEXTS) {
+            if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+            const groupIndices = longCacheIndices.slice(start, start + MAX_BATCH_TEXTS);
+            const lookupTexts = groupIndices.map((idx) => texts[idx]);
+            const lookupLegacy = legacyTexts
+              ? groupIndices.map((idx) => legacyTexts[idx])
+              : undefined;
+            const hasLookupLegacy = Boolean(
+              lookupLegacy && lookupLegacy.some((t) => t !== undefined),
+            );
+            const lookupOptions: BatchTranslateOptions = {
+              cacheOnly: true,
+              pageUrl: capturedPageUrl,
+              ...(resolvedExpectedPageUrl !== undefined
+                ? { expectedPageUrl: resolvedExpectedPageUrl }
+                : {}),
+              translationStyle: effectiveStyle,
+              ...(hasLookupLegacy ? { legacyTexts: lookupLegacy } : {}),
+            };
+
+            try {
+              const { translations, markupFormats: lookupMarkupFormats } = await invokeProvider(
+                lookupTexts,
+                (...progressArgs) => {
+                  const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+                  if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+                  const origIdx = groupIndices[subIdx];
+                  if (origIdx === undefined || !done || !text.trim()) return;
+                  const resolvedFormat: TranslationMarkupFormat | undefined =
+                    progressArgs.length >= 4 ? (progressMarkupFormat ?? undefined) : 'v1-hl';
+                  if (finalizeBlock(origIdx, text, resolvedFormat)) {
+                    this.emitRestoreState();
+                  }
+                },
+                lookupOptions,
+              );
+
+              if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+
+              let lookupRestoreChanged = false;
+              groupIndices.forEach((origIdx, subIdx) => {
+                if (completedIndices.has(origIdx)) return;
+                const hit = translations[subIdx]?.trim();
+                if (!hit) return;
+                const resolvedFormat: TranslationMarkupFormat | undefined = lookupMarkupFormats
+                  ? (lookupMarkupFormats[subIdx] ?? undefined)
+                  : 'v1-hl';
+                if (finalizeBlock(origIdx, hit, resolvedFormat)) {
+                  lookupRestoreChanged = true;
+                }
+              });
+              if (lookupRestoreChanged) {
+                this.emitRestoreState();
+              }
+            } catch (lookupErr) {
+              if (signal.aborted || gen !== this.sessionGeneration) {
+                throw lookupErr;
+              }
+              // Non-fatal whole-block cache pre-lookup failure falls back to split live translation
+            }
+          }
+        }
+
+        interface SplitBlockState {
+          origIdx: number;
+          chunks: string[];
+          results: string[];
+          done: boolean[];
+          formats: Array<TranslationMarkupFormat | undefined>;
+          doneCount: number;
+          isSplit: boolean;
+        }
+        interface LiveWorkItem {
+          origIdx: number;
+          chunkIdx: number;
+          text: string;
+          legacyText?: string;
+        }
+
+        const blockStates = new Map<number, SplitBlockState>();
+        const workItems: LiveWorkItem[] = [];
+
+        for (let origIdx = 0; origIdx < batch.length; origIdx += 1) {
+          if (completedIndices.has(origIdx)) continue;
+          const src = texts[origIdx];
+          if (src.length <= LONG_BLOCK_SPLIT_TARGET && src.length <= MAX_BATCH_ITEM_CHARS) {
+            blockStates.set(origIdx, {
+              origIdx,
+              chunks: [src],
+              results: [''],
+              done: [false],
+              formats: [undefined],
+              doneCount: 0,
+              isSplit: false,
+            });
+            workItems.push({
+              origIdx,
+              chunkIdx: 0,
+              text: src,
+              legacyText: legacyTexts?.[origIdx],
+            });
+          } else {
+            const chunks = splitLongBlockText(
+              src,
+              Math.min(LONG_BLOCK_SPLIT_TARGET, MAX_BATCH_ITEM_CHARS),
+            );
+            if (chunks.length === 0) {
+              finalizeBlock(origIdx, '', undefined, { treatEmptyAsCacheMiss: false });
+              continue;
+            }
+            blockStates.set(origIdx, {
+              origIdx,
+              chunks,
+              results: new Array(chunks.length).fill(''),
+              done: new Array(chunks.length).fill(false),
+              formats: new Array(chunks.length).fill(undefined),
+              doneCount: 0,
+              isSplit: true,
+            });
+            chunks.forEach((chunk, chunkIdx) => {
+              workItems.push({
+                origIdx,
+                chunkIdx,
+                text: chunk,
+              });
             });
           }
-          if (
-            this.sourceRevisionByElement.get(el) !== batchRevisions[idx] ||
-            liveRevision !== batchRevisions[idx]
-          ) {
-            return;
-          }
-          if (this.uncachedRestoredSet.delete(el)) {
-            restoreStateChanged = true;
-          }
-          this.setRenderedSource(el, texts[idx], batchRevisions[idx]);
-          this.renderTranslation(el, translated, {
-            loading: false,
-            streaming: false,
-            isError: false,
-            enableHighlights,
-          });
-        } else if (isCacheOnly) {
-          if (!this.uncachedRestoredSet.has(el)) {
-            this.uncachedRestoredSet.add(el);
-            restoreStateChanged = true;
-          }
-        } else if (
-          this.sourceRevisionByElement.get(el) === batchRevisions[idx] &&
-          liveRevision === batchRevisions[idx]
-        ) {
-          this.renderTranslation(el, '（该段译文暂缺，可重试）', {
-            loading: false,
-            streaming: false,
-            isError: true,
-            enableHighlights: false,
-          });
         }
-      });
-      if (restoreStateChanged) {
-        this.emitRestoreState();
+
+        // Pack work items into bounded sub-batches strictly respecting limits.ts
+        const subBatches: LiveWorkItem[][] = [];
+        let currentSub: LiveWorkItem[] = [];
+        let currentChars = 0;
+        for (const item of workItems) {
+          if (
+            currentSub.length > 0 &&
+            (currentSub.length >= MAX_BATCH_TEXTS ||
+              currentChars + item.text.length > MAX_BATCH_TOTAL_CHARS)
+          ) {
+            subBatches.push(currentSub);
+            currentSub = [];
+            currentChars = 0;
+          }
+          currentSub.push(item);
+          currentChars += item.text.length;
+        }
+        if (currentSub.length > 0) {
+          subBatches.push(currentSub);
+        }
+
+        const applySplitBlockState = (state: SplitBlockState): boolean => {
+          if (completedIndices.has(state.origIdx)) return false;
+          const assembled = state.results
+            .map((part) => part.trim())
+            .filter((part) => part.length > 0)
+            .join('\n');
+          const populatedFormats = state.formats.filter(
+            (_fmt, i) => state.done[i] || state.results[i].trim().length > 0,
+          );
+          const enableHighlights =
+            populatedFormats.length > 0 && populatedFormats.every((fmt) => fmt === 'v1-hl');
+
+          if (state.doneCount >= state.chunks.length) {
+            const allNonEmpty = state.results.every((part) => part.trim().length > 0);
+            const finalFormat: TranslationMarkupFormat | undefined = enableHighlights
+              ? 'v1-hl'
+              : undefined;
+            return finalizeBlock(state.origIdx, assembled, finalFormat, {
+              cacheable: allNonEmpty,
+              treatEmptyAsCacheMiss: false,
+            });
+          }
+
+          if (assembled.length > 0) {
+            renderStreamingBlock(state.origIdx, assembled, enableHighlights);
+          }
+          return false;
+        };
+
+        for (let subBatchIdx = 0; subBatchIdx < subBatches.length; subBatchIdx += 1) {
+          if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+          const subBatch = subBatches[subBatchIdx];
+          const subTexts = subBatch.map((w) => w.text);
+          const subLegacyTexts = subBatch.map((w) => w.legacyText);
+          const hasSubLegacy = subLegacyTexts.some((t) => t !== undefined);
+          const subOptions: BatchTranslateOptions = {
+            ...(isBypass ? { bypassCache: true } : {}),
+            pageUrl: capturedPageUrl,
+            ...(resolvedExpectedPageUrl !== undefined
+              ? { expectedPageUrl: resolvedExpectedPageUrl }
+              : {}),
+            ...(subBatchIdx === 0 && contextBefore ? { contextBefore } : {}),
+            translationStyle: effectiveStyle,
+            ...(hasSubLegacy ? { legacyTexts: subLegacyTexts } : {}),
+            ...(forcedIntent?.expectedProviderFingerprint !== undefined
+              ? { expectedProviderFingerprint: forcedIntent.expectedProviderFingerprint }
+              : {}),
+            ...(forcedIntent?.expectedProfileGeneration !== undefined
+              ? { expectedProfileGeneration: forcedIntent.expectedProfileGeneration }
+              : {}),
+          };
+
+          const { translations, markupFormats: subMarkupFormats } = await invokeProvider(
+            subTexts,
+            (...progressArgs) => {
+              const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+              if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+              const item = subBatch[subIdx];
+              if (!item) return;
+              const state = blockStates.get(item.origIdx);
+              if (!state) return;
+
+              const resolvedFormat: TranslationMarkupFormat | undefined =
+                progressArgs.length >= 4 ? (progressMarkupFormat ?? undefined) : 'v1-hl';
+
+              if (!state.isSplit) {
+                if (done) {
+                  state.results[0] = text.trim();
+                  state.formats[0] = resolvedFormat;
+                  if (!state.done[0]) {
+                    state.done[0] = true;
+                    state.doneCount = 1;
+                  }
+                  if (finalizeBlock(item.origIdx, text, resolvedFormat)) {
+                    this.emitRestoreState();
+                  }
+                } else {
+                  renderStreamingBlock(item.origIdx, text, resolvedFormat === 'v1-hl');
+                }
+                return;
+              }
+
+              state.results[item.chunkIdx] = done ? text.trim() : text;
+              state.formats[item.chunkIdx] = resolvedFormat;
+              if (done && !state.done[item.chunkIdx]) {
+                state.done[item.chunkIdx] = true;
+                state.doneCount += 1;
+              }
+              if (applySplitBlockState(state)) {
+                this.emitRestoreState();
+              }
+            },
+            subOptions,
+          );
+
+          if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;
+
+          const touchedSplitStates = new Set<SplitBlockState>();
+          let subRestoreChanged = false;
+
+          subBatch.forEach((item, subIdx) => {
+            const state = blockStates.get(item.origIdx);
+            if (!state || state.done[item.chunkIdx]) return;
+            const resolvedFormat: TranslationMarkupFormat | undefined = subMarkupFormats
+              ? (subMarkupFormats[subIdx] ?? undefined)
+              : 'v1-hl';
+            const translated = translations[subIdx] ?? '';
+            state.results[item.chunkIdx] = translated.trim();
+            state.formats[item.chunkIdx] = resolvedFormat;
+            state.done[item.chunkIdx] = true;
+            state.doneCount += 1;
+
+            if (!state.isSplit) {
+              if (finalizeBlock(item.origIdx, translated, resolvedFormat)) {
+                subRestoreChanged = true;
+              }
+            } else {
+              touchedSplitStates.add(state);
+            }
+          });
+
+          for (const state of touchedSplitStates) {
+            if (applySplitBlockState(state)) {
+              subRestoreChanged = true;
+            }
+          }
+          if (subRestoreChanged) {
+            this.emitRestoreState();
+          }
+        }
       }
     } catch (err) {
       if (gen !== this.sessionGeneration || signal.aborted || !this.isEnabled()) return;

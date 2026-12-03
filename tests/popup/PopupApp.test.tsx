@@ -1,27 +1,76 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { PopupApp } from '../../src/popup/PopupApp';
-import { DEFAULT_SETTINGS } from '../../src/shared/types/settings';
+import {
+  DEFAULT_PUBLIC_SETTINGS,
+  PUBLIC_SETTINGS_STORAGE_KEY,
+  type AdminSettingsView,
+} from '../../src/shared/types/settings';
+import type { PermissionStateSnapshot } from '../../src/shared/types/messages';
+
+function makeAdminSettings(overrides: Partial<AdminSettingsView> = {}): AdminSettingsView {
+  return {
+    ...DEFAULT_PUBLIC_SETTINGS,
+    activeProviderFingerprint: 'fp:default',
+    activeModelLabel: DEFAULT_PUBLIC_SETTINGS.primaryProvider.model,
+    storageAccessRestricted: true,
+    ...overrides,
+  };
+}
+
+function makePermissionSnapshot(
+  overrides: Partial<PermissionStateSnapshot> = {},
+): PermissionStateSnapshot {
+  return {
+    hasActiveTabSitePermission: false,
+    activeTabOrigin: 'https://example.com/*',
+    allSitesGranted: false,
+    allSitesEnabled: false,
+    enabledSiteOrigins: [],
+    primaryProviderOrigin: 'http://127.0.0.1:3425/*',
+    primaryProviderGranted: true,
+    fastProviderOrigin: null,
+    fastProviderGranted: false,
+    hasStoredPageCache: false,
+    ...overrides,
+  };
+}
 
 describe('PopupApp', () => {
   let sendMessageMock: ReturnType<typeof vi.fn>;
   let tabsQueryMock: ReturnType<typeof vi.fn>;
   let tabsSendMessageMock: ReturnType<typeof vi.fn>;
   let tabsCreateMock: ReturnType<typeof vi.fn>;
+  let executeScriptMock: ReturnType<typeof vi.fn>;
+  let permissionsRequestMock: ReturnType<typeof vi.fn>;
+  let permissionsContainsMock: ReturnType<typeof vi.fn>;
   let storageListeners: Array<
     (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void
   >;
 
   beforeEach(() => {
-    sendMessageMock = vi.fn(async (req: { type: string }) => {
-      if (req.type === 'GET_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+    const defaultAdmin = makeAdminSettings();
+    const defaultPerm = makePermissionSnapshot();
+
+    sendMessageMock = vi.fn(async (req: { type: string; mode?: 'bilingual' | 'chinese' }) => {
+      if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: defaultAdmin };
+      if (req.type === 'GET_PERMISSION_STATE') return { ok: true, data: defaultPerm };
       if (req.type === 'GET_STATS') {
         return {
           ok: true,
           data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 },
         };
       }
-      if (req.type === 'SAVE_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
+      if (req.type === 'SAVE_SETTINGS') return { ok: true, data: defaultAdmin };
+      if (req.type === 'SET_PREFERRED_TRANSLATION_MODE') {
+        return {
+          ok: true,
+          data: { ...DEFAULT_PUBLIC_SETTINGS, preferredTranslationMode: req.mode ?? 'bilingual' },
+        };
+      }
+      if (req.type === 'SET_SITE_AUTO_ATTACH') {
+        return { ok: true, data: DEFAULT_PUBLIC_SETTINGS };
+      }
       if (req.type === 'GET_PAGE_USAGE') {
         return {
           ok: true,
@@ -44,10 +93,10 @@ describe('PopupApp', () => {
         };
       }
       if (req.type === 'SET_SHOW_FLOATING_DOCK') {
-        return { ok: true, data: { ...DEFAULT_SETTINGS, showFloatingDock: true } };
+        return { ok: true, data: { ...DEFAULT_PUBLIC_SETTINGS, showFloatingDock: true } };
       }
       if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
-        return { ok: true, data: { ...DEFAULT_SETTINGS, hiddenDockDomains: [] } };
+        return { ok: true, data: { ...DEFAULT_PUBLIC_SETTINGS, hiddenDockDomains: [] } };
       }
       return { ok: true, data: true };
     });
@@ -62,6 +111,9 @@ describe('PopupApp', () => {
       uncachedRestoredCount: 0,
     });
     tabsCreateMock = vi.fn().mockResolvedValue({});
+    executeScriptMock = vi.fn().mockResolvedValue([{ frameId: 0 }]);
+    permissionsRequestMock = vi.fn().mockResolvedValue(true);
+    permissionsContainsMock = vi.fn().mockResolvedValue(false);
     storageListeners = [];
 
     vi.stubGlobal('chrome', {
@@ -78,6 +130,13 @@ describe('PopupApp', () => {
         query: tabsQueryMock,
         sendMessage: tabsSendMessageMock,
         create: tabsCreateMock,
+      },
+      scripting: {
+        executeScript: executeScriptMock,
+      },
+      permissions: {
+        request: permissionsRequestMock,
+        contains: permissionsContainsMock,
       },
       commands: {
         getAll: vi.fn().mockResolvedValue([
@@ -104,6 +163,11 @@ describe('PopupApp', () => {
     expect(bilingualBtn).toHaveAttribute('aria-pressed', 'false');
     expect(chineseBtn).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByText('Alt+T')).toBeInTheDocument();
+    expect(sendMessageMock).toHaveBeenCalledWith({ type: 'GET_ADMIN_SETTINGS' });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'GET_PERMISSION_STATE',
+      targetTabId: 10,
+    });
 
     fireEvent.click(chineseBtn);
     await waitFor(() => {
@@ -112,8 +176,8 @@ describe('PopupApp', () => {
         mode: 'chinese',
       });
       expect(sendMessageMock).toHaveBeenCalledWith({
-        type: 'SAVE_SETTINGS',
-        patch: { preferredTranslationMode: 'chinese' },
+        type: 'SET_PREFERRED_TRANSLATION_MODE',
+        mode: 'chinese',
       });
     });
     expect(chineseBtn).toHaveAttribute('aria-pressed', 'true');
@@ -126,14 +190,14 @@ describe('PopupApp', () => {
         mode: 'bilingual',
       });
       expect(sendMessageMock).toHaveBeenCalledWith({
-        type: 'SAVE_SETTINGS',
-        patch: { preferredTranslationMode: 'bilingual' },
+        type: 'SET_PREFERRED_TRANSLATION_MODE',
+        mode: 'bilingual',
       });
     });
     expect(bilingualBtn).toHaveAttribute('aria-pressed', 'true');
 
-    const saveCallsBeforeOff = sendMessageMock.mock.calls.filter(
-      (c) => c[0]?.type === 'SAVE_SETTINGS',
+    const prefCallsBeforeOff = sendMessageMock.mock.calls.filter(
+      (c) => c[0]?.type === 'SET_PREFERRED_TRANSLATION_MODE',
     ).length;
     fireEvent.click(originalBtn);
     await waitFor(() => {
@@ -142,10 +206,10 @@ describe('PopupApp', () => {
         mode: 'off',
       });
     });
-    const saveCallsAfterOff = sendMessageMock.mock.calls.filter(
-      (c) => c[0]?.type === 'SAVE_SETTINGS',
+    const prefCallsAfterOff = sendMessageMock.mock.calls.filter(
+      (c) => c[0]?.type === 'SET_PREFERRED_TRANSLATION_MODE',
     ).length;
-    expect(saveCallsAfterOff).toBe(saveCallsBeforeOff);
+    expect(prefCallsAfterOff).toBe(prefCallsBeforeOff);
     expect(originalBtn).toHaveAttribute('aria-pressed', 'true');
 
     fireEvent.click(screen.getByRole('button', { name: /打开安静书房/ }));
@@ -184,7 +248,165 @@ describe('PopupApp', () => {
     expect(sendMessageMock).toHaveBeenCalledWith({ type: 'OPEN_STUDY_TAB', hash: 'puzzle' });
   });
 
-  it('renders compact page usage summary (tokens, cost label, persistent cache hits)', async () => {
+  it('does NOT mark normal http(s) tab restricted when content script is not mounted yet; injects content.js before SET_TRANSLATION_MODE', async () => {
+    let injected = false;
+    const callOrder: string[] = [];
+    executeScriptMock.mockImplementation(async () => {
+      callOrder.push('executeScript');
+      injected = true;
+      return [{ frameId: 0 }];
+    });
+    tabsSendMessageMock.mockImplementation(async (_tabId: number, cmd: { type: string; mode?: string }) => {
+      if (cmd.type === 'GET_PAGE_STATE' && !injected) {
+        throw new Error('Could not establish connection. Receiving end does not exist.');
+      }
+      if (cmd.type === 'SET_TRANSLATION_MODE') {
+        callOrder.push('SET_TRANSLATION_MODE');
+        return { ok: true, mode: cmd.mode };
+      }
+      return { ok: true };
+    });
+
+    render(<PopupApp />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '双语' })).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/浏览器内置页面暂不支持/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '原文' })).toHaveAttribute('aria-pressed', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: '双语' }));
+
+    await waitFor(() => {
+      expect(executeScriptMock).toHaveBeenCalledWith({
+        target: { tabId: 10, frameIds: [0] },
+        files: ['content.js'],
+      });
+      expect(tabsSendMessageMock).toHaveBeenCalledWith(10, {
+        type: 'SET_TRANSLATION_MODE',
+        mode: 'bilingual',
+      });
+    });
+    expect(callOrder).toEqual(['executeScript', 'SET_TRANSLATION_MODE']);
+    expect(screen.getByRole('button', { name: '双语' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('requests chrome.permissions.request and sends SET_SITE_AUTO_ATTACH on site permission toggle and upgrade banner', async () => {
+    let currentSettings = makeAdminSettings();
+    let currentPerm = makePermissionSnapshot({
+      hasStoredPageCache: true,
+      hasActiveTabSitePermission: false,
+      allSitesEnabled: false,
+      allSitesGranted: false,
+    });
+    tabsSendMessageMock.mockRejectedValueOnce(new Error('not injected'));
+
+    sendMessageMock.mockImplementation(
+      async (req: { type: string; origin?: string; enabled?: boolean; allSites?: boolean }) => {
+        if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: currentSettings };
+        if (req.type === 'GET_PERMISSION_STATE') return { ok: true, data: currentPerm };
+        if (req.type === 'GET_STATS') {
+          return { ok: true, data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 } };
+        }
+        if (req.type === 'GET_PAGE_USAGE') {
+          return {
+            ok: true,
+            data: {
+              pageUrl: 'https://example.com/article',
+              pageTitle: '',
+              promptTokens: 0,
+              completionTokens: 0,
+              totalTokens: 0,
+              estimatedCostUsd: 0,
+              pricingStatus: 'none',
+              requestCount: 0,
+              cacheHitCount: 0,
+              savedEstimatedTokens: 0,
+              usageSource: 'none',
+              unknownOutcomeCount: 0,
+              lastModel: '',
+              lastUpdatedAt: 0,
+            },
+          };
+        }
+        if (req.type === 'SET_SITE_AUTO_ATTACH') {
+          const nextOrigins =
+            req.origin && req.enabled !== undefined
+              ? req.enabled
+                ? Array.from(new Set([...currentSettings.siteAutoAttach.origins, req.origin]))
+                : currentSettings.siteAutoAttach.origins.filter((o) => o !== req.origin)
+              : currentSettings.siteAutoAttach.origins;
+          const nextAllSites =
+            req.allSites !== undefined ? req.allSites : currentSettings.siteAutoAttach.allSites;
+          currentSettings = {
+            ...currentSettings,
+            siteAutoAttach: { allSites: nextAllSites, origins: nextOrigins },
+          };
+          currentPerm = {
+            ...currentPerm,
+            hasActiveTabSitePermission: nextAllSites || nextOrigins.includes('https://example.com/*'),
+            allSitesEnabled: nextAllSites,
+            allSitesGranted: nextAllSites ? true : currentPerm.allSitesGranted,
+            enabledSiteOrigins: nextOrigins,
+          };
+          return { ok: true, data: currentSettings };
+        }
+        return { ok: true, data: true };
+      },
+    );
+
+    render(<PopupApp />);
+
+    // Upgrade banner appears when cached pages exist without all-sites or site permission
+    const upgradeBtn = await screen.findByRole('button', { name: '在所有网页启用自动恢复' });
+    expect(upgradeBtn).toBeInTheDocument();
+
+    // Per-site toggle requests host permission and calls SET_SITE_AUTO_ATTACH + injects content.js
+    const siteToggle = screen.getByRole('button', { name: /此站点自动开启悬浮球与重遇/ });
+    expect(siteToggle).toHaveTextContent('授权当前站点');
+
+    fireEvent.click(siteToggle);
+    await waitFor(() => {
+      expect(permissionsRequestMock).toHaveBeenCalledWith({
+        origins: ['https://example.com/*'],
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_SITE_AUTO_ATTACH',
+        origin: 'https://example.com/*',
+        enabled: true,
+      });
+      expect(executeScriptMock).toHaveBeenCalledWith({
+        target: { tabId: 10, frameIds: [0] },
+        files: ['content.js'],
+      });
+      expect(siteToggle).toHaveTextContent('已授权 · 自动开启');
+    });
+
+    // Disabling site auto-attach sends enabled: false
+    fireEvent.click(siteToggle);
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_SITE_AUTO_ATTACH',
+        origin: 'https://example.com/*',
+        enabled: false,
+      });
+    });
+
+    // Clicking upgrade banner requests all-sites origins and enables allSites
+    const upgradeBtnAgain = await screen.findByRole('button', { name: '在所有网页启用自动恢复' });
+    fireEvent.click(upgradeBtnAgain);
+    await waitFor(() => {
+      expect(permissionsRequestMock).toHaveBeenCalledWith({
+        origins: ['http://*/*', 'https://*/*'],
+      });
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_SITE_AUTO_ATTACH',
+        allSites: true,
+      });
+    });
+  });
+
+  it('renders compact page usage summary and passes targetTabId on GET_PAGE_USAGE', async () => {
     render(<PopupApp />);
 
     await waitFor(() => {
@@ -195,6 +417,7 @@ describe('PopupApp', () => {
     expect(sendMessageMock).toHaveBeenCalledWith({
       type: 'GET_PAGE_USAGE',
       pageUrl: 'https://example.com/article',
+      targetTabId: 10,
     });
   });
 
@@ -231,54 +454,58 @@ describe('PopupApp', () => {
     });
   });
 
-  it('recovers globally disabled showFloatingDock and per-domain hidden dock', async () => {
-    let currentSettings = {
-      ...DEFAULT_SETTINGS,
+  it('recovers globally disabled showFloatingDock and per-domain hidden dock with targetTabId', async () => {
+    let currentSettings = makeAdminSettings({
       showFloatingDock: false,
       hiddenDockDomains: ['example.com'],
-    };
-    sendMessageMock.mockImplementation(async (req: { type: string; show?: boolean; domain?: string; hidden?: boolean }) => {
-      if (req.type === 'GET_SETTINGS') return { ok: true, data: currentSettings };
-      if (req.type === 'GET_STATS') {
-        return {
-          ok: true,
-          data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 },
-        };
-      }
-      if (req.type === 'GET_PAGE_USAGE') {
-        return {
-          ok: true,
-          data: {
-            pageUrl: 'https://example.com/article',
-            pageTitle: '',
-            promptTokens: 0,
-            completionTokens: 0,
-            totalTokens: 0,
-            estimatedCostUsd: 0,
-            pricingStatus: 'none',
-            requestCount: 0,
-            cacheHitCount: 0,
-            savedEstimatedTokens: 0,
-            usageSource: 'none',
-            unknownOutcomeCount: 0,
-            lastModel: '',
-            lastUpdatedAt: 0,
-          },
-        };
-      }
-      if (req.type === 'SET_SHOW_FLOATING_DOCK') {
-        currentSettings = { ...currentSettings, showFloatingDock: Boolean(req.show) };
-        return { ok: true, data: currentSettings };
-      }
-      if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
-        const nextHidden = req.hidden
-          ? [...currentSettings.hiddenDockDomains, req.domain!]
-          : currentSettings.hiddenDockDomains.filter((d) => d !== req.domain);
-        currentSettings = { ...currentSettings, hiddenDockDomains: nextHidden };
-        return { ok: true, data: currentSettings };
-      }
-      return { ok: true, data: true };
     });
+    sendMessageMock.mockImplementation(
+      async (req: { type: string; show?: boolean; domain?: string; hidden?: boolean }) => {
+        if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: currentSettings };
+        if (req.type === 'GET_PERMISSION_STATE') {
+          return { ok: true, data: makePermissionSnapshot() };
+        }
+        if (req.type === 'GET_STATS') {
+          return {
+            ok: true,
+            data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 },
+          };
+        }
+        if (req.type === 'GET_PAGE_USAGE') {
+          return {
+            ok: true,
+            data: {
+              pageUrl: 'https://example.com/article',
+              pageTitle: '',
+              promptTokens: 0,
+              completionTokens: 0,
+              totalTokens: 0,
+              estimatedCostUsd: 0,
+              pricingStatus: 'none',
+              requestCount: 0,
+              cacheHitCount: 0,
+              savedEstimatedTokens: 0,
+              usageSource: 'none',
+              unknownOutcomeCount: 0,
+              lastModel: '',
+              lastUpdatedAt: 0,
+            },
+          };
+        }
+        if (req.type === 'SET_SHOW_FLOATING_DOCK') {
+          currentSettings = { ...currentSettings, showFloatingDock: Boolean(req.show) };
+          return { ok: true, data: currentSettings };
+        }
+        if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
+          const nextHidden = req.hidden
+            ? [...currentSettings.hiddenDockDomains, req.domain!]
+            : currentSettings.hiddenDockDomains.filter((d) => d !== req.domain);
+          currentSettings = { ...currentSettings, hiddenDockDomains: nextHidden };
+          return { ok: true, data: currentSettings };
+        }
+        return { ok: true, data: true };
+      },
+    );
 
     render(<PopupApp />);
 
@@ -300,6 +527,7 @@ describe('PopupApp', () => {
         type: 'SET_DOCK_DOMAIN_HIDDEN',
         domain: 'example.com',
         hidden: false,
+        targetTabId: 10,
       });
       expect(dockBtn).toHaveTextContent('显示中');
     });
@@ -307,54 +535,60 @@ describe('PopupApp', () => {
 
   it('exposes style & highlight controls and ensures inbound storage.onChanged beats a delayed unrelated dock-visibility RPC response (F-012)', async () => {
     let resolveDelayedDockRpc!: (val: unknown) => void;
-    sendMessageMock.mockImplementation(async (req: { type: string; style?: string; enabled?: boolean }) => {
-      if (req.type === 'GET_SETTINGS') return { ok: true, data: DEFAULT_SETTINGS };
-      if (req.type === 'GET_STATS') {
-        return {
-          ok: true,
-          data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 },
-        };
-      }
-      if (req.type === 'GET_PAGE_USAGE') {
-        return {
-          ok: true,
-          data: {
-            pageUrl: 'https://example.com/article',
-            pageTitle: '',
-            promptTokens: 0,
-            completionTokens: 0,
-            totalTokens: 0,
-            estimatedCostUsd: 0,
-            pricingStatus: 'none',
-            requestCount: 0,
-            cacheHitCount: 0,
-            savedEstimatedTokens: 0,
-            usageSource: 'none',
-            unknownOutcomeCount: 0,
-            lastModel: '',
-            lastUpdatedAt: 0,
-          },
-        };
-      }
-      if (req.type === 'SET_TRANSLATION_STYLE') {
-        return {
-          ok: true,
-          data: { ...DEFAULT_SETTINGS, translationStyle: req.style, profileGeneration: 1 },
-        };
-      }
-      if (req.type === 'SET_HIGHLIGHT_KEY_POINTS') {
-        return {
-          ok: true,
-          data: { ...DEFAULT_SETTINGS, highlightKeyPoints: Boolean(req.enabled) },
-        };
-      }
-      if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
-        return new Promise((resolve) => {
-          resolveDelayedDockRpc = resolve;
-        });
-      }
-      return { ok: true, data: DEFAULT_SETTINGS };
-    });
+    const defaultAdmin = makeAdminSettings();
+    sendMessageMock.mockImplementation(
+      async (req: { type: string; style?: string; enabled?: boolean }) => {
+        if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: defaultAdmin };
+        if (req.type === 'GET_PERMISSION_STATE') {
+          return { ok: true, data: makePermissionSnapshot() };
+        }
+        if (req.type === 'GET_STATS') {
+          return {
+            ok: true,
+            data: { wordCount: 8, senseCount: 11, sentenceCount: 4, dueSentenceCount: 2 },
+          };
+        }
+        if (req.type === 'GET_PAGE_USAGE') {
+          return {
+            ok: true,
+            data: {
+              pageUrl: 'https://example.com/article',
+              pageTitle: '',
+              promptTokens: 0,
+              completionTokens: 0,
+              totalTokens: 0,
+              estimatedCostUsd: 0,
+              pricingStatus: 'none',
+              requestCount: 0,
+              cacheHitCount: 0,
+              savedEstimatedTokens: 0,
+              usageSource: 'none',
+              unknownOutcomeCount: 0,
+              lastModel: '',
+              lastUpdatedAt: 0,
+            },
+          };
+        }
+        if (req.type === 'SET_TRANSLATION_STYLE') {
+          return {
+            ok: true,
+            data: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: req.style, profileGeneration: 1 },
+          };
+        }
+        if (req.type === 'SET_HIGHLIGHT_KEY_POINTS') {
+          return {
+            ok: true,
+            data: { ...DEFAULT_PUBLIC_SETTINGS, highlightKeyPoints: Boolean(req.enabled) },
+          };
+        }
+        if (req.type === 'SET_DOCK_DOMAIN_HIDDEN') {
+          return new Promise((resolve) => {
+            resolveDelayedDockRpc = resolve;
+          });
+        }
+        return { ok: true, data: defaultAdmin };
+      },
+    );
 
     render(<PopupApp />);
 
@@ -387,10 +621,10 @@ describe('PopupApp', () => {
       for (const listener of storageListeners) {
         listener(
           {
-            luminaread_settings_v1: {
-              oldValue: DEFAULT_SETTINGS,
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
+              oldValue: DEFAULT_PUBLIC_SETTINGS,
               newValue: {
-                ...DEFAULT_SETTINGS,
+                ...DEFAULT_PUBLIC_SETTINGS,
                 translationStyle: 'concise',
                 highlightKeyPoints: true,
                 profileGeneration: 2,
@@ -409,7 +643,7 @@ describe('PopupApp', () => {
       resolveDelayedDockRpc({
         ok: true,
         data: {
-          ...DEFAULT_SETTINGS,
+          ...DEFAULT_PUBLIC_SETTINGS,
           translationStyle: 'standard',
           highlightKeyPoints: false,
           hiddenDockDomains: ['example.com'],

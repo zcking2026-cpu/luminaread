@@ -1,0 +1,340 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act } from '@testing-library/react';
+import {
+  bootstrapContentRuntime,
+  CONTENT_RUNTIME_KEY,
+  DEFAULT_CONTENT_PUBLIC_SETTINGS,
+  getContentRuntimeState,
+  teardownContentRuntime,
+} from '../../src/content/index';
+import type { ContentCommand, PageStateResponse } from '../../src/shared/types/messages';
+import type { ContentPublicSettings } from '../../src/shared/types/settings';
+
+const EXT_ID = 'luminaread-runtime-test-ext';
+
+type OnMessageListener = (
+  msg: unknown,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (res?: unknown) => void,
+) => boolean | void;
+
+describe('content runtime lifecycle & security (src/content/index.ts)', () => {
+  let listeners: OnMessageListener[];
+  let addListenerMock: ReturnType<typeof vi.fn>;
+  let removeListenerMock: ReturnType<typeof vi.fn>;
+  let sendMessageMock: ReturnType<typeof vi.fn>;
+
+  const emitMessage = (
+    msg: ContentCommand,
+    sender: Partial<chrome.runtime.MessageSender> = { id: EXT_ID },
+  ) => {
+    const sendResponse = vi.fn();
+    let keepAlive = false;
+    for (const fn of [...listeners]) {
+      const ret = fn(msg, sender as chrome.runtime.MessageSender, sendResponse);
+      if (ret === true) keepAlive = true;
+    }
+    return { sendResponse, keepAlive };
+  };
+
+  beforeEach(() => {
+    teardownContentRuntime();
+    document.head.innerHTML = '';
+    document.body.innerHTML = '<article><p id="p1">Calm reading content for runtime verification.</p></article>';
+    document.getElementById('luminaread-root')?.remove();
+    document.getElementById('luminaread-page-markers-style')?.remove();
+    window.history.replaceState(null, '', '/runtime-page');
+
+    class MockIO implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '0px';
+      readonly thresholds = [0];
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', MockIO);
+
+    listeners = [];
+    addListenerMock = vi.fn((fn: OnMessageListener) => {
+      listeners.push(fn);
+    });
+    removeListenerMock = vi.fn((fn: OnMessageListener) => {
+      listeners = listeners.filter((item) => item !== fn);
+    });
+
+    sendMessageMock = vi.fn(async (req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        return {
+          ok: true,
+          data: {
+            ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+            settingsSyncVersion: 1,
+            activeProviderFingerprint: 'fp:11112222333344445555666677778888',
+          } satisfies ContentPublicSettings,
+        };
+      }
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'GET_PAGE_USAGE') return { ok: true, data: null };
+      return { ok: true, data: true };
+    });
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        onMessage: {
+          addListener: addListenerMock,
+          removeListener: removeListenerMock,
+        },
+        sendMessage: sendMessageMock,
+        connect: vi.fn(() => ({
+          onMessage: { addListener: vi.fn() },
+          onDisconnect: { addListener: vi.fn() },
+          postMessage: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+      },
+    });
+  });
+
+  afterEach(() => {
+    act(() => {
+      teardownContentRuntime();
+    });
+    document.getElementById('luminaread-root')?.remove();
+    document.getElementById('luminaread-page-markers-style')?.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('guards concurrent double bootstrapContentRuntime() atomically and mounts only ONE shadow host and ONE listener', async () => {
+    let resolveSettings!: (val: unknown) => void;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        return new Promise((resolve) => {
+          resolveSettings = resolve;
+        });
+      }
+      if (req.type === 'GET_SCAN_VOCABULARY') return Promise.resolve({ ok: true, data: [] });
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return Promise.resolve({ ok: true, data: null });
+      return Promise.resolve({ ok: true, data: null });
+    });
+
+    // Launch two concurrent injections before GET_PUBLIC_SETTINGS resolves
+    const boot1 = bootstrapContentRuntime();
+    const boot2 = bootstrapContentRuntime();
+
+    expect(getContentRuntimeState()?.phase).toBe('booting');
+    expect(addListenerMock).toHaveBeenCalledTimes(1);
+    expect(
+      sendMessageMock.mock.calls.filter(([req]) => req.type === 'GET_PUBLIC_SETTINGS'),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      resolveSettings({
+        ok: true,
+        data: {
+          ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+          settingsSyncVersion: 1,
+        },
+      });
+      await Promise.all([boot1, boot2]);
+    });
+
+    // Third call after mount is also a no-op
+    await act(async () => {
+      await bootstrapContentRuntime();
+    });
+
+    expect(document.querySelectorAll('#luminaread-root')).toHaveLength(1);
+    expect(document.querySelectorAll('#luminaread-page-markers-style')).toHaveLength(1);
+    expect(addListenerMock).toHaveBeenCalledTimes(1);
+    expect(getContentRuntimeState()?.phase).toBe('mounted');
+    // Closed Shadow DOM: .shadowRoot is null from outside
+    expect(document.getElementById('luminaread-root')?.shadowRoot).toBeNull();
+  });
+
+  it('queues commands arriving while phase === booting and executes them in FIFO order once mounted (zero dropped cold-start commands)', async () => {
+    let resolveSettings!: (val: unknown) => void;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        return new Promise((resolve) => {
+          resolveSettings = resolve;
+        });
+      }
+      if (req.type === 'GET_SCAN_VOCABULARY') return Promise.resolve({ ok: true, data: [] });
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return Promise.resolve({ ok: true, data: null });
+      return Promise.resolve({ ok: true, data: null });
+    });
+
+    const bootPromise = bootstrapContentRuntime();
+    expect(getContentRuntimeState()?.phase).toBe('booting');
+
+    // Push a newer PUBLIC_SETTINGS_UPDATED while booting (preferredTranslationMode: 'chinese', syncVersion: 5)
+    const pushedRes = emitMessage({
+      type: 'PUBLIC_SETTINGS_UPDATED',
+      settings: {
+        ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+        settingsSyncVersion: 5,
+        preferredTranslationMode: 'chinese',
+      },
+    });
+    expect(pushedRes.sendResponse).toHaveBeenCalledWith({ ok: true });
+
+    // Send cold-start Alt+T (TOGGLE_BILINGUAL) followed by GET_PAGE_STATE while still booting
+    const toggleEv = emitMessage({
+      type: 'TOGGLE_BILINGUAL',
+      expectedUrl: `${window.location.origin}/runtime-page`,
+    });
+    const stateEv = emitMessage({ type: 'GET_PAGE_STATE' });
+
+    expect(toggleEv.keepAlive).toBe(true);
+    expect(stateEv.keepAlive).toBe(true);
+    expect(toggleEv.sendResponse).not.toHaveBeenCalled();
+    expect(stateEv.sendResponse).not.toHaveBeenCalled();
+
+    // Resolve GET_PUBLIC_SETTINGS with older syncVersion: 2 ('bilingual') -> pushed syncVersion: 5 ('chinese') MUST win!
+    await act(async () => {
+      resolveSettings({
+        ok: true,
+        data: {
+          ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+          settingsSyncVersion: 2,
+          preferredTranslationMode: 'bilingual',
+        },
+      });
+      await bootPromise;
+    });
+
+    await vi.waitFor(() => {
+      expect(getContentRuntimeState()?.phase).toBe('mounted');
+      expect(toggleEv.sendResponse).toHaveBeenCalledTimes(1);
+      expect(stateEv.sendResponse).toHaveBeenCalledTimes(1);
+    });
+
+    expect(toggleEv.sendResponse).toHaveBeenCalledWith({
+      ok: true,
+      enabled: true,
+      mode: 'chinese',
+    });
+    const statePayload = stateEv.sendResponse.mock.calls[0][0] as PageStateResponse;
+    expect(statePayload.bilingualEnabled).toBe(true);
+    expect(statePayload.translationMode).toBe('chinese');
+  });
+
+  it('responds to PING_CONTENT_READY, enforces expectedUrl checks, and ignores foreign sender IDs', async () => {
+    await act(async () => {
+      await bootstrapContentRuntime();
+    });
+
+    // Foreign extension sender is ignored completely
+    const foreignPing = emitMessage({ type: 'PING_CONTENT_READY' }, { id: 'malicious-ext-id' });
+    expect(foreignPing.sendResponse).not.toHaveBeenCalled();
+
+    // Matching PING_CONTENT_READY succeeds
+    const okPing = emitMessage({
+      type: 'PING_CONTENT_READY',
+      expectedUrl: `${window.location.origin}/runtime-page?utm_source=abc#heading`,
+    });
+    expect(okPing.sendResponse).toHaveBeenCalledWith({ ok: true, ready: true });
+
+    // Mismatched expectedUrl on PING_CONTENT_READY returns ready: false
+    const badPing = emitMessage({
+      type: 'PING_CONTENT_READY',
+      expectedUrl: 'https://other.example.com/different',
+    });
+    expect(badPing.sendResponse).toHaveBeenCalledWith({ ok: false, ready: false });
+
+    // Mismatched expectedUrl on command returns PAGE_MISMATCH without mutating state
+    const badCmd = emitMessage({
+      type: 'SET_TRANSLATION_MODE',
+      mode: 'chinese',
+      expectedUrl: 'https://other.example.com/different',
+    });
+    expect(badCmd.sendResponse).toHaveBeenCalledWith({ ok: false, code: 'PAGE_MISMATCH' });
+
+    const pageState = emitMessage({ type: 'GET_PAGE_STATE' });
+    expect(pageState.sendResponse).toHaveBeenCalledWith(
+      expect.objectContaining({ translationMode: 'off' }),
+    );
+  });
+
+  it('tears down DOM, styles, listeners, and runtime symbol on TEARDOWN_CONTENT_INSTANCE and allows clean remount', async () => {
+    await act(async () => {
+      await bootstrapContentRuntime();
+    });
+
+    expect(document.getElementById('luminaread-root')).not.toBeNull();
+    expect(document.getElementById('luminaread-page-markers-style')).not.toBeNull();
+    expect((globalThis as Record<PropertyKey, unknown>)[CONTENT_RUNTIME_KEY]).toBeDefined();
+    expect(listeners).toHaveLength(1);
+
+    let teardownRes!: ReturnType<typeof vi.fn>;
+    await act(async () => {
+      teardownRes = emitMessage({
+        type: 'TEARDOWN_CONTENT_INSTANCE',
+        reason: 'permission_revoked',
+      }).sendResponse;
+    });
+
+    expect(teardownRes).toHaveBeenCalledWith({ ok: true });
+    expect(document.getElementById('luminaread-root')).toBeNull();
+    expect(document.getElementById('luminaread-page-markers-style')).toBeNull();
+    expect((globalThis as Record<PropertyKey, unknown>)[CONTENT_RUNTIME_KEY]).toBeUndefined();
+    expect(removeListenerMock).toHaveBeenCalledTimes(1);
+    expect(listeners).toHaveLength(0);
+
+    // Subsequent bootstrapContentRuntime() remounts cleanly
+    await act(async () => {
+      await bootstrapContentRuntime();
+    });
+    expect(document.querySelectorAll('#luminaread-root')).toHaveLength(1);
+    expect(document.querySelectorAll('#luminaread-page-markers-style')).toHaveLength(1);
+    expect(getContentRuntimeState()?.phase).toBe('mounted');
+    expect(listeners).toHaveLength(1);
+  });
+
+  it('aborts pending booting bootstrap cleanly if TEARDOWN_CONTENT_INSTANCE arrives before GET_PUBLIC_SETTINGS resolves', async () => {
+    let resolveSettings!: (val: unknown) => void;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        return new Promise((resolve) => {
+          resolveSettings = resolve;
+        });
+      }
+      return Promise.resolve({ ok: true, data: null });
+    });
+
+    const bootPromise = bootstrapContentRuntime();
+    expect(getContentRuntimeState()?.phase).toBe('booting');
+
+    const queuedCmd = emitMessage({ type: 'TOGGLE_BILINGUAL' });
+    expect(queuedCmd.keepAlive).toBe(true);
+
+    const teardownEv = emitMessage({
+      type: 'TEARDOWN_CONTENT_INSTANCE',
+      reason: 'disabled',
+    });
+    expect(teardownEv.sendResponse).toHaveBeenCalledWith({ ok: true });
+    expect(queuedCmd.sendResponse).toHaveBeenCalledWith({ ok: false, code: 'TEARDOWN' });
+    expect(getContentRuntimeState()).toBeUndefined();
+    expect(listeners).toHaveLength(0);
+
+    // Late GET_PUBLIC_SETTINGS resolution MUST NOT mount any DOM, styles, or listeners
+    await act(async () => {
+      resolveSettings({
+        ok: true,
+        data: { ...DEFAULT_CONTENT_PUBLIC_SETTINGS, settingsSyncVersion: 1 },
+      });
+      await bootPromise;
+    });
+
+    expect(document.getElementById('luminaread-root')).toBeNull();
+    expect(document.getElementById('luminaread-page-markers-style')).toBeNull();
+    expect(getContentRuntimeState()).toBeUndefined();
+    expect(listeners).toHaveLength(0);
+  });
+});

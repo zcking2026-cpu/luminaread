@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { WordEntry, WordSense } from '../../shared/types/models';
+import type { TabWordView } from '../../shared/types/messages';
 import type { WordEncounterChoice } from '../../shared/types/puzzle';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
 
 export interface WordEncounterBubbleProps {
-  word: WordEntry;
-  initialSense: WordSense;
+  wordView: TabWordView;
   encounterSentence: string;
   wordForm: string;
   anchorRect: DOMRect;
@@ -45,8 +44,7 @@ function renderBoldTarget(sentence: string, target: string) {
 }
 
 export function WordEncounterBubble({
-  word,
-  initialSense,
+  wordView,
   encounterSentence,
   wordForm,
   anchorRect,
@@ -55,49 +53,62 @@ export function WordEncounterBubble({
   onReExplainWithAi,
   onClose,
 }: WordEncounterBubbleProps) {
-  const [senseIndex, setSenseIndex] = useState(() => {
-    const idx = word.senses.findIndex((s) => s.senseId === initialSense.senseId);
-    return idx >= 0 ? idx : 0;
-  });
   const [selectedChoiceId, setSelectedChoiceId] = useState<string | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
-
-  const activeSense = word.senses[senseIndex] ?? initialSense;
 
   const choices = useMemo<WordEncounterChoice[]>(() => {
     const base: WordEncounterChoice[] = [
       {
         id: 'correct',
-        meaning: activeSense.contextMeaning,
+        meaning: wordView.contextMeaning,
         isCorrect: true,
-        distinctionNote: activeSense.nuanceNote || '这正是它在此语境中的核心含义。',
+        distinctionNote: wordView.nuanceNote || '这正是它在此语境中的核心含义。',
       },
-      ...activeSense.distractors.slice(0, 3).map((d, i) => ({
+      ...wordView.distractors.slice(0, 3).map((d, i) => ({
         id: `d_${i}`,
         meaning: d.meaning,
         isCorrect: false,
         distinctionNote: d.distinctionNote || '该项与原语境的细微侧重不同。',
       })),
     ];
-    return deterministicShuffle(base, `${activeSense.senseId}:${encounterSentence}`);
-  }, [activeSense, encounterSentence]);
+    return deterministicShuffle(base, `${wordView.senseId}:${encounterSentence}`);
+  }, [wordView, encounterSentence]);
 
   useEffect(() => {
+    const rootNode = bubbleRef.current?.getRootNode();
+    const shadowHost =
+      typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot ? rootNode.host : null;
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
-    const onMouseDown = (e: MouseEvent) => {
+    const handleOutside = (e: MouseEvent, isRootListener: boolean) => {
       const path = e.composedPath ? e.composedPath() : [];
-      if (bubbleRef.current && (path.includes(bubbleRef.current) || bubbleRef.current.contains(e.target as Node))) {
+      if (!isRootListener && shadowHost && (e.target === shadowHost || path.includes(shadowHost))) {
+        return;
+      }
+      if (
+        bubbleRef.current &&
+        (path.includes(bubbleRef.current) || bubbleRef.current.contains(e.target as Node))
+      ) {
         return;
       }
       onClose();
     };
+    const onDocumentMouseDown = (e: MouseEvent) => handleOutside(e, false);
+    const onRootMouseDown = (e: Event) => handleOutside(e as MouseEvent, true);
+
     window.addEventListener('keydown', onKeyDown);
-    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('mousedown', onDocumentMouseDown);
+    if (shadowHost && rootNode) {
+      rootNode.addEventListener('mousedown', onRootMouseDown);
+    }
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('mousedown', onDocumentMouseDown);
+      if (shadowHost && rootNode) {
+        rootNode.removeEventListener('mousedown', onRootMouseDown);
+      }
     };
   }, [onClose]);
 
@@ -110,23 +121,19 @@ export function WordEncounterBubble({
       : Math.max(12, Math.min(vh - 200, anchorRect.bottom + 8));
 
   const selectedChoice = choices.find((c) => c.id === selectedChoiceId) ?? null;
+  const clampedMastery = Math.max(0, Math.min(MASTERY_MAX, wordView.masteryLevel));
   const displayMastery = selectedChoice?.isCorrect
-    ? Math.min(MASTERY_MAX, activeSense.masteryLevel + 1)
-    : activeSense.masteryLevel;
+    ? Math.min(MASTERY_MAX, clampedMastery + 1)
+    : clampedMastery;
 
   const handleChoose = (choice: WordEncounterChoice) => {
     if (selectedChoiceId) return;
     setSelectedChoiceId(choice.id);
     if (choice.isCorrect) {
-      onSolved(word.id, activeSense.senseId);
+      onSolved(wordView.wordId, wordView.senseId);
     } else {
-      onMissed(word.id, activeSense.senseId);
+      onMissed(wordView.wordId, wordView.senseId);
     }
-  };
-
-  const handleCycleSense = () => {
-    setSelectedChoiceId(null);
-    setSenseIndex((prev) => (prev + 1) % word.senses.length);
   };
 
   return (
@@ -141,7 +148,7 @@ export function WordEncounterBubble({
       <div className="lr-bubble-header" style={{ cursor: 'default' }}>
         <span className="lr-brand">
           <span className="lr-trigger-dot" />
-          <span>重遇 · {word.displayWord}</span>
+          <span>重遇 · {wordView.displayWord}</span>
         </span>
         <div className="lr-header-actions">
           <span className="lr-mastery-dots" title={`掌握度：${MASTERY_LABELS[displayMastery]}`}>
@@ -170,17 +177,6 @@ export function WordEncounterBubble({
           <span className="lr-muted">结合这句语境，回想一下它在这里最贴近的意思：</span>
         </div>
 
-        {word.senses.length > 1 && (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span className="lr-muted">
-              已收录 {word.senses.length} 个语境义项（当前第 {senseIndex + 1} 个）
-            </span>
-            <button type="button" className="lr-link-btn" onClick={handleCycleSense}>
-              查看另一义项
-            </button>
-          </div>
-        )}
-
         <div className="lr-choice-list">
           {choices.map((choice) => {
             const isPicked = choice.id === selectedChoiceId;
@@ -208,7 +204,7 @@ export function WordEncounterBubble({
             {selectedChoice.isCorrect ? (
               <div>
                 <strong>想起来了</strong> · 当前掌握度：{MASTERY_LABELS[displayMastery]}。
-                {activeSense.nuanceNote ? ` ${activeSense.nuanceNote}` : ''}
+                {wordView.nuanceNote ? ` ${wordView.nuanceNote}` : ''}
               </div>
             ) : (
               <div>
@@ -217,25 +213,12 @@ export function WordEncounterBubble({
                   {selectedChoice.distinctionNote}
                 </div>
                 <div style={{ marginTop: 4 }}>
-                  本条记录的语境释义为「<strong>{activeSense.contextMeaning}</strong>」，下次再遇到时再从容回想即可。
+                  本条记录的语境释义为「<strong>{wordView.contextMeaning}</strong>」
+                  {wordView.nuanceNote ? `（${wordView.nuanceNote}）` : ''}
+                  ，下次再遇到时再从容回想即可。
                 </div>
               </div>
             )}
-
-            <details className="lr-past-badge" open>
-              <summary>初次相遇卡片</summary>
-              <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <div className="lr-clause-text">“{activeSense.originalSentence}”</div>
-                <a
-                  href={activeSense.sourceUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="lr-link-btn"
-                >
-                  {activeSense.sourceTitle || activeSense.sourceUrl}
-                </a>
-              </div>
-            </details>
           </div>
         )}
 
