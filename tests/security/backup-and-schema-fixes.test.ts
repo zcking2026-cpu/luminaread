@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import type { FollowUpMessage, SentenceEntry, WordEntry } from '../../src/shared/types/models';
 import {
   escapeMarkdownText,
+  exportToJson,
   exportToMarkdown,
   formatMarkdownSafeLink,
   importBundle,
@@ -12,15 +13,18 @@ import {
   MAX_EXPORT_BUNDLE_BYTES,
   MAX_FOLLOWUP_HISTORY_TURNS,
   MAX_FOLLOWUP_TURN_CHARS,
+  MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS,
+  MAX_MANUAL_SAVE_FOLLOWUP_TURNS,
 } from '../../src/shared/validation/limits';
 import {
   validateExportBundleJson,
   validateExportBundleObject,
+  validateRuntimeRequest,
   validateStreamRequest,
 } from '../../src/shared/validation/runtime-schemas';
 import { resetDbForTest } from '../../src/storage/db';
-import { listSentences } from '../../src/storage/sentence-repo';
-import { listWords } from '../../src/storage/word-repo';
+import { listSentences, upsertSentence } from '../../src/storage/sentence-repo';
+import { listWords, upsertWordSense } from '../../src/storage/word-repo';
 
 function makeWord(overrides?: Partial<WordEntry>): WordEntry {
   const now = 1_700_000_000_000;
@@ -383,6 +387,244 @@ describe('Backup import followUpHistory preservation & aggregate byte cap (F-004
       code: 'PAYLOAD_TOO_LARGE',
     });
   });
+
+  it('round-trips real persisted word + sentence with 4,500-char followUpHistory and 650-char grammarPoints across exportToJson -> validateExportBundleJson -> importBundleFromJson -> IDB readback (Batch 1 F-004 & Batch 3 F-009)', async () => {
+    const longFollowUpReply = `FULL_REPLY:${'详'.repeat(4485)}:END`;
+    expect(longFollowUpReply.length).toBe(4500);
+    const longGrammarPoint = `Grammar detail (${'语'.repeat(633)})`;
+    expect(longGrammarPoint.length).toBe(650);
+    const longClauseExplanation = `Clause explanation: ${'析'.repeat(1200)}`;
+    const longPatternTemplate = `Pattern template: ${'X'.repeat(620)}`;
+    const longWordNuance = `Nuance note: ${'辨'.repeat(3200)}`;
+    const longDistractorMeaning = `Distractor: ${'误'.repeat(600)}`;
+
+    await upsertWordSense({
+      lemma: 'nuance',
+      displayWord: 'nuance',
+      wordForm: 'nuances',
+      inflections: ['nuances', 'nuanced'],
+      phonetic: '/ˈnjuːɑːns/',
+      partOfSpeech: 'n.',
+      contextMeaning: '细微差别',
+      nuanceNote: longWordNuance,
+      otherSenses: [`Other sense: ${'义'.repeat(600)}`],
+      distractors: [
+        {
+          meaning: longDistractorMeaning,
+          distinctionNote: `Distinction: ${'别'.repeat(1200)}`,
+        },
+      ],
+      originalSentence: 'Every nuance matters in technical writing.',
+      surroundingParagraph: 'Every nuance matters in technical writing and editing.',
+      sourceUrl: 'https://example.com/nuance',
+      sourceTitle: 'Technical Writing',
+      followUpHistory: [
+        { role: 'user', content: '请详细比较一下近义词。', createdAt: 1_700_000_001_000 },
+        { role: 'assistant', content: longFollowUpReply, createdAt: 1_700_000_002_000 },
+      ],
+    });
+
+    await upsertSentence({
+      sentence: 'What makes the argument compelling is not its novelty, but its restraint.',
+      translation: `Detailed translation: ${'译'.repeat(4200)}`,
+      surroundingParagraph: 'In craft and reasoning alike, restraint matters.',
+      sourceUrl: 'https://example.com/craft',
+      sourceTitle: 'Essay on Craft',
+      dissection: {
+        coreTrunk: `Core trunk: ${'干'.repeat(2200)}`,
+        clauses: [
+          {
+            text: 'What makes the argument compelling',
+            role: '主语从句',
+            explanation: longClauseExplanation,
+          },
+        ],
+        grammarPoints: [longGrammarPoint],
+      },
+      extensions: {
+        patterns: [
+          {
+            template: longPatternTemplate,
+            explanation: `Pattern explanation: ${'型'.repeat(1200)}`,
+          },
+        ],
+        examples: [
+          {
+            en: 'What makes it durable is clarity.',
+            zh: '让它持久的是清晰。',
+          },
+        ],
+        nuanceNote: `Extension nuance: ${'注'.repeat(3200)}`,
+      },
+      followUpHistory: [
+        { role: 'user', content: '请展开讲讲先抑后扬的修辞效果。', createdAt: 1_700_000_003_000 },
+        { role: 'assistant', content: longFollowUpReply, createdAt: 1_700_000_004_000 },
+      ],
+    });
+
+    const exportedWords = await listWords();
+    const exportedSentences = await listSentences();
+    expect(exportedWords).toHaveLength(1);
+    expect(exportedSentences).toHaveLength(1);
+
+    const exportedJson = exportToJson({
+      version: 1,
+      exportedAt: 1_700_000_010_000,
+      words: exportedWords,
+      sentences: exportedSentences,
+    });
+
+    // Clear DB completely before restoring from exported JSON backup
+    await resetDbForTest();
+    expect(await listWords()).toHaveLength(0);
+    expect(await listSentences()).toHaveLength(0);
+
+    const validated = validateExportBundleJson(exportedJson);
+    expect(validated.ok).toBe(true);
+
+    const restored = await importBundleFromJson(exportedJson);
+    expect(restored).toEqual({
+      wordsAdded: 1,
+      wordsMerged: 0,
+      sentencesAdded: 1,
+      sanitizedUrlsCount: 0,
+    });
+
+    const wordsAfterRestore = await listWords();
+    const sentencesAfterRestore = await listSentences();
+    expect(wordsAfterRestore).toHaveLength(1);
+    expect(sentencesAfterRestore).toHaveLength(1);
+
+    expect(wordsAfterRestore[0].senses[0].followUpHistory[1].content).toBe(longFollowUpReply);
+    expect(wordsAfterRestore[0].senses[0].nuanceNote).toBe(longWordNuance);
+    expect(wordsAfterRestore[0].senses[0].distractors[0].meaning).toBe(longDistractorMeaning);
+
+    expect(sentencesAfterRestore[0].followUpHistory[1].content).toBe(longFollowUpReply);
+    expect(sentencesAfterRestore[0].dissection.grammarPoints).toEqual([longGrammarPoint]);
+    expect(sentencesAfterRestore[0].dissection.clauses[0].explanation).toBe(longClauseExplanation);
+    expect(sentencesAfterRestore[0].extensions.patterns[0].template).toBe(longPatternTemplate);
+  });
+
+  it('UPSERT_WORD_SENSE and UPSERT_SENTENCE accept 4,500-char followUpHistory replies and reject >32,000-char turns or >200 turns with PAYLOAD_TOO_LARGE (Batch 3 F-009)', () => {
+    const reply4500 = `R:${'答'.repeat(4496)}:E`;
+    expect(reply4500.length).toBe(4500);
+
+    const validWordUpsert = validateRuntimeRequest({
+      type: 'UPSERT_WORD_SENSE',
+      input: {
+        lemma: 'nuance',
+        displayWord: 'nuance',
+        wordForm: 'nuance',
+        inflections: ['nuances'],
+        contextMeaning: '细微差别',
+        nuanceNote: '强调微妙层次',
+        otherSenses: ['微差'],
+        distractors: [],
+        originalSentence: 'Every nuance matters.',
+        surroundingParagraph: 'Every nuance matters.',
+        sourceUrl: 'https://example.com/a',
+        sourceTitle: 'Title',
+        followUpHistory: [
+          { role: 'user', content: '展开讲解', createdAt: 1 },
+          { role: 'assistant', content: reply4500, createdAt: 2 },
+        ],
+      },
+    });
+    expect(validWordUpsert.ok).toBe(true);
+    if (validWordUpsert.ok && validWordUpsert.value.type === 'UPSERT_WORD_SENSE') {
+      expect(validWordUpsert.value.input.followUpHistory?.[1].content).toBe(reply4500);
+    }
+
+    const oversizedWordUpsert = validateRuntimeRequest({
+      type: 'UPSERT_WORD_SENSE',
+      input: {
+        lemma: 'nuance',
+        displayWord: 'nuance',
+        wordForm: 'nuance',
+        inflections: ['nuances'],
+        contextMeaning: '细微差别',
+        nuanceNote: '强调微妙层次',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Every nuance matters.',
+        surroundingParagraph: 'Every nuance matters.',
+        sourceUrl: 'https://example.com/a',
+        sourceTitle: 'Title',
+        followUpHistory: [
+          {
+            role: 'assistant',
+            content: 'x'.repeat(MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS + 1),
+            createdAt: 1,
+          },
+        ],
+      },
+    });
+    expect(oversizedWordUpsert).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
+
+    const validSentenceUpsert = validateRuntimeRequest({
+      type: 'UPSERT_SENTENCE',
+      input: {
+        sentence: 'What makes the argument compelling is not its novelty, but its restraint.',
+        translation: '让这一论证令人信服的并非它的新奇，而是它的克制。',
+        surroundingParagraph: 'Context.',
+        sourceUrl: 'https://example.com/b',
+        sourceTitle: 'Essay',
+        dissection: {
+          coreTrunk: 'What makes it compelling is restraint.',
+          clauses: [],
+          grammarPoints: ['not A, but B'],
+        },
+        extensions: {
+          patterns: [],
+          examples: [],
+        },
+        followUpHistory: [
+          { role: 'user', content: '展开讲解', createdAt: 1 },
+          { role: 'assistant', content: reply4500, createdAt: 2 },
+        ],
+      },
+    });
+    expect(validSentenceUpsert.ok).toBe(true);
+    if (validSentenceUpsert.ok && validSentenceUpsert.value.type === 'UPSERT_SENTENCE') {
+      expect(validSentenceUpsert.value.input.followUpHistory?.[1].content).toBe(reply4500);
+    }
+
+    const oversizedSentenceChars = validateRuntimeRequest({
+      type: 'UPSERT_SENTENCE',
+      input: {
+        sentence: 'Test sentence.',
+        translation: '测试句。',
+        surroundingParagraph: 'Context.',
+        sourceUrl: 'https://example.com/b',
+        sourceTitle: 'Essay',
+        dissection: { coreTrunk: 'Test.', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+        followUpHistory: [
+          {
+            role: 'assistant',
+            content: 'y'.repeat(MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS + 1),
+            createdAt: 1,
+          },
+        ],
+      },
+    });
+    expect(oversizedSentenceChars).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
+
+    const oversizedSentenceTurns = validateRuntimeRequest({
+      type: 'UPSERT_SENTENCE',
+      input: {
+        sentence: 'Test sentence.',
+        translation: '测试句。',
+        surroundingParagraph: 'Context.',
+        sourceUrl: 'https://example.com/b',
+        sourceTitle: 'Essay',
+        dissection: { coreTrunk: 'Test.', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+        followUpHistory: makeLongHistory(MAX_MANUAL_SAVE_FOLLOWUP_TURNS + 1, 10),
+      },
+    });
+    expect(oversizedSentenceTurns).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
+  });
 });
 
 describe('Duplicate senseId rejection and collision-safe merging (F-005)', () => {
@@ -605,5 +847,36 @@ describe('Markdown export escaping and safe link formatting (F-006)', () => {
     ]);
     // No reference-link definition line injected from userNote
     expect(md).not.toMatch(/^\[ref\]:/m);
+  });
+
+  it('escapes literal ampersands as &amp; in Markdown link destinations so HTML/CommonMark entity decoding preserves exact query URLs (Batch 1 F-006)', () => {
+    const decodeHtmlEntities = (raw: string): string => {
+      const textarea = document.createElement('textarea');
+      textarea.innerHTML = raw;
+      return textarea.value;
+    };
+
+    const queryUrl = 'https://example.com/path?a=1&copy=2&reg;=3';
+    const mdLink = formatMarkdownSafeLink(queryUrl, 'Query Source');
+    const parsed = extractActiveMarkdownLinksAndImages(mdLink);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].destination).toBe('https://example.com/path?a=1&amp;copy=2&amp;reg;=3');
+    expect(decodeHtmlEntities(parsed[0].destination)).toBe(queryUrl);
+    expect(decodeHtmlEntities(parsed[0].destination)).not.toContain('©');
+    expect(decodeHtmlEntities(parsed[0].destination)).not.toContain('®');
+
+    const numericEntityUrl = 'https://example.com/path?q=1&copy;=2&hex=&#x6a;';
+    const mdNumericLink = formatMarkdownSafeLink(numericEntityUrl, 'Numeric Entity Source');
+    const parsedNumeric = extractActiveMarkdownLinksAndImages(mdNumericLink);
+    expect(parsedNumeric).toHaveLength(1);
+    expect(parsedNumeric[0].destination).toBe(
+      'https://example.com/path?q=1&amp;copy;=2&amp;hex=&amp;#x6a;',
+    );
+    expect(decodeHtmlEntities(parsedNumeric[0].destination)).toBe(numericEntityUrl);
+
+    // Also verify anchor attribute parsing round-trips cleanly via DOM HTML parser
+    const container = document.createElement('div');
+    container.innerHTML = `<a href="${parsed[0].destination}">link</a>`;
+    expect(container.querySelector('a')?.getAttribute('href')).toBe(queryUrl);
   });
 });

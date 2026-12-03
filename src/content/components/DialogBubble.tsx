@@ -21,7 +21,6 @@ import {
   MAX_FOLLOWUP_HISTORY_TURNS,
   MAX_FOLLOWUP_TURN_CHARS,
   MAX_PAGE_TITLE_CHARS,
-  MAX_PERSISTED_FOLLOWUP_TURNS,
 } from '../../shared/validation/limits';
 import type { SelectionSnapshot } from '../selection';
 import { SentenceCard } from './SentenceCard';
@@ -86,6 +85,22 @@ function boundOutboundFollowUps(
       ? { ...m, content: m.content.slice(0, MAX_FOLLOWUP_TURN_CHARS) }
       : m,
   );
+}
+
+function formatSaveFailureFeedback(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) {
+    return `收录失败：${err.message.trim()}`;
+  }
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'message' in err &&
+    typeof (err as { message: unknown }).message === 'string' &&
+    (err as { message: string }).message.trim()
+  ) {
+    return `收录失败：${(err as { message: string }).message.trim()}`;
+  }
+  return '收录失败，请稍后重试';
 }
 
 function renderSafeTranslationMarkup(text: string, streaming: boolean): React.ReactNode[] {
@@ -394,7 +409,7 @@ export function DialogBubble({
             surroundingParagraph: snapshot.paragraph,
             sourceUrl: snapshot.sourceUrl,
             sourceTitle: boundedSourceTitle,
-            followUpHistory: boundOutboundFollowUps(followUps, MAX_PERSISTED_FOLLOWUP_TURNS),
+            followUpHistory: [...followUps],
           });
           setSavedWordRef({
             wordId: receipt.wordId,
@@ -404,8 +419,8 @@ export function DialogBubble({
             followUpWriteToken: receipt.followUpWriteToken,
           });
           setSaveFeedback(null);
-        } catch {
-          setSaveFeedback('收录失败，请稍后重试');
+        } catch (err) {
+          setSaveFeedback(formatSaveFailureFeedback(err));
         }
       }
     } else if (mode === 'sentence') {
@@ -428,7 +443,7 @@ export function DialogBubble({
             sourceTitle: boundedSourceTitle,
             dissection: structuredSentence.dissection,
             extensions: structuredSentence.extensions,
-            followUpHistory: boundOutboundFollowUps(followUps, MAX_PERSISTED_FOLLOWUP_TURNS),
+            followUpHistory: [...followUps],
           });
           setSavedSentenceRef({
             sentenceId: receipt.sentenceId,
@@ -437,8 +452,8 @@ export function DialogBubble({
             followUpWriteToken: receipt.followUpWriteToken,
           });
           setSaveFeedback(null);
-        } catch {
-          setSaveFeedback('收录失败，请稍后重试');
+        } catch (err) {
+          setSaveFeedback(formatSaveFailureFeedback(err));
         }
       }
     }

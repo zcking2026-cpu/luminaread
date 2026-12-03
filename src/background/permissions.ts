@@ -446,22 +446,29 @@ export async function ensureAndDispatchTabCommand(
     }
   }
 
+  let effectiveDocumentId = documentId;
+  let shouldSkipRecord = false;
+
   if (isMounted && documentId === undefined) {
-    const tracked = await getTrackedActiveDocumentForTab(tabId);
-    if (tracked?.documentId && !tracked.needsRevalidation) {
-      documentId = tracked.documentId;
+    const existingTracked = await getTrackedActiveDocumentForTab(tabId);
+    if (existingTracked?.needsRevalidation === true) {
+      shouldSkipRecord = true;
+    } else {
+      effectiveDocumentId = documentId ?? existingTracked?.documentId;
     }
   }
 
-  await recordActiveDocument(tabId, {
-    ...(documentId !== undefined ? { documentId } : {}),
-    url: safeUrl,
-    preserveDocumentIdIfMissing: isMounted,
-  });
+  if (!shouldSkipRecord) {
+    await recordActiveDocument(tabId, {
+      ...(effectiveDocumentId !== undefined ? { documentId: effectiveDocumentId } : {}),
+      url: safeUrl,
+      preserveDocumentIdIfMissing: isMounted,
+    });
+  }
 
   const targetOptions: chrome.tabs.MessageSendOptions = {
     frameId: 0,
-    ...(documentId !== undefined ? { documentId } : {}),
+    ...(effectiveDocumentId !== undefined ? { documentId: effectiveDocumentId } : {}),
   };
 
   try {

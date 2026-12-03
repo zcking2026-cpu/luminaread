@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
 import { attachStreamPort, STREAM_PORT_NAME } from '../../src/background/stream-handler';
-import { resetTrustStateForTest } from '../../src/background/trust';
+import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
 import { BilingualTranslator } from '../../src/content/bilingual-translator';
 import { createTranslateBatchStreamBridge } from '../../src/content/translate-batch-bridge';
 import * as llmClientModule from '../../src/llm/client';
@@ -158,7 +158,8 @@ describe('Legacy DB v3 provenance end-to-end (F-005)', () => {
     observers = [];
     await resetDbForTest();
     await resetSettingsStoreForTest();
-    resetTrustStateForTest();
+    await resetTrustStateForTest();
+    await recordActiveDocument(1, { documentId: 'doc-legacy-1', url: pageUrl });
     resetConcurrencyForTest();
     resetDnrStateForTest();
 

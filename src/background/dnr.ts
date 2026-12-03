@@ -5,6 +5,7 @@ import type {
   Settings,
 } from '../shared/types/settings';
 import {
+  hasDnrFilterMetaChars,
   resolveAndValidateLlmEndpoint,
   validateLlmBaseUrl,
 } from '../shared/validation/url-security';
@@ -119,6 +120,18 @@ function buildOriginStripRule(
   };
 }
 
+function formatEndpointUrlFilter(url: URL, pathname: string): string | null {
+  const origin = `${url.protocol.toLowerCase()}//${url.host.toLowerCase()}`;
+  const normalizedPath = pathname.replace(/\/+$/, '');
+  if (hasDnrFilterMetaChars(normalizedPath)) {
+    return null;
+  }
+  if (!normalizedPath || normalizedPath === '/') {
+    return `|${origin}/*`;
+  }
+  return `|${origin}${normalizedPath}/*`;
+}
+
 export function extractEndpointUrlFilter(
   baseUrl: string,
   endpointSuffix?: string,
@@ -126,22 +139,12 @@ export function extractEndpointUrlFilter(
   if (endpointSuffix !== undefined) {
     const resolved = resolveAndValidateLlmEndpoint(baseUrl, endpointSuffix);
     if (!resolved.ok) return null;
-    const origin = `${resolved.url.protocol.toLowerCase()}//${resolved.url.host.toLowerCase()}`;
-    const normalizedPath = resolved.pathname.replace(/\/+$/, '');
-    if (!normalizedPath || normalizedPath === '/') {
-      return `|${origin}/*`;
-    }
-    return `|${origin}${normalizedPath}/*`;
+    return formatEndpointUrlFilter(resolved.url, resolved.pathname);
   }
 
   const checked = validateLlmBaseUrl(baseUrl);
   if (!checked.ok) return null;
-  const origin = `${checked.url.protocol.toLowerCase()}//${checked.url.host.toLowerCase()}`;
-  const normalizedPath = checked.url.pathname.replace(/\/+$/, '');
-  if (!normalizedPath || normalizedPath === '/') {
-    return `|${origin}/*`;
-  }
-  return `|${origin}${normalizedPath}/*`;
+  return formatEndpointUrlFilter(checked.url, checked.url.pathname);
 }
 
 export function extractHostFilter(baseUrl: string): string | null {
@@ -183,17 +186,6 @@ export function endpointFiltersOverlap(filterA: string, filterB: string): boolea
   if (a.path === b.path) return true;
   if (a.path === '' || b.path === '') return true;
   return b.path.startsWith(`${a.path}/`) || a.path.startsWith(`${b.path}/`);
-}
-
-function endpointFilterCovers(broaderFilter: string, narrowerFilter: string): boolean {
-  if (broaderFilter === narrowerFilter) return true;
-  const a = parseEndpointFilter(broaderFilter);
-  const b = parseEndpointFilter(narrowerFilter);
-  if (!a || !b) return false;
-  if (a.origin !== b.origin) return false;
-  if (a.path === '') return true;
-  if (a.path === b.path) return true;
-  return b.path.startsWith(`${a.path}/`);
 }
 
 export function runDnrSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -582,23 +574,7 @@ export async function withTemporaryOriginStripRule<T>(
           };
         }
 
-        // desiredStrip === true
-        const alreadyCovered = committedRules.some(
-          (r) =>
-            typeof r.condition?.urlFilter === 'string' &&
-            endpointFilterCovers(r.condition.urlFilter, targetFilter),
-        );
-        if (alreadyCovered) {
-          activeDiagnostics.set(diagId, {
-            id: diagId,
-            urlFilter: targetFilter,
-            stripOriginHeader: true,
-            origin: checked.origin,
-            suppressedRuleIds: [],
-          });
-          return { status: 'ready', plan: { kind: 'noop', diagId } };
-        }
-
+        // desiredStrip === true: always install a dedicated temporary rule for the diagnostic's full lifetime
         const extensionId = getExtensionId();
         if (!extensionId) {
           activeDiagnostics.set(diagId, {

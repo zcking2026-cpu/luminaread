@@ -37,12 +37,14 @@ function mergeNormalizedInflections(
 }
 
 function encodeMarkdownLinkDestination(url: string): string {
-  return url.replace(/[\s()<>\\`"'[\]]/g, (ch) => {
-    if (ch === '(') return '%28';
-    if (ch === ')') return '%29';
-    if (ch === "'") return '%27';
-    return encodeURIComponent(ch);
-  });
+  return url
+    .replace(/[\s()<>\\`"'[\]]/g, (ch) => {
+      if (ch === '(') return '%28';
+      if (ch === ')') return '%29';
+      if (ch === "'") return '%27';
+      return encodeURIComponent(ch);
+    })
+    .replace(/&/g, '&amp;');
 }
 
 export function escapeMarkdownText(text: string): string {

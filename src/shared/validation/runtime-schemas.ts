@@ -47,6 +47,8 @@ import {
   MAX_HIDDEN_DOCK_DOMAINS,
   MAX_IMPORT_SENTENCES,
   MAX_IMPORT_WORDS,
+  MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS,
+  MAX_MANUAL_SAVE_FOLLOWUP_TURNS,
   MAX_MUTED_DOMAINS,
   MAX_PAGE_TITLE_CHARS,
   MAX_PARAGRAPH_CHARS,
@@ -169,12 +171,12 @@ function checkTreeSafety(value: unknown, depth = 0): ValidationResult<true> {
 function validateString(
   val: unknown,
   field: string,
-  opts: { maxLen: number; nonEmpty?: boolean },
+  opts: { maxLen?: number; nonEmpty?: boolean },
 ): ValidationResult<string> {
   if (typeof val !== 'string') {
     return failInvalid(`字段 ${field} 必须是字符串。`);
   }
-  if (val.length > opts.maxLen) {
+  if (opts.maxLen !== undefined && val.length > opts.maxLen) {
     return failTooLarge(`字段 ${field} 长度超过上限（${opts.maxLen} 字符）。`);
   }
   if (opts.nonEmpty && val.trim().length === 0) {
@@ -186,7 +188,7 @@ function validateString(
 function validateOptionalString(
   val: unknown,
   field: string,
-  opts: { maxLen: number; nonEmpty?: boolean },
+  opts: { maxLen?: number; nonEmpty?: boolean },
 ): ValidationResult<string | undefined> {
   if (val === undefined) return ok(undefined);
   return validateString(val, field, opts);
@@ -268,12 +270,12 @@ function validateOptionalEnum<T extends string>(
 function validateStringArray(
   val: unknown,
   field: string,
-  opts: { maxItems: number; maxItemLen: number; nonEmptyItems?: boolean },
+  opts: { maxItems?: number; maxItemLen?: number; nonEmptyItems?: boolean },
 ): ValidationResult<string[]> {
   if (!Array.isArray(val)) {
     return failInvalid(`字段 ${field} 必须是字符串数组。`);
   }
-  if (val.length > opts.maxItems) {
+  if (opts.maxItems !== undefined && val.length > opts.maxItems) {
     return failTooLarge(`字段 ${field} 项数超过上限（${opts.maxItems}）。`);
   }
   const out: string[] = [];
@@ -333,11 +335,15 @@ function validateFollowUpMessages(
   return ok(out);
 }
 
-function validateDistractors(val: unknown, field: string): ValidationResult<Distractor[]> {
+function validateDistractors(
+  val: unknown,
+  field: string,
+  forBackup = false,
+): ValidationResult<Distractor[]> {
   if (!Array.isArray(val)) {
     return failInvalid(`字段 ${field} 必须是干扰项数组。`);
   }
-  if (val.length > MAX_DISTRACTORS) {
+  if (!forBackup && val.length > MAX_DISTRACTORS) {
     return failTooLarge(`字段 ${field} 项数超过上限（${MAX_DISTRACTORS}）。`);
   }
   const out: Distractor[] = [];
@@ -347,11 +353,11 @@ function validateDistractors(val: unknown, field: string): ValidationResult<Dist
       return failInvalid(`字段 ${field}[${i}] 必须是对象。`);
     }
     const meaning = validateString(raw.meaning, `${field}[${i}].meaning`, {
-      maxLen: MAX_MEANING_CHARS,
+      maxLen: forBackup ? undefined : MAX_MEANING_CHARS,
     });
     if (!meaning.ok) return meaning;
     const distinctionNote = validateString(raw.distinctionNote, `${field}[${i}].distinctionNote`, {
-      maxLen: MAX_EXPLANATION_CHARS,
+      maxLen: forBackup ? undefined : MAX_EXPLANATION_CHARS,
     });
     if (!distinctionNote.ok) return distinctionNote;
     out.push({
@@ -365,19 +371,20 @@ function validateDistractors(val: unknown, field: string): ValidationResult<Dist
 function validateSentenceDissection(
   val: unknown,
   field: string,
+  forBackup = false,
 ): ValidationResult<SentenceDissection> {
   if (!isPlainObject(val)) {
     return failInvalid(`字段 ${field} 必须是对象。`);
   }
   const coreTrunk = validateString(val.coreTrunk, `${field}.coreTrunk`, {
-    maxLen: MAX_SENTENCE_CHARS,
+    maxLen: forBackup ? undefined : MAX_SENTENCE_CHARS,
   });
   if (!coreTrunk.ok) return coreTrunk;
 
   if (!Array.isArray(val.clauses)) {
     return failInvalid(`字段 ${field}.clauses 必须是数组。`);
   }
-  if (val.clauses.length > MAX_CLAUSES) {
+  if (!forBackup && val.clauses.length > MAX_CLAUSES) {
     return failTooLarge(`字段 ${field}.clauses 项数超过上限（${MAX_CLAUSES}）。`);
   }
   const clauses: ClauseNode[] = [];
@@ -387,17 +394,17 @@ function validateSentenceDissection(
       return failInvalid(`字段 ${field}.clauses[${i}] 必须是对象。`);
     }
     const text = validateString(rawClause.text, `${field}.clauses[${i}].text`, {
-      maxLen: MAX_SENTENCE_CHARS,
+      maxLen: forBackup ? undefined : MAX_SENTENCE_CHARS,
     });
     if (!text.ok) return text;
     const role = validateString(rawClause.role, `${field}.clauses[${i}].role`, {
-      maxLen: MAX_PHONETIC_CHARS,
+      maxLen: forBackup ? undefined : MAX_PHONETIC_CHARS,
     });
     if (!role.ok) return role;
     const explanation = validateString(
       rawClause.explanation,
       `${field}.clauses[${i}].explanation`,
-      { maxLen: MAX_EXPLANATION_CHARS },
+      { maxLen: forBackup ? undefined : MAX_EXPLANATION_CHARS },
     );
     if (!explanation.ok) return explanation;
     clauses.push({
@@ -408,8 +415,8 @@ function validateSentenceDissection(
   }
 
   const grammarPoints = validateStringArray(val.grammarPoints, `${field}.grammarPoints`, {
-    maxItems: MAX_GRAMMAR_POINTS,
-    maxItemLen: MAX_MEANING_CHARS,
+    maxItems: forBackup ? undefined : MAX_GRAMMAR_POINTS,
+    maxItemLen: forBackup ? undefined : MAX_MEANING_CHARS,
   });
   if (!grammarPoints.ok) return grammarPoints;
 
@@ -423,6 +430,7 @@ function validateSentenceDissection(
 function validateSentenceExtensions(
   val: unknown,
   field: string,
+  forBackup = false,
 ): ValidationResult<SentenceExtensions> {
   if (!isPlainObject(val)) {
     return failInvalid(`字段 ${field} 必须是对象。`);
@@ -430,7 +438,7 @@ function validateSentenceExtensions(
   if (!Array.isArray(val.patterns)) {
     return failInvalid(`字段 ${field}.patterns 必须是数组。`);
   }
-  if (val.patterns.length > MAX_PATTERNS) {
+  if (!forBackup && val.patterns.length > MAX_PATTERNS) {
     return failTooLarge(`字段 ${field}.patterns 项数超过上限（${MAX_PATTERNS}）。`);
   }
   const patterns: SentencePattern[] = [];
@@ -440,11 +448,11 @@ function validateSentenceExtensions(
       return failInvalid(`字段 ${field}.patterns[${i}] 必须是对象。`);
     }
     const template = validateString(raw.template, `${field}.patterns[${i}].template`, {
-      maxLen: MAX_MEANING_CHARS,
+      maxLen: forBackup ? undefined : MAX_MEANING_CHARS,
     });
     if (!template.ok) return template;
     const explanation = validateString(raw.explanation, `${field}.patterns[${i}].explanation`, {
-      maxLen: MAX_EXPLANATION_CHARS,
+      maxLen: forBackup ? undefined : MAX_EXPLANATION_CHARS,
     });
     if (!explanation.ok) return explanation;
     patterns.push({
@@ -456,7 +464,7 @@ function validateSentenceExtensions(
   if (!Array.isArray(val.examples)) {
     return failInvalid(`字段 ${field}.examples 必须是数组。`);
   }
-  if (val.examples.length > MAX_EXAMPLES) {
+  if (!forBackup && val.examples.length > MAX_EXAMPLES) {
     return failTooLarge(`字段 ${field}.examples 项数超过上限（${MAX_EXAMPLES}）。`);
   }
   const examples: SentenceExample[] = [];
@@ -466,18 +474,18 @@ function validateSentenceExtensions(
       return failInvalid(`字段 ${field}.examples[${i}] 必须是对象。`);
     }
     const en = validateString(raw.en, `${field}.examples[${i}].en`, {
-      maxLen: MAX_SENTENCE_CHARS,
+      maxLen: forBackup ? undefined : MAX_SENTENCE_CHARS,
     });
     if (!en.ok) return en;
     const zh = validateString(raw.zh, `${field}.examples[${i}].zh`, {
-      maxLen: MAX_SENTENCE_CHARS,
+      maxLen: forBackup ? undefined : MAX_SENTENCE_CHARS,
     });
     if (!zh.ok) return zh;
     examples.push({ en: en.value, zh: zh.value });
   }
 
   const nuanceNote = validateOptionalString(val.nuanceNote, `${field}.nuanceNote`, {
-    maxLen: MAX_PARAGRAPH_CHARS,
+    maxLen: forBackup ? undefined : MAX_PARAGRAPH_CHARS,
   });
   if (!nuanceNote.ok) return nuanceNote;
 
@@ -503,72 +511,73 @@ function sanitizeSourceUrlWithCounter(rawUrl: string): { url: string; sanitized:
 function validateWordSense(
   raw: unknown,
   field: string,
+  forBackup = false,
 ): ValidationResult<{ sense: WordSense; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) {
     return failInvalid(`字段 ${field} 必须是对象。`);
   }
 
   const senseId = validateString(raw.senseId, `${field}.senseId`, {
-    maxLen: MAX_ID_CHARS,
+    maxLen: forBackup ? undefined : MAX_ID_CHARS,
     nonEmpty: true,
   });
   if (!senseId.ok) return senseId;
 
   const wordForm = validateString(raw.wordForm, `${field}.wordForm`, {
-    maxLen: MAX_WORD_CHARS,
+    maxLen: forBackup ? undefined : MAX_WORD_CHARS,
   });
   if (!wordForm.ok) return wordForm;
 
   const phonetic = validateOptionalString(raw.phonetic, `${field}.phonetic`, {
-    maxLen: MAX_PHONETIC_CHARS,
+    maxLen: forBackup ? undefined : MAX_PHONETIC_CHARS,
   });
   if (!phonetic.ok) return phonetic;
 
   const partOfSpeech = validateOptionalString(raw.partOfSpeech, `${field}.partOfSpeech`, {
-    maxLen: MAX_POS_CHARS,
+    maxLen: forBackup ? undefined : MAX_POS_CHARS,
   });
   if (!partOfSpeech.ok) return partOfSpeech;
 
   const contextMeaning = validateString(raw.contextMeaning, `${field}.contextMeaning`, {
-    maxLen: MAX_MEANING_CHARS,
+    maxLen: forBackup ? undefined : MAX_MEANING_CHARS,
     nonEmpty: true,
   });
   if (!contextMeaning.ok) return contextMeaning;
 
   const nuanceNote = validateString(raw.nuanceNote, `${field}.nuanceNote`, {
-    maxLen: MAX_PARAGRAPH_CHARS,
+    maxLen: forBackup ? undefined : MAX_PARAGRAPH_CHARS,
   });
   if (!nuanceNote.ok) return nuanceNote;
 
   const otherSenses = validateStringArray(raw.otherSenses, `${field}.otherSenses`, {
-    maxItems: MAX_OTHER_SENSES,
-    maxItemLen: MAX_MEANING_CHARS,
+    maxItems: forBackup ? undefined : MAX_OTHER_SENSES,
+    maxItemLen: forBackup ? undefined : MAX_MEANING_CHARS,
   });
   if (!otherSenses.ok) return otherSenses;
 
-  const distractors = validateDistractors(raw.distractors, `${field}.distractors`);
+  const distractors = validateDistractors(raw.distractors, `${field}.distractors`, forBackup);
   if (!distractors.ok) return distractors;
 
   const originalSentence = validateString(raw.originalSentence, `${field}.originalSentence`, {
-    maxLen: MAX_SENTENCE_CHARS,
+    maxLen: forBackup ? undefined : MAX_SENTENCE_CHARS,
   });
   if (!originalSentence.ok) return originalSentence;
 
   const surroundingParagraph = validateString(
     raw.surroundingParagraph,
     `${field}.surroundingParagraph`,
-    { maxLen: MAX_PARAGRAPH_CHARS },
+    { maxLen: forBackup ? undefined : MAX_PARAGRAPH_CHARS },
   );
   if (!surroundingParagraph.ok) return surroundingParagraph;
 
   const sourceUrlRaw = validateString(raw.sourceUrl, `${field}.sourceUrl`, {
-    maxLen: MAX_URL_CHARS,
+    maxLen: forBackup ? undefined : MAX_URL_CHARS,
   });
   if (!sourceUrlRaw.ok) return sourceUrlRaw;
   const { url: sourceUrl, sanitized } = sanitizeSourceUrlWithCounter(sourceUrlRaw.value);
 
   const sourceTitle = validateString(raw.sourceTitle, `${field}.sourceTitle`, {
-    maxLen: MAX_PAGE_TITLE_CHARS,
+    maxLen: forBackup ? undefined : MAX_PAGE_TITLE_CHARS,
   });
   if (!sourceTitle.ok) return sourceTitle;
 
@@ -580,7 +589,7 @@ function validateWordSense(
   if (!followUpHistory.ok) return followUpHistory;
 
   const userNote = validateOptionalString(raw.userNote, `${field}.userNote`, {
-    maxLen: MAX_USER_NOTE_CHARS,
+    maxLen: forBackup ? undefined : MAX_USER_NOTE_CHARS,
   });
   if (!userNote.ok) return userNote;
 
@@ -650,19 +659,20 @@ function validateWordSense(
 function validateWordEntry(
   raw: unknown,
   field: string,
+  forBackup = false,
 ): ValidationResult<{ word: WordEntry; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) {
     return failInvalid(`字段 ${field} 必须是对象。`);
   }
 
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: MAX_ID_CHARS,
+    maxLen: forBackup ? undefined : MAX_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
 
   const lemma = validateString(raw.lemma, `${field}.lemma`, {
-    maxLen: MAX_WORD_CHARS,
+    maxLen: forBackup ? undefined : MAX_WORD_CHARS,
     nonEmpty: true,
   });
   if (!lemma.ok) return lemma;
@@ -672,28 +682,28 @@ function validateWordEntry(
   }
 
   const displayWord = validateString(raw.displayWord, `${field}.displayWord`, {
-    maxLen: MAX_WORD_CHARS,
+    maxLen: forBackup ? undefined : MAX_WORD_CHARS,
     nonEmpty: true,
   });
   if (!displayWord.ok) return displayWord;
 
   const inflections = validateStringArray(raw.inflections, `${field}.inflections`, {
-    maxItems: MAX_INFLECTIONS,
-    maxItemLen: MAX_WORD_CHARS,
+    maxItems: forBackup ? undefined : MAX_INFLECTIONS,
+    maxItemLen: forBackup ? undefined : MAX_WORD_CHARS,
   });
   if (!inflections.ok) return inflections;
 
   if (!Array.isArray(raw.senses)) {
     return failInvalid(`字段 ${field}.senses 必须是数组。`);
   }
-  if (raw.senses.length > MAX_WORD_SENSES) {
+  if (!forBackup && raw.senses.length > MAX_WORD_SENSES) {
     return failTooLarge(`字段 ${field}.senses 项数超过上限（${MAX_WORD_SENSES}）。`);
   }
   const senses: WordSense[] = [];
   const seenSenseIds = new Set<string>();
   let sanitizedUrlsCount = 0;
   for (let i = 0; i < raw.senses.length; i += 1) {
-    const senseRes = validateWordSense(raw.senses[i], `${field}.senses[${i}]`);
+    const senseRes = validateWordSense(raw.senses[i], `${field}.senses[${i}]`, forBackup);
     if (!senseRes.ok) return senseRes;
     const senseId = senseRes.value.sense.senseId;
     if (seenSenseIds.has(senseId)) {
@@ -731,50 +741,51 @@ function validateWordEntry(
 function validateSentenceEntry(
   raw: unknown,
   field: string,
+  forBackup = false,
 ): ValidationResult<{ sentence: SentenceEntry; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) {
     return failInvalid(`字段 ${field} 必须是对象。`);
   }
 
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: MAX_ID_CHARS,
+    maxLen: forBackup ? undefined : MAX_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
 
   const sentence = validateString(raw.sentence, `${field}.sentence`, {
-    maxLen: MAX_SENTENCE_CHARS,
+    maxLen: forBackup ? undefined : MAX_SENTENCE_CHARS,
     nonEmpty: true,
   });
   if (!sentence.ok) return sentence;
 
   const translation = validateString(raw.translation, `${field}.translation`, {
-    maxLen: MAX_SENTENCE_CHARS * 2,
+    maxLen: forBackup ? undefined : MAX_SENTENCE_CHARS * 2,
   });
   if (!translation.ok) return translation;
 
   const surroundingParagraph = validateString(
     raw.surroundingParagraph,
     `${field}.surroundingParagraph`,
-    { maxLen: MAX_PARAGRAPH_CHARS },
+    { maxLen: forBackup ? undefined : MAX_PARAGRAPH_CHARS },
   );
   if (!surroundingParagraph.ok) return surroundingParagraph;
 
   const sourceUrlRaw = validateString(raw.sourceUrl, `${field}.sourceUrl`, {
-    maxLen: MAX_URL_CHARS,
+    maxLen: forBackup ? undefined : MAX_URL_CHARS,
   });
   if (!sourceUrlRaw.ok) return sourceUrlRaw;
   const { url: sourceUrl, sanitized } = sanitizeSourceUrlWithCounter(sourceUrlRaw.value);
 
   const sourceTitle = validateString(raw.sourceTitle, `${field}.sourceTitle`, {
-    maxLen: MAX_PAGE_TITLE_CHARS,
+    maxLen: forBackup ? undefined : MAX_PAGE_TITLE_CHARS,
   });
   if (!sourceTitle.ok) return sourceTitle;
 
-  const dissection = validateSentenceDissection(raw.dissection, `${field}.dissection`);
+  const dissection = validateSentenceDissection(raw.dissection, `${field}.dissection`, forBackup);
   if (!dissection.ok) return dissection;
 
-  const extensions = validateSentenceExtensions(raw.extensions, `${field}.extensions`);
+  const extensions = validateSentenceExtensions(raw.extensions, `${field}.extensions`, forBackup);
   if (!extensions.ok) return extensions;
 
   // Preserve all valid local followUpHistory entries in backups under aggregate 10 MB cap
@@ -785,7 +796,7 @@ function validateSentenceEntry(
   if (!followUpHistory.ok) return followUpHistory;
 
   const userNote = validateOptionalString(raw.userNote, `${field}.userNote`, {
-    maxLen: MAX_USER_NOTE_CHARS,
+    maxLen: forBackup ? undefined : MAX_USER_NOTE_CHARS,
   });
   if (!userNote.ok) return userNote;
 
@@ -1357,8 +1368,8 @@ function validateUpsertWordSenseInput(raw: unknown): ValidationResult<UpsertWord
   let followUpHistory: FollowUpMessage[] | undefined;
   if (raw.followUpHistory !== undefined) {
     const historyRes = validateFollowUpMessages(raw.followUpHistory, 'input.followUpHistory', {
-      maxTurns: MAX_PERSISTED_FOLLOWUP_TURNS,
-      maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
+      maxTurns: MAX_MANUAL_SAVE_FOLLOWUP_TURNS,
+      maxTurnChars: MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS,
     });
     if (!historyRes.ok) return historyRes;
     followUpHistory = historyRes.value;
@@ -1424,8 +1435,8 @@ function validateUpsertSentenceInput(raw: unknown): ValidationResult<UpsertSente
   let followUpHistory: FollowUpMessage[] | undefined;
   if (raw.followUpHistory !== undefined) {
     const historyRes = validateFollowUpMessages(raw.followUpHistory, 'input.followUpHistory', {
-      maxTurns: MAX_PERSISTED_FOLLOWUP_TURNS,
-      maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
+      maxTurns: MAX_MANUAL_SAVE_FOLLOWUP_TURNS,
+      maxTurnChars: MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS,
     });
     if (!historyRes.ok) return historyRes;
     followUpHistory = historyRes.value;
@@ -2361,7 +2372,7 @@ function validateExportBundleObjectInternal(
   let sanitizedUrlsCount = 0;
   const words: WordEntry[] = [];
   for (let i = 0; i < raw.words.length; i += 1) {
-    const wordRes = validateWordEntry(raw.words[i], `words[${i}]`);
+    const wordRes = validateWordEntry(raw.words[i], `words[${i}]`, true);
     if (!wordRes.ok) return wordRes;
     words.push(wordRes.value.word);
     sanitizedUrlsCount += wordRes.value.sanitizedUrlsCount;
@@ -2369,7 +2380,7 @@ function validateExportBundleObjectInternal(
 
   const sentences: SentenceEntry[] = [];
   for (let i = 0; i < raw.sentences.length; i += 1) {
-    const sentRes = validateSentenceEntry(raw.sentences[i], `sentences[${i}]`);
+    const sentRes = validateSentenceEntry(raw.sentences[i], `sentences[${i}]`, true);
     if (!sentRes.ok) return sentRes;
     sentences.push(sentRes.value.sentence);
     sanitizedUrlsCount += sentRes.value.sanitizedUrlsCount;

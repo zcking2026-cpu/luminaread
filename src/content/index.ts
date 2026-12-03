@@ -138,6 +138,7 @@ export async function bootstrapContentRuntime(): Promise<void> {
         sendResponse: (response?: unknown) => void,
       ) => boolean | void)
     | null = null;
+  let registeredPageShowListener: ((event: PageTransitionEvent) => void) | null = null;
 
   const runtimeState: ContentRuntimeState = {
     phase: 'booting',
@@ -147,6 +148,9 @@ export async function bootstrapContentRuntime(): Promise<void> {
     mountedHandler: null,
     teardown: () => {},
   };
+
+  const isRuntimeActive = (): boolean =>
+    !runtimeState.aborted && getContentRuntimeState() === runtimeState;
 
   const teardown = (): void => {
     runtimeState.aborted = true;
@@ -162,6 +166,19 @@ export async function bootstrapContentRuntime(): Promise<void> {
         // ignore listener removal error
       }
       registeredListener = null;
+    }
+
+    if (
+      registeredPageShowListener &&
+      typeof window !== 'undefined' &&
+      window.removeEventListener
+    ) {
+      try {
+        window.removeEventListener('pageshow', registeredPageShowListener);
+      } catch {
+        // ignore listener removal error
+      }
+      registeredPageShowListener = null;
     }
 
     const pending = runtimeState.pendingCommands.splice(0, runtimeState.pendingCommands.length);
@@ -294,6 +311,38 @@ export async function bootstrapContentRuntime(): Promise<void> {
     chrome.runtime.onMessage.addListener(messageListener);
   }
 
+  const onPageShow = (event: PageTransitionEvent): void => {
+    if (!event.persisted || !isRuntimeActive()) {
+      return;
+    }
+    void sendBgMessage<ContentPublicSettings>({ type: 'GET_PUBLIC_SETTINGS' })
+      .then((refreshed) => {
+        if (!isRuntimeActive()) return;
+        if (isValidContentPublicSettings(refreshed)) {
+          if (getSyncVersion(refreshed) >= getSyncVersion(runtimeState.latestPushedSettings)) {
+            runtimeState.latestPushedSettings = refreshed;
+          }
+          if (runtimeState.phase === 'mounted' && runtimeState.mountedHandler) {
+            runtimeState.mountedHandler(
+              { type: 'PUBLIC_SETTINGS_UPDATED', settings: refreshed },
+              () => {},
+            );
+          }
+        }
+        if (isRuntimeActive() && runtimeState.phase === 'mounted' && runtimeState.mountedHandler) {
+          runtimeState.mountedHandler({ type: 'REFRESH_WORD_SCAN' }, () => {});
+        }
+      })
+      .catch(() => {
+        // Ignore transient background errors during BFCache restore
+      });
+  };
+
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    registeredPageShowListener = onPageShow;
+    window.addEventListener('pageshow', onPageShow);
+  }
+
   let fetchedSettings: ContentPublicSettings | null = null;
   try {
     const res = await sendBgMessage<ContentPublicSettings>({ type: 'GET_PUBLIC_SETTINGS' });
@@ -311,9 +360,6 @@ export async function bootstrapContentRuntime(): Promise<void> {
   const initialSettings = pickNewerSettings(fetchedSettings, runtimeState.latestPushedSettings);
 
   injectPageMarkerStyles();
-
-  const isRuntimeActive = (): boolean =>
-    !runtimeState.aborted && getContentRuntimeState() === runtimeState;
 
   let translatorCallbacks: {
     onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;

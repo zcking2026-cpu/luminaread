@@ -118,10 +118,16 @@ describe('Hardened DNR partitioning, initiator scoping, and conflict gate', () =
       extractEndpointUrlFilter('https://API.Example.com/CustomPath/v1', '/chat/completions'),
     ).toBe('|https://api.example.com/CustomPath/v1/chat/completions/*');
 
-    // SSRF / cleartext public HTTP / query strings must be rejected
+    // SSRF / cleartext public HTTP / query strings / DNR metacharacters must be rejected
     expect(extractEndpointUrlFilter('http://169.254.169.254/latest/meta-data')).toBeNull();
     expect(extractEndpointUrlFilter('http://api.openai.com/v1')).toBeNull();
     expect(extractEndpointUrlFilter('https://api.openai.com/v1?key=secret')).toBeNull();
+    expect(extractEndpointUrlFilter('https://api.example.com/v1/*/chat')).toBeNull();
+    expect(extractEndpointUrlFilter('http://127.0.0.1:8080/v1^/chat')).toBeNull();
+    expect(extractEndpointUrlFilter('https://api.example.com/v1|foo')).toBeNull();
+    expect(extractEndpointUrlFilter('https://api.example.com/v1', '/chat/*')).toBeNull();
+    expect(extractEndpointUrlFilter('https://api.example.com/v1', '/chat|foo')).toBeNull();
+    expect(extractEndpointUrlFilter('https://api.example.com/v1', '/chat^foo')).toBeNull();
   });
 
   it('scopes every DNR rule to initiatorDomains: [chrome.runtime.id] and refuses un-scoped rules when runtime.id is absent', async () => {
@@ -226,7 +232,7 @@ describe('Hardened DNR partitioning, initiator scoping, and conflict gate', () =
     });
   });
 
-  it('isolates temporary rules in 1004-1007 without touching committed 1000-1003 and performs zero writes when matching committed state', async () => {
+  it('isolates temporary rules in 1004-1007 without touching committed 1000-1003 and keeps strip-enabled diagnostic rules alive across concurrent syncOriginStripRules', async () => {
     const dnrMock = createStatefulDnrMock();
     vi.stubGlobal('chrome', {
       runtime: { id: 'ext-iso-1' },
@@ -245,12 +251,50 @@ describe('Hardened DNR partitioning, initiator scoping, and conflict gate', () =
     });
     dnrMock.updateDynamicRules.mockClear();
 
-    // 1) Matching committed state (true === true) -> zero DNR writes
-    await withTemporaryOriginStripRule(
+    // 1) Even when committed rule 1000 already covers the endpoint (true === true),
+    //    diagnostic installs its own dedicated temp rule in 1004-1007 without touching 1000-1003,
+    //    and survives concurrent syncOriginStripRules removing committed rule 1000 mid-diagnostic (B1-F-003).
+    let rulesBeforeSync: chrome.declarativeNetRequest.Rule[] = [];
+    let rulesAfterSyncMidDiag: chrome.declarativeNetRequest.Rule[] = [];
+    const matchedRes = await withTemporaryOriginStripRule(
       { baseUrl: 'http://127.0.0.1:3425/v1', stripOriginHeader: true },
-      async () => 'matched',
+      async () => {
+        rulesBeforeSync = dnrMock.getRules().map((r) => ({ ...r }));
+        await syncOriginStripRules({
+          primaryProvider: makeProvider({
+            baseUrl: 'http://127.0.0.1:3425/v1',
+            stripOriginHeader: false,
+          }),
+          fastTranslationProvider: null,
+        });
+        rulesAfterSyncMidDiag = dnrMock.getRules().map((r) => ({ ...r }));
+        return 'matched';
+      },
     );
-    expect(dnrMock.updateDynamicRules).not.toHaveBeenCalled();
+    expect(matchedRes).toBe('matched');
+    expect(rulesBeforeSync.map((r) => r.id)).toEqual([DNR_COMMITTED_ID_BASE, DNR_TEMP_ID_BASE]);
+    expect(rulesBeforeSync[1].condition).toMatchObject({
+      urlFilter: '|http://127.0.0.1:3425/v1/*',
+      initiatorDomains: ['ext-iso-1'],
+    });
+    // Committed rule 1000 was removed by syncOriginStripRules, while dedicated temp rule 1004 remained active
+    expect(rulesAfterSyncMidDiag.map((r) => r.id)).toEqual([DNR_TEMP_ID_BASE]);
+    expect(rulesAfterSyncMidDiag[0].condition).toMatchObject({
+      urlFilter: '|http://127.0.0.1:3425/v1/*',
+      initiatorDomains: ['ext-iso-1'],
+    });
+    // Temp rule cleaned up in finally
+    expect(dnrMock.getRules()).toEqual([]);
+
+    // Restore committed rule 1000 for remaining isolation checks
+    await syncOriginStripRules({
+      primaryProvider: makeProvider({
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        stripOriginHeader: true,
+      }),
+      fastTranslationProvider: null,
+    });
+    dnrMock.updateDynamicRules.mockClear();
 
     // 2) Matching uncommitted state (false === false) -> zero DNR writes
     await withTemporaryOriginStripRule(

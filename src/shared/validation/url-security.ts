@@ -8,6 +8,7 @@ const STRICT_DECIMAL_OCTET_REGEX = /^(?:0|[1-9]\d{0,2})$/;
 const CANONICAL_DOTTED_IPV4_REGEX = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
 const HEX_HXTET_REGEX = /^[0-9a-f]{1,4}$/;
 const PERMITTED_ENDPOINT_QUERY = '?alt=sse';
+const DNR_FILTER_META_CHAR_REGEX = /[*|^]/;
 
 export type ValidateLlmBaseUrlResult =
   | {
@@ -382,6 +383,37 @@ function hasDecodedPathTraversalOrBackslash(pathname: string): boolean {
   return false;
 }
 
+/**
+ * Returns true when a pathname (raw or percent-decoded) contains Chrome DNR
+ * `urlFilter` metacharacters (`*`, `|`, `^`) or malformed percent-encoding.
+ */
+export function hasDnrFilterMetaChars(pathname: string): boolean {
+  if (DNR_FILTER_META_CHAR_REGEX.test(pathname)) {
+    return true;
+  }
+
+  let current = pathname;
+  for (let pass = 0; pass < 2; pass += 1) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return true;
+    }
+
+    if (DNR_FILTER_META_CHAR_REGEX.test(decoded)) {
+      return true;
+    }
+
+    if (decoded === current) {
+      break;
+    }
+    current = decoded;
+  }
+
+  return false;
+}
+
 function extractRawPath(rawUrl: string): string {
   const schemeEnd = rawUrl.indexOf('://');
   if (schemeEnd < 0) return '';
@@ -460,6 +492,9 @@ export function validateLlmBaseUrl(rawUrl: string): ValidateLlmBaseUrlResult {
   if (rawPath && hasDecodedPathTraversalOrBackslash(rawPath)) {
     return invalidUrl('API Base URL 包含非法路径编码或路径穿越。');
   }
+  if (rawPath && hasDnrFilterMetaChars(rawPath)) {
+    return invalidUrl('模型 API 路径不能包含通配或保留字符（*、|、^）。');
+  }
 
   const rawAuthorityHost = extractRawAuthorityHost(trimmed);
 
@@ -495,6 +530,9 @@ export function validateLlmBaseUrl(rawUrl: string): ValidateLlmBaseUrlResult {
 
   if (hasDecodedPathTraversalOrBackslash(url.pathname)) {
     return invalidUrl('API Base URL 包含非法路径编码或路径穿越。');
+  }
+  if (hasDnrFilterMetaChars(url.pathname)) {
+    return invalidUrl('模型 API 路径不能包含通配或保留字符（*、|、^）。');
   }
 
   if (isBlockedMetadataOrUnspecifiedHost(url.hostname)) {

@@ -5,6 +5,7 @@ import { upsertSentence, listSentences } from '../../src/storage/sentence-repo';
 import {
   exportToMarkdown,
   exportToJson,
+  formatMarkdownSafeLink,
   parseImportJson,
   importBundle,
 } from '../../src/shared/utils/export';
@@ -160,5 +161,45 @@ describe('export and import utilities', () => {
     expect(mdWithoutCodeSpans).not.toMatch(/(?<!\\)!\[/);
     expect(mdWithoutCodeSpans).not.toMatch(/(?<!\\)\]\(javascript:/i);
     expect(mdWithoutCodeSpans).not.toMatch(/(?<!\\)\]\(https:\/\/evil\.test/i);
+  });
+
+  it('escapes ampersands as &amp; in Markdown link destinations so CommonMark/HTML renderers decode back to the exact URL (Batch 1 F-006)', async () => {
+    const queryUrl = 'https://example.com/path?a=1&copy=2&reg;=3';
+    const expectedEncodedDest = 'https://example.com/path?a=1&amp;copy=2&amp;reg;=3';
+
+    expect(formatMarkdownSafeLink(queryUrl, 'Query Article')).toBe(
+      `[Query Article](${expectedEncodedDest})`,
+    );
+
+    await upsertWordSense({
+      lemma: 'entity',
+      displayWord: 'entity',
+      wordForm: 'entity',
+      inflections: ['entities'],
+      contextMeaning: '实体',
+      nuanceNote: '测试链接中的 & 转义',
+      otherSenses: [],
+      distractors: [],
+      originalSentence: 'HTML entities must not corrupt query strings.',
+      surroundingParagraph: 'HTML entities must not corrupt query strings.',
+      sourceUrl: queryUrl,
+      sourceTitle: 'Query Article',
+    });
+
+    const words = await listWords();
+    const md = exportToMarkdown(words, []);
+    expect(md).toContain(`[Query Article](${expectedEncodedDest})`);
+
+    const match = md.match(/\[Query Article\]\(([^)\r\n]+)\)/);
+    expect(match).not.toBeNull();
+    const serializedDest = match![1];
+    expect(serializedDest).toBe(expectedEncodedDest);
+
+    // Decode serialized Markdown destination through the browser HTML entity decoder
+    const decoder = document.createElement('textarea');
+    decoder.innerHTML = serializedDest;
+    expect(decoder.value).toBe(queryUrl);
+    expect(decoder.value).not.toContain('©');
+    expect(decoder.value).not.toContain('®');
   });
 });

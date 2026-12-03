@@ -421,4 +421,113 @@ describe('content runtime lifecycle & security (src/content/index.ts)', () => {
     });
     expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
   });
+
+  it('re-enrolls on persisted pageshow (BFCache restore), forwards refreshed settings + word scan, ignores non-persisted pageshow, and removes listener on teardown (Batch 3 F-010)', async () => {
+    let settingsCallCount = 0;
+    let scanVocabCallCount = 0;
+
+    sendMessageMock.mockImplementation(async (req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        settingsCallCount += 1;
+        const isRestored = settingsCallCount >= 2;
+        return {
+          ok: true,
+          data: {
+            ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+            settingsSyncVersion: isRestored ? 7 : 1,
+            preferredTranslationMode: isRestored ? 'chinese' : 'bilingual',
+            theme: isRestored ? 'dark' : 'system',
+            activeProviderFingerprint: 'fp:bfcache111122223333444455556666',
+          } satisfies ContentPublicSettings,
+        };
+      }
+      if (req.type === 'GET_SCAN_VOCABULARY') {
+        scanVocabCallCount += 1;
+        return {
+          ok: true,
+          data: scanVocabCallCount >= 2 ? [{ lemma: 'calm', inflections: ['calm'] }] : [],
+        };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'GET_PAGE_USAGE') return { ok: true, data: null };
+      return { ok: true, data: true };
+    });
+
+    await act(async () => {
+      await bootstrapContentRuntime();
+    });
+
+    await vi.waitFor(() => {
+      expect(getContentRuntimeState()?.phase).toBe('mounted');
+      expect(settingsCallCount).toBe(1);
+      expect(scanVocabCallCount).toBe(1);
+    });
+
+    const dispatchPageShow = (persisted: boolean): void => {
+      const ev = new Event('pageshow');
+      Object.defineProperty(ev, 'persisted', { value: persisted, configurable: true });
+      window.dispatchEvent(ev);
+    };
+
+    // Non-persisted pageshow MUST be ignored
+    await act(async () => {
+      dispatchPageShow(false);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(settingsCallCount).toBe(1);
+    expect(scanVocabCallCount).toBe(1);
+
+    // Persisted pageshow (BFCache restore) triggers GET_PUBLIC_SETTINGS re-enrollment,
+    // forwards PUBLIC_SETTINGS_UPDATED (preferredTranslationMode: 'chinese'), and refreshes word scan
+    await act(async () => {
+      dispatchPageShow(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await vi.waitFor(() => {
+      expect(settingsCallCount).toBeGreaterThanOrEqual(2);
+      expect(scanVocabCallCount).toBeGreaterThanOrEqual(2);
+      expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(1);
+    });
+    expect(document.querySelector('.lr-encounter-mark')?.textContent).toBe('Calm');
+
+    // Verify refreshed settings were applied to ContentApp (preferredTranslationMode -> 'chinese')
+    let toggleRes!: ReturnType<typeof vi.fn>;
+    await act(async () => {
+      toggleRes = emitMessage({ type: 'TOGGLE_BILINGUAL' }).sendResponse;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(toggleRes).toHaveBeenCalledWith({
+      ok: true,
+      enabled: true,
+      mode: 'chinese',
+    });
+
+    // Teardown MUST remove the pageshow listener cleanly (zero leaks)
+    await act(async () => {
+      const teardownEv = emitMessage({
+        type: 'TEARDOWN_CONTENT_INSTANCE',
+        reason: 'permission_revoked',
+      });
+      expect(teardownEv.sendResponse).toHaveBeenCalledWith({ ok: true });
+    });
+
+    const settingsCountAfterTeardown = settingsCallCount;
+    const scanCountAfterTeardown = scanVocabCallCount;
+
+    await act(async () => {
+      dispatchPageShow(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(settingsCallCount).toBe(settingsCountAfterTeardown);
+    expect(scanVocabCallCount).toBe(scanCountAfterTeardown);
+    expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
+  });
 });

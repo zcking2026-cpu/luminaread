@@ -4,6 +4,7 @@ import { DialogBubble } from '../../src/content/components/DialogBubble';
 import type {
   StreamDonePayload,
   StreamRequest,
+  TabSentenceSaveReceipt,
   TabWordSaveReceipt,
   TabWordView,
 } from '../../src/shared/types/messages';
@@ -494,7 +495,7 @@ describe('DialogBubble', () => {
     }
   });
 
-  it('bounds outbound FOLLOW_UP.history turns to MAX_FOLLOWUP_TURN_CHARS while preserving the full 4,500-char assistant reply in UI state (F-004)', async () => {
+  it('bounds outbound FOLLOW_UP.history turns to MAX_FOLLOWUP_TURN_CHARS while preserving the full 4,500-char assistant reply in UI state and manual word save (Batch 3 F-009)', async () => {
     let activeHandlers: {
       onDelta: (t: string) => void;
       onDone: (p: StreamDonePayload) => void;
@@ -579,7 +580,7 @@ describe('DialogBubble', () => {
       );
     }
 
-    // Complete second follow-up and verify manual save also bounds persisted followUpHistory turns
+    // Complete second follow-up and verify manual save preserves the FULL 4,500-char reply untruncated
     act(() => {
       activeHandlers!.onDone({ fullProse: '口语里常用 handle 或 deal with。' });
     });
@@ -591,7 +592,92 @@ describe('DialogBubble', () => {
       role: string;
       content: string;
     }>;
-    expect(savedHistory.every((turn) => turn.content.length <= MAX_FOLLOWUP_TURN_CHARS)).toBe(true);
-    expect(savedHistory[1].content.length).toBe(MAX_FOLLOWUP_TURN_CHARS);
+    expect(savedHistory).toHaveLength(4);
+    expect(savedHistory[1].content.length).toBe(4500);
+    expect(savedHistory[1].content).toBe(longAssistantReply);
+  });
+
+  it('preserves full 4,500-char reply on manual sentence save and reports explicit error feedback when manual save rejects (Batch 3 F-009)', async () => {
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onSaveSentence = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('PAYLOAD_TOO_LARGE: 追问内容超出上限'))
+      .mockResolvedValueOnce({
+        sentenceId: 'sent_long_1',
+        deduplicated: false,
+        undoToken: 'undo_sent_1',
+      } satisfies TabSentenceSaveReceipt);
+
+    render(
+      <DialogBubble
+        snapshot={{
+          ...sampleSnapshot,
+          text: 'What makes the argument compelling is not its novelty, but its restraint.',
+        }}
+        initialMode="sentence"
+        autoSave={false}
+        existingWord={null}
+        onClose={vi.fn()}
+        onOpenSettings={vi.fn()}
+        openStream={openStream}
+        onUndoTabSave={vi.fn()}
+        onSaveWordSense={vi.fn()}
+        onSaveSentence={onSaveSentence}
+      />,
+    );
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '长难句拆解完成。',
+        structuredSentence: {
+          translation: '让论证令人信服的是克制而非新奇。',
+          dissection: {
+            coreTrunk: 'What makes the argument compelling is not A, but B.',
+            clauses: [],
+            grammarPoints: ['not A, but B'],
+          },
+          extensions: {
+            patterns: [],
+            examples: [],
+          },
+        },
+      });
+    });
+
+    const input = screen.getByPlaceholderText(/继续追问/);
+    fireEvent.change(input, { target: { value: '展开讲讲这个句式。' } });
+    fireEvent.submit(input.closest('form')!);
+
+    const longAssistantReply = `SENT_PREFIX:${'解'.repeat(4476)}:SENT_SUFFIX`;
+    expect(longAssistantReply.length).toBe(4500);
+    act(() => {
+      activeHandlers!.onDone({ fullProse: longAssistantReply });
+    });
+
+    // First manual save rejects -> explicit user-visible failure feedback, button stays unsaved
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '+ 收录' }));
+    });
+    expect(onSaveSentence).toHaveBeenCalledTimes(1);
+    expect(onSaveSentence.mock.calls[0][0].followUpHistory[1].content).toBe(longAssistantReply);
+    expect(screen.getByText(/收录失败：PAYLOAD_TOO_LARGE/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '+ 收录' })).toBeInTheDocument();
+
+    // Retry manual save succeeds with full 4,500-char reply preserved and clears error feedback
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '+ 收录' }));
+    });
+    expect(onSaveSentence).toHaveBeenCalledTimes(2);
+    expect(onSaveSentence.mock.calls[1][0].followUpHistory[1].content).toBe(longAssistantReply);
+    expect(screen.queryByText(/收录失败/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /已收录/ })).toBeInTheDocument();
   });
 });

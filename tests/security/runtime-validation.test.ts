@@ -695,6 +695,7 @@ describe('fail-closed sender classification, active document binding, and capabi
   });
 
   it('tracks active documents and rejects STALE_DOCUMENT and PAGE_MISMATCH', async () => {
+    expect(await isDocumentCurrentForTab(10, 'doc-2')).toBe(false);
     await recordActiveDocument(10, { documentId: 'doc-2', url: 'https://example.com/b' });
     expect(await isDocumentCurrentForTab(10, 'doc-2')).toBe(true);
     expect(await isDocumentCurrentForTab(10, 'doc-1')).toBe(false);
@@ -744,6 +745,9 @@ describe('fail-closed sender classification, active document binding, and capabi
 
   it('enforces scoped encounterToken, one-time undoToken, record-bound followUpWriteToken, TTL, capacity, and tab revocation', async () => {
     const t0 = 1_700_000_000_000;
+    await recordActiveDocument(5, { documentId: 'doc-5', url: 'https://example.com/5' });
+    await recordActiveDocument(7, { documentId: 'doc-7', url: 'https://example.com/7' });
+    await recordActiveDocument(8, { url: 'https://example.com/8' });
 
     // Encounter token
     const enc = await issueEncounterToken(
@@ -1138,7 +1142,11 @@ describe('permissions controller and dynamic content-script lifecycle', () => {
       origin: 'https://api.openai.com',
       controller: siteController,
     });
+    await recordActiveDocument(101, { url: 'https://revoked-site.example.com/article' });
     const tabToken = await issueEncounterToken({ tabId: 101, wordId: 'w1', senseId: 's1' });
+    expect(await verifyEncounterToken(tabToken, { tabId: 101, wordId: 'w1', senseId: 's1' })).toBe(
+      true,
+    );
 
     // Revoke site origin
     const siteRes = await reconcilePermissionsChange({

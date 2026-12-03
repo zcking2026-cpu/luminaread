@@ -286,6 +286,27 @@ describe('validateLlmBaseUrl', () => {
       }
     }
   });
+
+  it('rejects Chrome DNR urlFilter metacharacters (*, |, ^) in raw or decoded model API paths (B1-F-003)', () => {
+    const dnrMetaUrls = [
+      'https://api.example.com/v1/*/chat',
+      'http://127.0.0.1:8080/v1^/chat',
+      'https://api.example.com/v1|foo',
+      'https://api.example.com/v1/%2a/chat',
+      'https://api.example.com/v1/%7Cfoo',
+      'http://127.0.0.1:8080/v1/%5E/chat',
+      'https://api.example.com/v1/%252a/chat',
+    ];
+
+    for (const url of dnrMetaUrls) {
+      const result = validateLlmBaseUrl(url);
+      expect(result.ok, `expected ${url} to be rejected`).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe('INVALID_URL');
+        expect(result.error).toBe('模型 API 路径不能包含通配或保留字符（*、|、^）。');
+      }
+    }
+  });
 });
 
 describe('resolveAndValidateLlmEndpoint', () => {

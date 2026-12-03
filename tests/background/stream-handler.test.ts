@@ -3,7 +3,7 @@ import { resetDbForTest } from '../../src/storage/db';
 import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { attachStreamPort } from '../../src/background/stream-handler';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
-import { resetTrustStateForTest } from '../../src/background/trust';
+import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
 import * as llmClientModule from '../../src/llm/client';
@@ -1153,6 +1153,7 @@ describe('background stream-handler', () => {
       ),
     );
 
+    await recordActiveDocument(1, { documentId: 'doc-clamp', url: 'https://tryhackme.com/room/1' });
     const mock = createMockPort(makeContentSender('https://tryhackme.com/room/1', 1, 'doc-clamp'));
     attachStreamPort(mock.port);
 
@@ -1473,6 +1474,7 @@ describe('background stream-handler', () => {
 
     try {
       // Delayed bypassCache batch still carrying gen 0 must fail PROFILE_MISMATCH before any LLM call
+      await recordActiveDocument(50, { documentId: 'doc-adm', url: pageUrl });
       const mockDelayed = createMockPort(makeContentSender(pageUrl, 50, 'doc-adm'));
       attachStreamPort(mockDelayed.port);
       mockDelayed.emitMessage({

@@ -22,8 +22,11 @@ import {
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
 import { attachStreamPort, STREAM_PORT_NAME } from '../../src/background/stream-handler';
 import {
+  clearActiveDocumentForTab,
+  getTrackedActiveDocumentForTab,
   isDocumentCurrentForTab,
   issueEncounterToken,
+  markTabNavigated,
   recordActiveDocument,
   resetTrustStateForTest,
   simulateWorkerRestartForTest,
@@ -480,6 +483,14 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
     }
 
     // Content GET_SETTINGS and GET_PUBLIC_SETTINGS project strictly to ContentPublicSettings
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY' && opts?.documentId === 'doc-settings-1') {
+          return { ok: true, ready: true };
+        }
+        return undefined;
+      },
+    );
     const content = makeContentSender('https://reader.example.com/article', 10, 'doc-settings-1');
     for (const req of [{ type: 'GET_SETTINGS' as const }, { type: 'GET_PUBLIC_SETTINGS' as const }]) {
       const res = await handleRuntimeMessage(req, content);
@@ -530,6 +541,14 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
 
     const tab10 = makeContentSender('https://public-blog.example.com/post', 10, 'doc-tab10');
     const tab20 = makeContentSender('https://other-site.example.com/post', 20, 'doc-tab20');
+    await recordActiveDocument(10, {
+      documentId: 'doc-tab10',
+      url: 'https://public-blog.example.com/post',
+    });
+    await recordActiveDocument(20, {
+      documentId: 'doc-tab20',
+      url: 'https://other-site.example.com/post',
+    });
 
     // GET_SCAN_VOCABULARY returns ONLY lemma + inflections
     const scanRes = await handleRuntimeMessage({ type: 'GET_SCAN_VOCABULARY' }, tab10);
@@ -570,6 +589,10 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
       11,
       'doc-same',
     );
+    await recordActiveDocument(11, {
+      documentId: 'doc-same',
+      url: 'https://private-health.example.com/other-page',
+    });
     const sameOriginWord = await handleRuntimeMessage(
       { type: 'GET_WORD_FOR_TAB', lemma: 'nuance' },
       sameOriginTab,
@@ -672,6 +695,8 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
   it('4. returns scoped save receipts from content UPSERT + stream autosave, issues undoToken ONLY on non-deduplicated saves, and enforces one-time tab-bound UNDO_TAB_SAVE', async () => {
     const tabA = makeContentSender('https://blog.example.com/a', 10, 'doc-a');
     const tabB = makeContentSender('https://blog.example.com/b', 20, 'doc-b');
+    await recordActiveDocument(10, { documentId: 'doc-a', url: 'https://blog.example.com/a' });
+    await recordActiveDocument(20, { documentId: 'doc-b', url: 'https://blog.example.com/b' });
 
     const wordInput = {
       lemma: 'candid',
@@ -834,6 +859,8 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
   it('5. enforces record-bound followUpWriteToken on content FOLLOW_UP streams before any LLM call', async () => {
     const tabA = makeContentSender('https://blog.example.com/a', 10, 'doc-fup-1');
     const tabB = makeContentSender('https://blog.example.com/b', 20, 'doc-fup-2');
+    await recordActiveDocument(10, { documentId: 'doc-fup-1', url: 'https://blog.example.com/a' });
+    await recordActiveDocument(20, { documentId: 'doc-fup-2', url: 'https://blog.example.com/b' });
 
     // Seed a cross-origin sentence directly in DB (no token issued to tabA)
     const foreignSentence = await upsertSentence({
@@ -962,6 +989,7 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
 
   it('6. restricts SET_DOCK_DOMAIN_HIDDEN from content to own hostname and supports popup targetTabId', async () => {
     const content = makeContentSender('https://docs.example.com/guide', 10, 'doc-dock');
+    await recordActiveDocument(10, { documentId: 'doc-dock', url: 'https://docs.example.com/guide' });
 
     // Foreign domain from content -> FORBIDDEN
     const foreignRes = await handleRuntimeMessage(
@@ -999,6 +1027,8 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
   it('7. rate-limits OPEN_STUDY_TAB from content scripts per tab with RATE_LIMITED', async () => {
     const tab10 = makeContentSender('https://reader.example.com/1', 10, 'doc-rate-1');
     const tab20 = makeContentSender('https://reader.example.com/2', 20, 'doc-rate-2');
+    await recordActiveDocument(10, { documentId: 'doc-rate-1', url: 'https://reader.example.com/1' });
+    await recordActiveDocument(20, { documentId: 'doc-rate-2', url: 'https://reader.example.com/2' });
 
     const first = await handleRuntimeMessage({ type: 'OPEN_STUDY_TAB', hash: 'notebook' }, tab10);
     expect(first).toEqual({ ok: true, data: true });
@@ -1021,6 +1051,14 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
 
     const staleSender = makeContentSender(urlA, 10, 'doc-old');
     const currentSender = makeContentSender(urlA, 10, 'doc-new');
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY' && opts?.documentId === 'doc-new') {
+          return { ok: true, ready: true };
+        }
+        return undefined;
+      },
+    );
 
     // Bootstrap active document to doc-new -> doc-old becomes stale
     const pubRes = await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, currentSender);
@@ -1321,6 +1359,9 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
     };
 
     // Tab 1: 3 streams succeed in acquiring slots
+    await recordActiveDocument(1, { documentId: 'doc-1', url: 'https://site-1.example.com/p' });
+    await recordActiveDocument(2, { documentId: 'doc-2', url: 'https://site-2.example.com/p' });
+    await recordActiveDocument(3, { documentId: 'doc-3', url: 'https://site-3.example.com/p' });
     const t1Ports = [openQuickStream(1, 1), openQuickStream(1, 2), openQuickStream(1, 3)];
     await vi.waitFor(() => {
       expect(getConcurrencySnapshot().byTab[1]).toBe(3);
@@ -1469,6 +1510,14 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
 
     const pageUrl = 'https://reader.example.com/article';
     openTabs = [makeTab(pageUrl, 10)];
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY' && opts?.documentId === 'doc-b2-f001') {
+          return { ok: true, ready: true };
+        }
+        return undefined;
+      },
+    );
     const content = makeContentSender(pageUrl, 10, 'doc-b2-f001');
 
     const pubSettingsRes = await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, content);
@@ -1690,6 +1739,10 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
     );
 
     const content = makeContentSender('https://reader.example.com/article', 10, 'doc-cancel-1');
+    await recordActiveDocument(10, {
+      documentId: 'doc-cancel-1',
+      url: 'https://reader.example.com/article',
+    });
     const port1 = createMockPort(content);
     attachStreamPort(port1.port);
     port1.emitMessage({
@@ -1770,6 +1823,14 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
 
     // 2. B2-F-006: cacheOnly profile expectation check independent of vault and network permission
     const pageUrl = 'https://reader.example.com/article';
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY' && opts?.documentId === 'doc-cache-only-f006') {
+          return { ok: true, ready: true };
+        }
+        return undefined;
+      },
+    );
     const content = makeContentSender(pageUrl, 10, 'doc-cache-only-f006');
     const styleRes = await handleRuntimeMessage(
       { type: 'SET_TRANSLATION_STYLE', style: 'concise' },
@@ -2139,5 +2200,246 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
       const scanAfterReload = await dispatchViaIndex({ type: 'GET_SCAN_VOCABULARY' }, tab10Sender);
       expect(scanAfterReload).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
     });
+  });
+
+  it('19. B2-F-002: fails closed with STALE_DOCUMENT when active-document record is missing (before enrollment or after cleanup)', async () => {
+    const pageUrl = 'https://reader.example.com/untracked';
+    openTabs = [makeTab(pageUrl, 10)];
+    const untracked = makeContentSender(pageUrl, 10, 'doc-untracked');
+
+    expect(await isDocumentCurrentForTab(10, 'doc-untracked')).toBe(false);
+
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const assertAllRoutesRejected = async () => {
+      expect(
+        await handleRuntimeMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl }, untracked),
+      ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+
+      expect(
+        await handleRuntimeMessage(
+          {
+            type: 'SAVE_PAGE_TRANSLATION_STATE',
+            pageUrl,
+            expectedPageUrl: pageUrl,
+            pageTitle: 'Untracked',
+            mode: 'bilingual',
+          },
+          untracked,
+        ),
+      ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+
+      expect(
+        await handleRuntimeMessage(
+          { type: 'CLEAR_PAGE_TRANSLATION_CACHE', pageUrl, expectedPageUrl: pageUrl },
+          untracked,
+        ),
+      ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+
+      expect(
+        await handleRuntimeMessage({ type: 'GET_PAGE_USAGE', pageUrl }, untracked),
+      ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+
+      const port = createMockPort(untracked);
+      attachStreamPort(port.port);
+      port.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Untracked text'],
+        pageTitle: 'Untracked',
+        pageUrl,
+        expectedPageUrl: pageUrl,
+      });
+      await vi.waitFor(() => {
+        expect(port.posted.some((e) => e.type === 'ERROR')).toBe(true);
+      });
+      expect(port.posted[0]).toMatchObject({ type: 'ERROR', code: 'STALE_DOCUMENT' });
+    };
+
+    // 1) Before any enrollment
+    await assertAllRoutesRejected();
+
+    // 2) After legitimate enrollment followed by tab cleanup (clearActiveDocumentForTab)
+    await recordActiveDocument(10, { documentId: 'doc-untracked', url: pageUrl });
+    expect(await isDocumentCurrentForTab(10, 'doc-untracked')).toBe(true);
+    await clearActiveDocumentForTab(10);
+    expect(await isDocumentCurrentForTab(10, 'doc-untracked')).toBe(false);
+
+    await assertAllRoutesRejected();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('20. B2-F-002: requires browser-backed tabs.get + documentId-targeted PING_CONTENT_READY confirmation for initial GET_PUBLIC_SETTINGS enrollment', async () => {
+    const pageUrl = 'https://reader.example.com/enroll-check';
+    const sender = makeContentSender(pageUrl, 10, 'doc-init-1');
+
+    // 1) chrome.tabs.get rejects (e.g. closed tab) -> STALE_DOCUMENT
+    openTabs = [];
+    tabsSendMessage.mockResolvedValue({ ok: true, ready: true });
+    expect(await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, sender)).toMatchObject({
+      ok: false,
+      code: 'STALE_DOCUMENT',
+    });
+    expect(await isDocumentCurrentForTab(10, 'doc-init-1')).toBe(false);
+
+    // 2) chrome.tabs.get omits tab.url -> STALE_DOCUMENT
+    openTabs = [{ ...makeTab(pageUrl, 10), url: undefined }];
+    expect(await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, sender)).toMatchObject({
+      ok: false,
+      code: 'STALE_DOCUMENT',
+    });
+    expect(await isDocumentCurrentForTab(10, 'doc-init-1')).toBe(false);
+
+    // 3) chrome.tabs.get returns a different URL -> STALE_DOCUMENT
+    openTabs = [makeTab('https://reader.example.com/other-page', 10)];
+    expect(await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, sender)).toMatchObject({
+      ok: false,
+      code: 'STALE_DOCUMENT',
+    });
+    expect(await isDocumentCurrentForTab(10, 'doc-init-1')).toBe(false);
+
+    // 4) chrome.tabs.get matches, but PING_CONTENT_READY fails for ctx.documentId -> STALE_DOCUMENT
+    openTabs = [makeTab(pageUrl, 10)];
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY' && opts?.documentId === 'doc-init-1') {
+          throw new Error('Receiving end does not exist');
+        }
+        return { ok: true, ready: true };
+      },
+    );
+    expect(await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, sender)).toMatchObject({
+      ok: false,
+      code: 'STALE_DOCUMENT',
+    });
+    expect(await isDocumentCurrentForTab(10, 'doc-init-1')).toBe(false);
+
+    // 5) Both chrome.tabs.get and documentId-targeted PING_CONTENT_READY confirm -> enrolls!
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY' && opts?.documentId === 'doc-init-1') {
+          return { ok: true, ready: true };
+        }
+        throw new Error('Receiving end does not exist');
+      },
+    );
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, sender)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'doc-init-1')).toBe(true);
+  });
+
+  it('21. B2-F-002: preserves needsRevalidation on ID-less ensureAndDispatchTabCommand readiness replies across same-URL reloads', async () => {
+    const urlA = 'https://reader.example.com/same-url';
+    openTabs = [makeTab(urlA, 10)];
+
+    let liveDocId = 'docA';
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY') {
+          if (opts?.documentId === undefined || opts.documentId === liveDocId) {
+            return { ok: true, ready: true };
+          }
+          throw new Error('Receiving end does not exist');
+        }
+        return { ok: true };
+      },
+    );
+
+    const senderA = makeContentSender(urlA, 10, 'docA');
+    const senderB = makeContentSender(urlA, 10, 'docB');
+
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderA)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(true);
+
+    // Same-URL reload begins (tabs.onUpdated status: 'loading' -> markTabNavigated)
+    await markTabNavigated(10);
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(false);
+
+    // ID-less PING_CONTENT_READY via ensureAndDispatchTabCommand MUST NOT clear needsRevalidation or re-authorize docA
+    const dispatchRes = await ensureAndDispatchTabCommand(10, { type: 'TOGGLE_BILINGUAL' });
+    expect(dispatchRes).toEqual({ delivered: true, injected: false });
+
+    const trackedMidReload = await getTrackedActiveDocumentForTab(10);
+    expect(trackedMidReload?.needsRevalidation).toBe(true);
+    expect(trackedMidReload?.documentId).toBe('docA');
+    expect(trackedMidReload?.supersededDocumentIds).toContain('docA');
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(false);
+    expect(
+      await handleRuntimeMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlA }, senderA),
+    ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+
+    // New document docB at the same URL completes live handshake -> enrolls, while docA remains STALE_DOCUMENT
+    liveDocId = 'docB';
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderB)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docB')).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(false);
+    expect(
+      await handleRuntimeMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlA }, senderB),
+    ).toMatchObject({ ok: true });
+    expect(
+      await handleRuntimeMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlA }, senderA),
+    ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+  });
+
+  it('22. B2-F-002: allows BFCache-restored document docA to re-enroll via GET_PUBLIC_SETTINGS while rejecting inactive docB as STALE_DOCUMENT', async () => {
+    const urlA = 'https://reader.example.com/bfcache-a';
+    const urlB = 'https://reader.example.com/bfcache-b';
+    let liveDocId = 'docA';
+
+    tabsSendMessage.mockImplementation(
+      async (_tabId: number, cmd: { type: string }, opts?: { documentId?: string }) => {
+        if (cmd.type === 'PING_CONTENT_READY') {
+          if (opts?.documentId === undefined || opts.documentId === liveDocId) {
+            return { ok: true, ready: true };
+          }
+          throw new Error('Receiving end does not exist');
+        }
+        return { ok: true };
+      },
+    );
+
+    const senderA = makeContentSender(urlA, 10, 'docA');
+    const senderB = makeContentSender(urlB, 10, 'docB');
+
+    // 1) Enroll docA on urlA
+    openTabs = [makeTab(urlA, 10)];
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderA)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(true);
+
+    // 2) Navigate to urlB -> docB becomes live and docA is superseded
+    await markTabNavigated(10);
+    liveDocId = 'docB';
+    openTabs = [makeTab(urlB, 10)];
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderB)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docB')).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(false);
+
+    // 3) Browser Back restores docA from BFCache (docA live again, docB inactive/frozen)
+    liveDocId = 'docA';
+    openTabs = [makeTab(urlA, 10)];
+
+    // Before re-enrollment, docA is still rejected; after GET_PUBLIC_SETTINGS re-enrollment, docA regains access and docB is STALE_DOCUMENT
+    expect(
+      await handleRuntimeMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlA }, senderA),
+    ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderA)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docA')).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'docB')).toBe(false);
+
+    expect(
+      await handleRuntimeMessage(
+        {
+          type: 'SAVE_PAGE_TRANSLATION_STATE',
+          pageUrl: urlA,
+          expectedPageUrl: urlA,
+          pageTitle: 'BFCache A',
+          mode: 'bilingual',
+        },
+        senderA,
+      ),
+    ).toMatchObject({ ok: true });
+    expect(
+      await handleRuntimeMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlB }, senderB),
+    ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
   });
 });

@@ -397,7 +397,7 @@ function pruneCapabilityTokens(now: number): void {
 
 function isDocumentCurrentForTabSync(tabId: number, documentId?: string): boolean {
   const tracked = activeDocuments.get(tabId);
-  if (!tracked) return true;
+  if (!tracked) return false;
   if (tracked.needsRevalidation) return false;
   if (documentId !== undefined && tracked.supersededDocumentIds?.includes(documentId)) {
     return false;
@@ -405,7 +405,7 @@ function isDocumentCurrentForTabSync(tabId: number, documentId?: string): boolea
   if (tracked.documentId !== undefined) {
     return documentId !== undefined && documentId === tracked.documentId;
   }
-  return true;
+  return documentId === undefined;
 }
 
 function appendSupersededDocumentId(
@@ -687,64 +687,37 @@ export function verifyAndEnrollContentDocument(
 
   return runTrustOp(async () => {
     if (typeof chrome !== 'undefined' && typeof chrome.tabs?.get === 'function') {
+      let tab: chrome.tabs.Tab | undefined;
       try {
-        const tab = await chrome.tabs.get(ctx.tabId);
-        if (tab && typeof tab.url === 'string') {
-          const safeCurrentUrl = sanitizeHttpUrl(tab.url);
-          const normalizedCurrentUrl = safeCurrentUrl ? normalizePageUrl(safeCurrentUrl) : '';
-          if (normalizedCurrentUrl !== normalizedCtxUrl) {
-            return staleDocumentFailure();
-          }
-        }
+        tab = await chrome.tabs.get(ctx.tabId);
       } catch {
-        // Tab lookup unavailable in minimal mock or closed concurrently
+        return staleDocumentFailure();
+      }
+      if (!tab || typeof tab.url !== 'string' || !tab.url.trim()) {
+        return staleDocumentFailure();
+      }
+      const safeCurrentUrl = sanitizeHttpUrl(tab.url);
+      const normalizedCurrentUrl = safeCurrentUrl ? normalizePageUrl(safeCurrentUrl) : '';
+      if (!normalizedCurrentUrl || normalizedCurrentUrl !== normalizedCtxUrl) {
+        return staleDocumentFailure();
       }
     }
 
     const tracked = activeDocuments.get(ctx.tabId);
+    if (tracked && tracked.documentId === ctx.documentId && !tracked.needsRevalidation) {
+      upsertActiveDocumentInMemory(ctx.tabId, {
+        ...(ctx.documentId !== undefined ? { documentId: ctx.documentId } : {}),
+        url: normalizedCtxUrl,
+      });
+      await persistTrustState();
+      return { ok: true };
+    }
+
     const hasSendMessage =
       typeof chrome !== 'undefined' && typeof chrome.tabs?.sendMessage === 'function';
 
-    if (!tracked) {
-      upsertActiveDocumentInMemory(ctx.tabId, {
-        documentId: ctx.documentId,
-        url: normalizedCtxUrl,
-      });
-      await persistTrustState();
-      return { ok: true };
-    }
-
-    if (ctx.documentId === undefined) {
-      if (tracked.documentId !== undefined) {
-        return staleDocumentFailure();
-      }
-      if (tracked.needsRevalidation) {
-        if (!hasSendMessage) {
-          return staleDocumentFailure();
-        }
-        const alive = await pingDocumentReady(ctx.tabId, { expectedUrl: ctx.tabUrl });
-        if (!alive) {
-          return staleDocumentFailure();
-        }
-      }
-      upsertActiveDocumentInMemory(ctx.tabId, {
-        url: normalizedCtxUrl,
-      });
-      await persistTrustState();
-      return { ok: true };
-    }
-
-    if (tracked.documentId === ctx.documentId && !tracked.needsRevalidation) {
-      upsertActiveDocumentInMemory(ctx.tabId, {
-        documentId: ctx.documentId,
-        url: normalizedCtxUrl,
-      });
-      await persistTrustState();
-      return { ok: true };
-    }
-
     if (hasSendMessage) {
-      if (tracked.documentId !== undefined && tracked.documentId !== ctx.documentId) {
+      if (tracked?.documentId !== undefined && tracked.documentId !== ctx.documentId) {
         const trackedAlive = await pingDocumentReady(ctx.tabId, {
           documentId: tracked.documentId,
         });
@@ -754,7 +727,7 @@ export function verifyAndEnrollContentDocument(
       }
 
       const candidateAlive = await pingDocumentReady(ctx.tabId, {
-        documentId: ctx.documentId,
+        ...(ctx.documentId !== undefined ? { documentId: ctx.documentId } : {}),
         expectedUrl: ctx.tabUrl,
       });
       if (!candidateAlive) {
@@ -762,7 +735,7 @@ export function verifyAndEnrollContentDocument(
       }
 
       upsertActiveDocumentInMemory(ctx.tabId, {
-        documentId: ctx.documentId,
+        ...(ctx.documentId !== undefined ? { documentId: ctx.documentId } : {}),
         url: normalizedCtxUrl,
       });
       await persistTrustState();
@@ -770,12 +743,21 @@ export function verifyAndEnrollContentDocument(
     }
 
     // Minimal unit mock fallback without chrome.tabs.sendMessage
-    if (tracked.supersededDocumentIds?.includes(ctx.documentId)) {
+    if (
+      ctx.documentId !== undefined &&
+      tracked?.supersededDocumentIds?.includes(ctx.documentId)
+    ) {
+      return staleDocumentFailure();
+    }
+    if (tracked?.needsRevalidation) {
+      return staleDocumentFailure();
+    }
+    if (tracked?.documentId !== undefined && ctx.documentId !== tracked.documentId) {
       return staleDocumentFailure();
     }
 
     upsertActiveDocumentInMemory(ctx.tabId, {
-      documentId: ctx.documentId,
+      ...(ctx.documentId !== undefined ? { documentId: ctx.documentId } : {}),
       url: normalizedCtxUrl,
     });
     await persistTrustState();

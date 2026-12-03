@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
 import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
-import { resetTrustStateForTest } from '../../src/background/trust';
+import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
 import {
@@ -456,6 +456,7 @@ describe('background router RPC', () => {
     });
 
     const contentSender = makeContentSender(room1, 5, 'doc-room1');
+    await recordActiveDocument(5, { documentId: 'doc-room1', url: room1 });
 
     // Spoofed same-origin write to room2 from tab at room1 is rejected fail-closed (PAGE_MISMATCH)
     const spoofSaveRes = await handleRuntimeMessage(
@@ -1059,6 +1060,7 @@ describe('background router RPC', () => {
     expect(await getTranslationCacheCount()).toBe(0);
 
     // Delayed clear carrying old gen 0 MUST fail PROFILE_MISMATCH (F-005)
+    await recordActiveDocument(5, { documentId: 'doc-x', url: pageX });
     const staleClear = await handleRuntimeMessage(
       {
         type: 'CLEAR_PAGE_TRANSLATION_CACHE',
@@ -1076,6 +1078,7 @@ describe('background router RPC', () => {
     }
 
     // Delayed scoped clear from pageX arriving after tab navigated to pageY MUST fail PAGE_MISMATCH
+    await recordActiveDocument(5, { documentId: 'doc-y', url: pageY });
     const wrongPageClear = await handleRuntimeMessage(
       {
         type: 'CLEAR_PAGE_TRANSLATION_CACHE',
@@ -1093,6 +1096,7 @@ describe('background router RPC', () => {
     }
 
     // Stale SAVE_PAGE_TRANSLATION_STATE carrying old gen 0 is also rejected
+    await recordActiveDocument(5, { documentId: 'doc-x', url: pageX });
     const staleSave = await handleRuntimeMessage(
       {
         type: 'SAVE_PAGE_TRANSLATION_STATE',

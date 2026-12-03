@@ -30,6 +30,8 @@ export const MAX_USER_NOTE_CHARS = 2000;
 export const MAX_FOLLOWUP_HISTORY_TURNS = 12;
 export const MAX_FOLLOWUP_TURN_CHARS = 3000;
 export const MAX_PERSISTED_FOLLOWUP_TURNS = 40;
+export const MAX_MANUAL_SAVE_FOLLOWUP_TURNS = 200;
+export const MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS = 32_000;
 
 // Settings collection bounds
 export const MAX_MUTED_DOMAINS = 200;
