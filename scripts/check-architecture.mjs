@@ -188,18 +188,65 @@ function resolveLocalModule(fromAbsPath, specifier, existingSet, aliasConfig) {
   return null;
 }
 
+const EXECUTABLE_HTML_SCRIPT_TYPES = new Set([
+  '',
+  'module',
+  'text/javascript',
+  'application/javascript',
+]);
+
+function stripInactiveHtmlBlocks(htmlContent) {
+  let sanitized = htmlContent.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  let prev;
+  do {
+    prev = sanitized;
+    sanitized = sanitized.replace(
+      /<(noscript|template|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
+      '',
+    );
+  } while (sanitized !== prev);
+  return sanitized;
+}
+
+function parseScriptTagAttributes(attrSource) {
+  let src = null;
+  let type = null;
+  const attrRegex = /([^\s"'=<>`/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let attrMatch;
+  while ((attrMatch = attrRegex.exec(attrSource)) !== null) {
+    const name = attrMatch[1].toLowerCase();
+    const value = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '';
+    if (name === 'src' && src === null) {
+      src = value;
+    } else if (name === 'type' && type === null) {
+      type = value;
+    }
+  }
+  return { src, type };
+}
+
 function extractHtmlLocalScriptRefs(htmlContent) {
   const refs = [];
-  const scriptTagRegex = /<script\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>/gi;
+  const seen = new Set();
+  const activeHtml = stripInactiveHtmlBlocks(htmlContent);
+  const scriptTagRegex = /<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
   let match;
-  while ((match = scriptTagRegex.exec(htmlContent)) !== null) {
-    const rawSrc = (match[1] ?? match[2] ?? '').trim();
+  while ((match = scriptTagRegex.exec(activeHtml)) !== null) {
+    const { src, type } = parseScriptTagAttributes(match[1]);
+    if (type !== null) {
+      const normalizedType = type.split(';')[0].trim().toLowerCase();
+      if (!EXECUTABLE_HTML_SCRIPT_TYPES.has(normalizedType)) {
+        continue;
+      }
+    }
+    const rawSrc = (src ?? '').trim();
     if (!rawSrc || rawSrc.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawSrc)) {
       continue;
     }
     const noQuery = rawSrc.split(/[?#]/)[0];
     const normalizedRel = toPosix(noQuery).replace(/^(?:\.\/|\/)+/, '');
-    if (normalizedRel.endsWith('.js')) {
+    if (normalizedRel.endsWith('.js') && !seen.has(normalizedRel)) {
+      seen.add(normalizedRel);
       refs.push(normalizedRel);
     }
   }

@@ -624,6 +624,64 @@ describe('Backup import followUpHistory preservation & aggregate byte cap (F-004
     });
     expect(oversizedSentenceTurns).toMatchObject({ ok: false, code: 'PAYLOAD_TOO_LARGE' });
   });
+
+  it('validateExportBundleJson accepts 2,048-char word/sense/sentence IDs and rejects 2,049-char IDs with PAYLOAD_TOO_LARGE (F-002)', () => {
+    const validId2048 = 'id_'.padEnd(2048, 'x');
+    const oversizedId2049 = 'id_'.padEnd(2049, 'x');
+    expect(validId2048).toHaveLength(2048);
+    expect(oversizedId2049).toHaveLength(2049);
+
+    const validBundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [
+        makeWord({
+          id: validId2048,
+          senses: [{ ...makeWord().senses[0], senseId: validId2048 }],
+        }),
+      ],
+      sentences: [makeSentence({ id: validId2048 })],
+    };
+    const validRes = validateExportBundleJson(JSON.stringify(validBundle));
+    expect(validRes.ok).toBe(true);
+
+    const oversizedWordIdBundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [makeWord({ id: oversizedId2049 })],
+      sentences: [],
+    };
+    expect(validateExportBundleJson(JSON.stringify(oversizedWordIdBundle))).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+
+    const oversizedSenseIdBundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [
+        makeWord({
+          senses: [{ ...makeWord().senses[0], senseId: oversizedId2049 }],
+        }),
+      ],
+      sentences: [],
+    };
+    expect(validateExportBundleJson(JSON.stringify(oversizedSenseIdBundle))).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+
+    const oversizedSentenceIdBundle: ExportBundle = {
+      version: 1,
+      exportedAt: 1_700_000_000_000,
+      words: [],
+      sentences: [makeSentence({ id: oversizedId2049 })],
+    };
+    expect(validateExportBundleJson(JSON.stringify(oversizedSentenceIdBundle))).toMatchObject({
+      ok: false,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+  });
 });
 
 describe('Duplicate senseId rejection and collision-safe merging (F-005)', () => {

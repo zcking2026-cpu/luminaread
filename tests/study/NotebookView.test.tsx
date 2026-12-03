@@ -398,4 +398,82 @@ describe('NotebookView', () => {
       expect(screen.getByText(`个人备注：${validDraft}`)).toBeInTheDocument();
     });
   });
+
+  it('displays load error banner with retry on initial RPC failure, disables exports until retry succeeds, then loads items and allows export', async () => {
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURLMock = vi.fn(() => 'blob:mock-retry-backup');
+    const revokeObjectURLMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    let failInitialLoad = true;
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req: { type: string; rawJson?: string }) => {
+      if (req.type === 'LIST_WORDS' && failInitialLoad) {
+        failInitialLoad = false;
+        throw new Error('IndexedDB 读取失败');
+      }
+      return baseImpl(req);
+    });
+
+    try {
+      render(<NotebookView onPracticeSentence={vi.fn()} />);
+
+      await waitFor(() => {
+        const alertBanner = screen.getByRole('alert');
+        expect(alertBanner).toHaveTextContent('IndexedDB 读取失败');
+        expect(screen.getByRole('button', { name: '重试加载' })).toBeInTheDocument();
+      });
+
+      const exportJsonBtn = screen.getByRole('button', { name: '导出 JSON 备份' });
+      const exportMdBtn = screen.getByRole('button', { name: '导出 Markdown' });
+      expect(exportJsonBtn).toBeDisabled();
+      expect(exportMdBtn).toBeDisabled();
+      expect(screen.queryByText(/暂无匹配的生词记录/)).not.toBeInTheDocument();
+
+      fireEvent.click(exportJsonBtn);
+      fireEvent.click(exportMdBtn);
+      expect(createObjectURLMock).not.toHaveBeenCalled();
+      expect(anchorClickSpy).not.toHaveBeenCalled();
+      expect(screen.queryByText(/已导出/)).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: '重试加载' }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        expect(screen.getByText('address')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: '导出 JSON 备份' })).toBeEnabled();
+        expect(screen.getByRole('button', { name: '导出 Markdown' })).toBeEnabled();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
+      expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('已导出完整 JSON 备份。')).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', {
+        value: origCreateObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        value: origRevokeObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      anchorClickSpy.mockRestore();
+    }
+  });
 });

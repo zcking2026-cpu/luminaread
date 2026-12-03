@@ -308,5 +308,43 @@ describe('architecture DAG & boundary checker', () => {
     } finally {
       fs.rmSync(sharedEntryRoot, { recursive: true, force: true });
     }
+
+    // (e) Shared active entry masked by commented-out, noscript/template/textarea, or non-JS script tags -> still fails
+    const decoyEntryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-dist-e-'));
+    try {
+      writeFixtureFiles(decoyEntryRoot, {
+        'src/shared/ok.ts': `export const ok = true;\n`,
+        'dist/content.js': `console.log('content clean');\n`,
+        'dist/popup.html': `<!doctype html><html><head><script type="module" src="/assets/shared-entry.js"></script></head></html>`,
+        'dist/study.html': [
+          '<!doctype html><html><head>',
+          '<!-- <script type="module" src="./assets/fake-study.js"></script> -->',
+          '<script type="application/json" src="./assets/fake-data.js"></script>',
+          '<noscript><script src="./assets/fake-noscript.js"></script></noscript>',
+          '<template><script type="module" src="./assets/fake-template.js"></script></template>',
+          '<textarea><script src="./assets/fake-textarea.js"></script></textarea>',
+          '<script type="module" src="/assets/shared-entry.js"></script>',
+          '</head></html>',
+        ].join(''),
+        'dist/assets/shared-entry.js': `console.log('same bundle');\n`,
+        'dist/assets/fake-study.js': `console.log('fake study');\n`,
+        'dist/assets/fake-data.js': `console.log('fake data');\n`,
+        'dist/assets/fake-noscript.js': `console.log('fake noscript');\n`,
+        'dist/assets/fake-template.js': `console.log('fake template');\n`,
+        'dist/assets/fake-textarea.js': `console.log('fake textarea');\n`,
+      });
+
+      const decoyRes = checkArchitecture({
+        rootDir: decoyEntryRoot,
+        checkDist: true,
+        enforceLineLimits: false,
+      });
+      expect(decoyRes.ok).toBe(false);
+      expect(
+        decoyRes.distViolations.some((v: string) => v.includes('distinct entry JS assets')),
+      ).toBe(true);
+    } finally {
+      fs.rmSync(decoyEntryRoot, { recursive: true, force: true });
+    }
   });
 });

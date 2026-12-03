@@ -13,6 +13,7 @@ export interface NotebookViewProps {
 }
 
 type SubView = 'words' | 'sentences' | 'articles';
+type LoadState = 'loading' | 'loaded' | 'error';
 
 function SafeExternalLink({
   url,
@@ -121,6 +122,8 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
   const [subView, setSubView] = useState<SubView>('words');
   const [words, setWords] = useState<WordEntry[]>([]);
   const [sentences, setSentences] = useState<SentenceEntry[]>([]);
+  const [loadState, setLoadState] = useState<LoadState>('loading');
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [masteryFilter, setMasteryFilter] = useState<'all' | 'learning' | 'mastered'>('all');
   const [statusMsg, setStatusMsg] = useState<{ kind: 'calm' | 'warn'; text: string } | null>(null);
@@ -128,14 +131,27 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
   const [noteDraft, setNoteDraft] = useState('');
   const [savingNote, setSavingNote] = useState(false);
 
-  const reload = useCallback(async () => {
-    const [w, s] = await Promise.all([
-      sendBgMessage<WordEntry[]>({ type: 'LIST_WORDS' }),
-      sendBgMessage<SentenceEntry[]>({ type: 'LIST_SENTENCES' }),
-    ]);
-    setWords(w);
-    setSentences(s);
-    onDataChanged?.();
+  const reload = useCallback(async (): Promise<boolean> => {
+    setLoadState((prev) => (prev === 'loaded' ? 'loaded' : 'loading'));
+    setLoadError(null);
+    try {
+      const [w, s] = await Promise.all([
+        sendBgMessage<WordEntry[]>({ type: 'LIST_WORDS' }),
+        sendBgMessage<SentenceEntry[]>({ type: 'LIST_SENTENCES' }),
+      ]);
+      setWords(w);
+      setSentences(s);
+      setLoadError(null);
+      setLoadState('loaded');
+      onDataChanged?.();
+      return true;
+    } catch (err) {
+      setLoadState('error');
+      setLoadError(
+        err instanceof Error && err.message ? err.message : '加载学习记录失败，请稍后重试。',
+      );
+      return false;
+    }
   }, [onDataChanged]);
 
   useEffect(() => {
@@ -258,11 +274,18 @@ function readFileAsText(file: File): Promise<string> {
         type: 'IMPORT_NOTEBOOK_BUNDLE',
         rawJson: text,
       });
-      await reload();
+      const reloaded = await reload();
       const sanitizedHint =
         res.sanitizedUrlsCount > 0
           ? `（已安全过滤 ${res.sanitizedUrlsCount} 条无效来源链接）`
           : '';
+      if (!reloaded) {
+        setStatusMsg({
+          kind: 'warn',
+          text: `恢复成功（新增 ${res.wordsAdded} 个生词、合并 ${res.wordsMerged} 个生词、导入 ${res.sentencesAdded} 条长难句${sanitizedHint}），但刷新列表失败，请点击“重试加载”。`,
+        });
+        return;
+      }
       setStatusMsg({
         kind: 'calm',
         text: `恢复成功：新增 ${res.wordsAdded} 个生词、合并 ${res.wordsMerged} 个生词、导入 ${res.sentencesAdded} 条长难句。${sanitizedHint}`,
@@ -282,12 +305,20 @@ function readFileAsText(file: File): Promise<string> {
   };
 
   const handleExportMd = () => {
+    if (loadState !== 'loaded') {
+      setStatusMsg({ kind: 'warn', text: '学习记录尚未加载完成，暂无法导出。' });
+      return;
+    }
     const md = exportToMarkdown(words, sentences);
     triggerDownload(md, `luminaread-notes-${new Date().toISOString().slice(0, 10)}.md`, 'text/markdown;charset=utf-8');
     setStatusMsg({ kind: 'calm', text: '已导出 Markdown 学习笔记。' });
   };
 
   const handleExportJson = () => {
+    if (loadState !== 'loaded') {
+      setStatusMsg({ kind: 'warn', text: '学习记录尚未加载完成，暂无法导出。' });
+      return;
+    }
     const json = exportToJson({ version: 1, exportedAt: Date.now(), words, sentences });
     const byteLength = new TextEncoder().encode(json).byteLength;
     triggerDownload(
@@ -332,9 +363,16 @@ function readFileAsText(file: File): Promise<string> {
           patch: { userNote: trimmed },
         });
       }
-      await reload();
+      const reloaded = await reload();
       setEditingNoteKey(null);
-      setStatusMsg((prev) => (prev?.kind === 'warn' ? null : prev));
+      if (!reloaded) {
+        setStatusMsg({
+          kind: 'warn',
+          text: '备注已保存，但刷新列表失败，请点击“重试加载”。',
+        });
+      } else {
+        setStatusMsg((prev) => (prev?.kind === 'warn' ? null : prev));
+      }
     } catch (err) {
       const msg = err instanceof Error && err.message ? err.message : '请稍后重试。';
       setStatusMsg({
@@ -375,10 +413,20 @@ function readFileAsText(file: File): Promise<string> {
           </div>
 
           <div className="study-row">
-            <button type="button" className="study-btn" onClick={handleExportMd}>
+            <button
+              type="button"
+              className="study-btn"
+              disabled={loadState !== 'loaded'}
+              onClick={handleExportMd}
+            >
               导出 Markdown
             </button>
-            <button type="button" className="study-btn" onClick={handleExportJson}>
+            <button
+              type="button"
+              className="study-btn"
+              disabled={loadState !== 'loaded'}
+              onClick={handleExportJson}
+            >
               导出 JSON 备份
             </button>
             <label className="study-btn" style={{ cursor: 'pointer' }}>
@@ -419,6 +467,21 @@ function readFileAsText(file: File): Promise<string> {
           )}
         </div>
 
+        {loadError && (
+          <div className="study-notice study-notice--warn" role="alert">
+            <div className="study-row study-row--between" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <span>加载失败：{loadError}</span>
+              <button
+                type="button"
+                className="study-btn study-btn--primary"
+                onClick={() => void reload()}
+              >
+                重试加载
+              </button>
+            </div>
+          </div>
+        )}
+
         {statusMsg && (
           <div className={`study-notice ${statusMsg.kind === 'warn' ? 'study-notice--warn' : ''}`}>
             {statusMsg.text}
@@ -429,7 +492,11 @@ function readFileAsText(file: File): Promise<string> {
       {subView === 'words' &&
         (filteredWords.length === 0 ? (
           <div className="study-card study-muted">
-            暂无匹配的生词记录。在英文网页划词后按快捷键（默认 Alt+Q）即可结合文章上下文学习并自动收录。
+            {loadState === 'loading'
+              ? '正在加载学习记录…'
+              : loadState === 'error'
+                ? '暂未能加载生词记录，请点击上方“重试加载”。'
+                : '暂无匹配的生词记录。在英文网页划词后按快捷键（默认 Alt+Q）即可结合文章上下文学习并自动收录。'}
           </div>
         ) : (
           filteredWords.map((word) => (
@@ -594,7 +661,11 @@ function readFileAsText(file: File): Promise<string> {
       {subView === 'sentences' &&
         (filteredSentences.length === 0 ? (
           <div className="study-card study-muted">
-            暂无匹配的长难句记录。在英文网页选中长难句后按快捷键（默认 Alt+Q）即可拆解并自动收录。
+            {loadState === 'loading'
+              ? '正在加载学习记录…'
+              : loadState === 'error'
+                ? '暂未能加载长难句记录，请点击上方“重试加载”。'
+                : '暂无匹配的长难句记录。在英文网页选中长难句后按快捷键（默认 Alt+Q）即可拆解并自动收录。'}
           </div>
         ) : (
           filteredSentences.map((s) => {
@@ -713,7 +784,13 @@ function readFileAsText(file: File): Promise<string> {
 
       {subView === 'articles' &&
         (articleGroups.length === 0 ? (
-          <div className="study-card study-muted">暂无按文章归档的学习记录。</div>
+          <div className="study-card study-muted">
+            {loadState === 'loading'
+              ? '正在加载学习记录…'
+              : loadState === 'error'
+                ? '暂未能加载按文章归档记录，请点击上方“重试加载”。'
+                : '暂无按文章归档的学习记录。'}
+          </div>
         ) : (
           articleGroups.map((group) => (
             <article key={group.sourceUrl || group.sourceTitle} className="study-card">

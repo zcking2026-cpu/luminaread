@@ -519,7 +519,7 @@ function validateWordSense(
   }
 
   const senseId = validateString(raw.senseId, `${field}.senseId`, {
-    maxLen: forBackup ? undefined : MAX_ID_CHARS,
+    maxLen: forBackup ? MAX_PERSISTED_RECORD_ID_CHARS : MAX_ID_CHARS,
     nonEmpty: true,
   });
   if (!senseId.ok) return senseId;
@@ -667,7 +667,7 @@ function validateWordEntry(
   }
 
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: forBackup ? undefined : MAX_ID_CHARS,
+    maxLen: forBackup ? MAX_PERSISTED_RECORD_ID_CHARS : MAX_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
@@ -749,7 +749,7 @@ function validateSentenceEntry(
   }
 
   const id = validateString(raw.id, `${field}.id`, {
-    maxLen: forBackup ? undefined : MAX_ID_CHARS,
+    maxLen: forBackup ? MAX_PERSISTED_RECORD_ID_CHARS : MAX_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
