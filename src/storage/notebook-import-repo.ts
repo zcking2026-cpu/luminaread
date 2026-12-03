@@ -1,6 +1,5 @@
 import type { ImportNotebookResult } from '../shared/types/messages';
-import type { SentenceEntry, WordEntry } from '../shared/types/models';
-import type { ExportBundle } from '../shared/utils/export';
+import type { ExportBundle, SentenceEntry, WordEntry } from '../shared/types/models';
 import { normalizeLemma } from '../shared/utils/text';
 import {
   validateExportBundleJson,

@@ -1,14 +1,9 @@
-import type { SentenceEntry, WordEntry } from '../types/models';
+import type { ExportBundle, SentenceEntry, WordEntry } from '../types/models';
 import { validateExportBundleJson } from '../validation/runtime-schemas';
 import { sanitizeHttpUrl } from '../validation/url-security';
 import { MASTERY_LABELS } from './mastery';
 
-export interface ExportBundle {
-  version: 1;
-  exportedAt: number;
-  words: WordEntry[];
-  sentences: SentenceEntry[];
-}
+export type { ExportBundle };
 
 function encodeMarkdownLinkDestination(url: string): string {
   return url

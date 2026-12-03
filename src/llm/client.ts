@@ -1,5 +1,27 @@
-import { acquireEndpointUse } from '../background/dnr';
 import type { ProviderConfig } from '../shared/types/settings';
+
+export type EndpointUseGuard = (
+  baseUrl: string,
+  stripOriginHeader: boolean,
+) => Promise<() => void>;
+
+const NOOP_RELEASE = (): void => {};
+
+let registeredEndpointUseGuard: EndpointUseGuard | null = null;
+
+export function setLlmEndpointUseGuard(guard: EndpointUseGuard | null): void {
+  registeredEndpointUseGuard = guard;
+}
+
+async function acquireRegisteredEndpointUse(
+  baseUrl: string,
+  stripOriginHeader: boolean,
+  override?: EndpointUseGuard,
+): Promise<() => void> {
+  const guard = override ?? registeredEndpointUseGuard;
+  if (!guard) return NOOP_RELEASE;
+  return guard(baseUrl, stripOriginHeader);
+}
 import {
   estimateMessagesTokens,
   estimateTextTokens,
@@ -249,7 +271,7 @@ export function createLlmClient(config: ProviderConfig) {
     let responseAccepted = false;
     let accumulatedText = '';
     let capturedRawUsage: RawUsage | null = null;
-    const releaseEndpointUse = await acquireEndpointUse(
+    const releaseEndpointUse = await acquireRegisteredEndpointUse(
       urlCheck.normalizedBaseUrl,
       Boolean(config.stripOriginHeader),
     );
@@ -347,7 +369,7 @@ export function createLlmClient(config: ProviderConfig) {
       return [];
     }
 
-    const releaseEndpointUse = await acquireEndpointUse(
+    const releaseEndpointUse = await acquireRegisteredEndpointUse(
       urlCheck.normalizedBaseUrl,
       Boolean(config.stripOriginHeader),
     );

@@ -9,6 +9,7 @@ import type {
 import type {
   ClauseNode,
   Distractor,
+  ExportBundle,
   FollowUpMessage,
   SentenceDissection,
   SentenceEntry,
@@ -30,7 +31,6 @@ import type {
   ThemePreference,
   TranslationStyle,
 } from '../types/settings';
-import type { ExportBundle } from '../utils/export';
 import { MASTERY_MAX } from '../utils/mastery';
 import type { ModelPrice } from '../types/pricing';
 import { normalizeLemma } from '../utils/text';

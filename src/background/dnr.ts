@@ -1,3 +1,4 @@
+import { setLlmEndpointUseGuard } from '../llm/client';
 import { AppError } from '../shared/errors';
 import type {
   ProviderConfig,
@@ -715,4 +716,7 @@ export function resetDnrStateForTest(): void {
   suppressedCommittedById.clear();
   activeEndpointUses.clear();
   drainWaiters.clear();
+  setLlmEndpointUseGuard(acquireEndpointUse);
 }
+
+setLlmEndpointUseGuard(acquireEndpointUse);

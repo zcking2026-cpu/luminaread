@@ -103,3 +103,10 @@ export interface ReviewLog {
   reflection?: string;
   reviewedAt: number;
 }
+
+export interface ExportBundle {
+  version: 1;
+  exportedAt: number;
+  words: WordEntry[];
+  sentences: SentenceEntry[];
+}
