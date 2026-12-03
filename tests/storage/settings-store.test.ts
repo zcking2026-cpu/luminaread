@@ -1,6 +1,8 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { PUBLIC_SETTINGS_STORAGE_KEY } from '../../src/shared/types/settings';
 import {
   loadSettings,
+  resetSettingsStoreForTest,
   saveSettings,
   setDockDomainHidden,
   setFloatingDockTopRatio,
@@ -8,6 +10,9 @@ import {
 } from '../../src/storage/settings-store';
 
 describe('settings-store defaults, Magpie migration, sanitization, and serialized saves', () => {
+  beforeEach(async () => {
+    await resetSettingsStoreForTest();
+  });
   it('defaults to local Magpie gateway at http://127.0.0.1:3425/v1 with codex/gpt-6.2-sol and dock/pricing defaults', async () => {
     vi.stubGlobal('chrome', {
       storage: {
@@ -124,8 +129,11 @@ describe('settings-store defaults, Magpie migration, sanitization, and serialize
     const unhidden = await setDockDomainHidden('docs.example.com', false);
     expect(unhidden.hiddenDockDomains).toEqual([]);
 
+    // Never stores raw apiKey in chrome.storage.local
+    expect(JSON.stringify(store)).not.toContain('"apiKey"');
+
     // Sanitizes corrupted stored values on loadSettings()
-    store['luminaread_settings_v1'] = {
+    store[PUBLIC_SETTINGS_STORAGE_KEY] = {
       floatingDockTopRatio: Number.NaN,
       hiddenDockDomains: [' Example.com ', 'example.com', 123],
       customModelPricing: {

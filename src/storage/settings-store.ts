@@ -1,119 +1,731 @@
 import {
-  DEFAULT_SETTINGS,
+  DEFAULT_PUBLIC_SETTINGS,
+  LEGACY_SETTINGS_STORAGE_KEY,
+  PUBLIC_SETTINGS_STORAGE_KEY,
+  type AdminSettingsView,
+  type ApiKeyAction,
+  type BilingualStyle,
+  type ContentPublicSettings,
+  type ProviderConfig,
+  type ProviderType,
+  type PublicProviderConfig,
+  type PublicProviderPatch,
+  type PublicSettings,
+  type PublicSettingsPatch,
   type Settings,
+  type SiteAutoAttachSettings,
+  type ThemePreference,
   type TranslationStyle,
 } from '../shared/types/settings';
 import { isValidModelPrice, type ModelPrice } from '../shared/utils/pricing';
-import { makeTranslationCacheProfile } from '../shared/utils/url';
+import { makeProviderFingerprint, makeTranslationCacheProfile } from '../shared/utils/url';
+import {
+  MAX_CUSTOM_MODEL_PRICING,
+  MAX_HIDDEN_DOCK_DOMAINS,
+  MAX_MUTED_DOMAINS,
+  MAX_SITE_AUTO_ATTACH_ORIGINS,
+} from '../shared/validation/limits';
+import { normalizeOriginPattern, validateLlmBaseUrl } from '../shared/validation/url-security';
 import { getDb } from './db';
+import {
+  getLatestSecretRevision,
+  getSecretRevision,
+  maskApiKeyHint,
+  migrateLegacySecretsStage,
+  pruneSecretRevisions,
+  resetSecretVaultForTest,
+  stageSecretRevision,
+  verifyAndReadSecret,
+  type LegacySecretMigrationEntry,
+  type SecretSlot,
+  type StoredSecretRevision,
+} from './secret-vault';
 
-const SETTINGS_KEY = 'luminaread_settings_v1';
 const MIN_DOCK_TOP_RATIO = 0.08;
 const MAX_DOCK_TOP_RATIO = 0.9;
+const MAX_DOMAIN_LENGTH = 253;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const DEFAULT_FAST_PUBLIC_PROVIDER: PublicProviderConfig = {
+  id: 'fast',
+  name: '快速翻译模型',
+  type: 'openai-compatible',
+  baseUrl: '',
+  model: '',
+  stripOriginHeader: false,
+  hasApiKey: false,
+  apiKeyHint: '',
+  credentialRevision: 0,
+};
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+interface AccessLevelCapableStorage {
+  setAccessLevel?: (accessOptions: {
+    accessLevel: 'TRUSTED_CONTEXTS' | 'TRUSTED_AND_UNTRUSTED_CONTEXTS';
+  }) => Promise<void>;
+}
+
+export type ResolveRuntimeProviderResult =
+  | { ok: true; provider: ProviderConfig | null }
+  | { ok: false; code: 'CREDENTIAL_MISMATCH' | 'INVALID_URL'; error: string };
+
+export type ResolveDiagnosticProviderResult =
+  | { ok: true; provider: ProviderConfig }
+  | { ok: false; code: 'CREDENTIAL_MISMATCH' | 'INVALID_URL'; error: string };
 
 let profileOpQueue: Promise<unknown> = Promise.resolve();
+let initPromise: Promise<{ storageAccessRestricted: boolean }> | null = null;
+let initializedStorageRef: chrome.storage.LocalStorageArea | null = null;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getChromeLocalStorage(): chrome.storage.LocalStorageArea | null {
+  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+    return chrome.storage.local;
+  }
+  return null;
+}
+
+function rotr32(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
+}
+
+function sha256HexSync(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  const highBits = Math.floor(bitLen / 0x100000000);
+  const lowBits = bitLen >>> 0;
+  view.setUint32(paddedLen - 8, highBits, false);
+  view.setUint32(paddedLen - 4, lowBits, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+/**
+ * Deterministic, opaque provider fingerprint that never exposes raw baseUrl
+ * (e.g. internal LAN or private gateway URLs) to untrusted content scripts.
+ */
+export function makePublicProviderFingerprint(
+  provider: Pick<PublicProviderConfig, 'type' | 'baseUrl' | 'model'>,
+): string {
+  const canonical = makeProviderFingerprint(provider);
+  return `fp:${sha256HexSync(canonical).slice(0, 32)}`;
+}
+
+function deriveActiveModelLabel(
+  provider: Pick<PublicProviderConfig, 'model' | 'name'>,
+): string {
+  return provider.model.trim() || provider.name.trim() || '未配置模型';
+}
+
+function deriveBoundOrigin(baseUrl: string): string {
+  const validated = validateLlmBaseUrl(baseUrl);
+  if (validated.ok) {
+    return validated.origin;
+  }
+  try {
+    const parsed = new URL(baseUrl.trim());
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : '';
+  } catch {
+    return '';
+  }
+}
 
 function clampDockTopRatio(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return DEFAULT_SETTINGS.floatingDockTopRatio;
+    return DEFAULT_PUBLIC_SETTINGS.floatingDockTopRatio;
   }
   return Math.min(MAX_DOCK_TOP_RATIO, Math.max(MIN_DOCK_TOP_RATIO, value));
 }
 
-function sanitizeCustomModelPricing(raw: unknown): Record<string, ModelPrice> {
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return {};
+function sanitizeNonNegativeInt(value: unknown, fallback = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return fallback;
   }
-  const clean: Record<string, ModelPrice> = {};
-  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-    const trimmedKey = key.trim();
-    if (!trimmedKey) continue;
-    if (isValidModelPrice(val)) {
-      clean[trimmedKey] = {
-        inputPerMillionUsd: val.inputPerMillionUsd,
-        outputPerMillionUsd: val.outputPerMillionUsd,
-      };
-    }
-  }
-  return clean;
+  return Math.floor(value);
 }
 
-function sanitizeHiddenDockDomains(raw: unknown): string[] {
+function sanitizeTheme(value: unknown): ThemePreference {
+  if (value === 'light' || value === 'dark' || value === 'system') {
+    return value;
+  }
+  return DEFAULT_PUBLIC_SETTINGS.theme;
+}
+
+function sanitizeBilingualStyle(value: unknown): BilingualStyle {
+  if (value === 'bordered' || value === 'subtle') {
+    return value;
+  }
+  return DEFAULT_PUBLIC_SETTINGS.bilingualStyle;
+}
+
+function sanitizePreferredTranslationMode(value: unknown): 'bilingual' | 'chinese' {
+  if (value === 'chinese' || value === 'bilingual') {
+    return value;
+  }
+  return DEFAULT_PUBLIC_SETTINGS.preferredTranslationMode;
+}
+
+function sanitizeTranslationStyle(value: unknown): TranslationStyle {
+  if (value === 'concise' || value === 'standard') {
+    return value;
+  }
+  return DEFAULT_PUBLIC_SETTINGS.translationStyle;
+}
+
+function sanitizeProviderType(value: unknown, fallback: ProviderType): ProviderType {
+  if (value === 'openai-compatible' || value === 'gemini' || value === 'anthropic') {
+    return value;
+  }
+  return fallback;
+}
+
+function sanitizeDomainList(raw: unknown, maxItems: number): string[] {
   if (!Array.isArray(raw)) {
-    return [...DEFAULT_SETTINGS.hiddenDockDomains];
+    return [];
   }
   const seen = new Set<string>();
   for (const item of raw) {
+    if (seen.size >= maxItems) break;
     if (typeof item === 'string') {
       const normalized = item.trim().toLowerCase();
-      if (normalized) seen.add(normalized);
+      if (normalized && normalized.length <= MAX_DOMAIN_LENGTH) {
+        seen.add(normalized);
+      }
     }
   }
   return Array.from(seen);
 }
 
-function sanitizeProfileGeneration(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
-    return DEFAULT_SETTINGS.profileGeneration;
+function sanitizeCustomModelPricing(raw: unknown): Record<string, ModelPrice> {
+  if (!isPlainRecord(raw)) {
+    return {};
   }
-  return Math.floor(value);
+  const clean: Record<string, ModelPrice> = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(raw)) {
+    if (count >= MAX_CUSTOM_MODEL_PRICING) break;
+    const trimmedKey = key.trim();
+    if (!trimmedKey || FORBIDDEN_RECORD_KEYS.has(trimmedKey)) continue;
+    if (isValidModelPrice(val)) {
+      clean[trimmedKey] = {
+        inputPerMillionUsd: val.inputPerMillionUsd,
+        outputPerMillionUsd: val.outputPerMillionUsd,
+      };
+      count += 1;
+    }
+  }
+  return clean;
 }
 
-function mergeSettings(raw: Partial<Settings> | undefined): Settings {
-  if (!raw) return structuredClone(DEFAULT_SETTINGS);
-  const primaryProvider = {
-    ...DEFAULT_SETTINGS.primaryProvider,
-    ...(raw.primaryProvider ?? {}),
-  };
+function sanitizeSiteAutoAttach(raw: unknown): SiteAutoAttachSettings {
+  if (!isPlainRecord(raw)) {
+    return { allSites: false, origins: [] };
+  }
+  const allSites = typeof raw.allSites === 'boolean' ? raw.allSites : false;
+  const origins: string[] = [];
+  if (Array.isArray(raw.origins)) {
+    const seen = new Set<string>();
+    for (const item of raw.origins) {
+      if (seen.size >= MAX_SITE_AUTO_ATTACH_ORIGINS) break;
+      if (typeof item !== 'string') continue;
+      const pattern = normalizeOriginPattern(item);
+      if (pattern && !seen.has(pattern)) {
+        seen.add(pattern);
+        origins.push(pattern);
+      }
+    }
+  }
+  return { allSites, origins };
+}
+
+function applyLegacyMagpieMigration<T extends { id: string; name: string; baseUrl: string; model: string }>(
+  provider: T,
+): T {
   // Migrate initial placeholder local-magpie (8000 / sol6.2) to actual local Magpie (3425 / codex/gpt-6.2-sol)
   if (
-    primaryProvider.id === 'local-magpie' &&
-    primaryProvider.baseUrl === 'http://127.0.0.1:8000/v1' &&
-    primaryProvider.model === 'sol6.2'
+    provider.id === 'local-magpie' &&
+    provider.baseUrl === 'http://127.0.0.1:8000/v1' &&
+    provider.model === 'sol6.2'
   ) {
-    primaryProvider.baseUrl = DEFAULT_SETTINGS.primaryProvider.baseUrl;
-    primaryProvider.model = DEFAULT_SETTINGS.primaryProvider.model;
-    primaryProvider.name = DEFAULT_SETTINGS.primaryProvider.name;
+    return {
+      ...provider,
+      baseUrl: DEFAULT_PUBLIC_SETTINGS.primaryProvider.baseUrl,
+      model: DEFAULT_PUBLIC_SETTINGS.primaryProvider.model,
+      name: DEFAULT_PUBLIC_SETTINGS.primaryProvider.name,
+    };
+  }
+  return provider;
+}
+
+function sanitizePublicProvider(
+  raw: unknown,
+  fallback: PublicProviderConfig,
+  isPrimary: boolean,
+): PublicProviderConfig {
+  const src = isPlainRecord(raw) ? raw : {};
+  const id = typeof src.id === 'string' ? src.id.trim().slice(0, 128) : fallback.id;
+  const name = typeof src.name === 'string' ? src.name.slice(0, 200) : fallback.name;
+  const type = sanitizeProviderType(src.type, fallback.type);
+  const baseUrl =
+    typeof src.baseUrl === 'string' ? src.baseUrl.trim().slice(0, 2048) : fallback.baseUrl;
+  const model = typeof src.model === 'string' ? src.model.trim().slice(0, 256) : fallback.model;
+  const stripOriginHeader =
+    typeof src.stripOriginHeader === 'boolean'
+      ? src.stripOriginHeader
+      : fallback.stripOriginHeader;
+  const hasApiKey = typeof src.hasApiKey === 'boolean' ? src.hasApiKey : fallback.hasApiKey;
+  const apiKeyHint =
+    hasApiKey && typeof src.apiKeyHint === 'string' ? src.apiKeyHint.slice(0, 32) : '';
+  const credentialRevision = sanitizeNonNegativeInt(
+    src.credentialRevision,
+    fallback.credentialRevision,
+  );
+
+  const sanitized: PublicProviderConfig = {
+    id,
+    name,
+    type,
+    baseUrl,
+    model,
+    stripOriginHeader,
+    hasApiKey,
+    apiKeyHint,
+    credentialRevision,
+  };
+
+  return isPrimary ? applyLegacyMagpieMigration(sanitized) : sanitized;
+}
+
+function mergeProviderNonSecretPatch(
+  base: PublicProviderConfig,
+  patch: PublicProviderPatch,
+  isPrimary: boolean,
+): PublicProviderConfig {
+  const merged: PublicProviderConfig = {
+    id: typeof patch.id === 'string' ? patch.id.trim().slice(0, 128) : base.id,
+    name: typeof patch.name === 'string' ? patch.name.slice(0, 200) : base.name,
+    type: patch.type !== undefined ? sanitizeProviderType(patch.type, base.type) : base.type,
+    baseUrl:
+      typeof patch.baseUrl === 'string' ? patch.baseUrl.trim().slice(0, 2048) : base.baseUrl,
+    model: typeof patch.model === 'string' ? patch.model.trim().slice(0, 256) : base.model,
+    stripOriginHeader:
+      typeof patch.stripOriginHeader === 'boolean'
+        ? patch.stripOriginHeader
+        : base.stripOriginHeader,
+    hasApiKey: base.hasApiKey,
+    apiKeyHint: base.apiKeyHint,
+    credentialRevision: base.credentialRevision,
+  };
+
+  return isPrimary ? applyLegacyMagpieMigration(merged) : merged;
+}
+
+function sanitizePublicSettings(raw: unknown): PublicSettings {
+  if (!isPlainRecord(raw)) {
+    return structuredClone(DEFAULT_PUBLIC_SETTINGS);
   }
 
+  const primaryProvider = sanitizePublicProvider(
+    raw.primaryProvider,
+    DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+    true,
+  );
+  const fastTranslationProvider = isPlainRecord(raw.fastTranslationProvider)
+    ? sanitizePublicProvider(raw.fastTranslationProvider, DEFAULT_FAST_PUBLIC_PROVIDER, false)
+    : null;
+
   return {
-    ...DEFAULT_SETTINGS,
-    ...raw,
     primaryProvider,
-    fastTranslationProvider:
-      raw.fastTranslationProvider === undefined
-        ? DEFAULT_SETTINGS.fastTranslationProvider
-        : raw.fastTranslationProvider,
-    mutedDomains: Array.isArray(raw.mutedDomains)
-      ? raw.mutedDomains
-      : [...DEFAULT_SETTINGS.mutedDomains],
-    translationStyle:
-      raw.translationStyle === 'concise' ? 'concise' : DEFAULT_SETTINGS.translationStyle,
+    fastTranslationProvider,
+    autoSaveLookups:
+      typeof raw.autoSaveLookups === 'boolean'
+        ? raw.autoSaveLookups
+        : DEFAULT_PUBLIC_SETTINGS.autoSaveLookups,
+    showSelectionTrigger:
+      typeof raw.showSelectionTrigger === 'boolean'
+        ? raw.showSelectionTrigger
+        : DEFAULT_PUBLIC_SETTINGS.showSelectionTrigger,
+    globalDoNotDisturb:
+      typeof raw.globalDoNotDisturb === 'boolean'
+        ? raw.globalDoNotDisturb
+        : DEFAULT_PUBLIC_SETTINGS.globalDoNotDisturb,
+    mutedDomains: sanitizeDomainList(raw.mutedDomains, MAX_MUTED_DOMAINS),
+    theme: sanitizeTheme(raw.theme),
+    bilingualStyle: sanitizeBilingualStyle(raw.bilingualStyle),
+    preferredTranslationMode: sanitizePreferredTranslationMode(raw.preferredTranslationMode),
+    translationStyle: sanitizeTranslationStyle(raw.translationStyle),
     highlightKeyPoints:
       typeof raw.highlightKeyPoints === 'boolean'
         ? raw.highlightKeyPoints
-        : DEFAULT_SETTINGS.highlightKeyPoints,
-    profileGeneration: sanitizeProfileGeneration(raw.profileGeneration),
+        : DEFAULT_PUBLIC_SETTINGS.highlightKeyPoints,
+    profileGeneration: sanitizeNonNegativeInt(
+      raw.profileGeneration,
+      DEFAULT_PUBLIC_SETTINGS.profileGeneration,
+    ),
     showFloatingDock:
       typeof raw.showFloatingDock === 'boolean'
         ? raw.showFloatingDock
-        : DEFAULT_SETTINGS.showFloatingDock,
-    hiddenDockDomains: sanitizeHiddenDockDomains(raw.hiddenDockDomains),
+        : DEFAULT_PUBLIC_SETTINGS.showFloatingDock,
+    hiddenDockDomains: sanitizeDomainList(raw.hiddenDockDomains, MAX_HIDDEN_DOCK_DOMAINS),
     floatingDockTopRatio: clampDockTopRatio(raw.floatingDockTopRatio),
     autoRestorePageTranslation:
       typeof raw.autoRestorePageTranslation === 'boolean'
         ? raw.autoRestorePageTranslation
-        : DEFAULT_SETTINGS.autoRestorePageTranslation,
+        : DEFAULT_PUBLIC_SETTINGS.autoRestorePageTranslation,
     customModelPricing: sanitizeCustomModelPricing(raw.customModelPricing),
+    settingsSyncVersion: sanitizeNonNegativeInt(
+      raw.settingsSyncVersion,
+      DEFAULT_PUBLIC_SETTINGS.settingsSyncVersion,
+    ),
+    siteAutoAttach: sanitizeSiteAutoAttach(raw.siteAutoAttach),
   };
 }
 
-export async function loadSettings(): Promise<Settings> {
-  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    const result = await chrome.storage.local.get(SETTINGS_KEY);
-    return mergeSettings(result[SETTINGS_KEY] as Partial<Settings> | undefined);
+function derivePublicProviderWithVaultRecord(
+  base: PublicProviderConfig,
+  vaultRecord: StoredSecretRevision | null,
+): PublicProviderConfig {
+  if (!vaultRecord) {
+    return {
+      ...base,
+      hasApiKey: false,
+      apiKeyHint: '',
+      credentialRevision: 0,
+    };
   }
-  return structuredClone(DEFAULT_SETTINGS);
+  const hasApiKey = vaultRecord.mode === 'present' && vaultRecord.apiKey.length > 0;
+  return {
+    ...base,
+    hasApiKey,
+    apiKeyHint: hasApiKey ? maskApiKeyHint(vaultRecord.apiKey) : '',
+    credentialRevision: vaultRecord.revision,
+  };
+}
+
+function buildPublicSettingsFromLegacy(
+  rawLegacy: Record<string, unknown>,
+  vaultRecords: {
+    primary: StoredSecretRevision | null;
+    fast: StoredSecretRevision | null;
+  },
+): PublicSettings {
+  const sanitized = sanitizePublicSettings(rawLegacy);
+  return {
+    ...sanitized,
+    primaryProvider: derivePublicProviderWithVaultRecord(
+      sanitized.primaryProvider,
+      vaultRecords.primary,
+    ),
+    fastTranslationProvider: sanitized.fastTranslationProvider
+      ? derivePublicProviderWithVaultRecord(sanitized.fastTranslationProvider, vaultRecords.fast)
+      : null,
+  };
+}
+
+async function removeLegacyStorageKey(storage: chrome.storage.LocalStorageArea): Promise<void> {
+  if (typeof storage.remove === 'function') {
+    await storage.remove(LEGACY_SETTINGS_STORAGE_KEY);
+  } else if (typeof storage.set === 'function') {
+    await storage.set({ [LEGACY_SETTINGS_STORAGE_KEY]: undefined });
+  }
+}
+
+async function runSettingsInitialization(
+  storage: chrome.storage.LocalStorageArea | null,
+): Promise<{ storageAccessRestricted: boolean }> {
+  if (!storage) {
+    return { storageAccessRestricted: false };
+  }
+
+  let storageAccessRestricted = false;
+  try {
+    const accessCapable = storage as unknown as AccessLevelCapableStorage;
+    if (typeof accessCapable.setAccessLevel === 'function') {
+      await accessCapable.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+      storageAccessRestricted = true;
+    }
+  } catch {
+    storageAccessRestricted = false;
+  }
+
+  const pubResult = await storage.get(PUBLIC_SETTINGS_STORAGE_KEY);
+  const rawPublic = isPlainRecord(pubResult?.[PUBLIC_SETTINGS_STORAGE_KEY])
+    ? (pubResult[PUBLIC_SETTINGS_STORAGE_KEY] as Record<string, unknown>)
+    : undefined;
+
+  let rawLegacy: Record<string, unknown> | undefined;
+  if (isPlainRecord(pubResult?.[LEGACY_SETTINGS_STORAGE_KEY])) {
+    rawLegacy = pubResult[LEGACY_SETTINGS_STORAGE_KEY] as Record<string, unknown>;
+  } else {
+    const legacyResult = await storage.get(LEGACY_SETTINGS_STORAGE_KEY);
+    if (isPlainRecord(legacyResult?.[LEGACY_SETTINGS_STORAGE_KEY])) {
+      rawLegacy = legacyResult[LEGACY_SETTINGS_STORAGE_KEY] as Record<string, unknown>;
+    }
+  }
+
+  if (rawLegacy) {
+    const migratedPrimaryMeta = sanitizePublicProvider(
+      rawLegacy.primaryProvider,
+      DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+      true,
+    );
+    const rawLegacyPrimary = isPlainRecord(rawLegacy.primaryProvider)
+      ? rawLegacy.primaryProvider
+      : {};
+    const legacyPrimaryApiKey =
+      typeof rawLegacyPrimary.apiKey === 'string' ? rawLegacyPrimary.apiKey.trim() : '';
+
+    const entries: LegacySecretMigrationEntry[] = [
+      {
+        slot: 'primary',
+        apiKey: legacyPrimaryApiKey,
+        boundOrigin: deriveBoundOrigin(migratedPrimaryMeta.baseUrl),
+      },
+    ];
+
+    const hasLegacyFast = isPlainRecord(rawLegacy.fastTranslationProvider);
+    if (hasLegacyFast) {
+      const migratedFastMeta = sanitizePublicProvider(
+        rawLegacy.fastTranslationProvider,
+        DEFAULT_FAST_PUBLIC_PROVIDER,
+        false,
+      );
+      const rawLegacyFast = rawLegacy.fastTranslationProvider as Record<string, unknown>;
+      const legacyFastApiKey =
+        typeof rawLegacyFast.apiKey === 'string' ? rawLegacyFast.apiKey.trim() : '';
+      entries.push({
+        slot: 'fast',
+        apiKey: legacyFastApiKey,
+        boundOrigin: deriveBoundOrigin(migratedFastMeta.baseUrl),
+      });
+    }
+
+    let primaryVaultRecord: StoredSecretRevision | null = null;
+    let fastVaultRecord: StoredSecretRevision | null = null;
+
+    if (typeof indexedDB !== 'undefined') {
+      const migratedRevs = await migrateLegacySecretsStage(entries);
+      if (migratedRevs.primaryRevision > 0) {
+        primaryVaultRecord = await getSecretRevision('primary', migratedRevs.primaryRevision);
+      }
+      if (hasLegacyFast && migratedRevs.fastRevision > 0) {
+        fastVaultRecord = await getSecretRevision('fast', migratedRevs.fastRevision);
+      }
+    }
+
+    if (!rawPublic) {
+      const migratedPublic = buildPublicSettingsFromLegacy(rawLegacy, {
+        primary: primaryVaultRecord,
+        fast: fastVaultRecord,
+      });
+      await storage.set({ [PUBLIC_SETTINGS_STORAGE_KEY]: migratedPublic });
+    }
+
+    await removeLegacyStorageKey(storage);
+  }
+
+  return { storageAccessRestricted };
+}
+
+export function ensureSettingsInitialized(): Promise<{ storageAccessRestricted: boolean }> {
+  const storage = getChromeLocalStorage();
+  if (initPromise && initializedStorageRef === storage) {
+    return initPromise;
+  }
+
+  initializedStorageRef = storage;
+  const run = runSettingsInitialization(storage).catch((err) => {
+    if (initPromise === run) {
+      initPromise = null;
+      initializedStorageRef = null;
+    }
+    throw err;
+  });
+  initPromise = run;
+  return run;
+}
+
+export async function resetSettingsStoreForTest(): Promise<void> {
+  initPromise = null;
+  initializedStorageRef = null;
+  profileOpQueue = Promise.resolve();
+  await resetSecretVaultForTest();
+}
+
+async function loadPublicSettingsInternal(): Promise<PublicSettings> {
+  const storage = getChromeLocalStorage();
+  if (!storage) {
+    return structuredClone(DEFAULT_PUBLIC_SETTINGS);
+  }
+
+  const result = await storage.get(PUBLIC_SETTINGS_STORAGE_KEY);
+  if (isPlainRecord(result?.[PUBLIC_SETTINGS_STORAGE_KEY])) {
+    return sanitizePublicSettings(result[PUBLIC_SETTINGS_STORAGE_KEY]);
+  }
+
+  // Fallback for stateless read-only storage mocks that only return LEGACY_SETTINGS_STORAGE_KEY
+  if (isPlainRecord(result?.[LEGACY_SETTINGS_STORAGE_KEY])) {
+    const rawLegacy = result[LEGACY_SETTINGS_STORAGE_KEY] as Record<string, unknown>;
+    const primaryVaultRecord =
+      typeof indexedDB !== 'undefined' ? await getLatestSecretRevision('primary') : null;
+    const fastVaultRecord =
+      typeof indexedDB !== 'undefined' && isPlainRecord(rawLegacy.fastTranslationProvider)
+        ? await getLatestSecretRevision('fast')
+        : null;
+    return buildPublicSettingsFromLegacy(rawLegacy, {
+      primary: primaryVaultRecord,
+      fast: fastVaultRecord,
+    });
+  }
+
+  return structuredClone(DEFAULT_PUBLIC_SETTINGS);
+}
+
+export async function loadPublicSettings(): Promise<PublicSettings> {
+  await ensureSettingsInitialized();
+  return loadPublicSettingsInternal();
+}
+
+export async function loadAdminSettings(): Promise<AdminSettingsView> {
+  const { storageAccessRestricted } = await ensureSettingsInitialized();
+  const pub = await loadPublicSettingsInternal();
+  const effective = pub.fastTranslationProvider ?? pub.primaryProvider;
+
+  return {
+    ...pub,
+    activeProviderFingerprint: makePublicProviderFingerprint(effective),
+    activeModelLabel: deriveActiveModelLabel(effective),
+    storageAccessRestricted,
+  };
+}
+
+function extractHostnameForMatching(currentUrlOrHostname?: string): string {
+  if (typeof currentUrlOrHostname !== 'string') return '';
+  const trimmed = currentUrlOrHostname.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('://')) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.hostname.trim().toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  try {
+    const parsed = new URL(`https://${trimmed}`);
+    return parsed.hostname.trim().toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+export function projectContentSettings(
+  pub: PublicSettings,
+  currentUrlOrHostname?: string,
+): ContentPublicSettings {
+  const effective = pub.fastTranslationProvider ?? pub.primaryProvider;
+  const hostname = extractHostnameForMatching(currentUrlOrHostname);
+
+  return {
+    settingsSyncVersion: pub.settingsSyncVersion,
+    profileGeneration: pub.profileGeneration,
+    activeProviderFingerprint: makePublicProviderFingerprint(effective),
+    activeModelLabel: deriveActiveModelLabel(effective),
+    autoSaveLookups: pub.autoSaveLookups,
+    showSelectionTrigger: pub.showSelectionTrigger,
+    globalDoNotDisturb: pub.globalDoNotDisturb,
+    theme: pub.theme,
+    bilingualStyle: pub.bilingualStyle,
+    preferredTranslationMode: pub.preferredTranslationMode,
+    translationStyle: pub.translationStyle,
+    highlightKeyPoints: pub.highlightKeyPoints,
+    showFloatingDock: pub.showFloatingDock,
+    floatingDockTopRatio: pub.floatingDockTopRatio,
+    autoRestorePageTranslation: pub.autoRestorePageTranslation,
+    isCurrentDomainMuted:
+      hostname !== '' && pub.mutedDomains.some((d) => d.trim().toLowerCase() === hostname),
+    isDockHiddenOnCurrentDomain:
+      hostname !== '' && pub.hiddenDockDomains.some((d) => d.trim().toLowerCase() === hostname),
+  };
 }
 
 /**
@@ -125,10 +737,6 @@ export function runSerializedProfileOp<T>(task: () => Promise<T>): Promise<T> {
   const next = profileOpQueue.then(task, task);
   profileOpQueue = next.catch(() => {});
   return next;
-}
-
-function enqueueSettingsWrite(task: () => Promise<Settings>): Promise<Settings> {
-  return runSerializedProfileOp(task);
 }
 
 async function mirrorActiveProfileMetaBestEffort(
@@ -156,49 +764,664 @@ async function mirrorActiveProfileMetaBestEffort(
   }
 }
 
-async function applySettingsPatch(
-  buildPatch: (current: Settings) => Partial<Settings>,
-): Promise<Settings> {
-  const current = await loadSettings();
-  const patch = buildPatch(current);
-  const { profileGeneration: _ignoredCallerGen, ...safePatch } = patch;
-  const next = mergeSettings({
-    ...current,
-    ...safePatch,
-    profileGeneration: current.profileGeneration,
-    primaryProvider: safePatch.primaryProvider
-      ? { ...current.primaryProvider, ...safePatch.primaryProvider }
-      : current.primaryProvider,
+interface StagedSlotCommit {
+  slot: SecretSlot;
+  revision: number;
+}
+
+async function resolveAndStageSlotSecret(params: {
+  slot: SecretSlot;
+  providerTouched: boolean;
+  currentProvider: PublicProviderConfig | null;
+  nextProvider: PublicProviderConfig | null;
+  explicitAction?: ApiKeyAction;
+  inlineApiKey?: string;
+}): Promise<{
+  provider: PublicProviderConfig | null;
+  staged: StagedSlotCommit | null;
+}> {
+  const { slot, providerTouched, currentProvider, nextProvider, explicitAction, inlineApiKey } =
+    params;
+
+  if (!providerTouched && explicitAction === undefined) {
+    return { provider: nextProvider, staged: null };
+  }
+
+  const stageNextRevision = async (
+    mode: 'present' | 'cleared',
+    apiKey: string,
+    boundOrigin: string,
+  ): Promise<number> => {
+    if (typeof indexedDB === 'undefined') {
+      throw new Error('密钥库不可用，无法安全保存 API 密钥。');
+    }
+    const latestVault = await getLatestSecretRevision(slot);
+    const currentRev = currentProvider?.credentialRevision ?? 0;
+    const nextRev = Math.max(currentRev, latestVault?.revision ?? 0) + 1;
+    await stageSecretRevision({
+      slot,
+      revision: nextRev,
+      mode,
+      apiKey,
+      boundOrigin,
+    });
+    return nextRev;
+  };
+
+  // Disabling fastTranslationProvider -> stage cleared tombstone if it previously had a key/revision
+  if (nextProvider === null) {
+    if (
+      currentProvider &&
+      (currentProvider.hasApiKey || currentProvider.credentialRevision > 0)
+    ) {
+      const nextRev = await stageNextRevision('cleared', '', '');
+      return {
+        provider: null,
+        staged: { slot, revision: nextRev },
+      };
+    }
+    return { provider: null, staged: null };
+  }
+
+  // Determine effective ApiKeyAction
+  let effectiveAction: ApiKeyAction;
+  if (explicitAction !== undefined) {
+    effectiveAction = explicitAction;
+  } else if (inlineApiKey !== undefined) {
+    const trimmedInline = inlineApiKey.trim();
+    let currentVaultKey = '';
+    if (
+      currentProvider &&
+      currentProvider.credentialRevision > 0 &&
+      typeof indexedDB !== 'undefined'
+    ) {
+      const currentRecord = await getSecretRevision(slot, currentProvider.credentialRevision);
+      if (currentRecord && currentRecord.mode === 'present') {
+        currentVaultKey = currentRecord.apiKey;
+      }
+    }
+
+    if (trimmedInline === '') {
+      if (currentProvider?.hasApiKey || currentVaultKey !== '') {
+        effectiveAction = { mode: 'clear' };
+      } else {
+        effectiveAction = { mode: 'keep' };
+      }
+    } else if (trimmedInline !== currentVaultKey || !currentProvider?.hasApiKey) {
+      effectiveAction = { mode: 'replace', apiKey: trimmedInline };
+    } else {
+      effectiveAction = { mode: 'keep' };
+    }
+  } else {
+    effectiveAction = { mode: 'keep' };
+  }
+
+  const prevOrigin = currentProvider ? deriveBoundOrigin(currentProvider.baseUrl) : '';
+  const nextOrigin = deriveBoundOrigin(nextProvider.baseUrl);
+  const originChanged =
+    currentProvider !== null && (prevOrigin !== nextOrigin || nextOrigin === '');
+
+  if (effectiveAction.mode === 'clear') {
+    const nextRev = await stageNextRevision('cleared', '', nextOrigin);
+    return {
+      provider: {
+        ...nextProvider,
+        hasApiKey: false,
+        apiKeyHint: '',
+        credentialRevision: nextRev,
+      },
+      staged: { slot, revision: nextRev },
+    };
+  }
+
+  if (effectiveAction.mode === 'replace') {
+    const trimmedKey = effectiveAction.apiKey.trim();
+    if (!trimmedKey) {
+      const nextRev = await stageNextRevision('cleared', '', nextOrigin);
+      return {
+        provider: {
+          ...nextProvider,
+          hasApiKey: false,
+          apiKeyHint: '',
+          credentialRevision: nextRev,
+        },
+        staged: { slot, revision: nextRev },
+      };
+    }
+
+    const nextRev = await stageNextRevision('present', trimmedKey, nextOrigin);
+    return {
+      provider: {
+        ...nextProvider,
+        hasApiKey: true,
+        apiKeyHint: maskApiKeyHint(trimmedKey),
+        credentialRevision: nextRev,
+      },
+      staged: { slot, revision: nextRev },
+    };
+  }
+
+  // effectiveAction.mode === 'keep'
+  if (originChanged && currentProvider.hasApiKey) {
+    // F-003: NEVER rebind an existing secret to a different origin automatically
+    const nextRev = await stageNextRevision('cleared', '', nextOrigin);
+    return {
+      provider: {
+        ...nextProvider,
+        hasApiKey: false,
+        apiKeyHint: '',
+        credentialRevision: nextRev,
+      },
+      staged: { slot, revision: nextRev },
+    };
+  }
+
+  if (currentProvider === null) {
+    return {
+      provider: {
+        ...nextProvider,
+        hasApiKey: false,
+        apiKeyHint: '',
+        credentialRevision: 0,
+      },
+      staged: null,
+    };
+  }
+
+  return {
+    provider: {
+      ...nextProvider,
+      hasApiKey: currentProvider.hasApiKey,
+      apiKeyHint: currentProvider.apiKeyHint,
+      credentialRevision: currentProvider.credentialRevision,
+    },
+    staged: null,
+  };
+}
+
+async function applyPublicSettingsPatch(
+  buildPatch: (current: PublicSettings) => PublicSettingsPatch,
+): Promise<PublicSettings> {
+  await ensureSettingsInitialized();
+  const current = await loadPublicSettingsInternal();
+  const rawPatch = buildPatch(current);
+  const patch: PublicSettingsPatch = isPlainRecord(rawPatch) ? rawPatch : {};
+
+  const primaryTouched = patch.primaryProvider !== undefined;
+  const nextPrimaryBase = primaryTouched && isPlainRecord(patch.primaryProvider)
+    ? mergeProviderNonSecretPatch(current.primaryProvider, patch.primaryProvider, true)
+    : { ...current.primaryProvider };
+
+  const fastTouched = patch.fastTranslationProvider !== undefined;
+  let nextFastBase: PublicProviderConfig | null;
+  if (!fastTouched) {
+    nextFastBase = current.fastTranslationProvider ? { ...current.fastTranslationProvider } : null;
+  } else if (patch.fastTranslationProvider === null) {
+    nextFastBase = null;
+  } else if (isPlainRecord(patch.fastTranslationProvider)) {
+    nextFastBase = mergeProviderNonSecretPatch(
+      current.fastTranslationProvider ?? DEFAULT_FAST_PUBLIC_PROVIDER,
+      patch.fastTranslationProvider,
+      false,
+    );
+  } else {
+    nextFastBase = current.fastTranslationProvider ? { ...current.fastTranslationProvider } : null;
+  }
+
+  const primaryInlineKey =
+    isPlainRecord(patch.primaryProvider) && typeof patch.primaryProvider.apiKey === 'string'
+      ? patch.primaryProvider.apiKey
+      : undefined;
+  const fastInlineKey =
+    isPlainRecord(patch.fastTranslationProvider) &&
+    typeof patch.fastTranslationProvider.apiKey === 'string'
+      ? patch.fastTranslationProvider.apiKey
+      : undefined;
+
+  const stagedSlots: StagedSlotCommit[] = [];
+
+  const primaryResolved = await resolveAndStageSlotSecret({
+    slot: 'primary',
+    providerTouched: primaryTouched,
+    currentProvider: current.primaryProvider,
+    nextProvider: nextPrimaryBase,
+    explicitAction: patch.primaryApiKeyAction,
+    inlineApiKey: primaryInlineKey,
   });
+  if (primaryResolved.staged) {
+    stagedSlots.push(primaryResolved.staged);
+  }
+
+  const fastResolved = await resolveAndStageSlotSecret({
+    slot: 'fast',
+    providerTouched: fastTouched,
+    currentProvider: current.fastTranslationProvider,
+    nextProvider: nextFastBase,
+    explicitAction: patch.fastApiKeyAction,
+    inlineApiKey: fastInlineKey,
+  });
+  if (fastResolved.staged) {
+    stagedSlots.push(fastResolved.staged);
+  }
+
+  const nextSiteAutoAttach: SiteAutoAttachSettings =
+    patch.siteAutoAttach !== undefined
+      ? sanitizeSiteAutoAttach({
+          allSites:
+            typeof patch.siteAutoAttach.allSites === 'boolean'
+              ? patch.siteAutoAttach.allSites
+              : current.siteAutoAttach.allSites,
+          origins:
+            patch.siteAutoAttach.origins !== undefined
+              ? patch.siteAutoAttach.origins
+              : current.siteAutoAttach.origins,
+        })
+      : {
+          allSites: current.siteAutoAttach.allSites,
+          origins: [...current.siteAutoAttach.origins],
+        };
+
+  const nextPublic: PublicSettings = {
+    primaryProvider: primaryResolved.provider ?? nextPrimaryBase,
+    fastTranslationProvider: fastResolved.provider,
+    autoSaveLookups:
+      typeof patch.autoSaveLookups === 'boolean' ? patch.autoSaveLookups : current.autoSaveLookups,
+    showSelectionTrigger:
+      typeof patch.showSelectionTrigger === 'boolean'
+        ? patch.showSelectionTrigger
+        : current.showSelectionTrigger,
+    globalDoNotDisturb:
+      typeof patch.globalDoNotDisturb === 'boolean'
+        ? patch.globalDoNotDisturb
+        : current.globalDoNotDisturb,
+    mutedDomains:
+      patch.mutedDomains !== undefined
+        ? sanitizeDomainList(patch.mutedDomains, MAX_MUTED_DOMAINS)
+        : [...current.mutedDomains],
+    theme: patch.theme !== undefined ? sanitizeTheme(patch.theme) : current.theme,
+    bilingualStyle:
+      patch.bilingualStyle !== undefined
+        ? sanitizeBilingualStyle(patch.bilingualStyle)
+        : current.bilingualStyle,
+    preferredTranslationMode:
+      patch.preferredTranslationMode !== undefined
+        ? sanitizePreferredTranslationMode(patch.preferredTranslationMode)
+        : current.preferredTranslationMode,
+    translationStyle:
+      patch.translationStyle !== undefined
+        ? sanitizeTranslationStyle(patch.translationStyle)
+        : current.translationStyle,
+    highlightKeyPoints:
+      typeof patch.highlightKeyPoints === 'boolean'
+        ? patch.highlightKeyPoints
+        : current.highlightKeyPoints,
+    profileGeneration: current.profileGeneration,
+    showFloatingDock:
+      typeof patch.showFloatingDock === 'boolean'
+        ? patch.showFloatingDock
+        : current.showFloatingDock,
+    hiddenDockDomains:
+      patch.hiddenDockDomains !== undefined
+        ? sanitizeDomainList(patch.hiddenDockDomains, MAX_HIDDEN_DOCK_DOMAINS)
+        : [...current.hiddenDockDomains],
+    floatingDockTopRatio:
+      patch.floatingDockTopRatio !== undefined
+        ? clampDockTopRatio(patch.floatingDockTopRatio)
+        : current.floatingDockTopRatio,
+    autoRestorePageTranslation:
+      typeof patch.autoRestorePageTranslation === 'boolean'
+        ? patch.autoRestorePageTranslation
+        : current.autoRestorePageTranslation,
+    customModelPricing:
+      patch.customModelPricing !== undefined
+        ? sanitizeCustomModelPricing(patch.customModelPricing)
+        : { ...current.customModelPricing },
+    settingsSyncVersion: current.settingsSyncVersion + 1,
+    siteAutoAttach: nextSiteAutoAttach,
+  };
 
   const prevEffective = current.fastTranslationProvider ?? current.primaryProvider;
-  const nextEffective = next.fastTranslationProvider ?? next.primaryProvider;
+  const nextEffective = nextPublic.fastTranslationProvider ?? nextPublic.primaryProvider;
   const prevProfileFp = makeTranslationCacheProfile(prevEffective, current.translationStyle);
-  const nextProfileFp = makeTranslationCacheProfile(nextEffective, next.translationStyle);
+  const nextProfileFp = makeTranslationCacheProfile(nextEffective, nextPublic.translationStyle);
   const profileChanged = nextProfileFp !== prevProfileFp;
 
   if (profileChanged) {
-    next.profileGeneration = current.profileGeneration + 1;
+    nextPublic.profileGeneration = current.profileGeneration + 1;
   }
 
-  if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+  const storage = getChromeLocalStorage();
+  if (storage) {
+    await storage.set({ [PUBLIC_SETTINGS_STORAGE_KEY]: nextPublic });
+  }
+
+  // Only prune superseded vault revisions AFTER chrome.storage.local.set succeeds
+  for (const staged of stagedSlots) {
+    try {
+      await pruneSecretRevisions(staged.slot, staged.revision);
+    } catch {
+      // Best-effort cleanup; abandoned revisions remain inert and are pruned on subsequent commits.
+    }
   }
 
   if (profileChanged) {
-    await mirrorActiveProfileMetaBestEffort(nextProfileFp, next.profileGeneration);
+    await mirrorActiveProfileMetaBestEffort(nextProfileFp, nextPublic.profileGeneration);
   }
 
-  return next;
+  return nextPublic;
 }
 
-export function saveSettings(patch: Partial<Settings>): Promise<Settings> {
-  return enqueueSettingsWrite(() => applySettingsPatch(() => patch));
+export function savePublicSettings(patch: PublicSettingsPatch): Promise<PublicSettings> {
+  return runSerializedProfileOp(() => applyPublicSettingsPatch(() => patch));
 }
 
-export function setDockDomainHidden(domain: string, hidden: boolean): Promise<Settings> {
-  return enqueueSettingsWrite(() =>
-    applySettingsPatch((current) => {
+export async function resolveRuntimeProviderConfig(
+  slot: SecretSlot,
+): Promise<ResolveRuntimeProviderResult> {
+  const pub = await loadPublicSettings();
+  const target = slot === 'primary' ? pub.primaryProvider : pub.fastTranslationProvider;
+  if (!target) {
+    return { ok: true, provider: null };
+  }
+
+  const urlCheck = validateLlmBaseUrl(target.baseUrl);
+  if (!urlCheck.ok) {
+    return {
+      ok: false,
+      code: 'INVALID_URL',
+      error: urlCheck.error,
+    };
+  }
+
+  if (target.hasApiKey) {
+    if (typeof indexedDB === 'undefined') {
+      return {
+        ok: false,
+        code: 'CREDENTIAL_MISMATCH',
+        error: '密钥库不可用，无法读取已保存的 API 密钥。',
+      };
+    }
+    const secret = await verifyAndReadSecret({
+      slot,
+      expectedRevision: target.credentialRevision,
+      expectedOrigin: urlCheck.origin,
+      allowKeyless: false,
+    });
+    if (!secret.ok) {
+      return secret;
+    }
+    if (!secret.hasApiKey) {
+      return {
+        ok: false,
+        code: 'CREDENTIAL_MISMATCH',
+        error: '当前配置缺少有效 API 密钥，请在设置中重新填写。',
+      };
+    }
+    return {
+      ok: true,
+      provider: {
+        id: target.id,
+        name: target.name,
+        type: target.type,
+        baseUrl: urlCheck.normalizedBaseUrl,
+        apiKey: secret.apiKey,
+        model: target.model,
+        stripOriginHeader: target.stripOriginHeader,
+      },
+    };
+  }
+
+  if (target.credentialRevision > 0 && typeof indexedDB !== 'undefined') {
+    const secret = await verifyAndReadSecret({
+      slot,
+      expectedRevision: target.credentialRevision,
+      expectedOrigin: urlCheck.origin,
+      allowKeyless: true,
+    });
+    if (!secret.ok) {
+      return secret;
+    }
+    if (secret.hasApiKey) {
+      return {
+        ok: false,
+        code: 'CREDENTIAL_MISMATCH',
+        error: 'API 密钥状态与配置元数据不一致，请在设置中重新保存。',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    provider: {
+      id: target.id,
+      name: target.name,
+      type: target.type,
+      baseUrl: urlCheck.normalizedBaseUrl,
+      apiKey: '',
+      model: target.model,
+      stripOriginHeader: target.stripOriginHeader,
+    },
+  };
+}
+
+export async function resolveDiagnosticProviderConfig(params: {
+  slot: SecretSlot;
+  draft: Omit<ProviderConfig, 'apiKey'>;
+  apiKeyAction?: ApiKeyAction;
+  explicitApiKey?: string;
+}): Promise<ResolveDiagnosticProviderResult> {
+  const urlCheck = validateLlmBaseUrl(params.draft.baseUrl);
+  if (!urlCheck.ok) {
+    return {
+      ok: false,
+      code: 'INVALID_URL',
+      error: urlCheck.error,
+    };
+  }
+
+  const sanitizedDraft: Omit<ProviderConfig, 'apiKey'> = {
+    id: typeof params.draft.id === 'string' ? params.draft.id.trim().slice(0, 128) : params.slot,
+    name: typeof params.draft.name === 'string' ? params.draft.name.slice(0, 200) : '',
+    type: sanitizeProviderType(params.draft.type, 'openai-compatible'),
+    baseUrl: urlCheck.normalizedBaseUrl,
+    model: typeof params.draft.model === 'string' ? params.draft.model.trim().slice(0, 256) : '',
+    stripOriginHeader: Boolean(params.draft.stripOriginHeader),
+  };
+
+  let effectiveAction: ApiKeyAction;
+  if (params.apiKeyAction !== undefined) {
+    effectiveAction = params.apiKeyAction;
+  } else if (params.explicitApiKey !== undefined) {
+    const trimmed = params.explicitApiKey.trim();
+    effectiveAction = trimmed ? { mode: 'replace', apiKey: trimmed } : { mode: 'clear' };
+  } else {
+    effectiveAction = { mode: 'keep' };
+  }
+
+  if (effectiveAction.mode === 'clear') {
+    return {
+      ok: true,
+      provider: {
+        ...sanitizedDraft,
+        apiKey: '',
+      },
+    };
+  }
+
+  if (effectiveAction.mode === 'replace') {
+    return {
+      ok: true,
+      provider: {
+        ...sanitizedDraft,
+        apiKey: effectiveAction.apiKey.trim(),
+      },
+    };
+  }
+
+  // effectiveAction.mode === 'keep': bind strictly to stored origin + verified vault secret
+  const pub = await loadPublicSettings();
+  const stored = params.slot === 'primary' ? pub.primaryProvider : pub.fastTranslationProvider;
+  if (!stored || !stored.hasApiKey) {
+    return {
+      ok: true,
+      provider: {
+        ...sanitizedDraft,
+        apiKey: '',
+      },
+    };
+  }
+
+  const storedOrigin = deriveBoundOrigin(stored.baseUrl);
+  if (!storedOrigin || storedOrigin !== urlCheck.origin) {
+    return {
+      ok: false,
+      code: 'CREDENTIAL_MISMATCH',
+      error: '测试地址与已保存 API 密钥绑定的来源不一致，请重新填写新地址对应的 API Key 或先清除密钥。',
+    };
+  }
+
+  if (typeof indexedDB === 'undefined') {
+    return {
+      ok: false,
+      code: 'CREDENTIAL_MISMATCH',
+      error: '密钥库不可用，无法读取已保存的 API 密钥。',
+    };
+  }
+
+  const secret = await verifyAndReadSecret({
+    slot: params.slot,
+    expectedRevision: stored.credentialRevision,
+    expectedOrigin: urlCheck.origin,
+    allowKeyless: false,
+  });
+  if (!secret.ok) {
+    return secret;
+  }
+  if (!secret.hasApiKey) {
+    return {
+      ok: false,
+      code: 'CREDENTIAL_MISMATCH',
+      error: '当前配置缺少有效 API 密钥，请在设置中重新填写。',
+    };
+  }
+
+  return {
+    ok: true,
+    provider: {
+      ...sanitizedDraft,
+      apiKey: secret.apiKey,
+    },
+  };
+}
+
+async function resolveProviderForLegacySettings(
+  slot: SecretSlot,
+  pub: PublicProviderConfig,
+): Promise<ProviderConfig> {
+  let apiKey = '';
+  if (pub.hasApiKey && pub.credentialRevision > 0 && typeof indexedDB !== 'undefined') {
+    const res = await verifyAndReadSecret({
+      slot,
+      expectedRevision: pub.credentialRevision,
+      expectedOrigin: deriveBoundOrigin(pub.baseUrl),
+      allowKeyless: true,
+    });
+    if (res.ok) {
+      apiKey = res.apiKey;
+    }
+  }
+
+  return {
+    id: pub.id,
+    name: pub.name,
+    type: pub.type,
+    baseUrl: pub.baseUrl,
+    apiKey,
+    model: pub.model,
+    stripOriginHeader: pub.stripOriginHeader,
+  };
+}
+
+async function assembleFullSettings(pub: PublicSettings): Promise<Settings> {
+  const [primaryProvider, fastTranslationProvider] = await Promise.all([
+    resolveProviderForLegacySettings('primary', pub.primaryProvider),
+    pub.fastTranslationProvider
+      ? resolveProviderForLegacySettings('fast', pub.fastTranslationProvider)
+      : Promise.resolve(null),
+  ]);
+
+  return {
+    primaryProvider,
+    fastTranslationProvider,
+    autoSaveLookups: pub.autoSaveLookups,
+    showSelectionTrigger: pub.showSelectionTrigger,
+    globalDoNotDisturb: pub.globalDoNotDisturb,
+    mutedDomains: [...pub.mutedDomains],
+    theme: pub.theme,
+    bilingualStyle: pub.bilingualStyle,
+    preferredTranslationMode: pub.preferredTranslationMode,
+    translationStyle: pub.translationStyle,
+    highlightKeyPoints: pub.highlightKeyPoints,
+    profileGeneration: pub.profileGeneration,
+    showFloatingDock: pub.showFloatingDock,
+    hiddenDockDomains: [...pub.hiddenDockDomains],
+    floatingDockTopRatio: pub.floatingDockTopRatio,
+    autoRestorePageTranslation: pub.autoRestorePageTranslation,
+    customModelPricing: { ...pub.customModelPricing },
+  };
+}
+
+/**
+ * Background-only compatibility assembler: reads PublicSettings and attaches
+ * origin-verified vault API keys for existing callers until later tasks switch
+ * directly to resolveRuntimeProviderConfig().
+ */
+export async function loadSettings(): Promise<Settings> {
+  const pub = await loadPublicSettings();
+  return assembleFullSettings(pub);
+}
+
+/**
+ * Compatibility save wrapper: delegates to savePublicSettings() (so apiKey is
+ * NEVER written to chrome.storage.local) and returns the assembled Settings.
+ */
+export function saveSettings(
+  patch: Partial<Settings> | PublicSettingsPatch,
+): Promise<Settings> {
+  return runSerializedProfileOp(async () => {
+    const nextPublic = await applyPublicSettingsPatch(() => patch as PublicSettingsPatch);
+    return assembleFullSettings(nextPublic);
+  });
+}
+
+export function setPreferredTranslationMode(
+  mode: 'bilingual' | 'chinese',
+): Promise<PublicSettings> {
+  const normalized: 'bilingual' | 'chinese' = mode === 'chinese' ? 'chinese' : 'bilingual';
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch(() => ({
+      preferredTranslationMode: normalized,
+    })),
+  );
+}
+
+export function setSiteAutoAttach(
+  patch: Partial<SiteAutoAttachSettings>,
+): Promise<PublicSettings> {
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch((current) => ({
+      siteAutoAttach: {
+        allSites:
+          typeof patch.allSites === 'boolean' ? patch.allSites : current.siteAutoAttach.allSites,
+        origins: patch.origins !== undefined ? patch.origins : current.siteAutoAttach.origins,
+      },
+    })),
+  );
+}
+
+export function setDockDomainHidden(domain: string, hidden: boolean): Promise<PublicSettings> {
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch((current) => {
       const normalized = domain.trim().toLowerCase();
       if (!normalized) return {};
       const nextSet = new Set(current.hiddenDockDomains);
@@ -212,34 +1435,34 @@ export function setDockDomainHidden(domain: string, hidden: boolean): Promise<Se
   );
 }
 
-export function setFloatingDockTopRatio(ratio: number): Promise<Settings> {
-  return enqueueSettingsWrite(() =>
-    applySettingsPatch(() => ({
+export function setFloatingDockTopRatio(ratio: number): Promise<PublicSettings> {
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch(() => ({
       floatingDockTopRatio: clampDockTopRatio(ratio),
     })),
   );
 }
 
-export function setShowFloatingDock(show: boolean): Promise<Settings> {
-  return enqueueSettingsWrite(() =>
-    applySettingsPatch(() => ({
+export function setShowFloatingDock(show: boolean): Promise<PublicSettings> {
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch(() => ({
       showFloatingDock: Boolean(show),
     })),
   );
 }
 
-export function setTranslationStyle(style: TranslationStyle): Promise<Settings> {
+export function setTranslationStyle(style: TranslationStyle): Promise<PublicSettings> {
   const normalized: TranslationStyle = style === 'concise' ? 'concise' : 'standard';
-  return enqueueSettingsWrite(() =>
-    applySettingsPatch(() => ({
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch(() => ({
       translationStyle: normalized,
     })),
   );
 }
 
-export function setHighlightKeyPoints(enabled: boolean): Promise<Settings> {
-  return enqueueSettingsWrite(() =>
-    applySettingsPatch(() => ({
+export function setHighlightKeyPoints(enabled: boolean): Promise<PublicSettings> {
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch(() => ({
       highlightKeyPoints: Boolean(enabled),
     })),
   );

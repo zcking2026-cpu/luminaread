@@ -1,6 +1,14 @@
 import type { ModelPrice } from '../utils/pricing';
 
+export const LEGACY_SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
+export const PUBLIC_SETTINGS_STORAGE_KEY = 'luminaread_public_settings_v2';
+
 export type ProviderType = 'openai-compatible' | 'gemini' | 'anthropic';
+
+export type ApiKeyAction =
+  | { mode: 'keep' }
+  | { mode: 'replace'; apiKey: string }
+  | { mode: 'clear' };
 
 export interface ProviderConfig {
   id: string;
@@ -10,6 +18,23 @@ export interface ProviderConfig {
   apiKey: string;
   model: string;
   stripOriginHeader: boolean;
+}
+
+export interface PublicProviderConfig {
+  id: string;
+  name: string;
+  type: ProviderType;
+  baseUrl: string;
+  model: string;
+  stripOriginHeader: boolean;
+  hasApiKey: boolean;
+  apiKeyHint: string;
+  credentialRevision: number;
+}
+
+export interface SiteAutoAttachSettings {
+  allSites: boolean;
+  origins: string[];
 }
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -35,6 +60,69 @@ export interface Settings {
   floatingDockTopRatio: number;
   autoRestorePageTranslation: boolean;
   customModelPricing: Record<string, ModelPrice>;
+}
+
+export interface PublicSettings {
+  primaryProvider: PublicProviderConfig;
+  fastTranslationProvider: PublicProviderConfig | null;
+  autoSaveLookups: boolean;
+  showSelectionTrigger: boolean;
+  globalDoNotDisturb: boolean;
+  mutedDomains: string[];
+  theme: ThemePreference;
+  bilingualStyle: BilingualStyle;
+  preferredTranslationMode: 'bilingual' | 'chinese';
+  translationStyle: TranslationStyle;
+  highlightKeyPoints: boolean;
+  profileGeneration: number;
+  showFloatingDock: boolean;
+  hiddenDockDomains: string[];
+  floatingDockTopRatio: number;
+  autoRestorePageTranslation: boolean;
+  customModelPricing: Record<string, ModelPrice>;
+  settingsSyncVersion: number;
+  siteAutoAttach: SiteAutoAttachSettings;
+}
+
+export interface AdminSettingsView extends PublicSettings {
+  activeProviderFingerprint: string;
+  activeModelLabel: string;
+  storageAccessRestricted: boolean;
+}
+
+export interface ContentPublicSettings {
+  settingsSyncVersion: number;
+  profileGeneration: number;
+  activeProviderFingerprint: string;
+  activeModelLabel: string;
+  autoSaveLookups: boolean;
+  showSelectionTrigger: boolean;
+  globalDoNotDisturb: boolean;
+  theme: ThemePreference;
+  bilingualStyle: BilingualStyle;
+  preferredTranslationMode: 'bilingual' | 'chinese';
+  translationStyle: TranslationStyle;
+  highlightKeyPoints: boolean;
+  showFloatingDock: boolean;
+  floatingDockTopRatio: number;
+  autoRestorePageTranslation: boolean;
+  isCurrentDomainMuted: boolean;
+  isDockHiddenOnCurrentDomain: boolean;
+}
+
+export type PublicProviderPatch = Partial<
+  Omit<PublicProviderConfig, 'hasApiKey' | 'apiKeyHint' | 'credentialRevision'>
+> & { apiKey?: string };
+
+export interface PublicSettingsPatch
+  extends Partial<
+    Omit<PublicSettings, 'primaryProvider' | 'fastTranslationProvider' | 'siteAutoAttach'>
+  > {
+  primaryProvider?: PublicProviderPatch;
+  fastTranslationProvider?: PublicProviderPatch | null;
+  siteAutoAttach?: Partial<SiteAutoAttachSettings>;
+  primaryApiKeyAction?: ApiKeyAction;
+  fastApiKeyAction?: ApiKeyAction;
 }
 
 export interface ProviderPreset {
@@ -177,4 +265,39 @@ export const DEFAULT_SETTINGS: Settings = {
   floatingDockTopRatio: 0.72,
   autoRestorePageTranslation: true,
   customModelPricing: {},
+};
+
+export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
+  primaryProvider: {
+    id: 'local-magpie',
+    name: '本地 Magpie 网关（codex/gpt-6.2-sol）',
+    type: 'openai-compatible',
+    baseUrl: 'http://127.0.0.1:3425/v1',
+    model: 'codex/gpt-6.2-sol',
+    stripOriginHeader: true,
+    hasApiKey: false,
+    apiKeyHint: '',
+    credentialRevision: 0,
+  },
+  fastTranslationProvider: null,
+  autoSaveLookups: true,
+  showSelectionTrigger: true,
+  globalDoNotDisturb: false,
+  mutedDomains: [],
+  theme: 'system',
+  bilingualStyle: 'subtle',
+  preferredTranslationMode: 'bilingual',
+  translationStyle: 'standard',
+  highlightKeyPoints: true,
+  profileGeneration: 0,
+  showFloatingDock: true,
+  hiddenDockDomains: [],
+  floatingDockTopRatio: 0.72,
+  autoRestorePageTranslation: true,
+  customModelPricing: {},
+  settingsSyncVersion: 0,
+  siteAutoAttach: {
+    allSites: false,
+    origins: [],
+  },
 };
