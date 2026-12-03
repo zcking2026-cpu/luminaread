@@ -1,4 +1,5 @@
 import type { GlobalUsageSummary } from '../../../shared/types/usage';
+import { getExtensionsShortcutsUrl } from '../../../shared/utils/browser';
 import { formatPricingCostLabel, formatTokenCount } from '../../../shared/utils/pricing';
 import type { CommandShortcutInfo, SettingsNotice } from './settings-sync-model';
 
@@ -31,7 +32,7 @@ export function UsageAndCacheSection({
 
   const handleOpenBrowserShortcuts = () => {
     if (typeof chrome !== 'undefined' && typeof chrome.tabs?.create === 'function') {
-      void chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
+      void chrome.tabs.create({ url: getExtensionsShortcutsUrl() });
     }
   };
 

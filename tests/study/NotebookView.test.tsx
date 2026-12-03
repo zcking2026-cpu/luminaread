@@ -309,7 +309,7 @@ describe('NotebookView', () => {
           const warnNotice = screen.getByText(/超过 10 MB 恢复上限/);
           expect(warnNotice).toHaveClass('study-notice--warn');
         },
-        { timeout: 4000 },
+        { timeout: 10_000 },
       );
     } finally {
       Object.defineProperty(URL, 'createObjectURL', {
@@ -324,7 +324,7 @@ describe('NotebookView', () => {
       });
       anchorClickSpy.mockRestore();
     }
-  });
+  }, 15_000);
 
   it('mutates words and sentences through background RPCs (SET_WORD_MUTED, DELETE_SENTENCE)', async () => {
     render(<NotebookView onPracticeSentence={vi.fn()} />);

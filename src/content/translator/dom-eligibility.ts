@@ -14,7 +14,7 @@ export const EMBEDDED_MEDIA_SELECTOR = 'img, picture, video, audio, figure, ifra
 const CANDIDATE_SELECTOR =
   'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, dt, figcaption, summary, legend, label, div';
 const EXCLUDED_ANCESTORS =
-  'nav, header, footer, pre, code, kbd, samp, script, style, noscript, svg, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), #luminaread-root, .lr-bilingual-block';
+  'nav, header, footer, pre, code, kbd, samp, script, style, noscript, svg, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), [hidden], [aria-hidden="true"], #luminaread-root, .lr-bilingual-block';
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const SHORT_LABEL_TAGS = new Set([
   'H1',

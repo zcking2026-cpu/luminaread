@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify & Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript & Architecture Boundary Gate
+        run: |
+          pnpm run typecheck
+          pnpm run check:arch
+
+      - name: Unit Tests & Coverage Gate
+        run: |
+          pnpm run test:unit
+          pnpm run test:coverage
+
+      - name: Upload coverage summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-summary
+          path: coverage/coverage-summary.json
+
+      - name: Integration Tests Gate
+        run: pnpm run test:integration
+
+      - name: Production Build & Dist Isolation Gate
+        run: |
+          pnpm run build
+          pnpm run check:arch -- --check-dist
+
+      - name: Dependency Security Scan
+        run: pnpm audit --prod --audit-level=high
+
+      - name: Manifest Permission Check
+        run: pnpm run check:manifest -- --check-dist
+
+      - name: Real Chromium E2E Gate
+        run: |
+          CHROME_BIN="$(which google-chrome || which chromium-browser || which chromium || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            echo "Error: google-chrome or chromium binary not found on runner" >&2
+            exit 1
+          fi
+          echo "Detected Chromium binary: $CHROME_BIN"
+          LUMINAREAD_BROWSER_BIN="$CHROME_BIN" CHROME_PATH="$CHROME_BIN" node scripts/verify-release-browsers.mjs --browser=chrome
