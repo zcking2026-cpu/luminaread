@@ -198,23 +198,26 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
       }
     }
 
-    const grouped: string[] = [];
+    const groupLines: string[][] = [];
     let nextExpected = 1;
-    let started = false;
 
     for (const line of lines) {
       const m = line.match(regex);
       if (m && nextExpected <= expectedCount && Number(m[1]) === nextExpected) {
-        started = true;
-        grouped.push(m[2].trimEnd());
+        groupLines.push([m[2].trimEnd()]);
         nextExpected += 1;
-      } else if (started && grouped.length > 0) {
-        grouped[grouped.length - 1] = `${grouped[grouped.length - 1]}\n${line}`.trimEnd();
+      } else if (groupLines.length > 0) {
+        const trimmedLine = line.trimEnd();
+        if (trimmedLine.length > 0) {
+          groupLines[groupLines.length - 1].push(trimmedLine);
+        }
       }
     }
 
-    if (!started || grouped.length === 0) return null;
-    const trimmed = grouped.map((item) => item.trim()).slice(0, expectedCount);
+    if (groupLines.length === 0) return null;
+    const trimmed = groupLines
+      .slice(0, expectedCount)
+      .map((group) => group.join('\n').trim());
     if (trimmed.every((item) => item.length === 0)) return null;
     return trimmed;
   };
@@ -626,6 +629,9 @@ const LINE_STATE = {
 type LineState = (typeof LINE_STATE)[keyof typeof LINE_STATE];
 
 const MAX_SAFE_MARKER_ACCUM = Math.floor(Number.MAX_SAFE_INTEGER / 10);
+const MAX_MARKER_INDENT = 32;
+const MAX_MARKER_DIGITS = 10;
+const MAX_PENDING_MARKER_CHARS = 64;
 
 type PreambleStage =
   | 'leading_ws_or_fence'
@@ -657,9 +663,12 @@ export class SectionedTranslationStreamParser {
   private preambleTagBuf = '';
   private closeTagTail = '';
 
-  // Line-anchored marker state machine
+  // Line-anchored marker state machine (strictly bounded per line)
   private lineState: LineState = LINE_STATE.WS;
-  private pendingLine = '';
+  private pendingLineChunks: string[] = [];
+  private pendingLineLen = 0;
+  private markerIndentCount = 0;
+  private markerDigitCount = 0;
   private markerNum = 0;
 
   // Active section incremental bounded-tail chunk state
@@ -1002,25 +1011,49 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.WS) {
         if (ch === ' ' || ch === '\t') {
-          this.pendingLine += ch;
-          pos += 1;
+          const maxTake = Math.min(
+            MAX_MARKER_INDENT - this.markerIndentCount,
+            MAX_PENDING_MARKER_CHARS - this.pendingLineLen,
+          );
+          if (maxTake <= 0) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
+          let wsEnd = pos + 1;
+          while (
+            wsEnd < len &&
+            wsEnd - pos < maxTake &&
+            (text[wsEnd] === ' ' || text[wsEnd] === '\t')
+          ) {
+            wsEnd += 1;
+          }
+          const runLen = wsEnd - pos;
+          this.pendingLineChunks.push(pos === 0 && wsEnd === len ? text : text.slice(pos, wsEnd));
+          this.pendingLineLen += runLen;
+          this.markerIndentCount += runLen;
+          pos = wsEnd;
           continue;
         }
         if (ch === '<') {
-          this.pendingLine += '<';
+          if (!this.tryAppendPendingMarkerChar('<')) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
           this.lineState = LINE_STATE.LT1;
           pos += 1;
           continue;
         }
         if (ch === '\n') {
-          this.appendActiveText(this.pendingLine + '\n');
-          this.pendingLine = '';
+          const pending = this.joinPendingLine();
+          this.clearPendingLine();
+          this.appendActiveText(pending + '\n');
           pos += 1;
           continue;
         }
-        if (this.pendingLine) {
-          this.appendActiveText(this.pendingLine);
-          this.pendingLine = '';
+        if (this.pendingLineLen > 0) {
+          const pending = this.joinPendingLine();
+          this.clearPendingLine();
+          this.appendActiveText(pending);
         }
         this.lineState = LINE_STATE.BODY;
         continue;
@@ -1028,7 +1061,10 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.LT1) {
         if (ch === '<') {
-          this.pendingLine += '<';
+          if (!this.tryAppendPendingMarkerChar('<')) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
           this.lineState = LINE_STATE.LT2;
           pos += 1;
           continue;
@@ -1040,7 +1076,10 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.LT2) {
         if (ch === '<') {
-          this.pendingLine += '<';
+          if (!this.tryAppendPendingMarkerChar('<')) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
           this.lineState = LINE_STATE.LT3;
           pos += 1;
           continue;
@@ -1052,7 +1091,10 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.LT3) {
         if (ch === 'P') {
-          this.pendingLine += 'P';
+          if (!this.tryAppendPendingMarkerChar('P')) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
           this.lineState = LINE_STATE.P;
           pos += 1;
           continue;
@@ -1064,8 +1106,12 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.P) {
         if (isDigitChar(ch)) {
-          this.pendingLine += ch;
+          if (!this.tryAppendPendingMarkerChar(ch)) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
           this.markerNum = ch.charCodeAt(0) - 48;
+          this.markerDigitCount = 1;
           this.lineState = LINE_STATE.DIGITS;
           pos += 1;
           continue;
@@ -1077,7 +1123,14 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.DIGITS) {
         if (isDigitChar(ch)) {
-          this.pendingLine += ch;
+          if (
+            this.markerDigitCount >= MAX_MARKER_DIGITS ||
+            !this.tryAppendPendingMarkerChar(ch)
+          ) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
+          this.markerDigitCount += 1;
           if (this.markerNum <= this.expectedCount && this.markerNum < MAX_SAFE_MARKER_ACCUM) {
             this.markerNum = this.markerNum * 10 + (ch.charCodeAt(0) - 48);
           }
@@ -1085,12 +1138,14 @@ export class SectionedTranslationStreamParser {
           continue;
         }
         if (ch === '>') {
-          this.pendingLine += '>';
+          if (!this.tryAppendPendingMarkerChar('>')) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
           this.lineState = LINE_STATE.GT1;
           pos += 1;
           continue;
         }
-        this.markerNum = 0;
         this.flushPendingLineAsBody(ch === '\n');
         if (ch === '\n') pos += 1;
         continue;
@@ -1098,12 +1153,14 @@ export class SectionedTranslationStreamParser {
 
       if (this.lineState === LINE_STATE.GT1) {
         if (ch === '>') {
-          this.pendingLine += '>';
+          if (!this.tryAppendPendingMarkerChar('>')) {
+            this.flushPendingLineAsBody(false);
+            continue;
+          }
           this.lineState = LINE_STATE.GT2;
           pos += 1;
           continue;
         }
-        this.markerNum = 0;
         this.flushPendingLineAsBody(ch === '\n');
         if (ch === '\n') pos += 1;
         continue;
@@ -1112,28 +1169,52 @@ export class SectionedTranslationStreamParser {
       // LINE_STATE.GT2
       if (ch === '>') {
         const idx = this.markerNum - 1;
-        this.pendingLine = '';
-        this.markerNum = 0;
+        this.clearPendingLine();
         this.handleMarker(idx, newlyCompleted);
         this.lineState = LINE_STATE.AFTER_MARKER_WS;
         pos += 1;
         continue;
       }
-      this.markerNum = 0;
       this.flushPendingLineAsBody(ch === '\n');
       if (ch === '\n') pos += 1;
     }
   }
 
+  private clearPendingLine(): void {
+    this.pendingLineChunks.length = 0;
+    this.pendingLineLen = 0;
+    this.markerIndentCount = 0;
+    this.markerDigitCount = 0;
+    this.markerNum = 0;
+  }
+
+  private joinPendingLine(): string {
+    if (this.pendingLineLen === 0) {
+      return '';
+    }
+    return this.pendingLineChunks.length === 1
+      ? this.pendingLineChunks[0]
+      : this.pendingLineChunks.join('');
+  }
+
+  private tryAppendPendingMarkerChar(ch: string): boolean {
+    if (this.pendingLineLen >= MAX_PENDING_MARKER_CHARS) {
+      return false;
+    }
+    this.pendingLineChunks.push(ch);
+    this.pendingLineLen += 1;
+    return true;
+  }
+
   private flushPendingLineAsBody(isNewline: boolean): void {
+    const pending = this.joinPendingLine();
+    this.clearPendingLine();
     if (isNewline) {
-      this.appendActiveText(this.pendingLine + '\n');
-      this.pendingLine = '';
+      this.appendActiveText(pending + '\n');
       this.lineState = LINE_STATE.WS;
     } else {
-      if (this.pendingLine) {
-        this.appendActiveText(this.pendingLine);
-        this.pendingLine = '';
+      if (pending) {
+        this.appendActiveText(pending);
       }
       this.lineState = LINE_STATE.BODY;
     }
@@ -1153,14 +1234,13 @@ export class SectionedTranslationStreamParser {
 
   private closeActiveSection(forFinalize: boolean): string {
     if (this.activeLeadingState === 'checking') {
-      const rawLeading = this.pendingLine
-        ? this.activeLeadingBuf + this.pendingLine
-        : this.activeLeadingBuf;
+      const pending = this.joinPendingLine();
+      const rawLeading = pending ? this.activeLeadingBuf + pending : this.activeLeadingBuf;
       return stripSectionWrappers(rawLeading, forFinalize && this.hasLeadingFence);
     }
 
     const hasPendingNonWsLine =
-      this.pendingLine.length > 0 && this.lineState !== LINE_STATE.WS;
+      this.pendingLineLen > 0 && this.lineState !== LINE_STATE.WS;
     if (this.tailBuf.length > 0 || hasPendingNonWsLine || (!forFinalize && this.pendingHasFence)) {
       const committed =
         this.committedChunks.length === 0
@@ -1175,7 +1255,10 @@ export class SectionedTranslationStreamParser {
             ? this.pendingSuffixChunks[0]
             : this.pendingSuffixChunks.join('');
       const rawBody =
-        committed + pendingSuffix + this.tailBuf + (forFinalize ? this.pendingLine : '');
+        committed +
+        pendingSuffix +
+        this.tailBuf +
+        (forFinalize ? this.joinPendingLine() : '');
       return stripSectionWrappers(rawBody, forFinalize && this.hasLeadingFence);
     }
 

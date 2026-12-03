@@ -181,6 +181,7 @@ export function createLlmClient(config: ProviderConfig) {
         text: string;
         thinking: string;
         finishReason: LlmFinishReason;
+        providerConfirmedTerminal: boolean;
       }>({
         externalSignal: options.signal,
         totalTimeoutMs,
@@ -193,6 +194,7 @@ export function createLlmClient(config: ProviderConfig) {
           accumulatedThinking = '';
           capturedRawUsage = null;
           let adapterFinishReason: LlmFinishReason | undefined;
+          let providerConfirmedTerminal = false;
 
           const handleUsage = (usage: RawUsage) => {
             capturedRawUsage = usage;
@@ -209,9 +211,19 @@ export function createLlmClient(config: ProviderConfig) {
             if (adapterFinishReason !== undefined) return;
             adapterFinishReason = reason;
           };
+          const handleRequestDispatched = () => {
+            attemptCtx.markRequestDispatched();
+            providerConfirmedTerminal = false;
+            options.onRequestDispatched?.();
+          };
           const handleResponseAccepted = () => {
             attemptCtx.markResponseAccepted();
             options.onResponseAccepted?.();
+          };
+          const handleProviderTerminalConfirmed = () => {
+            providerConfirmedTerminal = true;
+            attemptCtx.markProviderTerminalConfirmed();
+            options.onProviderTerminalConfirmed?.();
           };
           const handleStreamOptionsDowngraded = () => {
             requestCapabilities = {
@@ -229,7 +241,9 @@ export function createLlmClient(config: ProviderConfig) {
               capabilities: requestCapabilities,
               consumeFallbackAttempt: attemptCtx.consumeRetryAttempt,
               onStreamOptionsDowngraded: handleStreamOptionsDowngraded,
+              onRequestDispatched: handleRequestDispatched,
               onResponseAccepted: handleResponseAccepted,
+              onProviderTerminalConfirmed: handleProviderTerminalConfirmed,
               onUsage: handleUsage,
               onThinking: handleThinking,
               onFinish: handleFinish,
@@ -248,6 +262,7 @@ export function createLlmClient(config: ProviderConfig) {
               text: chatRes.text,
               thinking: accumulatedThinking || chatRes.thinking || '',
               finishReason: resolvedFinish,
+              providerConfirmedTerminal,
             };
           }
 
@@ -258,7 +273,9 @@ export function createLlmClient(config: ProviderConfig) {
             capabilities: requestCapabilities,
             consumeFallbackAttempt: attemptCtx.consumeRetryAttempt,
             onStreamOptionsDowngraded: handleStreamOptionsDowngraded,
+            onRequestDispatched: handleRequestDispatched,
             onResponseAccepted: handleResponseAccepted,
+            onProviderTerminalConfirmed: handleProviderTerminalConfirmed,
             onDelta: (delta) => {
               accumulatedText += delta;
               options.onDelta?.(delta);
@@ -273,6 +290,7 @@ export function createLlmClient(config: ProviderConfig) {
             text,
             thinking: accumulatedThinking,
             finishReason: resolvedFinish,
+            providerConfirmedTerminal,
           };
         },
       });
@@ -282,7 +300,7 @@ export function createLlmClient(config: ProviderConfig) {
       const finalText = result.text || accumulatedText;
       const usage = adapter.normalizeUsage(capturedRawUsage, messages, finalText);
       const finalUsage: TokenUsage =
-        mode === 'stream' && result.finishReason === 'unknown'
+        !result.providerConfirmedTerminal
           ? { ...usage, unknownOutcome: true }
           : usage;
       const usageBreakdown = extractUsageBreakdown(capturedRawUsage);
@@ -297,10 +315,70 @@ export function createLlmClient(config: ProviderConfig) {
       const resilient = isResilientFailure(err) ? err : null;
       const rawErr = resilient ? resilient.error : err;
       const timedOut = resilient ? resilient.timedOut : false;
+      const requestDispatched = resilient ? resilient.requestDispatched : false;
       const responseAccepted = resilient ? resilient.responseAccepted : false;
+      const providerConfirmedTerminal = resilient ? resilient.providerConfirmedTerminal : false;
       const outcome = resilient ? resilient.outcome : 'confirmed_unexecuted';
 
       const classified = adapter.classifyError(rawErr, config, timedOut);
+
+      const emitErrorEvent = (message: string) => {
+        options.onEvent?.({
+          type: 'error',
+          code: classified.code,
+          message,
+          ...(classified.status !== undefined ? { status: classified.status } : {}),
+        });
+      };
+
+      const buildPartialUsage = (markUnknownOutcome: boolean): TokenUsage => {
+        if (
+          accumulatedText.length > 0 ||
+          accumulatedThinking.length > 0 ||
+          capturedRawUsage !== null
+        ) {
+          const normalized = adapter.normalizeUsage(
+            capturedRawUsage,
+            messages,
+            accumulatedText,
+          );
+          return markUnknownOutcome ? { ...normalized, unknownOutcome: true } : normalized;
+        }
+        const estPrompt = estimateMessagesTokens(messages);
+        return {
+          promptTokens: estPrompt,
+          completionTokens: 0,
+          totalTokens: estPrompt,
+          source: 'estimated',
+          ...(markUnknownOutcome ? { unknownOutcome: true } : {}),
+        };
+      };
+
+      if (classified.code === 'ABORTED') {
+        if (outcome === 'confirmed_unexecuted' && !responseAccepted) {
+          emitErrorEvent(classified.message);
+          throw classified;
+        }
+        if (requestDispatched || responseAccepted) {
+          const isUnknownOutcome = !providerConfirmedTerminal;
+          const partialUsage = buildPartialUsage(isUnknownOutcome);
+          const partialBreakdown = extractUsageBreakdown(capturedRawUsage);
+          emitErrorEvent(classified.message);
+          throw new LlmError(
+            classified.code,
+            classified.message,
+            classified.status,
+            partialUsage,
+            {
+              ...(isUnknownOutcome ? { unknownOutcome: true } : {}),
+              ...(partialBreakdown ? { usageBreakdown: partialBreakdown } : {}),
+              cause: rawErr,
+            },
+          );
+        }
+        emitErrorEvent(classified.message);
+        throw classified;
+      }
 
       if (responseAccepted) {
         const hasPartialData =
@@ -311,50 +389,20 @@ export function createLlmClient(config: ProviderConfig) {
           timedOut ||
           classified.code === 'TIMEOUT' ||
           classified.code === 'NETWORK_ERROR';
-        const isExplicitAbort = classified.code === 'ABORTED';
-        const isExplicitProviderTerminal = !isTransportOrTimeout && !isExplicitAbort;
-
-        const emitErrorEvent = () => {
-          options.onEvent?.({
-            type: 'error',
-            code: classified.code,
-            message: classified.message,
-            ...(classified.status !== undefined ? { status: classified.status } : {}),
-          });
-        };
+        const isExplicitProviderTerminal = !isTransportOrTimeout;
 
         if (isExplicitProviderTerminal && !hasPartialData) {
-          emitErrorEvent();
+          emitErrorEvent(classified.message);
           throw new LlmError(classified.code, classified.message, classified.status, undefined, {
             cause: rawErr,
           });
         }
 
-        const isUnknownOutcome =
-          isTransportOrTimeout || (!hasPartialData && isExplicitAbort);
+        const isUnknownOutcome = isTransportOrTimeout && !providerConfirmedTerminal;
+        const partialUsage = buildPartialUsage(isUnknownOutcome);
+        const partialBreakdown = extractUsageBreakdown(capturedRawUsage);
 
-        let partialUsage: TokenUsage;
-        if (hasPartialData) {
-          const normalized = adapter.normalizeUsage(
-            capturedRawUsage,
-            messages,
-            accumulatedText,
-          );
-          partialUsage = isUnknownOutcome
-            ? { ...normalized, unknownOutcome: true }
-            : normalized;
-        } else {
-          const estPrompt = estimateMessagesTokens(messages);
-          partialUsage = {
-            promptTokens: estPrompt,
-            completionTokens: 0,
-            totalTokens: estPrompt,
-            source: 'estimated',
-            ...(isUnknownOutcome ? { unknownOutcome: true } : {}),
-          };
-        }
-
-        emitErrorEvent();
+        emitErrorEvent(classified.message);
         throw new LlmError(
           classified.code,
           classified.message,
@@ -362,41 +410,27 @@ export function createLlmClient(config: ProviderConfig) {
           partialUsage,
           {
             ...(isUnknownOutcome ? { unknownOutcome: true } : {}),
+            ...(partialBreakdown ? { usageBreakdown: partialBreakdown } : {}),
             cause: rawErr,
           },
         );
       }
 
       if (outcome === 'unknown_outcome') {
-        const estPrompt = estimateMessagesTokens(messages);
-        const partialUsage: TokenUsage = {
-          promptTokens: estPrompt,
-          completionTokens: 0,
-          totalTokens: estPrompt,
-          source: 'estimated',
-          unknownOutcome: true,
-        };
+        const partialUsage = buildPartialUsage(true);
+        const partialBreakdown = extractUsageBreakdown(capturedRawUsage);
         const hint = classified.message.includes('未自动重发')
           ? classified.message
           : `${classified.message}（上游执行状态未知，已避免自动重发以防重复计费，请手动重试）`;
-        options.onEvent?.({
-          type: 'error',
-          code: classified.code,
-          message: hint,
-          ...(classified.status !== undefined ? { status: classified.status } : {}),
-        });
+        emitErrorEvent(hint);
         throw new LlmError(classified.code, hint, classified.status, partialUsage, {
           unknownOutcome: true,
+          ...(partialBreakdown ? { usageBreakdown: partialBreakdown } : {}),
           cause: rawErr,
         });
       }
 
-      options.onEvent?.({
-        type: 'error',
-        code: classified.code,
-        message: classified.message,
-        ...(classified.status !== undefined ? { status: classified.status } : {}),
-      });
+      emitErrorEvent(classified.message);
       throw classified;
     } finally {
       releaseEndpointUse();

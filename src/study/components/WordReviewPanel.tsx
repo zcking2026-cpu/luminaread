@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
+import { makeWordSenseItemId } from '../../shared/types/learning';
 import type { WordEntry, WordSense } from '../../shared/types/models';
 import type { WordEncounterChoice } from '../../shared/types/puzzle';
 import { isSenseDue, MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
@@ -28,6 +29,10 @@ interface PendingWordReviewAttempt {
 interface FailedWordReviewItem {
   attempt: PendingWordReviewAttempt;
   error: string;
+}
+
+function getCardKey(wordId: string, senseId: string): string {
+  return makeWordSenseItemId(wordId, senseId);
 }
 
 function makeWordReviewOpId(): string {
@@ -78,7 +83,7 @@ function buildWordReviewCards(
       if (sense.muted) continue;
       const due = isSenseDue(sense, now);
       const card: WordReviewCard = {
-        key: `${word.id}:${sense.senseId}`,
+        key: getCardKey(word.id, sense.senseId),
         wordId: word.id,
         displayWord: word.displayWord,
         lemma: word.lemma,
@@ -140,7 +145,7 @@ function buildWordChoices(card: WordReviewCard): WordEncounterChoice[] {
 
   return deterministicShuffle(
     base,
-    `${card.wordId}:${card.sense.senseId}:${card.sense.originalSentence}`,
+    `${getCardKey(card.wordId, card.sense.senseId)}:${card.sense.originalSentence}`,
   );
 }
 
@@ -255,9 +260,10 @@ export function WordReviewPanel({ onDataChanged }: WordReviewPanelProps) {
           typeof updatedSense === 'object' &&
           typeof updatedSense.masteryLevel === 'number'
         ) {
+          const targetKey = getCardKey(attempt.wordId, attempt.senseId);
           setCards((prev) =>
             prev.map((card) =>
-              card.wordId === attempt.wordId && card.sense.senseId === attempt.senseId
+              card.key === targetKey
                 ? {
                     ...card,
                     sense: { ...card.sense, ...updatedSense },

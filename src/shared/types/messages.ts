@@ -1,3 +1,4 @@
+import type { ImitationRecord } from './learning';
 import type {
   FollowUpMessage,
   ReviewLog,
@@ -195,6 +196,7 @@ export type RuntimeRequest =
       reflection?: string;
       clientOpId?: string;
     }
+  | { type: 'SAVE_SENTENCE_IMITATION'; sentenceId: string; draft: string; feedback: string }
   | {
       type: 'TEST_CONNECTION';
       provider: ProviderConfig | PublicProviderPatch;
@@ -374,8 +376,11 @@ export interface StreamDonePayload {
   structuredWord?: ParsedWordPayload | null;
   structuredSentence?: ParsedSentencePayload | null;
   puzzle?: SentencePuzzle | null;
+  puzzlePersisted?: boolean;
   followUpMeta?: FollowUpMeta;
   imitationMeta?: ImitationFeedbackMeta;
+  imitationPersisted?: boolean;
+  persistedImitation?: ImitationRecord;
   translations?: string[];
   translationMarkupFormats?: Array<TranslationMarkupFormat | undefined>;
   savedWord?: WordEntry;

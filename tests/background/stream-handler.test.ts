@@ -11,6 +11,7 @@ import { LLM_STREAM_TIMEOUT_MS } from '../../src/shared/validation/limits';
 import * as llmClientModule from '../../src/llm/client';
 import { META_DELIMITER } from '../../src/shared/utils/stream-parser';
 import { getSentenceById, listSentences, upsertSentence } from '../../src/storage/sentence-repo';
+import * as learningRepo from '../../src/storage/learning-repo';
 import { getWordByLemma, listWords, upsertWordSense } from '../../src/storage/word-repo';
 import * as wordRepo from '../../src/storage/word-repo';
 import * as pageStateRepo from '../../src/storage/page-state-repo';
@@ -2385,6 +2386,201 @@ describe('background stream-handler', () => {
         '结构亮点很稳，只需微调一处搭配。',
       ]);
     } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('F-007: surfaces puzzlePersisted and imitationPersisted when saveSentencePuzzle or saveSentenceImitation fails or misses sentence', async () => {
+    const savedSentRes = await upsertSentence({
+      sentence: 'What makes the argument compelling is not its novelty, but its restraint.',
+      translation: '让论点有说服力的不是新奇，而是克制。',
+      surroundingParagraph: 'In craft, restraint matters.',
+      sourceUrl: 'https://example.com/essay',
+      sourceTitle: 'Essay',
+      dissection: {
+        coreTrunk: 'What makes X compelling is not A, but B',
+        clauses: [],
+        grammarPoints: [],
+      },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    const puzzleJson = JSON.stringify({
+      type: 'structure',
+      prompt: '主语从句是什么？',
+      displaySentence: savedSentRes.entry.sentence,
+      options: [
+        { id: 'a', label: 'What makes the argument compelling', explanation: '正确' },
+        { id: 'b', label: 'its novelty', explanation: '表语' },
+      ],
+      correctOptionId: 'a',
+      hints: ['看 is 前面的从句'],
+      walkthrough: '主语从句作主语。',
+    });
+
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
+      () =>
+        ({
+          chatWithUsage: vi.fn(async () => ({
+            text: puzzleJson,
+            usage: { promptTokens: 20, completionTokens: 15, totalTokens: 35 },
+          })),
+          streamChatWithUsage: vi.fn(
+            async (
+              _messages: unknown,
+              opts?: { onDelta?: (chunk: string) => void; onFinish?: (r: LlmFinishReason) => void },
+            ) => {
+              const out = '温和点评：句式稳健。';
+              opts?.onDelta?.(out);
+              opts?.onFinish?.('stop');
+              return {
+                text: out,
+                usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+              };
+            },
+          ),
+        }) as unknown as ReturnType<typeof llmClientModule.createLlmClient>,
+    );
+
+    const puzzleSaveSpy = vi
+      .spyOn(learningRepo, 'saveSentencePuzzle')
+      .mockRejectedValueOnce(new Error('IDB puzzle write failed'));
+    const imitationSaveSpy = vi
+      .spyOn(learningRepo, 'saveSentenceImitation')
+      .mockRejectedValueOnce(new Error('IDB imitation write failed'));
+
+    try {
+      // 1) GENERATE_PUZZLE when saveSentencePuzzle throws -> DONE carries puzzlePersisted: false
+      const puzzleFailPort = createMockPort();
+      attachStreamPort(puzzleFailPort.port);
+      puzzleFailPort.emitMessage({
+        kind: 'GENERATE_PUZZLE',
+        sentence: savedSentRes.entry,
+        puzzleType: 'structure',
+      });
+      await vi.waitFor(() => {
+        expect(puzzleFailPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const puzzleDone = puzzleFailPort.posted.find((e) => e.type === 'DONE');
+      expect(puzzleDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          puzzlePersisted: false,
+          puzzle: { sentenceId: savedSentRes.entry.id, prompt: '主语从句是什么？' },
+        },
+      });
+
+      // 2) GENERATE_PUZZLE for missing sentenceId -> returns false -> puzzlePersisted: false
+      const puzzleMissingPort = createMockPort();
+      attachStreamPort(puzzleMissingPort.port);
+      puzzleMissingPort.emitMessage({
+        kind: 'GENERATE_PUZZLE',
+        sentence: { ...savedSentRes.entry, id: 'sent_missing_puzzle_id' },
+        puzzleType: 'structure',
+      });
+      await vi.waitFor(() => {
+        expect(puzzleMissingPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const puzzleMissingDone = puzzleMissingPort.posted.find((e) => e.type === 'DONE');
+      expect(puzzleMissingDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          puzzlePersisted: false,
+        },
+      });
+
+      // 3) GENERATE_PUZZLE for existing sentence -> puzzlePersisted: true
+      const puzzleOkPort = createMockPort();
+      attachStreamPort(puzzleOkPort.port);
+      puzzleOkPort.emitMessage({
+        kind: 'GENERATE_PUZZLE',
+        sentence: savedSentRes.entry,
+        puzzleType: 'structure',
+      });
+      await vi.waitFor(() => {
+        expect(puzzleOkPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const puzzleOkDone = puzzleOkPort.posted.find((e) => e.type === 'DONE');
+      expect(puzzleOkDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          puzzlePersisted: true,
+          puzzle: { sentenceId: savedSentRes.entry.id },
+        },
+      });
+
+      // 4) IMITATION_FEEDBACK when saveSentenceImitation throws -> DONE carries imitationPersisted: false
+      const imitThrowPort = createMockPort();
+      attachStreamPort(imitThrowPort.port);
+      imitThrowPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: savedSentRes.entry,
+        userImitation: 'What makes craft endure is patience.',
+      });
+      await vi.waitFor(() => {
+        expect(imitThrowPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitThrowDone = imitThrowPort.posted.find((e) => e.type === 'DONE');
+      expect(imitThrowDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          fullProse: '温和点评：句式稳健。',
+          imitationPersisted: false,
+        },
+      });
+      if (imitThrowDone?.type === 'DONE') {
+        expect(imitThrowDone.payload.persistedImitation).toBeUndefined();
+      }
+
+      // 3) IMITATION_FEEDBACK for missing sentenceId -> returns null -> imitationPersisted: false
+      const imitMissingPort = createMockPort();
+      attachStreamPort(imitMissingPort.port);
+      imitMissingPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: { ...savedSentRes.entry, id: 'sent_missing_id' },
+        userImitation: 'Draft for deleted sentence.',
+      });
+      await vi.waitFor(() => {
+        expect(imitMissingPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitMissingDone = imitMissingPort.posted.find((e) => e.type === 'DONE');
+      expect(imitMissingDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          fullProse: '温和点评：句式稳健。',
+          imitationPersisted: false,
+        },
+      });
+      if (imitMissingDone?.type === 'DONE') {
+        expect(imitMissingDone.payload.persistedImitation).toBeUndefined();
+      }
+
+      // 4) IMITATION_FEEDBACK succeeds -> DONE carries imitationPersisted: true and persistedImitation
+      const imitOkPort = createMockPort();
+      attachStreamPort(imitOkPort.port);
+      imitOkPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: savedSentRes.entry,
+        userImitation: 'What makes prose clear is restraint.',
+      });
+      await vi.waitFor(() => {
+        expect(imitOkPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitOkDone = imitOkPort.posted.find((e) => e.type === 'DONE');
+      expect(imitOkDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          fullProse: '温和点评：句式稳健。',
+          imitationPersisted: true,
+          persistedImitation: {
+            draft: 'What makes prose clear is restraint.',
+            feedback: '温和点评：句式稳健。',
+          },
+        },
+      });
+    } finally {
+      puzzleSaveSpy.mockRestore();
+      imitationSaveSpy.mockRestore();
       createClientSpy.mockRestore();
     }
   });

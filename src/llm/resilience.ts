@@ -64,6 +64,15 @@ export function isConfirmedPreSendNetworkError(err: unknown): boolean {
   return /ECONNREFUSED|ENOTFOUND|ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED/i.test(msg);
 }
 
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof LlmError && err.code === 'ABORTED') ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { name?: unknown }).name === 'AbortError')
+  );
+}
+
 export function classifyAttemptFailure(params: {
   error: unknown;
   status?: number;
@@ -71,11 +80,16 @@ export function classifyAttemptFailure(params: {
   isIdempotentMethod: boolean;
   timedOut: boolean;
   abortedByCaller: boolean;
+  requestDispatched?: boolean;
+  providerConfirmedTerminal?: boolean;
 }): AttemptOutcomeClass {
   if (params.responseAccepted) {
     return 'confirmed_accepted';
   }
   if (params.abortedByCaller) {
+    if (params.requestDispatched && !params.providerConfirmedTerminal) {
+      return 'unknown_outcome';
+    }
     return 'confirmed_unexecuted';
   }
 
@@ -120,7 +134,7 @@ export function canSafelyAutoRetry(params: {
   timedOut: boolean;
   abortedByCaller: boolean;
 }): boolean {
-  if (params.abortedByCaller) return false;
+  if (params.abortedByCaller || isAbortError(params.error)) return false;
   if (params.outcome !== 'confirmed_unexecuted') return false;
 
   if (params.status === 429 || params.status === 503) {
@@ -166,7 +180,9 @@ export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> 
 export interface AttemptContext {
   attempt: number;
   signal: AbortSignal;
+  markRequestDispatched: () => void;
   markResponseAccepted: () => void;
+  markProviderTerminalConfirmed: () => void;
   didConnectTimeout: () => boolean;
   consumeRetryAttempt: () => boolean;
 }
@@ -192,7 +208,9 @@ export interface ResilientFailure {
   error: unknown;
   outcome: AttemptOutcomeClass;
   timedOut: boolean;
+  requestDispatched: boolean;
   responseAccepted: boolean;
+  providerConfirmedTerminal: boolean;
   attempts: number;
 }
 
@@ -250,7 +268,9 @@ export async function runWithResilience<T>(
   try {
     for (let attempt = 0; ; attempt += 1) {
       const attemptController = new AbortController();
+      let requestDispatched = false;
       let responseAccepted = false;
+      let providerConfirmedTerminal = false;
       let connectTimedOut = false;
       let connectTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -292,9 +312,16 @@ export async function runWithResilience<T>(
         return await options.execute({
           attempt: retriesUsed,
           signal: attemptController.signal,
+          markRequestDispatched: () => {
+            requestDispatched = true;
+            providerConfirmedTerminal = false;
+          },
           markResponseAccepted: () => {
             responseAccepted = true;
             clearConnectTimer();
+          },
+          markProviderTerminalConfirmed: () => {
+            providerConfirmedTerminal = true;
           },
           didConnectTimeout: () => connectTimedOut,
           consumeRetryAttempt,
@@ -317,6 +344,8 @@ export async function runWithResilience<T>(
           isIdempotentMethod: options.isIdempotentMethod,
           timedOut,
           abortedByCaller,
+          requestDispatched,
+          providerConfirmedTerminal,
         });
 
         const retryable =
@@ -351,7 +380,9 @@ export async function runWithResilience<T>(
           error: err,
           outcome,
           timedOut,
+          requestDispatched,
           responseAccepted,
+          providerConfirmedTerminal,
           attempts: 1 + retriesUsed,
         };
         throw failure;
@@ -376,6 +407,7 @@ export function isResilientFailure(value: unknown): value is ResilientFailure {
     value !== null &&
     'outcome' in value &&
     'timedOut' in value &&
+    'requestDispatched' in value &&
     'responseAccepted' in value &&
     'attempts' in value
   );

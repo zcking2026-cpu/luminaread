@@ -586,7 +586,7 @@ describe('LLM client usage normalization and partialUsage', () => {
     expect((caughtProviderZero as LlmError).unknownOutcome).toBeUndefined();
     expect((caughtProviderZero as LlmError).partialUsage).toBeUndefined();
 
-    // 4) Intentional caller ABORTED AFTER partial text -> retains partialUsage WITHOUT unknownOutcome: true
+    // 4) Post-dispatch mid-stream ABORTED AFTER partial text before provider terminal confirmation -> retains partialUsage AND marks unknownOutcome: true (F-002)
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValueOnce(
@@ -605,8 +605,8 @@ describe('LLM client usage normalization and partialUsage', () => {
     }
     expect(caughtPartialAbort).toBeInstanceOf(LlmError);
     expect((caughtPartialAbort as LlmError).code).toBe('ABORTED');
-    expect((caughtPartialAbort as LlmError).unknownOutcome).toBeUndefined();
-    expect((caughtPartialAbort as LlmError).partialUsage?.unknownOutcome).toBeUndefined();
+    expect((caughtPartialAbort as LlmError).unknownOutcome).toBe(true);
+    expect((caughtPartialAbort as LlmError).partialUsage?.unknownOutcome).toBe(true);
     expect((caughtPartialAbort as LlmError).partialUsage?.completionTokens).toBe(
       estimateTextTokens('Stopped early'),
     );
@@ -762,5 +762,238 @@ describe('LLM client usage normalization and partialUsage', () => {
       unknownOutcome: true,
     });
     expect(geminiRes.usageBreakdown).toEqual({ reasoningTokens: 12 });
+  });
+
+  it('tracks pre-send vs post-dispatch abort uncertainty across pre-headers, partial stream, and stream_options fallback (F-002)', async () => {
+    const messages = [{ role: 'user' as const, content: 'Cancel safely.' }];
+    const expPrompt = estimateMessagesTokens(messages);
+
+    // 1) Pre-send abort BEFORE fetch -> confirmed_unexecuted (fetch never invoked, no partialUsage, no unknownOutcome)
+    const preSendController = new AbortController();
+    preSendController.abort();
+    const preSendFetch = vi.fn();
+    vi.stubGlobal('fetch', preSendFetch);
+
+    let caughtPreSend: unknown;
+    try {
+      await createLlmClient(localMagpie).stream(messages, { signal: preSendController.signal });
+    } catch (err) {
+      caughtPreSend = err;
+    }
+    expect(preSendFetch).not.toHaveBeenCalled();
+    expect(caughtPreSend).toBeInstanceOf(LlmError);
+    expect((caughtPreSend as LlmError).code).toBe('ABORTED');
+    expect((caughtPreSend as LlmError).unknownOutcome).toBeUndefined();
+    expect((caughtPreSend as LlmError).partialUsage).toBeUndefined();
+
+    // 2) Post-dispatch abort WHILE fetch is pending (before response headers) -> unknownOutcome: true + estimated prompt usage
+    const inFlightController = new AbortController();
+    const inFlightFetch = vi.fn((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+          { once: true },
+        );
+      });
+    });
+    vi.stubGlobal('fetch', inFlightFetch);
+
+    const inFlightPromise = createLlmClient(localMagpie).stream(messages, {
+      signal: inFlightController.signal,
+    });
+    await vi.waitFor(() => {
+      expect(inFlightFetch).toHaveBeenCalledTimes(1);
+    });
+    inFlightController.abort();
+
+    let caughtInFlight: unknown;
+    try {
+      await inFlightPromise;
+    } catch (err) {
+      caughtInFlight = err;
+    }
+    expect(inFlightFetch).toHaveBeenCalledTimes(1);
+    expect(caughtInFlight).toBeInstanceOf(LlmError);
+    expect((caughtInFlight as LlmError).code).toBe('ABORTED');
+    expect((caughtInFlight as LlmError).unknownOutcome).toBe(true);
+    expect((caughtInFlight as LlmError).partialUsage).toEqual({
+      promptTokens: expPrompt,
+      completionTokens: 0,
+      totalTokens: expPrompt,
+      source: 'estimated',
+      unknownOutcome: true,
+    });
+
+    // 3) OpenAI 400 (stream_options unsupported) -> abort before 2nd fetch -> confirmed_unexecuted (2nd fetch never called)
+    const betweenFallbackController = new AbortController();
+    const betweenFallbackFetch = vi.fn().mockImplementationOnce(async () => {
+      const res = new Response(JSON.stringify({ error: { param: 'stream_options', message: 'unsupported' } }), {
+        status: 400,
+      });
+      betweenFallbackController.abort();
+      return res;
+    });
+    vi.stubGlobal('fetch', betweenFallbackFetch);
+
+    let caughtBetweenFallback: unknown;
+    try {
+      await createLlmClient(localMagpie).stream(messages, {
+        signal: betweenFallbackController.signal,
+      });
+    } catch (err) {
+      caughtBetweenFallback = err;
+    }
+    expect(betweenFallbackFetch).toHaveBeenCalledTimes(1);
+    expect(caughtBetweenFallback).toBeInstanceOf(LlmError);
+    expect((caughtBetweenFallback as LlmError).code).toBe('ABORTED');
+    expect((caughtBetweenFallback as LlmError).unknownOutcome).toBeUndefined();
+    expect((caughtBetweenFallback as LlmError).partialUsage).toBeUndefined();
+
+    // 4) OpenAI 400 (stream_options unsupported) -> abort DURING 2nd fallback fetch -> unknownOutcome: true
+    resetStreamOptionsDowngradeCacheForTest();
+    const secondFetchController = new AbortController();
+    const secondFetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { param: 'stream_options', message: 'unsupported' } }), {
+          status: 400,
+        }),
+      )
+      .mockImplementationOnce((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+            { once: true },
+          );
+        });
+      });
+    vi.stubGlobal('fetch', secondFetchMock);
+
+    const secondPromise = createLlmClient(localMagpie).stream(messages, {
+      signal: secondFetchController.signal,
+    });
+    await vi.waitFor(() => {
+      expect(secondFetchMock).toHaveBeenCalledTimes(2);
+    });
+    secondFetchController.abort();
+
+    let caughtSecond: unknown;
+    try {
+      await secondPromise;
+    } catch (err) {
+      caughtSecond = err;
+    }
+    expect(caughtSecond).toBeInstanceOf(LlmError);
+    expect((caughtSecond as LlmError).code).toBe('ABORTED');
+    expect((caughtSecond as LlmError).unknownOutcome).toBe(true);
+    expect((caughtSecond as LlmError).partialUsage?.unknownOutcome).toBe(true);
+  });
+
+  it('forwards usageBreakdown on interrupted partial LlmError across transport errors and mid-stream aborts (F-006)', async () => {
+    const messages = [{ role: 'user' as const, content: 'Explain carefully.' }];
+
+    // 1) Anthropic mid-stream network error after message_start cache usage
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeFailingSseResponse(
+          [
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":50,"cache_creation_input_tokens":120,"cache_read_input_tokens":300,"output_tokens":1}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Half"}}\n\n',
+          ],
+          new TypeError('socket hang up'),
+        ),
+      ),
+    );
+
+    let caughtAnthropic: unknown;
+    try {
+      await createLlmClient(anthropicConfig).stream(messages);
+    } catch (err) {
+      caughtAnthropic = err;
+    }
+    expect(caughtAnthropic).toBeInstanceOf(LlmError);
+    expect((caughtAnthropic as LlmError).code).toBe('NETWORK_ERROR');
+    expect((caughtAnthropic as LlmError).unknownOutcome).toBe(true);
+    expect((caughtAnthropic as LlmError).partialUsage).toEqual({
+      promptTokens: 470,
+      completionTokens: 1,
+      totalTokens: 471,
+      source: 'api',
+      unknownOutcome: true,
+    });
+    expect((caughtAnthropic as LlmError).usageBreakdown).toEqual({
+      cachedInputTokens: 300,
+      cacheCreationInputTokens: 120,
+    });
+
+    // 2) Gemini mid-stream abort after usageMetadata with cachedContentTokenCount & thoughtsTokenCount
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeFailingSseResponse(
+          [
+            'data: {"candidates":[{"content":{"parts":[{"text":"Step"}]}}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":60,"candidatesTokenCount":5,"thoughtsTokenCount":15,"totalTokenCount":120}}\n\n',
+          ],
+          Object.assign(new Error('Aborted'), { name: 'AbortError' }),
+        ),
+      ),
+    );
+
+    let caughtGemini: unknown;
+    try {
+      await createLlmClient(geminiConfig).stream(messages);
+    } catch (err) {
+      caughtGemini = err;
+    }
+    expect(caughtGemini).toBeInstanceOf(LlmError);
+    expect((caughtGemini as LlmError).code).toBe('ABORTED');
+    expect((caughtGemini as LlmError).unknownOutcome).toBe(true);
+    expect((caughtGemini as LlmError).partialUsage).toEqual({
+      promptTokens: 100,
+      completionTokens: 20,
+      totalTokens: 120,
+      source: 'api',
+      unknownOutcome: true,
+    });
+    expect((caughtGemini as LlmError).usageBreakdown).toEqual({
+      cachedInputTokens: 60,
+      reasoningTokens: 15,
+    });
+  });
+
+  it('keeps finishReason unknown without false unknownOutcome when provider confirms abnormal termination (F-004)', async () => {
+    // 1) Anthropic pause_turn + message_stop
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeSseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":5}}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Paused reply"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":5}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]),
+      ),
+    );
+    const antRes = await createLlmClient(anthropicConfig).stream([{ role: 'user', content: 'hi' }]);
+    expect(antRes.text).toBe('Paused reply');
+    expect(antRes.finishReason).toBe('unknown');
+    expect(antRes.usage.unknownOutcome).toBeUndefined();
+
+    // 2) Gemini OTHER in SSE
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeSseResponse([
+          'data: {"candidates":[{"content":{"parts":[{"text":"Other stop"}]},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"totalTokenCount":13}}\n\n',
+        ]),
+      ),
+    );
+    const gemRes = await createLlmClient(geminiConfig).stream([{ role: 'user', content: 'hi' }]);
+    expect(gemRes.text).toBe('Other stop');
+    expect(gemRes.finishReason).toBe('unknown');
+    expect(gemRes.usage.unknownOutcome).toBeUndefined();
   });
 });

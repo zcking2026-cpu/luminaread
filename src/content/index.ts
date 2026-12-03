@@ -113,12 +113,12 @@ function isExpectedUrlMismatched(msg: ContentCommand): boolean {
   return false;
 }
 
-function injectPageMarkerStyles(): void {
-  if (document.getElementById(MARKER_STYLE_ID)) return;
+function injectPageMarkerStyles(): HTMLStyleElement {
   const style = document.createElement('style');
   style.id = MARKER_STYLE_ID;
   style.textContent = pageMarkersCss;
   (document.head ?? document.documentElement).appendChild(style);
+  return style;
 }
 
 export async function bootstrapContentRuntime(): Promise<void> {
@@ -128,7 +128,8 @@ export async function bootstrapContentRuntime(): Promise<void> {
   }
 
   let root: Root | null = null;
-  let host: HTMLDivElement | null = null;
+  let ownedHostEl: HTMLDivElement | null = null;
+  let ownedMarkerStyleEl: HTMLStyleElement | null = null;
   let translator: BilingualTranslator | null = null;
   let scanner: WordScanner | null = null;
   let registeredListener:
@@ -221,12 +222,14 @@ export async function bootstrapContentRuntime(): Promise<void> {
       scanner = null;
     }
 
-    if (host) {
-      host.remove();
-      host = null;
+    if (ownedHostEl) {
+      ownedHostEl.remove();
+      ownedHostEl = null;
     }
-    document.getElementById(ROOT_ID)?.remove();
-    document.getElementById(MARKER_STYLE_ID)?.remove();
+    if (ownedMarkerStyleEl) {
+      ownedMarkerStyleEl.remove();
+      ownedMarkerStyleEl = null;
+    }
 
     const store = getRuntimeStore();
     if (store[CONTENT_RUNTIME_KEY] === runtimeState) {
@@ -359,7 +362,7 @@ export async function bootstrapContentRuntime(): Promise<void> {
 
   const initialSettings = pickNewerSettings(fetchedSettings, runtimeState.latestPushedSettings);
 
-  injectPageMarkerStyles();
+  ownedMarkerStyleEl = injectPageMarkerStyles();
 
   let translatorCallbacks: {
     onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
@@ -389,11 +392,11 @@ export async function bootstrapContentRuntime(): Promise<void> {
   const activeTranslator = translator;
   const activeScanner = scanner;
 
-  host = document.createElement('div');
-  host.id = ROOT_ID;
-  document.documentElement.appendChild(host);
+  ownedHostEl = document.createElement('div');
+  ownedHostEl.id = ROOT_ID;
+  document.documentElement.appendChild(ownedHostEl);
 
-  const shadowRoot = host.attachShadow({ mode: 'closed' });
+  const shadowRoot = ownedHostEl.attachShadow({ mode: 'closed' });
   const styleEl = document.createElement('style');
   styleEl.textContent = shadowCss;
   shadowRoot.appendChild(styleEl);

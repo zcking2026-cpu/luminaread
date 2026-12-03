@@ -167,15 +167,29 @@ export function projectWordEntries(items: LearningItem[]): WordEntry[] {
     });
     const first = groupItems[0];
     const lemma = first.lemma ?? '';
-    let createdAt = first.createdAt;
-    let updatedAt = first.updatedAt;
+    let senseMinCreatedAt = first.createdAt;
+    let senseMaxUpdatedAt = first.updatedAt;
+    let explicitWordCreatedAt: number | undefined;
+    let explicitWordUpdatedAt: number | undefined;
     let displayWord = first.displayWord || lemma;
     let wordMuted = false;
     const inflections = new Set<string>();
 
     for (const it of groupItems) {
-      createdAt = Math.min(createdAt, it.createdAt);
-      updatedAt = Math.max(updatedAt, it.updatedAt);
+      senseMinCreatedAt = Math.min(senseMinCreatedAt, it.createdAt);
+      senseMaxUpdatedAt = Math.max(senseMaxUpdatedAt, it.updatedAt);
+      if (it.wordCreatedAt !== undefined) {
+        explicitWordCreatedAt =
+          explicitWordCreatedAt === undefined
+            ? it.wordCreatedAt
+            : Math.min(explicitWordCreatedAt, it.wordCreatedAt);
+      }
+      if (it.wordUpdatedAt !== undefined) {
+        explicitWordUpdatedAt =
+          explicitWordUpdatedAt === undefined
+            ? it.wordUpdatedAt
+            : Math.max(explicitWordUpdatedAt, it.wordUpdatedAt);
+      }
       if (it.displayWord) displayWord = it.displayWord;
       if (it.wordMuted) wordMuted = true;
       for (const inf of it.inflections ?? []) {
@@ -183,6 +197,9 @@ export function projectWordEntries(items: LearningItem[]): WordEntry[] {
       }
       if (it.lemma) inflections.add(it.lemma);
     }
+
+    const createdAt = explicitWordCreatedAt ?? senseMinCreatedAt;
+    const updatedAt = explicitWordUpdatedAt ?? senseMaxUpdatedAt;
 
     words.push({
       id: first.wordId ?? groupKey,
@@ -408,6 +425,15 @@ export async function upsertWordSenseItem(
 
   if (siblings.length > 0) {
     const wordId = siblings[0].wordId ?? makeId('word');
+    const existingWordCreatedAt = siblings.reduce(
+      (min, s) => Math.min(min, s.wordCreatedAt ?? s.createdAt),
+      siblings[0].wordCreatedAt ?? siblings[0].createdAt,
+    );
+    const prevWordUpdatedAt = siblings.reduce(
+      (max, s) => Math.max(max, s.wordUpdatedAt ?? s.updatedAt),
+      siblings[0].wordUpdatedAt ?? siblings[0].updatedAt,
+    );
+    const nextWordUpdatedAt = Math.max(prevWordUpdatedAt, now);
     const mergedInflections = mergeInflections(
       siblings.flatMap((s) => s.inflections ?? []),
       input.inflections,
@@ -421,6 +447,8 @@ export async function upsertWordSenseItem(
       const updatedItem: LearningItem = {
         ...matched,
         inflections: mergedInflections,
+        wordCreatedAt: matched.wordCreatedAt ?? existingWordCreatedAt,
+        wordUpdatedAt: nextWordUpdatedAt,
         sourceTitle: input.sourceTitle || matched.sourceTitle,
         payload: {
           ...prevPayload,
@@ -437,18 +465,26 @@ export async function upsertWordSenseItem(
         updatedAt: now,
       };
       await itemStore.put(updatedItem);
+      const updatedSiblings: LearningItem[] = [];
       for (const sib of siblings) {
-        if (sib.id === matched.id) continue;
-        await itemStore.put({ ...sib, inflections: mergedInflections, updatedAt: now });
+        if (sib.id === matched.id) {
+          updatedSiblings.push(updatedItem);
+          continue;
+        }
+        const nextSib: LearningItem = {
+          ...sib,
+          inflections: mergedInflections,
+          wordCreatedAt: sib.wordCreatedAt ?? existingWordCreatedAt,
+          wordUpdatedAt: nextWordUpdatedAt,
+        };
+        await itemStore.put(nextSib);
+        updatedSiblings.push(nextSib);
       }
       await upsertSourceInStore(sourceStore, input.sourceUrl, input.sourceTitle, 0, now);
       await tx.done;
 
-      const updatedGroup = siblings.map((sib) =>
-        sib.id === matched.id ? updatedItem : { ...sib, inflections: mergedInflections, updatedAt: now },
-      );
       return {
-        word: projectWordEntries(updatedGroup)[0],
+        word: projectWordEntries(updatedSiblings)[0],
         sense: projectWordSense(updatedItem),
         deduplicated: true,
       };
@@ -469,6 +505,8 @@ export async function upsertWordSenseItem(
       displayWord: siblings[0].displayWord || input.displayWord || lemma,
       inflections: mergedInflections,
       wordMuted: false,
+      wordCreatedAt: existingWordCreatedAt,
+      wordUpdatedAt: nextWordUpdatedAt,
       sourceId,
       rawSourceUrl: input.sourceUrl,
       sourceTitle: input.sourceTitle,
@@ -502,7 +540,8 @@ export async function upsertWordSenseItem(
         ...sib,
         inflections: mergedInflections,
         wordMuted: false,
-        updatedAt: now,
+        wordCreatedAt: sib.wordCreatedAt ?? existingWordCreatedAt,
+        wordUpdatedAt: nextWordUpdatedAt,
       };
       await itemStore.put(nextSib);
       updatedSiblings.push(nextSib);
@@ -531,6 +570,8 @@ export async function upsertWordSenseItem(
     displayWord: input.displayWord || lemma,
     inflections: mergeInflections([], input.inflections, lemma, input.wordForm),
     wordMuted: false,
+    wordCreatedAt: now,
+    wordUpdatedAt: now,
     sourceId,
     rawSourceUrl: input.sourceUrl,
     sourceTitle: input.sourceTitle,
@@ -577,14 +618,35 @@ export async function removeWordSenseItem(wordId: string, senseId: string): Prom
     await tx.done;
     return;
   }
+  const now = Date.now();
+  const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
+  const wordSiblings = allWordItems.filter((item) => item.wordId === wordId);
+  const prevWordCreatedAt = wordSiblings.reduce(
+    (min, s) => Math.min(min, s.wordCreatedAt ?? s.createdAt),
+    found.item.wordCreatedAt ?? found.item.createdAt,
+  );
+  const prevWordUpdatedAt = wordSiblings.reduce(
+    (max, s) => Math.max(max, s.wordUpdatedAt ?? s.updatedAt),
+    found.item.wordUpdatedAt ?? found.item.updatedAt,
+  );
+  const nextWordUpdatedAt = Math.max(prevWordUpdatedAt, now);
+
   await itemStore.delete(found.storageKey);
   await upsertSourceInStore(
     sourceStore,
     found.item.rawSourceUrl,
     found.item.sourceTitle,
     -1,
-    Date.now(),
+    now,
   );
+  for (const sib of wordSiblings) {
+    if (sib.id === found.storageKey) continue;
+    await itemStore.put({
+      ...sib,
+      wordCreatedAt: sib.wordCreatedAt ?? prevWordCreatedAt,
+      wordUpdatedAt: nextWordUpdatedAt,
+    });
+  }
   await tx.done;
 }
 
@@ -608,10 +670,25 @@ export async function setWordItemsMuted(wordId: string, muted: boolean): Promise
   const tx = db.transaction('learningItems', 'readwrite');
   const itemStore = tx.objectStore('learningItems');
   const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
-  const now = Date.now();
-  for (const item of allWordItems) {
-    if (item.wordId === wordId) {
-      await itemStore.put({ ...item, wordMuted: muted, updatedAt: now });
+  const matching = allWordItems.filter((item) => item.wordId === wordId);
+  if (matching.length > 0) {
+    const now = Date.now();
+    const wordCreatedAt = matching.reduce(
+      (min, s) => Math.min(min, s.wordCreatedAt ?? s.createdAt),
+      matching[0].wordCreatedAt ?? matching[0].createdAt,
+    );
+    const prevWordUpdatedAt = matching.reduce(
+      (max, s) => Math.max(max, s.wordUpdatedAt ?? s.updatedAt),
+      matching[0].wordUpdatedAt ?? matching[0].updatedAt,
+    );
+    const nextWordUpdatedAt = Math.max(prevWordUpdatedAt, now);
+    for (const item of matching) {
+      await itemStore.put({
+        ...item,
+        wordMuted: muted,
+        wordCreatedAt: item.wordCreatedAt ?? wordCreatedAt,
+        wordUpdatedAt: nextWordUpdatedAt,
+      });
     }
   }
   await tx.done;
@@ -650,6 +727,7 @@ export async function setWordSenseItemState(
     payload.userNote = patch.userNote;
   }
   item.updatedAt = now;
+  item.wordUpdatedAt = Math.max(item.wordUpdatedAt ?? item.updatedAt, now);
   await itemStore.put(item);
   await tx.done;
 }
@@ -668,9 +746,11 @@ export async function appendWordSenseFollowUp(
     throw new Error(`WordSense not found: ${senseId}`);
   }
   const item = found.item;
+  const now = Date.now();
   const payload = item.payload as WordSenseLearningPayload;
   payload.followUpHistory = mergeFollowUpHistory(payload.followUpHistory, messages);
-  item.updatedAt = Date.now();
+  item.updatedAt = now;
+  item.wordUpdatedAt = Math.max(item.wordUpdatedAt ?? item.updatedAt, now);
   await itemStore.put(item);
   const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
   await tx.done;
@@ -822,29 +902,40 @@ export async function saveSentencePuzzle(
   sentenceId: string,
   puzzle: SentencePuzzle,
   now: number = Date.now(),
-): Promise<void> {
+): Promise<boolean> {
   const db = await getDb();
   const tx = db.transaction('learningItems', 'readwrite');
   const itemStore = tx.objectStore('learningItems');
-  const item = await itemStore.get(makeSentenceItemId(sentenceId));
-  if (!item || item.kind !== 'sentence') {
+  try {
+    const item = await itemStore.get(makeSentenceItemId(sentenceId));
+    if (!item || item.kind !== 'sentence') {
+      await tx.done;
+      return false;
+    }
+    const boundPuzzle: SentencePuzzle = {
+      ...puzzle,
+      sentenceId: item.sentenceId ?? sentenceId,
+    };
+    item.cachedPuzzles = {
+      ...(item.cachedPuzzles ?? {}),
+      [boundPuzzle.type]: {
+        puzzle: boundPuzzle,
+        generatedAt: now,
+      },
+    };
+    item.updatedAt = Math.max(item.updatedAt, now);
+    await itemStore.put(item);
     await tx.done;
-    return;
+    return true;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Transaction may already be aborted or finished
+    }
+    await tx.done.catch(() => {});
+    throw err;
   }
-  const boundPuzzle: SentencePuzzle = {
-    ...puzzle,
-    sentenceId: item.sentenceId ?? sentenceId,
-  };
-  item.cachedPuzzles = {
-    ...(item.cachedPuzzles ?? {}),
-    [boundPuzzle.type]: {
-      puzzle: boundPuzzle,
-      generatedAt: now,
-    },
-  };
-  item.updatedAt = Math.max(item.updatedAt, now);
-  await itemStore.put(item);
-  await tx.done;
 }
 
 export async function saveSentenceImitation(
@@ -964,6 +1055,9 @@ export async function recordLearningReviewAtomic(params: {
     item.dueAt = nextDueAt;
     item.fsrs = { ...nextCard, dueAt: nextDueAt };
     item.updatedAt = now;
+    if (item.kind === 'word_sense') {
+      item.wordUpdatedAt = Math.max(item.wordUpdatedAt ?? item.updatedAt, now);
+    }
 
     if (item.kind === 'sentence' && item.cachedPuzzles) {
       const puzzleKey = params.puzzleType as keyof typeof item.cachedPuzzles;

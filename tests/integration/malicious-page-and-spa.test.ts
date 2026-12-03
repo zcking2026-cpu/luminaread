@@ -1,10 +1,22 @@
+import { act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BilingualTranslator } from '../../src/content/bilingual-translator';
+import {
+  BilingualTranslator,
+  LONG_BLOCK_SPLIT_TARGET,
+  splitLongBlockText,
+  type BatchTranslateOptions,
+} from '../../src/content/bilingual-translator';
+import {
+  bootstrapContentRuntime,
+  DEFAULT_CONTENT_PUBLIC_SETTINGS,
+  teardownContentRuntime,
+} from '../../src/content/index';
 import { buildPrecedingDomContext } from '../../src/content/translator/dom-eligibility';
 import { renderInlineHighlightedText } from '../../src/content/translator/dom-renderer';
 import { WordScanner } from '../../src/content/word-scanner';
 import { buildSectionedBatchMessages } from '../../src/llm/prompts';
 import type { ScanVocabularyEntry } from '../../src/shared/types/messages';
+import type { ContentPublicSettings } from '../../src/shared/types/settings';
 import { parseSafeInlineMarkup } from '../../src/shared/utils/inline-markup';
 import {
   createSectionedTranslationParser,
@@ -180,12 +192,16 @@ describe('Phase 5 integration: malicious webpage security & large SPA dynamic DO
   });
 
   afterEach(() => {
+    act(() => {
+      teardownContentRuntime();
+    });
     while (activeTranslators.length > 0) {
       activeTranslators.pop()?.destroy();
     }
     while (activeScanners.length > 0) {
       activeScanners.pop()?.clear();
     }
+    document.head.innerHTML = '';
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -1094,6 +1110,423 @@ describe('Phase 5 integration: malicious webpage security & large SPA dynamic DO
       expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
       expect(ioRecords.every((r) => r.disconnected)).toBe(true);
       expect(moRecords.every((r) => !r.active)).toBe(true);
+    });
+
+    it('revalidates split long blocks and rebuilds contextBefore after deferred whole-block cacheOnly lookup (F-001)', async () => {
+      const makeLongText = (prefix: string): string => {
+        const text = Array.from(
+          { length: 70 },
+          (_, i) =>
+            `${prefix} sentence ${i + 1} verifies deferred whole-block cache lookup revalidation.`,
+        ).join(' ');
+        expect(text.length).toBeGreaterThan(LONG_BLOCK_SPLIT_TARGET);
+        return text;
+      };
+
+      const longTextCaseA = makeLongText('CaseA');
+      const longTextCaseB = makeLongText('CaseB');
+      const longTextCaseC = makeLongText('CaseC');
+      const expectedChunksCaseB = splitLongBlockText(longTextCaseB, LONG_BLOCK_SPLIT_TARGET);
+      expect(expectedChunksCaseB.length).toBeGreaterThanOrEqual(2);
+
+      // Case A: Split long block itself becomes hidden while whole-block cacheOnly lookup is pending
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <h2 id="h2-case-a">Case A Preceding Heading</h2>
+            <p id="p-long-a">${longTextCaseA}</p>
+          </article>
+        </main>
+      `;
+
+      let resolveCacheA: ((res: string[]) => void) | null = null;
+      const liveCallsA: Array<{ texts: string[]; contextBefore?: string }> = [];
+      const translateBatchA = vi.fn(
+        async (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          options?: BatchTranslateOptions,
+        ) => {
+          if (options?.cacheOnly) {
+            return new Promise<string[]>((resolve) => {
+              resolveCacheA = resolve;
+            });
+          }
+          liveCallsA.push({ texts: [...texts], contextBefore: options?.contextBefore });
+          return texts.map((t) => `译文A：${t}`);
+        },
+      );
+
+      const translatorA = trackTranslator(
+        new BilingualTranslator({ translateBatch: translateBatchA, style: 'subtle' }),
+      );
+      translatorA.enable();
+      const pLongA = document.getElementById('p-long-a')!;
+      triggerVisible(ioRecords[0], [pLongA]);
+
+      await vi.waitFor(() => {
+        expect(resolveCacheA).not.toBeNull();
+      });
+      // Loading placeholder exists while cacheOnly lookup is pending
+      expect(pLongA.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+
+      // Hide split block synchronously right before cacheOnly lookup resolves with miss
+      pLongA.hidden = true;
+      resolveCacheA!(['']);
+      await flushMicrotasks();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(liveCallsA).toHaveLength(0);
+      expect(pLongA.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+        false,
+      );
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+      translatorA.destroy();
+
+      // Case B: Preceding heading gets aria-hidden="true" and a batch sibling gets hidden during deferred cacheOnly lookup
+      // while a visible split long block + visible sibling stay eligible
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <h1 id="h1-outer-b">Public Outer Title</h1>
+            <h2 id="h2-secret-b">Secret Heading Hidden Mid Cache</h2>
+            <p id="p-long-b">${longTextCaseB}</p>
+            <p id="p-sibling-hide">Sibling block hidden while cache lookup is in flight.</p>
+            <p id="p-sibling-live">Sibling visible block must receive its exact matched translation.</p>
+          </article>
+        </main>
+      `;
+
+      let resolveCacheB: ((res: string[]) => void) | null = null;
+      const liveCallsB: Array<{ texts: string[]; contextBefore?: string }> = [];
+      const translateBatchB = vi.fn(
+        async (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          options?: BatchTranslateOptions,
+        ) => {
+          if (options?.cacheOnly) {
+            return new Promise<string[]>((resolve) => {
+              resolveCacheB = resolve;
+            });
+          }
+          liveCallsB.push({ texts: [...texts], contextBefore: options?.contextBefore });
+          return texts.map((t, idx) => `实时译文${idx}:${t.slice(0, 12)}`);
+        },
+      );
+
+      const translatorB = trackTranslator(
+        new BilingualTranslator({
+          translateBatch: translateBatchB,
+          style: 'subtle',
+          maxBatchChars: 16_000,
+        }),
+      );
+      translatorB.enable();
+      const h2SecretB = document.getElementById('h2-secret-b')!;
+      const pLongB = document.getElementById('p-long-b')!;
+      const pSiblingHide = document.getElementById('p-sibling-hide')!;
+      const pSiblingLive = document.getElementById('p-sibling-live')!;
+
+      triggerVisible(ioRecords[1], [pLongB, pSiblingHide, pSiblingLive]);
+      await vi.waitFor(() => {
+        expect(resolveCacheB).not.toBeNull();
+      });
+
+      // Mutate DOM right before cacheOnly lookup resolves
+      h2SecretB.setAttribute('aria-hidden', 'true');
+      pSiblingHide.hidden = true;
+      resolveCacheB!(['']);
+
+      await vi.waitFor(() => {
+        const longBlock = pLongB.nextElementSibling as HTMLElement | null;
+        const siblingBlock = pSiblingLive.nextElementSibling as HTMLElement | null;
+        expect(longBlock?.dataset.lrLoading).toBe('false');
+        expect(siblingBlock?.dataset.lrLoading).toBe('false');
+      });
+
+      // Only visible blocks/chunks dispatched; hidden sibling torn down; newly hidden heading omitted from contextBefore
+      expect(liveCallsB.length).toBeGreaterThanOrEqual(1);
+      const dispatchedLiveTexts = liveCallsB.flatMap((c) => c.texts);
+      expect(dispatchedLiveTexts).toEqual([
+        ...expectedChunksCaseB,
+        'Sibling visible block must receive its exact matched translation.',
+      ]);
+      expect(dispatchedLiveTexts).not.toContain(
+        'Sibling block hidden while cache lookup is in flight.',
+      );
+      for (const call of liveCallsB) {
+        expect(call.contextBefore).toBeDefined();
+        expect(call.contextBefore).toContain('[Heading] Public Outer Title');
+        expect(call.contextBefore).not.toContain('Secret Heading Hidden Mid Cache');
+      }
+
+      // Index mapping stayed exact: pSiblingLive did NOT receive pSiblingHide's or chunk's translation
+      expect(pSiblingHide.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+        false,
+      );
+      expect(pSiblingLive.nextElementSibling?.textContent).toContain('Sibling visi');
+      expect(pLongB.nextElementSibling?.textContent).toContain('CaseB senten');
+      translatorB.destroy();
+
+      // Case C: Split long block text changes while whole-block cacheOnly lookup is pending ->
+      // stale snapshot is excluded and rescheduled cleanly with fresh text
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <p id="p-long-c">${longTextCaseC}</p>
+          </article>
+        </main>
+      `;
+
+      let resolveCacheC: ((res: string[]) => void) | null = null;
+      const liveCallsC: string[][] = [];
+      const translateBatchC = vi.fn(
+        async (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          options?: BatchTranslateOptions,
+        ) => {
+          if (options?.cacheOnly) {
+            return new Promise<string[]>((resolve) => {
+              resolveCacheC = resolve;
+            });
+          }
+          liveCallsC.push([...texts]);
+          return texts.map((t) => `更新译文：${t}`);
+        },
+      );
+
+      const translatorC = trackTranslator(
+        new BilingualTranslator({ translateBatch: translateBatchC, style: 'subtle' }),
+      );
+      translatorC.enable();
+      const pLongC = document.getElementById('p-long-c')!;
+      triggerVisible(ioRecords[2], [pLongC]);
+      await vi.waitFor(() => {
+        expect(resolveCacheC).not.toBeNull();
+      });
+
+      pLongC.textContent = 'Fresh concise replacement text after cache lookup started.';
+      resolveCacheC!(['']);
+
+      await vi.waitFor(() => {
+        const block = pLongC.nextElementSibling as HTMLElement | null;
+        expect(block?.dataset.lrLoading).toBe('false');
+        expect(block?.textContent).toBe(
+          '更新译文：Fresh concise replacement text after cache lookup started.',
+        );
+      });
+
+      expect(liveCallsC).toEqual([['Fresh concise replacement text after cache lookup started.']]);
+      translatorC.destroy();
+    });
+
+    it('tears down tracked sources reparented into hidden/protected regions via childList mutations and rediscovers them on return (F-002)', async () => {
+      document.body.innerHTML = `
+        <main>
+          <article id="reparent-article">
+            <h2 id="rep-h2">Visible Section Header</h2>
+            <p id="move-p">Reparented source paragraph translated before vault move.</p>
+            <p id="after-p">Subsequent visible paragraph checking contextBefore isolation.</p>
+          </article>
+          <div id="hidden-vault" hidden></div>
+          <div id="ce-vault" contenteditable="true"></div>
+        </main>
+      `;
+
+      const capturedBatches: Array<{ texts: string[]; contextBefore?: string }> = [];
+      const translateBatch = vi.fn(
+        async (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          options?: BatchTranslateOptions,
+        ) => {
+          capturedBatches.push({ texts: [...texts], contextBefore: options?.contextBefore });
+          return texts.map((t) => {
+            if (t.includes('Reparented source paragraph')) {
+              return '被移入隐藏容器的旧译文_SHOULD_VANISH';
+            }
+            return `译文：${t}`;
+          });
+        },
+      );
+
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+      translator.setMode('chinese');
+
+      const article = document.getElementById('reparent-article')!;
+      const repH2 = document.getElementById('rep-h2')!;
+      const moveP = document.getElementById('move-p')!;
+      const afterP = document.getElementById('after-p')!;
+      const hiddenVault = document.getElementById('hidden-vault')!;
+      const ceVault = document.getElementById('ce-vault')!;
+
+      expect(ioRecords).toHaveLength(1);
+      triggerVisible(ioRecords[0], [repH2, moveP]);
+
+      await vi.waitFor(() => {
+        const h2Block = repH2.nextElementSibling as HTMLElement | null;
+        const moveBlock = moveP.nextElementSibling as HTMLElement | null;
+        expect(h2Block?.dataset.lrLoading).toBe('false');
+        expect(moveBlock?.dataset.lrLoading).toBe('false');
+        expect(moveBlock?.textContent).toBe('被移入隐藏容器的旧译文_SHOULD_VANISH');
+      });
+      expect(moveP.dataset.lrHiddenSource).toBe('true');
+
+      // Reparent move-p into [hidden] vault (strictly a childList move, zero attribute mutation on move-p)
+      hiddenVault.appendChild(moveP);
+
+      await vi.waitFor(() => {
+        // Old .lr-bilingual-block left in <article> must be removed immediately
+        expect(article.querySelectorAll('.lr-bilingual-block')).toHaveLength(1);
+        expect(ioRecords[0].elements.has(moveP)).toBe(false);
+        expect(moveP.dataset.lrHiddenSource).toBeUndefined();
+      });
+
+      // Trigger after-p and verify move-p and its old translation are absent from contextBefore
+      triggerVisible(ioRecords[0], [afterP]);
+      await vi.waitFor(() => {
+        const afterBlock = afterP.nextElementSibling as HTMLElement | null;
+        expect(afterBlock?.dataset.lrLoading).toBe('false');
+      });
+
+      const afterBatch = capturedBatches.find((b) =>
+        b.texts.some((t) => t.includes('Subsequent visible paragraph')),
+      );
+      expect(afterBatch).toBeDefined();
+      expect(afterBatch?.contextBefore).toContain('[Heading] Visible Section Header');
+      expect(afterBatch?.contextBefore).not.toContain('Reparented source paragraph');
+      expect(afterBatch?.contextBefore).not.toContain('被移入隐藏容器的旧译文_SHOULD_VANISH');
+
+      // Move move-p back into visible <article> -> rediscovered and re-observed cleanly
+      article.appendChild(moveP);
+      await vi.waitFor(
+        () => {
+          expect(ioRecords[0].elements.has(moveP)).toBe(true);
+        },
+        { timeout: 1_200 },
+      );
+
+      // Re-trigger visibility and verify clean re-render from cache, then reparent into contenteditable -> torn down again
+      const callsBeforeRestore = translateBatch.mock.calls.length;
+      triggerVisible(ioRecords[0], [moveP]);
+      await vi.waitFor(() => {
+        const restoredBlock = moveP.nextElementSibling as HTMLElement | null;
+        expect(restoredBlock?.classList.contains('lr-bilingual-block')).toBe(true);
+        expect(restoredBlock?.textContent).toBe('被移入隐藏容器的旧译文_SHOULD_VANISH');
+      });
+      expect(translateBatch.mock.calls.length).toBe(callsBeforeRestore);
+
+      ceVault.appendChild(moveP);
+      await vi.waitFor(() => {
+        expect(moveP.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+          false,
+        );
+        expect(article.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+        expect(ioRecords[0].elements.has(moveP)).toBe(false);
+      });
+    });
+
+    it('preserves pre-existing host-owned #luminaread-root and #luminaread-page-markers-style decoy nodes across mount and teardown (F-003)', async () => {
+      const EXT_ID = 'luminaread-decoy-test-ext';
+      type MsgListener = (
+        msg: unknown,
+        sender: chrome.runtime.MessageSender,
+        sendResponse: (res?: unknown) => void,
+      ) => boolean | void;
+      let listeners: MsgListener[] = [];
+
+      vi.stubGlobal('chrome', {
+        runtime: {
+          id: EXT_ID,
+          onMessage: {
+            addListener: vi.fn((fn: MsgListener) => {
+              listeners.push(fn);
+            }),
+            removeListener: vi.fn((fn: MsgListener) => {
+              listeners = listeners.filter((l) => l !== fn);
+            }),
+          },
+          sendMessage: vi.fn(async (req: { type: string }) => {
+            if (req.type === 'GET_PUBLIC_SETTINGS') {
+              return {
+                ok: true,
+                data: {
+                  ...DEFAULT_CONTENT_PUBLIC_SETTINGS,
+                  settingsSyncVersion: 1,
+                } satisfies ContentPublicSettings,
+              };
+            }
+            if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+            if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+            if (req.type === 'GET_PAGE_USAGE') return { ok: true, data: null };
+            return { ok: true, data: true };
+          }),
+          connect: vi.fn(() => ({
+            onMessage: { addListener: vi.fn() },
+            onDisconnect: { addListener: vi.fn() },
+            postMessage: vi.fn(),
+            disconnect: vi.fn(),
+          })),
+        },
+      });
+
+      const decoyRoot = document.createElement('div');
+      decoyRoot.id = 'luminaread-root';
+      decoyRoot.textContent = 'host decoy';
+      document.body.appendChild(decoyRoot);
+
+      const decoyStyle = document.createElement('style');
+      decoyStyle.id = 'luminaread-page-markers-style';
+      decoyStyle.textContent = '.host-decoy{}';
+      document.head.appendChild(decoyStyle);
+
+      const article = document.createElement('article');
+      article.innerHTML = '<p id="decoy-page-p">Host page paragraph beside decoy elements.</p>';
+      document.body.appendChild(article);
+
+      await act(async () => {
+        await bootstrapContentRuntime();
+      });
+
+      const mountedRoots = Array.from(document.querySelectorAll('#luminaread-root'));
+      const mountedStyles = Array.from(document.querySelectorAll('#luminaread-page-markers-style'));
+      expect(mountedRoots).toHaveLength(2);
+      expect(mountedStyles).toHaveLength(2);
+      expect(mountedRoots).toContain(decoyRoot);
+      expect(mountedStyles).toContain(decoyStyle);
+
+      const ownedRoot = mountedRoots.find((el) => el !== decoyRoot);
+      const ownedStyle = mountedStyles.find((el) => el !== decoyStyle);
+      expect(ownedRoot).toBeDefined();
+      expect(ownedStyle).toBeDefined();
+      expect(ownedRoot?.tagName).toBe('DIV');
+      expect(ownedStyle?.tagName).toBe('STYLE');
+      expect(ownedStyle?.textContent).not.toBe('.host-decoy{}');
+
+      await act(async () => {
+        teardownContentRuntime();
+      });
+
+      // LuminaRead-owned nodes are removed while pre-existing host decoy nodes remain 100% intact
+      expect(ownedRoot!.isConnected).toBe(false);
+      expect(ownedStyle!.isConnected).toBe(false);
+      expect(decoyRoot.isConnected).toBe(true);
+      expect(decoyRoot.textContent).toBe('host decoy');
+      expect(decoyStyle.isConnected).toBe(true);
+      expect(decoyStyle.textContent).toBe('.host-decoy{}');
+      expect(Array.from(document.querySelectorAll('#luminaread-root'))).toEqual([decoyRoot]);
+      expect(Array.from(document.querySelectorAll('#luminaread-page-markers-style'))).toEqual([
+        decoyStyle,
+      ]);
+      expect(listeners).toHaveLength(0);
     });
   });
 });

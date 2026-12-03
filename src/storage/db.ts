@@ -266,6 +266,8 @@ function backfillV3ToV4Native(
 
         const createdAt = Number.isFinite(sense.createdAt) ? sense.createdAt : word.createdAt || 0;
         const updatedAt = Number.isFinite(sense.updatedAt) ? sense.updatedAt : word.updatedAt || createdAt;
+        const wordCreatedAt = Number.isFinite(word.createdAt) ? word.createdAt : createdAt;
+        const wordUpdatedAt = Number.isFinite(word.updatedAt) ? word.updatedAt : updatedAt;
         const rawSourceUrl = typeof sense.sourceUrl === 'string' ? sense.sourceUrl : '';
         const sourceTitle = typeof sense.sourceTitle === 'string' ? sense.sourceTitle : '';
         const sourceId = recordSourceAccumulator(
@@ -294,6 +296,8 @@ function backfillV3ToV4Native(
           displayWord: word.displayWord,
           inflections: Array.isArray(word.inflections) ? [...word.inflections] : [word.lemma],
           wordMuted: Boolean(word.muted),
+          wordCreatedAt,
+          wordUpdatedAt,
           sourceId,
           rawSourceUrl,
           sourceTitle,

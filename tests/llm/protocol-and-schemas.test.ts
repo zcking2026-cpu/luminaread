@@ -637,4 +637,173 @@ describe('Phase 3 strict LLM output schemas, line-anchored incremental parser, a
     expect(cached.translations[0]).toBe('第一段完整译文');
     expect(cached.translations[1]).toBeUndefined();
   });
+
+  it('preserves Anthropic model_context_window_exceeded, refusal, pause_turn and Gemini OTHER through client and translation cache guard (F-004)', async () => {
+    // 1) Client-level verification for Anthropic & Gemini (SSE + JSON)
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Ctx"}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":4}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Refused"}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":3}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Paused"}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":2}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              content: [{ type: 'text', text: 'Paused JSON' }],
+              stop_reason: 'pause_turn',
+              usage: { input_tokens: 10, output_tokens: 2 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+    );
+
+    const antClient = createLlmClient(anthropicBase);
+    const antCtx = await antClient.stream([{ role: 'user', content: 'a' }]);
+    expect(antCtx.finishReason).toBe('length');
+    expect(antCtx.usage.unknownOutcome).toBeUndefined();
+
+    const antRef = await antClient.stream([{ role: 'user', content: 'b' }]);
+    expect(antRef.finishReason).toBe('content_filter');
+    expect(antRef.usage.unknownOutcome).toBeUndefined();
+
+    const antPauseSse = await antClient.stream([{ role: 'user', content: 'c' }]);
+    expect(antPauseSse.finishReason).toBe('unknown');
+    expect(antPauseSse.usage.unknownOutcome).toBeUndefined();
+
+    const antPauseJson = await antClient.complete([{ role: 'user', content: 'd' }]);
+    expect(antPauseJson.finishReason).toBe('unknown');
+    expect(antPauseJson.usage.unknownOutcome).toBeUndefined();
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"Other SSE"}]},"finishReason":"OTHER"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3,"totalTokenCount":15}}\n\n',
+          ]),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Other JSON' }] }, finishReason: 'OTHER' }],
+              usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 3, totalTokenCount: 15 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+    );
+
+    const gemClient = createLlmClient(geminiBase);
+    const gemOtherSse = await gemClient.stream([{ role: 'user', content: 'e' }]);
+    expect(gemOtherSse.finishReason).toBe('unknown');
+    expect(gemOtherSse.usage.unknownOutcome).toBeUndefined();
+
+    const gemOtherJson = await gemClient.complete([{ role: 'user', content: 'f' }]);
+    expect(gemOtherJson.finishReason).toBe('unknown');
+    expect(gemOtherJson.usage.unknownOutcome).toBeUndefined();
+
+    // 2) Translation cache guard rejects unclosed trailing P2 when Anthropic returns pause_turn + message_stop
+    const EXT_ID = 'phase3-pause-turn-ext';
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (k: string) => ({ [k]: store[k] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => Object.assign(store, obj)),
+          remove: vi.fn(async () => {}),
+          setAccessLevel: vi.fn(async () => {}),
+        },
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn(async () => []),
+        updateDynamicRules: vi.fn(async () => {}),
+      },
+      permissions: {
+        contains: vi.fn(async () => true),
+        getAll: vi.fn(async () => ({ origins: ['https://api.anthropic.com/*'] })),
+      },
+    });
+
+    await resetDbForTest();
+    resetDnrStateForTest();
+    resetConcurrencyForTest();
+    await saveSettings({ primaryProvider: anthropicBase });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        makeSseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":30,"output_tokens":1}}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"<<<P1>>>\\n第一段\\n<<<P2>>>\\n第二段未完"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":15}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]),
+      ),
+    );
+
+    const posted: StreamEvent[] = [];
+    let onMsg: ((m: StreamRequest) => void) | null = null;
+    const port = {
+      name: 'luminaread-stream',
+      sender: {
+        id: EXT_ID,
+        url: `chrome-extension://${EXT_ID}/study.html`,
+        frameId: 0,
+      },
+      postMessage: (ev: StreamEvent) => posted.push(ev),
+      disconnect: vi.fn(),
+      onMessage: { addListener: (fn: (m: StreamRequest) => void) => { onMsg = fn; } },
+      onDisconnect: { addListener: vi.fn() },
+    } as unknown as chrome.runtime.Port;
+
+    attachStreamPort(port);
+    const pageUrl = 'https://example.com/pause-turn-test';
+    onMsg!({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['One.', 'Two.'],
+      pageTitle: 'Pause Turn Test',
+      pageUrl,
+    });
+
+    await vi.waitFor(() => {
+      expect(posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    const cached = await getPageScopedCachedTranslations({
+      pageUrl,
+      provider: anthropicBase,
+      texts: ['One.', 'Two.'],
+      restrictToPageKeys: true,
+    });
+    expect(cached.translations[0]).toBe('第一段');
+    expect(cached.translations[1]).toBeUndefined();
+  });
 });

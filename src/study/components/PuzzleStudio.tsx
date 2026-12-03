@@ -45,6 +45,12 @@ export interface PuzzleStudioProps {
   dueWordCount?: number;
 }
 
+interface PendingUnsavedImitation {
+  sentenceId: string;
+  draft: string;
+  feedback: string;
+}
+
 const PUZZLE_TYPE_ORDER: readonly PuzzleType[] = ['structure', 'nuance', 'pivot'];
 const PUZZLE_TYPE_LABELS: Record<PuzzleType, string> = {
   structure: '结构剥离题',
@@ -71,6 +77,7 @@ export function PuzzleStudio({
   const [selectedSentenceId, setSelectedSentenceId] = useState<string | null>(null);
   const [puzzleType, setPuzzleType] = useState<PuzzleType>('structure');
   const [puzzle, setPuzzle] = useState<SentencePuzzle | null>(null);
+  const [puzzleSaveNotice, setPuzzleSaveNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<{ message: string; code: string } | null>(null);
 
@@ -79,10 +86,33 @@ export function PuzzleStudio({
   const [imitationDraft, setImitationDraft] = useState('');
   const [imitationStreaming, setImitationStreaming] = useState(false);
   const [imitationFeedback, setImitationFeedback] = useState('');
+  const [pendingUnsavedImitation, setPendingUnsavedImitation] =
+    useState<PendingUnsavedImitation | null>(null);
+  const [imitationSaveWarning, setImitationSaveWarning] = useState<string | null>(null);
+  const [retryingImitationSave, setRetryingImitationSave] = useState(false);
 
-  const activeStreamRef = useRef<{ abort: () => void } | null>(null);
+  const mountedRef = useRef(true);
+  const puzzleStreamRef = useRef<{ abort: () => void } | null>(null);
+  const puzzleRequestIdRef = useRef(0);
+  const imitationStreamRef = useRef<{ abort: () => void } | null>(null);
+  const imitationRequestIdRef = useRef(0);
+  const imitationRetrySeqRef = useRef(0);
   const localReviewQueue = useSentenceReviewQueue({ onDataChanged, onRecordReview });
   const isExternallyManagedReview = onSubmitReview !== undefined && onRecordReview === undefined;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const abortImitationStream = useCallback(() => {
+    imitationRequestIdRef.current += 1;
+    imitationStreamRef.current?.abort();
+    imitationStreamRef.current = null;
+    setImitationStreaming(false);
+  }, []);
 
   useEffect(() => {
     if (focusedSentenceId) {
@@ -126,21 +156,33 @@ export function PuzzleStudio({
   const generatePuzzle = useCallback(
     (sentence: SentenceEntry, targetType: PuzzleType, forceFresh = false) => {
       const cacheKey = `${sentence.id}:${targetType}`;
+      abortImitationStream();
+      imitationRetrySeqRef.current += 1;
       setError(null);
+      setPuzzleSaveNotice(null);
       setRevealedHints(0);
       setChosenOptionId(null);
       setImitationDraft('');
       setImitationFeedback('');
+      setPendingUnsavedImitation(null);
+      setImitationSaveWarning(null);
+      setRetryingImitationSave(false);
 
       if (!forceFresh) {
         const cachedInSession = cache.get(cacheKey);
         if (cachedInSession) {
+          puzzleRequestIdRef.current += 1;
+          puzzleStreamRef.current?.abort();
+          puzzleStreamRef.current = null;
           setPuzzle(cachedInSession);
           setLoading(false);
           return;
         }
         const persisted = sentence.cachedPuzzles?.[targetType]?.puzzle;
         if (persisted) {
+          puzzleRequestIdRef.current += 1;
+          puzzleStreamRef.current?.abort();
+          puzzleStreamRef.current = null;
           cache.set(cacheKey, persisted);
           setPuzzle(persisted);
           setLoading(false);
@@ -148,11 +190,12 @@ export function PuzzleStudio({
         }
       }
 
-      activeStreamRef.current?.abort();
+      puzzleStreamRef.current?.abort();
+      const reqId = ++puzzleRequestIdRef.current;
       setPuzzle(null);
       setLoading(true);
 
-      activeStreamRef.current = openStream(
+      puzzleStreamRef.current = openStream(
         {
           kind: 'GENERATE_PUZZLE',
           sentence,
@@ -160,14 +203,22 @@ export function PuzzleStudio({
         },
         {
           onDelta() {
+            if (puzzleRequestIdRef.current !== reqId) return;
             // Puzzle payload arrives structured on completion
           },
           onDone(payload) {
+            if (puzzleRequestIdRef.current !== reqId) return;
+            puzzleStreamRef.current = null;
             setLoading(false);
             const generatedPuzzle = payload.puzzle;
             if (generatedPuzzle) {
               cache.set(cacheKey, generatedPuzzle);
               setPuzzle(generatedPuzzle);
+              setPuzzleSaveNotice(
+                payload.puzzlePersisted === false
+                  ? '题目已生成，但暂未保存到本地学习记录。'
+                  : null,
+              );
               setSentences((prev) =>
                 prev.map((item) =>
                   item.id === sentence.id
@@ -192,22 +243,28 @@ export function PuzzleStudio({
             }
           },
           onError(err) {
+            if (puzzleRequestIdRef.current !== reqId) return;
+            puzzleStreamRef.current = null;
             setLoading(false);
             setError(err);
           },
         },
       );
     },
-    [cache, openStream],
+    [abortImitationStream, cache, openStream],
   );
 
   useEffect(() => {
     if (mode !== 'sentences' || !activeSentenceId || !activeSentenceRef.current) return;
     generatePuzzle(activeSentenceRef.current, puzzleType, false);
     return () => {
-      activeStreamRef.current?.abort();
+      puzzleRequestIdRef.current += 1;
+      puzzleStreamRef.current?.abort();
+      puzzleStreamRef.current = null;
+      setLoading(false);
+      abortImitationStream();
     };
-  }, [mode, activeSentenceId, puzzleType, generatePuzzle]);
+  }, [mode, activeSentenceId, puzzleType, generatePuzzle, abortImitationStream]);
 
   const handleChooseOption = async (optionId: string) => {
     if (!puzzle || !activeSentence || chosenOptionId !== null) {
@@ -239,15 +296,36 @@ export function PuzzleStudio({
     setSelectedSentenceId(sentences[nextIdx].id);
   };
 
+  const appendPersistedImitation = useCallback((sentenceId: string, record: ImitationRecord) => {
+    setSentences((prev) =>
+      prev.map((item) =>
+        item.id === sentenceId
+          ? {
+              ...item,
+              imitations: [
+                record,
+                ...(item.imitations ?? []).filter((r) => r.id !== record.id),
+              ].slice(0, MAX_LOCAL_IMITATIONS),
+            }
+          : item,
+      ),
+    );
+  }, []);
+
   const handleSubmitImitation = () => {
     if (!activeSentence || !imitationDraft.trim() || imitationStreaming) return;
     const sentenceId = activeSentence.id;
     const submittedDraft = imitationDraft.trim();
+    imitationRetrySeqRef.current += 1;
+    imitationStreamRef.current?.abort();
+    const reqId = ++imitationRequestIdRef.current;
+    setPendingUnsavedImitation(null);
+    setImitationSaveWarning(null);
+    setRetryingImitationSave(false);
     setImitationStreaming(true);
     setImitationFeedback('');
-    activeStreamRef.current?.abort();
 
-    activeStreamRef.current = openStream(
+    imitationStreamRef.current = openStream(
       {
         kind: 'IMITATION_FEEDBACK',
         sentence: activeSentence,
@@ -255,43 +333,77 @@ export function PuzzleStudio({
       },
       {
         onDelta(prose) {
+          if (imitationRequestIdRef.current !== reqId) return;
           setImitationFeedback(prose);
         },
         onDone(payload) {
+          if (imitationRequestIdRef.current !== reqId) return;
+          imitationStreamRef.current = null;
           setImitationStreaming(false);
           const cleanFeedback = payload.fullProse.trim();
           if (submittedDraft && cleanFeedback) {
-            const record: ImitationRecord = {
+            if (payload.imitationPersisted === false) {
+              setImitationFeedback(cleanFeedback);
+              setPendingUnsavedImitation({
+                sentenceId,
+                draft: submittedDraft,
+                feedback: cleanFeedback,
+              });
+              setImitationSaveWarning('点评已生成，但本地保存失败，草稿与点评已保留。');
+              return;
+            }
+            const record: ImitationRecord = payload.persistedImitation ?? {
               id: makeImitationRecordId(),
               draft: submittedDraft,
               feedback: cleanFeedback,
               createdAt: Date.now(),
             };
-            setSentences((prev) =>
-              prev.map((item) =>
-                item.id === sentenceId
-                  ? {
-                      ...item,
-                      imitations: [record, ...(item.imitations ?? [])].slice(
-                        0,
-                        MAX_LOCAL_IMITATIONS,
-                      ),
-                    }
-                  : item,
-              ),
-            );
+            appendPersistedImitation(sentenceId, record);
             setImitationDraft('');
             setImitationFeedback('');
+            setPendingUnsavedImitation(null);
+            setImitationSaveWarning(null);
           } else {
             setImitationFeedback(payload.fullProse);
           }
         },
         onError(err) {
+          if (imitationRequestIdRef.current !== reqId) return;
+          imitationStreamRef.current = null;
           setImitationStreaming(false);
           setImitationFeedback(`反馈暂不可用：${err.message}`);
         },
       },
     );
+  };
+
+  const handleRetrySaveImitation = async () => {
+    if (!pendingUnsavedImitation || retryingImitationSave) return;
+    const target = pendingUnsavedImitation;
+    const retryId = ++imitationRetrySeqRef.current;
+    setRetryingImitationSave(true);
+    try {
+      const savedRecord = await sendBgMessage<ImitationRecord>({
+        type: 'SAVE_SENTENCE_IMITATION',
+        sentenceId: target.sentenceId,
+        draft: target.draft,
+        feedback: target.feedback,
+      });
+      if (!mountedRef.current || imitationRetrySeqRef.current !== retryId) return;
+      appendPersistedImitation(target.sentenceId, savedRecord);
+      setPendingUnsavedImitation(null);
+      setImitationSaveWarning(null);
+      setImitationDraft('');
+      setImitationFeedback('');
+    } catch (err) {
+      if (!mountedRef.current || imitationRetrySeqRef.current !== retryId) return;
+      const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
+      setImitationSaveWarning(`点评已生成，但本地保存失败，草稿与点评已保留。${detail}`);
+    } finally {
+      if (mountedRef.current && imitationRetrySeqRef.current === retryId) {
+        setRetryingImitationSave(false);
+      }
+    }
   };
 
   const modeSwitchBar = (
@@ -463,6 +575,11 @@ export function PuzzleStudio({
 
         {puzzle && activeSentence && (
           <>
+            {puzzleSaveNotice && (
+              <div className="study-notice" role="status">
+                {puzzleSaveNotice}
+              </div>
+            )}
             <div className="study-row study-row--between">
               <span className="study-pill study-pill--accent">
                 {PUZZLE_TYPE_LABELS[puzzle.type]}
@@ -563,7 +680,7 @@ export function PuzzleStudio({
               </div>
             )}
 
-            {(chosenOption || imitationHistory.length > 0) && (
+            {(chosenOption || imitationHistory.length > 0 || pendingUnsavedImitation !== null) && (
               <details className="study-card" style={{ padding: '14px 16px', boxShadow: 'none' }}>
                 <summary style={{ cursor: 'pointer', fontWeight: 500, color: 'var(--accent-ink)' }}>
                   顺手试写一句（可选）
@@ -592,6 +709,23 @@ export function PuzzleStudio({
                       {imitationStreaming ? '正在细读…' : '请 AI 温和点评'}
                     </button>
                   </div>
+                  {imitationSaveWarning && (
+                    <div className="study-notice study-notice--warn" role="alert">
+                      <div>{imitationSaveWarning}</div>
+                      {pendingUnsavedImitation && (
+                        <div className="study-row" style={{ marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="study-btn study-btn--primary"
+                            disabled={retryingImitationSave}
+                            onClick={() => void handleRetrySaveImitation()}
+                          >
+                            {retryingImitationSave ? '正在保存…' : '重试保存到本地'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {imitationFeedback && (
                     <div className="study-hint-box study-prose">{imitationFeedback}</div>
                   )}

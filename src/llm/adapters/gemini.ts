@@ -12,6 +12,7 @@ import { readSseStream } from '../sse-reader';
 import {
   classifyLlmError,
   createHttpStatusError,
+  dispatchPaidFetch,
   LlmError,
   normalizeLlmUsage,
   type ClassifiedLlmError,
@@ -107,7 +108,10 @@ function extractGeminiUsage(usage: GeminiUsageMetadata | null | undefined): RawU
 function mapGeminiFinishReason(
   reason: string | null | undefined,
 ): LlmFinishReason | undefined {
-  switch (reason) {
+  if (typeof reason !== 'string') return undefined;
+  const trimmed = reason.trim();
+  if (!trimmed || trimmed === 'FINISH_REASON_UNSPECIFIED') return undefined;
+  switch (trimmed) {
     case 'STOP':
       return 'stop';
     case 'MAX_TOKENS':
@@ -120,9 +124,8 @@ function mapGeminiFinishReason(
     case 'IMAGE_SAFETY':
       return 'content_filter';
     case 'OTHER':
-      return 'unknown';
     default:
-      return undefined;
+      return 'unknown';
   }
 }
 
@@ -203,7 +206,13 @@ function buildGeminiRequestBody(
   return JSON.stringify(body);
 }
 
-async function buildHttpError(res: Response): Promise<Error> {
+async function buildHttpError(
+  res: Response,
+  onProviderTerminalConfirmed?: () => void,
+): Promise<Error> {
+  if ((res.status >= 400 && res.status < 500) || res.status === 503) {
+    onProviderTerminalConfirmed?.();
+  }
   const errBody = await readBoundedErrorBody(res);
   const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? undefined;
   return createHttpStatusError(errBody || `HTTP ${res.status}`, res.status, retryAfterMs);
@@ -223,6 +232,7 @@ function createGeminiPayloadProcessor(
     if (!parsed || typeof parsed !== 'object') return;
 
     if (parsed.error) {
+      options.onProviderTerminalConfirmed?.();
       const errMsg =
         typeof parsed.error === 'string'
           ? parsed.error
@@ -234,16 +244,20 @@ function createGeminiPayloadProcessor(
       throw new LlmError('PROVIDER_ERROR', errMsg, errStatus);
     }
 
-    const blockReason = parsed.promptFeedback?.blockReason;
-    if (typeof blockReason === 'string' && GEMINI_PROMPT_BLOCK_REASONS.has(blockReason)) {
-      const usageOnBlock = extractGeminiUsage(parsed.usageMetadata);
-      if (usageOnBlock) {
-        latestUsage = usageOnBlock;
-        options.onUsage?.(usageOnBlock);
-      }
-      finishReason = 'content_filter';
+    const rawBlockReason = parsed.promptFeedback?.blockReason;
+    const blockReason = typeof rawBlockReason === 'string' ? rawBlockReason.trim() : '';
+    if (blockReason && blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
       seenExplicitFinish = true;
-      throw new LlmError('PROVIDER_ERROR', '请求内容触发 Gemini 安全过滤，未能生成结果。');
+      options.onProviderTerminalConfirmed?.();
+      if (GEMINI_PROMPT_BLOCK_REASONS.has(blockReason)) {
+        const usageOnBlock = extractGeminiUsage(parsed.usageMetadata);
+        if (usageOnBlock) {
+          latestUsage = usageOnBlock;
+          options.onUsage?.(usageOnBlock);
+        }
+        finishReason = 'content_filter';
+        throw new LlmError('PROVIDER_ERROR', '请求内容触发 Gemini 安全过滤，未能生成结果。');
+      }
     }
 
     const candidate = parsed.candidates?.[0];
@@ -281,20 +295,25 @@ function createGeminiPayloadProcessor(
     if (mappedFinish !== undefined) {
       finishReason = mappedFinish;
       seenExplicitFinish = true;
+      options.onProviderTerminalConfirmed?.();
     }
   };
 
-  const finalize = (): LlmAdapterChatResult => {
+  const finalize = (defaultIfOmitted?: LlmFinishReason): LlmAdapterChatResult => {
     if (finishReason === 'content_filter' && full.length === 0) {
+      options.onProviderTerminalConfirmed?.();
       throw new LlmError('PROVIDER_ERROR', '输出触发 Gemini 安全过滤，未能返回内容。');
     }
-    if (seenExplicitFinish) {
-      options.onFinish?.(finishReason);
+    const resolvedFinish: LlmFinishReason = seenExplicitFinish
+      ? finishReason
+      : (defaultIfOmitted ?? 'unknown');
+    if (seenExplicitFinish || defaultIfOmitted !== undefined) {
+      options.onFinish?.(resolvedFinish);
     }
     return {
       text: full,
       ...(thinking ? { thinking } : {}),
-      finishReason,
+      finishReason: resolvedFinish,
       ...(latestUsage ? { usage: latestUsage } : {}),
     };
   };
@@ -356,15 +375,8 @@ async function parseGeminiJsonResponse(
   } else {
     processor.processPayload(parsed as GeminiResponsePayload);
   }
-  const result = processor.finalize();
-  if (result.finishReason === 'unknown') {
-    options.onFinish?.('stop');
-    return {
-      ...result,
-      finishReason: 'stop',
-    };
-  }
-  return result;
+  options.onProviderTerminalConfirmed?.();
+  return processor.finalize('stop');
 }
 
 export const geminiAdapter = {
@@ -408,16 +420,20 @@ export const geminiAdapter = {
       throw new LlmError('INVALID_URL', resolved.error);
     }
 
-    const res = await fetch(resolved.endpointUrl, {
-      method: 'POST',
-      headers: buildGeminiHeaders(config, true),
-      signal: options.signal,
-      redirect: 'error',
-      body: buildGeminiRequestBody(config, messages, options),
-    });
+    const res = await dispatchPaidFetch(
+      resolved.endpointUrl,
+      {
+        method: 'POST',
+        headers: buildGeminiHeaders(config, true),
+        signal: options.signal,
+        redirect: 'error',
+        body: buildGeminiRequestBody(config, messages, options),
+      },
+      options,
+    );
 
     if (!res.ok) {
-      throw await buildHttpError(res);
+      throw await buildHttpError(res, options.onProviderTerminalConfirmed);
     }
 
     options.onResponseAccepted?.();
@@ -450,16 +466,20 @@ export const geminiAdapter = {
       throw new LlmError('INVALID_URL', resolved.error);
     }
 
-    const res = await fetch(resolved.endpointUrl, {
-      method: 'POST',
-      headers: buildGeminiHeaders(config, true),
-      signal: options.signal,
-      redirect: 'error',
-      body: buildGeminiRequestBody(config, messages, options),
-    });
+    const res = await dispatchPaidFetch(
+      resolved.endpointUrl,
+      {
+        method: 'POST',
+        headers: buildGeminiHeaders(config, true),
+        signal: options.signal,
+        redirect: 'error',
+        body: buildGeminiRequestBody(config, messages, options),
+      },
+      options,
+    );
 
     if (!res.ok) {
-      throw await buildHttpError(res);
+      throw await buildHttpError(res, options.onProviderTerminalConfirmed);
     }
 
     options.onResponseAccepted?.();

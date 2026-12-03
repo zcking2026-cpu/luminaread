@@ -323,6 +323,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
               customPricing: reqState.activeCustomPricing,
               kind: reqState.activeKind,
               usage: err.partialUsage,
+              ...(err.usageBreakdown ? { usageBreakdown: err.usageBreakdown } : {}),
               cacheHitCount: reqState.activeCacheHitCount,
               savedEstimatedTokens: reqState.activeSavedEstimatedTokens,
               partialOrFailed: true,

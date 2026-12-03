@@ -425,6 +425,17 @@ export function validateSentenceAnalysisOutput(raw: unknown): ParsedSentencePayl
   };
 }
 
+function readStrictPuzzleOptionId(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const cleaned = raw.replace(NON_PRINTABLE_CONTROL_CHARS_REGEX, '').trim();
+  if (cleaned.length === 0 || cleaned.length > MAX_PUZZLE_OPTION_ID_CHARS) {
+    return null;
+  }
+  return cleaned;
+}
+
 export function validateSentencePuzzleOutput(
   raw: unknown,
   sentenceId: string,
@@ -448,23 +459,32 @@ export function validateSentencePuzzleOutput(
     readBoundedString(getOwnProp(raw, 'displaySentence'), MAX_PUZZLE_DISPLAY_SENTENCE_CHARS) ?? '';
 
   const rawOptions = getOwnProp(raw, 'options');
-  if (!Array.isArray(rawOptions)) {
+  if (
+    !Array.isArray(rawOptions) ||
+    rawOptions.length < MIN_PUZZLE_OPTIONS ||
+    rawOptions.length > MAX_PUZZLE_OPTIONS
+  ) {
     return null;
   }
 
   const options: PuzzleOption[] = [];
   const seenOptionIds = new Set<string>();
-  const scanLimit = Math.min(rawOptions.length, MAX_SCAN_ARRAY_ITEMS);
 
-  for (let i = 0; i < scanLimit && options.length < MAX_PUZZLE_OPTIONS; i += 1) {
+  for (let i = 0; i < rawOptions.length; i += 1) {
     const item = rawOptions[i];
-    if (!isPlainObject(item)) continue;
+    if (!isPlainObject(item)) {
+      return null;
+    }
 
-    const id = readBoundedString(getOwnProp(item, 'id'), MAX_PUZZLE_OPTION_ID_CHARS);
-    if (!id || seenOptionIds.has(id)) continue;
+    const id = readStrictPuzzleOptionId(getOwnProp(item, 'id'));
+    if (!id || seenOptionIds.has(id)) {
+      return null;
+    }
 
     const label = readBoundedString(getOwnProp(item, 'label'), MAX_PUZZLE_OPTION_LABEL_CHARS);
-    if (!label) continue;
+    if (!label) {
+      return null;
+    }
 
     const explanation =
       readBoundedString(getOwnProp(item, 'explanation'), MAX_PUZZLE_OPTION_EXPLANATION_CHARS) ?? '';
@@ -477,11 +497,18 @@ export function validateSentencePuzzleOutput(
     return null;
   }
 
-  const correctOptionId = readBoundedString(
-    getOwnProp(raw, 'correctOptionId'),
-    MAX_PUZZLE_OPTION_ID_CHARS,
-  );
-  if (!correctOptionId || !options.some((o) => o.id === correctOptionId)) {
+  const correctOptionId = readStrictPuzzleOptionId(getOwnProp(raw, 'correctOptionId'));
+  if (!correctOptionId) {
+    return null;
+  }
+
+  let matchCount = 0;
+  for (let i = 0; i < options.length; i += 1) {
+    if (options[i].id === correctOptionId) {
+      matchCount += 1;
+    }
+  }
+  if (matchCount !== 1) {
     return null;
   }
 

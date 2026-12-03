@@ -113,6 +113,32 @@ describe('MV3 manifest permission & security gate (scripts/check-manifest.mjs)',
     ).toBe(true);
   });
 
+  it('rejects any top-level manifest.sandbox declaration under Option A least-privilege policy', () => {
+    const withSandboxPages = loadValidManifestFixture();
+    withSandboxPages.sandbox = { pages: ['sandbox.html'] };
+    expect(
+      validateManifestObject(withSandboxPages).some((err) =>
+        err.includes('sandbox pages must not be declared'),
+      ),
+    ).toBe(true);
+
+    const withEmptySandboxObject = loadValidManifestFixture();
+    withEmptySandboxObject.sandbox = {};
+    expect(
+      validateManifestObject(withEmptySandboxObject).some((err) =>
+        err.includes('sandbox pages must not be declared'),
+      ),
+    ).toBe(true);
+
+    const withEmptySandboxPages = loadValidManifestFixture();
+    withEmptySandboxPages.sandbox = { pages: [] };
+    expect(
+      validateManifestObject(withEmptySandboxPages).some((err) =>
+        err.includes('sandbox pages must not be declared'),
+      ),
+    ).toBe(true);
+  });
+
   it('rejects unsafe content_security_policy directives (unsafe-eval, unsafe-inline, remote hosts)', () => {
     const unsafeEval = loadValidManifestFixture();
     unsafeEval.content_security_policy = {
@@ -402,6 +428,11 @@ interface PipeCdpClient {
 interface VerifyReleaseBrowsersModule {
   createPipeCdpClient: (writeStream: PassThrough, readStream: PassThrough) => PipeCdpClient;
   resolveCdpTransport: (env?: Record<string, string | undefined>) => 'pipe' | 'port';
+  validateBrowserIdentity: (
+    requestedBrowserId: 'chrome' | 'edge',
+    versionInfo: { product?: string; userAgent?: string },
+  ) => 'chrome' | 'edge';
+  validateSelectedBrowserFamilies: (results: unknown[]) => Array<'chrome' | 'edge'>;
 }
 
 async function loadVerifyReleaseBrowsersModule(): Promise<VerifyReleaseBrowsersModule> {
@@ -507,5 +538,88 @@ describe('CDP pipe client framing (scripts/verify-release-browsers.mjs)', () => 
 
     client.close();
     await expect(client.send('Browser.getVersion')).rejects.toThrow(/CDP transport closed/);
+  });
+
+  it('validates runtime Browser.getVersion identity and rejects mismatched or duplicate browser families', async () => {
+    const { validateBrowserIdentity, validateSelectedBrowserFamilies } =
+      await loadVerifyReleaseBrowsersModule();
+
+    const chromeUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
+    const headlessChromeUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36';
+    const edgeUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0';
+
+    expect(
+      validateBrowserIdentity('chrome', {
+        product: 'Chrome/158.0.0.0',
+        userAgent: chromeUa,
+      }),
+    ).toBe('chrome');
+
+    expect(
+      validateBrowserIdentity('chrome', {
+        product: 'HeadlessChrome/158.0.0.0',
+        userAgent: headlessChromeUa,
+      }),
+    ).toBe('chrome');
+
+    expect(
+      validateBrowserIdentity('edge', {
+        product: 'Edg/158.0.0.0',
+        userAgent: edgeUa,
+      }),
+    ).toBe('edge');
+
+    expect(
+      validateBrowserIdentity('edge', {
+        product: 'HeadlessChrome/158.0.0.0',
+        userAgent: edgeUa,
+      }),
+    ).toBe('edge');
+
+    expect(() =>
+      validateBrowserIdentity('edge', {
+        product: 'Chrome/158.0.0.0',
+        userAgent: chromeUa,
+      }),
+    ).toThrow(/Browser identity mismatch: requested "edge", but runtime Browser\.getVersion reported "chrome"/);
+
+    expect(() =>
+      validateBrowserIdentity('chrome', {
+        product: 'Edg/158.0.0.0',
+        userAgent: edgeUa,
+      }),
+    ).toThrow(/Browser identity mismatch: requested "chrome", but runtime Browser\.getVersion reported "edge"/);
+
+    expect(() =>
+      validateBrowserIdentity('chrome', {
+        product: 'UnknownBrowser/1.0',
+        userAgent: 'CustomAgent/1.0',
+      }),
+    ).toThrow(/Browser identity mismatch: requested "chrome", but runtime Browser\.getVersion reported "unknown"/);
+
+    expect(
+      validateSelectedBrowserFamilies([
+        { id: 'chrome', browserFamily: 'chrome', browserVersion: 'Chrome/158.0.0.0' },
+        { id: 'edge', browserFamily: 'edge', browserVersion: 'Edg/158.0.0.0' },
+      ]),
+    ).toEqual(['chrome', 'edge']);
+
+    expect(() =>
+      validateSelectedBrowserFamilies([
+        { id: 'chrome', browserFamily: 'chrome' },
+        { id: 'edge', browserFamily: 'chrome' },
+      ]),
+    ).toThrow(/Duplicate runtime browser families detected \(chrome, chrome\)/);
+
+    expect(() =>
+      validateSelectedBrowserFamilies(['edge', 'edge']),
+    ).toThrow(/Duplicate runtime browser families detected \(edge, edge\)/);
+
+    expect(() =>
+      validateSelectedBrowserFamilies([{ browserFamily: 'unknown' }]),
+    ).toThrow(/unsupported\/unknown family/);
   });
 });

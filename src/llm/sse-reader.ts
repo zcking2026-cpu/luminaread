@@ -31,6 +31,7 @@ class SseLineDecoder {
   constructor(private readonly onFrame: (frame: SseFrame) => void) {}
 
   push(chunk: string): void {
+    if (!chunk) return;
     let text = chunk;
     if (!this.seenFirstChunk) {
       this.seenFirstChunk = true;
@@ -227,7 +228,7 @@ export async function readSseStream(
   }
 
   const reader = response.body.getReader();
-  const textDecoder = new TextDecoder();
+  const textDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
   let totalBytes = 0;
 
   try {

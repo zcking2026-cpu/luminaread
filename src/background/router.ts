@@ -105,6 +105,7 @@ export async function handleRuntimeMessage(
       case 'APPEND_WORD_FOLLOWUP':
       case 'APPEND_SENTENCE_FOLLOWUP':
       case 'RECORD_SENTENCE_REVIEW':
+      case 'SAVE_SENTENCE_IMITATION':
         return await handleNotebookMessage(message, scope);
 
       case 'OPEN_STUDY_TAB':

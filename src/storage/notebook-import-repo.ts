@@ -7,10 +7,13 @@ import {
   UNKNOWN_LEARNING_SOURCE_ID,
   type AnyExportBundle,
   type CachedSentencePuzzles,
+  type FsrsCardState,
   type ImitationRecord,
   type LearningEvent,
   type LearningItem,
   type LearningSource,
+  type SentenceLearningPayload,
+  type WordSenseLearningPayload,
 } from '../shared/types/learning';
 import type { ImportNotebookResult } from '../shared/types/messages';
 import type { PuzzleType } from '../shared/types/puzzle';
@@ -330,6 +333,322 @@ async function normalizeLegacyV4StoreKeys(
   };
 }
 
+interface RestoreWordSenseInput {
+  incomingItemId: string;
+  senseId: string;
+  senseOrder?: number;
+  rawSourceUrl: string;
+  sourceTitle: string;
+  payload: WordSenseLearningPayload;
+  fsrs: FsrsCardState;
+  masteryLevel: number;
+  dueAt: number | null;
+  muted: boolean;
+  reviewCount: number;
+  lastReviewedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface RestoreWordGroupInput {
+  incomingWordId: string;
+  normalizedLemma: string;
+  displayWord: string;
+  inflections: string[];
+  wordMuted: boolean;
+  wordCreatedAt?: number;
+  wordUpdatedAt: number;
+  senses: RestoreWordSenseInput[];
+}
+
+interface RestoreSentenceInput {
+  incomingItemId: string;
+  incomingSentenceId: string;
+  rawSourceUrl: string;
+  sourceTitle: string;
+  payload: SentenceLearningPayload;
+  fsrs: FsrsCardState;
+  masteryLevel: number;
+  dueAt: number | null;
+  muted: boolean;
+  reviewCount: number;
+  lastReviewedAt?: number;
+  cachedPuzzles?: CachedSentencePuzzles;
+  imitations?: ImitationRecord[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+function cloneWordSensePayload(p: WordSenseLearningPayload): WordSenseLearningPayload {
+  return {
+    kind: 'word_sense',
+    wordForm: p.wordForm,
+    ...(p.phonetic !== undefined ? { phonetic: p.phonetic } : {}),
+    ...(p.partOfSpeech !== undefined ? { partOfSpeech: p.partOfSpeech } : {}),
+    contextMeaning: p.contextMeaning,
+    nuanceNote: p.nuanceNote,
+    otherSenses: [...p.otherSenses],
+    distractors: p.distractors.map((d) => ({ ...d })),
+    originalSentence: p.originalSentence,
+    surroundingParagraph: p.surroundingParagraph,
+    followUpHistory: p.followUpHistory.map((m) => ({ ...m })),
+    ...(p.userNote !== undefined ? { userNote: p.userNote } : {}),
+  };
+}
+
+function cloneSentencePayload(
+  p: SentenceLearningPayload,
+  trimmedSentence: string,
+): SentenceLearningPayload {
+  return {
+    kind: 'sentence',
+    sentence: trimmedSentence,
+    translation: p.translation,
+    surroundingParagraph: p.surroundingParagraph,
+    dissection: {
+      coreTrunk: p.dissection.coreTrunk,
+      clauses: p.dissection.clauses.map((c) => ({ ...c })),
+      grammarPoints: [...p.dissection.grammarPoints],
+    },
+    extensions: {
+      patterns: p.extensions.patterns.map((pat) => ({ ...pat })),
+      examples: p.extensions.examples.map((ex) => ({ ...ex })),
+      ...(p.extensions.nuanceNote !== undefined ? { nuanceNote: p.extensions.nuanceNote } : {}),
+    },
+    followUpHistory: p.followUpHistory.map((m) => ({ ...m })),
+    ...(p.userNote !== undefined ? { userNote: p.userNote } : {}),
+  };
+}
+
+function buildRestoreInputs(bundle: AnyExportBundle): {
+  wordGroups: RestoreWordGroupInput[];
+  sentences: RestoreSentenceInput[];
+} {
+  // For v2 bundles, canonical learningItems is the source of truth whenever present;
+  // only fall back to v1/compatibility projections when v1 or learningItems is empty.
+  if (bundle.version === 2 && bundle.learningItems.length > 0) {
+    const wordGroupsMap = new Map<string, LearningItem[]>();
+    const sentenceItems: LearningItem[] = [];
+
+    for (const item of bundle.learningItems) {
+      if (item.kind === 'word_sense') {
+        const groupKey = item.wordId || item.lemma || item.id;
+        const arr = wordGroupsMap.get(groupKey);
+        if (arr) {
+          arr.push(item);
+        } else {
+          wordGroupsMap.set(groupKey, [item]);
+        }
+      } else if (item.kind === 'sentence') {
+        sentenceItems.push(item);
+      }
+    }
+
+    const wordGroups: RestoreWordGroupInput[] = [];
+    for (const [groupKey, groupItems] of wordGroupsMap.entries()) {
+      groupItems.sort((a, b) => {
+        const aOrder = a.senseOrder ?? Number.MAX_SAFE_INTEGER;
+        const bOrder = b.senseOrder ?? Number.MAX_SAFE_INTEGER;
+        if (aOrder !== bOrder) return aOrder - bOrder;
+        return a.createdAt - b.createdAt;
+      });
+      const first = groupItems[0];
+      const normalizedLemma = normalizeLemma(first.lemma ?? '');
+      if (!normalizedLemma) continue;
+
+      const incomingWordId = first.wordId ?? groupKey;
+      const displayWord =
+        groupItems.find((it) => Boolean(it.displayWord))?.displayWord || normalizedLemma;
+      const inflections = mergeNormalizedInflections(
+        [],
+        groupItems.flatMap((it) => it.inflections ?? []),
+        normalizedLemma,
+      );
+      const wordMuted = groupItems.some((it) => Boolean(it.wordMuted));
+
+      let wordCreatedAt: number | undefined;
+      let wordUpdatedAt = first.wordUpdatedAt ?? first.updatedAt;
+      const senses: RestoreWordSenseInput[] = [];
+
+      for (const it of groupItems) {
+        if (it.wordCreatedAt !== undefined) {
+          wordCreatedAt =
+            wordCreatedAt === undefined
+              ? it.wordCreatedAt
+              : Math.min(wordCreatedAt, it.wordCreatedAt);
+        }
+        wordUpdatedAt = Math.max(wordUpdatedAt, it.wordUpdatedAt ?? it.updatedAt);
+
+        const senseId = it.senseId ?? it.id;
+        const payload = cloneWordSensePayload(it.payload as WordSenseLearningPayload);
+        senses.push({
+          incomingItemId: makeWordSenseItemId(incomingWordId, senseId),
+          senseId,
+          ...(it.senseOrder !== undefined ? { senseOrder: it.senseOrder } : {}),
+          rawSourceUrl: sanitizeHttpUrl(it.rawSourceUrl) ?? '',
+          sourceTitle: it.sourceTitle,
+          payload,
+          fsrs: { ...it.fsrs },
+          masteryLevel: it.masteryLevel,
+          dueAt: it.dueAt,
+          muted: it.muted,
+          reviewCount: it.reviewCount,
+          ...(it.lastReviewedAt !== undefined ? { lastReviewedAt: it.lastReviewedAt } : {}),
+          createdAt: it.createdAt,
+          updatedAt: it.updatedAt,
+        });
+      }
+
+      wordGroups.push({
+        incomingWordId,
+        normalizedLemma,
+        displayWord,
+        inflections,
+        wordMuted,
+        ...(wordCreatedAt !== undefined ? { wordCreatedAt } : {}),
+        wordUpdatedAt,
+        senses,
+      });
+    }
+
+    const sentences: RestoreSentenceInput[] = sentenceItems.map((it) => {
+      const incomingSentenceId = it.sentenceId ?? it.id;
+      const rawPayload = it.payload as SentenceLearningPayload;
+      const trimmedSentence = rawPayload.sentence.trim();
+      return {
+        incomingItemId: makeSentenceItemId(incomingSentenceId),
+        incomingSentenceId,
+        rawSourceUrl: sanitizeHttpUrl(it.rawSourceUrl) ?? '',
+        sourceTitle: it.sourceTitle,
+        payload: cloneSentencePayload(rawPayload, trimmedSentence),
+        fsrs: { ...it.fsrs },
+        masteryLevel: it.masteryLevel,
+        dueAt: it.dueAt,
+        muted: it.muted,
+        reviewCount: it.reviewCount,
+        ...(it.lastReviewedAt !== undefined ? { lastReviewedAt: it.lastReviewedAt } : {}),
+        ...(it.cachedPuzzles !== undefined ? { cachedPuzzles: it.cachedPuzzles } : {}),
+        ...(it.imitations !== undefined
+          ? { imitations: it.imitations.map((rec) => ({ ...rec })) }
+          : {}),
+        createdAt: it.createdAt,
+        updatedAt: it.updatedAt,
+      };
+    });
+
+    return { wordGroups, sentences };
+  }
+
+  const wordGroups: RestoreWordGroupInput[] = [];
+  for (const word of bundle.words) {
+    const normalizedLemma = normalizeLemma(word.lemma);
+    if (!normalizedLemma) continue;
+
+    const inflections = mergeNormalizedInflections([], word.inflections, normalizedLemma);
+    const senses: RestoreWordSenseInput[] = word.senses.map((s, idx) => {
+      const safeSourceUrl = sanitizeHttpUrl(s.sourceUrl) ?? '';
+      const fsrs =
+        s.fsrs ??
+        initializeFsrsFromLegacy({
+          masteryLevel: s.masteryLevel,
+          reviewCount: s.encounterCount,
+          lastReviewedAt: s.lastEncounteredAt,
+          nextEligibleAt: s.nextEligibleAt,
+          createdAt: s.createdAt,
+          now: s.updatedAt,
+        });
+      return {
+        incomingItemId: makeWordSenseItemId(word.id, s.senseId),
+        senseId: s.senseId,
+        senseOrder: idx,
+        rawSourceUrl: safeSourceUrl,
+        sourceTitle: s.sourceTitle,
+        payload: {
+          kind: 'word_sense',
+          wordForm: s.wordForm,
+          ...(s.phonetic !== undefined ? { phonetic: s.phonetic } : {}),
+          ...(s.partOfSpeech !== undefined ? { partOfSpeech: s.partOfSpeech } : {}),
+          contextMeaning: s.contextMeaning,
+          nuanceNote: s.nuanceNote,
+          otherSenses: [...s.otherSenses],
+          distractors: s.distractors.map((d) => ({ ...d })),
+          originalSentence: s.originalSentence,
+          surroundingParagraph: s.surroundingParagraph,
+          followUpHistory: s.followUpHistory.map((m) => ({ ...m })),
+          ...(s.userNote !== undefined ? { userNote: s.userNote } : {}),
+        },
+        fsrs,
+        masteryLevel: s.masteryLevel,
+        dueAt: fsrs.dueAt,
+        muted: s.muted,
+        reviewCount: s.encounterCount,
+        ...(s.lastEncounteredAt !== undefined ? { lastReviewedAt: s.lastEncounteredAt } : {}),
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+      };
+    });
+
+    wordGroups.push({
+      incomingWordId: word.id,
+      normalizedLemma,
+      displayWord: word.displayWord,
+      inflections,
+      wordMuted: word.muted,
+      wordCreatedAt: word.createdAt,
+      wordUpdatedAt: word.updatedAt,
+      senses,
+    });
+  }
+
+  const sentences: RestoreSentenceInput[] = bundle.sentences.map((sentence) => {
+    const safeSourceUrl = sanitizeHttpUrl(sentence.sourceUrl) ?? '';
+    const trimmedSentence = sentence.sentence.trim();
+    const fsrs =
+      sentence.fsrs ??
+      initializeFsrsFromLegacy({
+        masteryLevel: sentence.masteryLevel,
+        reviewCount: sentence.reviewCount,
+        lastReviewedAt: sentence.lastReviewedAt,
+        nextEligibleAt: sentence.nextEligibleAt,
+        createdAt: sentence.createdAt,
+        now: sentence.updatedAt,
+      });
+    return {
+      incomingItemId: makeSentenceItemId(sentence.id),
+      incomingSentenceId: sentence.id,
+      rawSourceUrl: safeSourceUrl,
+      sourceTitle: sentence.sourceTitle,
+      payload: cloneSentencePayload(
+        {
+          kind: 'sentence',
+          sentence: trimmedSentence,
+          translation: sentence.translation,
+          surroundingParagraph: sentence.surroundingParagraph,
+          dissection: sentence.dissection,
+          extensions: sentence.extensions,
+          followUpHistory: sentence.followUpHistory,
+          ...(sentence.userNote !== undefined ? { userNote: sentence.userNote } : {}),
+        },
+        trimmedSentence,
+      ),
+      fsrs,
+      masteryLevel: sentence.masteryLevel,
+      dueAt: fsrs.dueAt,
+      muted: sentence.muted,
+      reviewCount: sentence.reviewCount,
+      ...(sentence.lastReviewedAt !== undefined ? { lastReviewedAt: sentence.lastReviewedAt } : {}),
+      ...(sentence.cachedPuzzles !== undefined ? { cachedPuzzles: sentence.cachedPuzzles } : {}),
+      ...(sentence.imitations !== undefined
+        ? { imitations: sentence.imitations.map((rec) => ({ ...rec })) }
+        : {}),
+      createdAt: sentence.createdAt,
+      updatedAt: sentence.updatedAt,
+    };
+  });
+
+  return { wordGroups, sentences };
+}
+
 async function importValidatedBundleAtomic(
   bundle: AnyExportBundle,
   sanitizedUrlsCount: number,
@@ -354,19 +673,20 @@ async function importValidatedBundleAtomic(
     const existingSentenceByDedupe = new Map<string, LearningItem>();
     const existingSentenceIds = new Set<string>();
     const liveLocalItemIds = new Set<string>();
-    const liveLocalTargetIds = new Set<string>();
+    const liveLocalWordIds = new Set<string>();
+    const liveLocalSentenceIds = new Set<string>();
 
     const trackLiveItem = (item: LearningItem): void => {
       liveLocalItemIds.add(item.id);
       if (item.kind === 'word_sense') {
         if (item.wordId) {
-          liveLocalTargetIds.add(item.wordId);
+          liveLocalWordIds.add(item.wordId);
           if (item.senseId) {
             liveLocalItemIds.add(makeWordSenseItemId(item.wordId, item.senseId));
           }
         }
       } else if (item.kind === 'sentence' && item.sentenceId) {
-        liveLocalTargetIds.add(item.sentenceId);
+        liveLocalSentenceIds.add(item.sentenceId);
         liveLocalItemIds.add(makeSentenceItemId(item.sentenceId));
       }
     };
@@ -386,60 +706,48 @@ async function importValidatedBundleAtomic(
       }
     }
 
-    // Reserve IDs referenced by existing detached history so incoming records never attach to stale events
+    // Reserve IDs referenced by existing detached history strictly by targetType so cross-type IDs never mask each other
     const existingDetachedItemIds = new Set<string>();
     for (const evt of existingEvents) {
-      const isDetached =
-        (evt.itemId !== null && !liveLocalItemIds.has(evt.itemId)) ||
-        !liveLocalTargetIds.has(evt.targetId);
-      if (!isDetached) continue;
-
-      if (evt.itemId !== null) {
-        existingDetachedItemIds.add(evt.itemId);
-      }
       if (evt.targetType === 'word') {
-        existingWordIds.add(evt.targetId);
-        if (evt.senseId !== null) {
-          existingDetachedItemIds.add(makeWordSenseItemId(evt.targetId, evt.senseId));
+        if (evt.itemId !== null && evt.senseId !== null) {
+          const canonicalWordSenseId = makeWordSenseItemId(evt.targetId, evt.senseId);
+          if (!liveLocalItemIds.has(canonicalWordSenseId)) {
+            existingDetachedItemIds.add(canonicalWordSenseId);
+            existingDetachedItemIds.add(evt.itemId);
+            if (!liveLocalWordIds.has(evt.targetId)) {
+              existingWordIds.add(evt.targetId);
+            }
+          }
+        } else {
+          const isDetached =
+            evt.itemId === null
+              ? !liveLocalWordIds.has(evt.targetId)
+              : !liveLocalItemIds.has(evt.itemId) || !liveLocalWordIds.has(evt.targetId);
+          if (isDetached) {
+            if (evt.itemId !== null) {
+              existingDetachedItemIds.add(evt.itemId);
+            }
+            existingWordIds.add(evt.targetId);
+          }
         }
       } else if (evt.targetType === 'sentence') {
-        existingSentenceIds.add(evt.targetId);
-        existingDetachedItemIds.add(makeSentenceItemId(evt.targetId));
-      }
-    }
-
-    const sourceTally = new Map<string, { title: string; delta: number; createdAt: number; updatedAt: number }>();
-    const trackSource = (rawUrl: string, title: string, createdAt: number, updatedAt: number) => {
-      const sourceId = resolveLearningSourceId(rawUrl);
-      const prev = sourceTally.get(sourceId);
-      if (prev) {
-        prev.delta += 1;
-        if (!prev.title && title) prev.title = title;
-        prev.createdAt = Math.min(prev.createdAt, createdAt);
-        prev.updatedAt = Math.max(prev.updatedAt, updatedAt);
-      } else {
-        sourceTally.set(sourceId, {
-          title,
-          delta: 1,
-          createdAt,
-          updatedAt,
-        });
-      }
-      return sourceId;
-    };
-
-    // Index v2 learningItems by original key so v2 restores preserve exact FSRS, cachedPuzzles & imitations
-    const v2ItemsByWordSense = new Map<string, LearningItem>();
-    const v2ItemsBySentence = new Map<string, LearningItem>();
-    if (bundle.version === 2) {
-      for (const li of bundle.learningItems) {
-        if (li.kind === 'word_sense' && li.wordId && li.senseId) {
-          v2ItemsByWordSense.set(makeWordSenseItemId(li.wordId, li.senseId), li);
-        } else if (li.kind === 'sentence' && li.sentenceId) {
-          v2ItemsBySentence.set(li.sentenceId, li);
+        const canonicalSentenceId = makeSentenceItemId(evt.targetId);
+        const isDetached =
+          !liveLocalSentenceIds.has(evt.targetId) ||
+          !liveLocalItemIds.has(canonicalSentenceId) ||
+          (evt.itemId !== null && !liveLocalItemIds.has(evt.itemId));
+        if (isDetached) {
+          existingSentenceIds.add(evt.targetId);
+          existingDetachedItemIds.add(canonicalSentenceId);
+          if (evt.itemId !== null) {
+            existingDetachedItemIds.add(evt.itemId);
+          }
         }
       }
     }
+
+    const { wordGroups, sentences: restoreSentences } = buildRestoreInputs(bundle);
 
     const incomingItemIdToResolved = new Map<
       string,
@@ -447,21 +755,8 @@ async function importValidatedBundleAtomic(
     >();
     const incomingSentenceIdToResolved = new Map<string, string>();
 
-    for (const word of bundle.words) {
-      const normalizedLemma = normalizeLemma(word.lemma);
-      if (!normalizedLemma) continue;
-
-      const sanitizedSenses = word.senses.map((s) => ({
-        ...s,
-        sourceUrl: sanitizeHttpUrl(s.sourceUrl) ?? '',
-      }));
-      const normalizedInflections = mergeNormalizedInflections(
-        [],
-        word.inflections,
-        normalizedLemma,
-      );
-
-      const existingSiblings = existingWordByLemma.get(normalizedLemma);
+    for (const group of wordGroups) {
+      const existingSiblings = existingWordByLemma.get(group.normalizedLemma);
       if (existingSiblings && existingSiblings.length > 0) {
         let targetWordId = existingSiblings[0].wordId;
         if (!targetWordId) {
@@ -475,35 +770,45 @@ async function importValidatedBundleAtomic(
         const usedSenseIds = new Set(existingSiblings.map((s) => s.senseId ?? ''));
         const mergedInflections = mergeNormalizedInflections(
           existingSiblings.flatMap((s) => s.inflections ?? []),
-          normalizedInflections,
-          normalizedLemma,
+          group.inflections,
+          group.normalizedLemma,
         );
-        const mergedUpdatedAt = Math.max(
-          ...existingSiblings.map((s) => s.updatedAt),
-          word.updatedAt,
+        const existingWordCreatedAt = existingSiblings.reduce<number | undefined>((min, s) => {
+          if (s.wordCreatedAt === undefined) return min;
+          return min === undefined ? s.wordCreatedAt : Math.min(min, s.wordCreatedAt);
+        }, undefined);
+        const mergedWordCreatedAt =
+          existingWordCreatedAt !== undefined && group.wordCreatedAt !== undefined
+            ? Math.min(existingWordCreatedAt, group.wordCreatedAt)
+            : existingWordCreatedAt ?? group.wordCreatedAt;
+        const mergedWordUpdatedAt = Math.max(
+          ...existingSiblings.map((s) => s.wordUpdatedAt ?? s.updatedAt),
+          group.wordUpdatedAt,
         );
 
-        for (const sib of existingSiblings) {
+        for (let idx = 0; idx < existingSiblings.length; idx += 1) {
+          const sib = existingSiblings[idx];
           const updatedSib: LearningItem = {
             ...sib,
             inflections: mergedInflections,
-            updatedAt: mergedUpdatedAt,
+            ...(mergedWordCreatedAt !== undefined ? { wordCreatedAt: mergedWordCreatedAt } : {}),
+            wordUpdatedAt: mergedWordUpdatedAt,
           };
           await itemStore.put(updatedSib);
+          existingSiblings[idx] = updatedSib;
         }
 
         let nextSenseOrder =
           existingSiblings.reduce((max, s, idx) => Math.max(max, s.senseOrder ?? idx), -1) + 1;
-        for (const s of sanitizedSenses) {
-          const incomingItemId = makeWordSenseItemId(word.id, s.senseId);
+        for (const s of group.senses) {
           const dedupeKey = makeWordSenseDedupeKey(
-            normalizedLemma,
-            s.sourceUrl,
-            s.originalSentence,
+            group.normalizedLemma,
+            s.rawSourceUrl,
+            s.payload.originalSentence,
           );
           const matchedExisting = existingByDedupe.get(dedupeKey);
           if (matchedExisting) {
-            incomingItemIdToResolved.set(incomingItemId, {
+            incomingItemIdToResolved.set(s.incomingItemId, {
               itemId: matchedExisting.id,
               targetId: matchedExisting.wordId ?? targetWordId,
               senseId: matchedExisting.senseId ?? s.senseId,
@@ -517,21 +822,9 @@ async function importValidatedBundleAtomic(
             existingDetachedItemIds,
           );
 
-          const v2Match = v2ItemsByWordSense.get(incomingItemId);
-          const sourceId = trackSource(s.sourceUrl, s.sourceTitle, s.createdAt, s.updatedAt);
-          const fsrs =
-            v2Match?.fsrs ??
-            s.fsrs ??
-            initializeFsrsFromLegacy({
-              masteryLevel: s.masteryLevel,
-              reviewCount: s.encounterCount,
-              lastReviewedAt: s.lastEncounteredAt,
-              nextEligibleAt: s.nextEligibleAt,
-              createdAt: s.createdAt,
-              now: s.updatedAt,
-            });
+          const sourceId = resolveLearningSourceId(s.rawSourceUrl);
           const resolvedItemId = makeWordSenseItemId(targetWordId, uniqueSenseId);
-          incomingItemIdToResolved.set(incomingItemId, {
+          incomingItemIdToResolved.set(s.incomingItemId, {
             itemId: resolvedItemId,
             targetId: targetWordId,
             senseId: uniqueSenseId,
@@ -542,34 +835,23 @@ async function importValidatedBundleAtomic(
             wordId: targetWordId,
             senseId: uniqueSenseId,
             senseOrder: nextSenseOrder++,
-            lemma: normalizedLemma,
-            displayWord: existingSiblings[0].displayWord || word.displayWord,
+            lemma: group.normalizedLemma,
+            displayWord: existingSiblings[0].displayWord || group.displayWord,
             inflections: mergedInflections,
             wordMuted: Boolean(existingSiblings[0].wordMuted),
+            ...(mergedWordCreatedAt !== undefined ? { wordCreatedAt: mergedWordCreatedAt } : {}),
+            wordUpdatedAt: mergedWordUpdatedAt,
             sourceId,
-            rawSourceUrl: s.sourceUrl,
+            rawSourceUrl: s.rawSourceUrl,
             sourceTitle: s.sourceTitle,
             dedupeKey,
-            payload: {
-              kind: 'word_sense',
-              wordForm: s.wordForm,
-              ...(s.phonetic !== undefined ? { phonetic: s.phonetic } : {}),
-              ...(s.partOfSpeech !== undefined ? { partOfSpeech: s.partOfSpeech } : {}),
-              contextMeaning: s.contextMeaning,
-              nuanceNote: s.nuanceNote,
-              otherSenses: [...s.otherSenses],
-              distractors: s.distractors.map((d) => ({ ...d })),
-              originalSentence: s.originalSentence,
-              surroundingParagraph: s.surroundingParagraph,
-              followUpHistory: s.followUpHistory.map((m) => ({ ...m })),
-              ...(s.userNote !== undefined ? { userNote: s.userNote } : {}),
-            },
-            fsrs,
+            payload: cloneWordSensePayload(s.payload),
+            fsrs: { ...s.fsrs },
             masteryLevel: s.masteryLevel,
-            dueAt: fsrs.dueAt,
+            dueAt: s.dueAt,
             muted: s.muted,
-            reviewCount: s.encounterCount,
-            ...(s.lastEncounteredAt !== undefined ? { lastReviewedAt: s.lastEncounteredAt } : {}),
+            reviewCount: s.reviewCount,
+            ...(s.lastReviewedAt !== undefined ? { lastReviewedAt: s.lastReviewedAt } : {}),
             createdAt: s.createdAt,
             updatedAt: s.updatedAt,
           };
@@ -580,38 +862,40 @@ async function importValidatedBundleAtomic(
         }
         wordsMerged += 1;
       } else {
-        let targetWordId = word.id;
+        let targetWordId = group.incomingWordId;
         while (existingWordIds.has(targetWordId)) {
           targetWordId = makeImportId('word');
         }
         existingWordIds.add(targetWordId);
         const usedSenseIds = new Set<string>();
+        const usedSenseOrders = new Set<number>();
         const inserted: LearningItem[] = [];
 
-        let freshSenseOrder = 0;
-        for (const s of sanitizedSenses) {
-          const incomingItemId = makeWordSenseItemId(word.id, s.senseId);
+        let fallbackSenseOrder = 0;
+        for (const s of group.senses) {
           const uniqueSenseId = allocateUniqueSenseId(
             s.senseId,
             targetWordId,
             usedSenseIds,
             existingDetachedItemIds,
           );
-          const v2Match = v2ItemsByWordSense.get(incomingItemId);
-          const sourceId = trackSource(s.sourceUrl, s.sourceTitle, s.createdAt, s.updatedAt);
-          const fsrs =
-            v2Match?.fsrs ??
-            s.fsrs ??
-            initializeFsrsFromLegacy({
-              masteryLevel: s.masteryLevel,
-              reviewCount: s.encounterCount,
-              lastReviewedAt: s.lastEncounteredAt,
-              nextEligibleAt: s.nextEligibleAt,
-              createdAt: s.createdAt,
-              now: s.updatedAt,
-            });
+          let resolvedSenseOrder: number;
+          if (s.senseOrder !== undefined && !usedSenseOrders.has(s.senseOrder)) {
+            resolvedSenseOrder = s.senseOrder;
+          } else {
+            while (usedSenseOrders.has(fallbackSenseOrder)) {
+              fallbackSenseOrder += 1;
+            }
+            resolvedSenseOrder = fallbackSenseOrder;
+          }
+          usedSenseOrders.add(resolvedSenseOrder);
+          if (resolvedSenseOrder >= fallbackSenseOrder) {
+            fallbackSenseOrder = resolvedSenseOrder + 1;
+          }
+
+          const sourceId = resolveLearningSourceId(s.rawSourceUrl);
           const resolvedItemId = makeWordSenseItemId(targetWordId, uniqueSenseId);
-          incomingItemIdToResolved.set(incomingItemId, {
+          incomingItemIdToResolved.set(s.incomingItemId, {
             itemId: resolvedItemId,
             targetId: targetWordId,
             senseId: uniqueSenseId,
@@ -621,35 +905,28 @@ async function importValidatedBundleAtomic(
             kind: 'word_sense',
             wordId: targetWordId,
             senseId: uniqueSenseId,
-            senseOrder: freshSenseOrder++,
-            lemma: normalizedLemma,
-            displayWord: word.displayWord,
-            inflections: normalizedInflections,
-            wordMuted: word.muted,
+            senseOrder: resolvedSenseOrder,
+            lemma: group.normalizedLemma,
+            displayWord: group.displayWord,
+            inflections: group.inflections,
+            wordMuted: group.wordMuted,
+            ...(group.wordCreatedAt !== undefined ? { wordCreatedAt: group.wordCreatedAt } : {}),
+            wordUpdatedAt: group.wordUpdatedAt,
             sourceId,
-            rawSourceUrl: s.sourceUrl,
+            rawSourceUrl: s.rawSourceUrl,
             sourceTitle: s.sourceTitle,
-            dedupeKey: makeWordSenseDedupeKey(normalizedLemma, s.sourceUrl, s.originalSentence),
-            payload: {
-              kind: 'word_sense',
-              wordForm: s.wordForm,
-              ...(s.phonetic !== undefined ? { phonetic: s.phonetic } : {}),
-              ...(s.partOfSpeech !== undefined ? { partOfSpeech: s.partOfSpeech } : {}),
-              contextMeaning: s.contextMeaning,
-              nuanceNote: s.nuanceNote,
-              otherSenses: [...s.otherSenses],
-              distractors: s.distractors.map((d) => ({ ...d })),
-              originalSentence: s.originalSentence,
-              surroundingParagraph: s.surroundingParagraph,
-              followUpHistory: s.followUpHistory.map((m) => ({ ...m })),
-              ...(s.userNote !== undefined ? { userNote: s.userNote } : {}),
-            },
-            fsrs,
+            dedupeKey: makeWordSenseDedupeKey(
+              group.normalizedLemma,
+              s.rawSourceUrl,
+              s.payload.originalSentence,
+            ),
+            payload: cloneWordSensePayload(s.payload),
+            fsrs: { ...s.fsrs },
             masteryLevel: s.masteryLevel,
-            dueAt: fsrs.dueAt,
+            dueAt: s.dueAt,
             muted: s.muted,
-            reviewCount: s.encounterCount,
-            ...(s.lastEncounteredAt !== undefined ? { lastReviewedAt: s.lastEncounteredAt } : {}),
+            reviewCount: s.reviewCount,
+            ...(s.lastReviewedAt !== undefined ? { lastReviewedAt: s.lastReviewedAt } : {}),
             createdAt: s.createdAt,
             updatedAt: s.updatedAt,
           };
@@ -657,37 +934,30 @@ async function importValidatedBundleAtomic(
           trackLiveItem(item);
           inserted.push(item);
         }
-        existingWordByLemma.set(normalizedLemma, inserted);
+        existingWordByLemma.set(group.normalizedLemma, inserted);
         wordsAdded += 1;
       }
     }
 
-    for (const sentence of bundle.sentences) {
-      const safeSourceUrl = sanitizeHttpUrl(sentence.sourceUrl) ?? '';
-      const trimmedSentence = sentence.sentence.trim();
-      const dedupeKey = makeSentenceDedupeKey(safeSourceUrl, trimmedSentence);
-      const incomingItemId = makeSentenceItemId(sentence.id);
-      const v2Match = v2ItemsBySentence.get(sentence.id);
+    for (const sentence of restoreSentences) {
+      const dedupeKey = makeSentenceDedupeKey(sentence.rawSourceUrl, sentence.payload.sentence);
       const existingMatch = existingSentenceByDedupe.get(dedupeKey);
 
       if (existingMatch) {
-        const resolvedSentenceId = existingMatch.sentenceId ?? sentence.id;
-        incomingSentenceIdToResolved.set(sentence.id, resolvedSentenceId);
-        incomingItemIdToResolved.set(incomingItemId, {
+        const resolvedSentenceId = existingMatch.sentenceId ?? sentence.incomingSentenceId;
+        incomingSentenceIdToResolved.set(sentence.incomingSentenceId, resolvedSentenceId);
+        incomingItemIdToResolved.set(sentence.incomingItemId, {
           itemId: existingMatch.id,
           targetId: resolvedSentenceId,
         });
 
         const { merged: mergedPuzzles, changed: puzzlesChanged } = mergeCachedPuzzlesForSentence(
           existingMatch.cachedPuzzles,
-          v2Match?.cachedPuzzles ?? sentence.cachedPuzzles,
+          sentence.cachedPuzzles,
           resolvedSentenceId,
         );
         const { merged: mergedImitations, changed: imitationsChanged } =
-          mergeImitationsForSentence(
-            existingMatch.imitations,
-            v2Match?.imitations ?? sentence.imitations,
-          );
+          mergeImitationsForSentence(existingMatch.imitations, sentence.imitations);
 
         if (puzzlesChanged || imitationsChanged) {
           const updatedExisting: LearningItem = {
@@ -702,61 +972,37 @@ async function importValidatedBundleAtomic(
         continue;
       }
 
-      let targetId = sentence.id;
+      let targetId = sentence.incomingSentenceId;
       while (existingSentenceIds.has(targetId)) {
         targetId = makeImportId('sent');
       }
-      incomingSentenceIdToResolved.set(sentence.id, targetId);
+      incomingSentenceIdToResolved.set(sentence.incomingSentenceId, targetId);
       const resolvedItemId = makeSentenceItemId(targetId);
-      incomingItemIdToResolved.set(incomingItemId, {
+      incomingItemIdToResolved.set(sentence.incomingItemId, {
         itemId: resolvedItemId,
         targetId,
       });
 
-      const sourceId = trackSource(
-        safeSourceUrl,
-        sentence.sourceTitle,
-        sentence.createdAt,
-        sentence.updatedAt,
-      );
-      const fsrs =
-        v2Match?.fsrs ??
-        sentence.fsrs ??
-        initializeFsrsFromLegacy({
-          masteryLevel: sentence.masteryLevel,
-          reviewCount: sentence.reviewCount,
-          lastReviewedAt: sentence.lastReviewedAt,
-          nextEligibleAt: sentence.nextEligibleAt,
-          createdAt: sentence.createdAt,
-          now: sentence.updatedAt,
-        });
-      const resolvedSentenceId = incomingSentenceIdToResolved.get(sentence.id) ?? targetId;
+      const sourceId = resolveLearningSourceId(sentence.rawSourceUrl);
+      const resolvedSentenceId =
+        incomingSentenceIdToResolved.get(sentence.incomingSentenceId) ?? targetId;
       const cachedPuzzles = rebindCachedPuzzlesSentenceId(
-        v2Match?.cachedPuzzles ?? sentence.cachedPuzzles,
+        sentence.cachedPuzzles,
         resolvedSentenceId,
       );
-      const imitations = v2Match?.imitations ?? sentence.imitations;
+      const imitations = sentence.imitations?.map((rec) => ({ ...rec }));
       const item: LearningItem = {
         id: resolvedItemId,
         kind: 'sentence',
         sentenceId: resolvedSentenceId,
         sourceId,
-        rawSourceUrl: safeSourceUrl,
+        rawSourceUrl: sentence.rawSourceUrl,
         sourceTitle: sentence.sourceTitle,
         dedupeKey,
-        payload: {
-          kind: 'sentence',
-          sentence: trimmedSentence,
-          translation: sentence.translation,
-          surroundingParagraph: sentence.surroundingParagraph,
-          dissection: sentence.dissection,
-          extensions: sentence.extensions,
-          followUpHistory: sentence.followUpHistory.map((m) => ({ ...m })),
-          ...(sentence.userNote !== undefined ? { userNote: sentence.userNote } : {}),
-        },
-        fsrs,
+        payload: cloneSentencePayload(sentence.payload, sentence.payload.sentence),
+        fsrs: { ...sentence.fsrs },
         masteryLevel: sentence.masteryLevel,
-        dueAt: fsrs.dueAt,
+        dueAt: sentence.dueAt,
         muted: sentence.muted,
         reviewCount: sentence.reviewCount,
         ...(sentence.lastReviewedAt !== undefined ? { lastReviewedAt: sentence.lastReviewedAt } : {}),
@@ -772,28 +1018,92 @@ async function importValidatedBundleAtomic(
       sentencesAdded += 1;
     }
 
-    // Update LearningSource counts atomically inside the same transaction
-    for (const [sourceId, info] of sourceTally.entries()) {
-      const existingSource = await sourceStore.get(sourceId);
-      if (existingSource) {
-        await sourceStore.put({
-          ...existingSource,
-          title: existingSource.title || info.title,
-          itemCount: existingSource.itemCount + info.delta,
-          createdAt: Math.min(existingSource.createdAt, info.createdAt),
-          updatedAt: Math.max(existingSource.updatedAt, info.updatedAt),
-        });
+    // Merge existing, item-derived, and v2 learningSources metadata deterministically,
+    // recomputing exact itemCount from final stored learningItems inside this transaction.
+    const finalItems = await itemStore.getAll();
+    const finalCountsBySourceId = new Map<string, number>();
+    const itemDerivedBySourceId = new Map<
+      string,
+      { title: string; createdAt: number; updatedAt: number }
+    >();
+    for (const item of finalItems) {
+      const sid = item.sourceId || UNKNOWN_LEARNING_SOURCE_ID;
+      finalCountsBySourceId.set(sid, (finalCountsBySourceId.get(sid) ?? 0) + 1);
+      const prev = itemDerivedBySourceId.get(sid);
+      if (prev) {
+        if (!prev.title && item.sourceTitle) prev.title = item.sourceTitle;
+        prev.createdAt = Math.min(prev.createdAt, item.createdAt);
+        prev.updatedAt = Math.max(prev.updatedAt, item.updatedAt);
       } else {
-        const createdSource: LearningSource = {
-          id: sourceId,
-          normalizedUrl: sourceId === UNKNOWN_LEARNING_SOURCE_ID ? '' : sourceId,
-          title: info.title || (sourceId === UNKNOWN_LEARNING_SOURCE_ID ? '未记录来源' : sourceId),
-          itemCount: info.delta,
-          createdAt: info.createdAt,
-          updatedAt: info.updatedAt,
-        };
-        await sourceStore.put(createdSource);
+        itemDerivedBySourceId.set(sid, {
+          title: item.sourceTitle,
+          createdAt: item.createdAt,
+          updatedAt: item.updatedAt,
+        });
       }
+    }
+
+    const existingSources = await sourceStore.getAll();
+    const existingSourceMap = new Map(existingSources.map((src) => [src.id, src]));
+    const incomingSourceMap = new Map<string, LearningSource>();
+    if (bundle.version === 2) {
+      for (const src of bundle.learningSources) {
+        if (src.id !== UNKNOWN_LEARNING_SOURCE_ID && !src.normalizedUrl) {
+          continue;
+        }
+        incomingSourceMap.set(src.id, src);
+      }
+    }
+
+    const allSourceIds = new Set<string>([
+      ...existingSourceMap.keys(),
+      ...itemDerivedBySourceId.keys(),
+      ...incomingSourceMap.keys(),
+    ]);
+
+    for (const sourceId of allSourceIds) {
+      const existing = existingSourceMap.get(sourceId);
+      const incoming = incomingSourceMap.get(sourceId);
+      const itemInfo = itemDerivedBySourceId.get(sourceId);
+      const exactItemCount = finalCountsBySourceId.get(sourceId) ?? 0;
+
+      const existingTitle = existing?.title.trim() ? existing.title : '';
+      const incomingTitle = incoming?.title.trim() ? incoming.title : '';
+      const itemTitle = itemInfo?.title.trim() ? itemInfo.title : '';
+
+      let mergedTitle: string;
+      if (existingTitle && incomingTitle && existing && incoming) {
+        mergedTitle = incoming.updatedAt > existing.updatedAt ? incomingTitle : existingTitle;
+      } else {
+        mergedTitle =
+          existingTitle ||
+          incomingTitle ||
+          itemTitle ||
+          (sourceId === UNKNOWN_LEARNING_SOURCE_ID ? '未记录来源' : sourceId);
+      }
+
+      const createdCandidates: number[] = [];
+      if (existing) createdCandidates.push(existing.createdAt);
+      if (incoming) createdCandidates.push(incoming.createdAt);
+      if (itemInfo) createdCandidates.push(itemInfo.createdAt);
+
+      const updatedCandidates: number[] = [];
+      if (existing) updatedCandidates.push(existing.updatedAt);
+      if (incoming) updatedCandidates.push(incoming.updatedAt);
+      if (itemInfo) updatedCandidates.push(itemInfo.updatedAt);
+
+      const mergedSource: LearningSource = {
+        id: sourceId,
+        normalizedUrl:
+          sourceId === UNKNOWN_LEARNING_SOURCE_ID
+            ? ''
+            : existing?.normalizedUrl || incoming?.normalizedUrl || sourceId,
+        title: mergedTitle,
+        itemCount: exactItemCount,
+        createdAt: Math.min(...createdCandidates),
+        updatedAt: Math.max(...updatedCandidates),
+      };
+      await sourceStore.put(mergedSource);
     }
 
     // Restore non-conflicting v2 learningEvents atomically, remapping linked item references
@@ -822,13 +1132,15 @@ async function importValidatedBundleAtomic(
               senseId: evt.targetType === 'word' ? (resolved.senseId ?? evt.senseId) : null,
             };
           } else {
+            const typedLiveTargetIds =
+              evt.targetType === 'sentence' ? liveLocalSentenceIds : liveLocalWordIds;
             const collidesWithLiveLocal =
               (lookupItemId !== null && liveLocalItemIds.has(lookupItemId)) ||
-              liveLocalTargetIds.has(evt.targetId);
+              typedLiveTargetIds.has(evt.targetId);
             if (collidesWithLiveLocal) {
               const detachedTargetId = resolveCollisionFreeDetachedTargetId(
                 evt,
-                liveLocalTargetIds,
+                typedLiveTargetIds,
                 liveLocalItemIds,
                 detachedTargetBySource,
                 usedDetachedTargets,

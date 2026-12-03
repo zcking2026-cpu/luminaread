@@ -13,6 +13,7 @@ import { readSseStream, type SseFrame } from '../sse-reader';
 import {
   classifyLlmError,
   createHttpStatusError,
+  dispatchPaidFetch,
   LlmError,
   normalizeLlmUsage,
   type ClassifiedLlmError,
@@ -47,8 +48,33 @@ function isStreamOptionsParamName(param: unknown): boolean {
   const normalized = param.trim().toLowerCase();
   return (
     normalized === 'stream_options' ||
-    normalized === 'include_usage' ||
-    normalized.startsWith('stream_options.')
+    normalized === 'stream_options.include_usage' ||
+    normalized === 'include_usage'
+  );
+}
+
+const SUPPORTED_FASTAPI_STREAM_OPTIONS_LOCS: readonly (readonly string[])[] = [
+  ['stream_options'],
+  ['body', 'stream_options'],
+  ['stream_options', 'include_usage'],
+  ['body', 'stream_options', 'include_usage'],
+  ['include_usage'],
+  ['body', 'include_usage'],
+];
+
+function isSupportedStreamOptionsLoc(loc: unknown[]): boolean {
+  if (loc.length === 0) return false;
+  const normalized: string[] = [];
+  for (const segment of loc) {
+    if (typeof segment !== 'string') return false;
+    const lowered = segment.trim().toLowerCase();
+    if (!lowered) return false;
+    normalized.push(lowered);
+  }
+  return SUPPORTED_FASTAPI_STREAM_OPTIONS_LOCS.some(
+    (supported) =>
+      supported.length === normalized.length &&
+      supported.every((part, idx) => part === normalized[idx]),
   );
 }
 
@@ -56,24 +82,29 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function collectJsonStringValues(value: unknown, out: string[], depth = 0): void {
-  if (depth > 4) return;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (trimmed) out.push(trimmed);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectJsonStringValues(item, out, depth + 1);
+function collectRecognizedDiagnosticStrings(
+  record: Record<string, unknown>,
+  errObj: Record<string, unknown> | null,
+): string[] {
+  const candidates: unknown[] = [
+    errObj?.message,
+    errObj?.detail,
+    errObj?.msg,
+    errObj?.reason,
+    record.message,
+    record.detail,
+    record.error,
+    record.msg,
+    record.reason,
+  ];
+  const out: string[] = [];
+  for (const value of candidates) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed) out.push(trimmed);
     }
-    return;
   }
-  if (value && typeof value === 'object') {
-    for (const entry of Object.values(value as Record<string, unknown>)) {
-      collectJsonStringValues(entry, out, depth + 1);
-    }
-  }
+  return out;
 }
 
 function hasDirectStreamOptionsRejectionClause(text: string): boolean {
@@ -106,6 +137,8 @@ function isStreamOptionsUnsupported400(errBody: string): boolean {
         return false;
       }
 
+      const diagnosticStrings = collectRecognizedDiagnosticStrings(record, errObj);
+
       const structuredParam = isNonEmptyString(errObj?.param)
         ? errObj.param
         : isNonEmptyString(record.param)
@@ -115,9 +148,7 @@ function isStreamOptionsUnsupported400(errBody: string): boolean {
         if (!isStreamOptionsParamName(structuredParam)) {
           return false;
         }
-        const strings: string[] = [];
-        collectJsonStringValues(record, strings);
-        return !strings.some((s) => UNRELATED_400_ERROR_RE.test(s));
+        return !diagnosticStrings.some((s) => UNRELATED_400_ERROR_RE.test(s));
       }
 
       if (Array.isArray(record.detail)) {
@@ -129,8 +160,10 @@ function isStreamOptionsUnsupported400(errBody: string): boolean {
           const loc = Array.isArray(detailItem.loc) ? detailItem.loc : [];
           if (loc.length === 0) continue;
           hasAnyLoc = true;
-          if (loc.some((segment) => isStreamOptionsParamName(segment))) {
-            const detailText = `${String(detailItem.type ?? '')} ${String(detailItem.msg ?? '')}`;
+          if (isSupportedStreamOptionsLoc(loc)) {
+            const detailType = typeof detailItem.type === 'string' ? detailItem.type : '';
+            const detailMsg = typeof detailItem.msg === 'string' ? detailItem.msg : '';
+            const detailText = `${detailType} ${detailMsg}`;
             if (
               STREAM_OPTIONS_DETAIL_REJECTION_RE.test(detailText) &&
               !UNRELATED_400_ERROR_RE.test(detailText)
@@ -144,12 +177,10 @@ function isStreamOptionsUnsupported400(errBody: string): boolean {
         }
       }
 
-      const jsonStrings: string[] = [];
-      collectJsonStringValues(record, jsonStrings);
-      if (jsonStrings.some((s) => UNRELATED_400_ERROR_RE.test(s))) {
+      if (diagnosticStrings.some((s) => UNRELATED_400_ERROR_RE.test(s))) {
         return false;
       }
-      return jsonStrings.some((s) => hasDirectStreamOptionsRejectionClause(s));
+      return diagnosticStrings.some((s) => hasDirectStreamOptionsRejectionClause(s));
     }
   } catch {
     // Non-JSON error body falls through to direct clause text checks
@@ -256,8 +287,10 @@ function parseOpenAiUsage(usage: OpenAiUsagePayload | null | undefined): RawUsag
 }
 
 function mapFinishReason(rawReason: unknown): LlmFinishReason | undefined {
-  if (typeof rawReason !== 'string' || !rawReason) return undefined;
-  switch (rawReason) {
+  if (typeof rawReason !== 'string') return undefined;
+  const trimmed = rawReason.trim();
+  if (!trimmed) return undefined;
+  switch (trimmed) {
     case 'stop':
       return 'stop';
     case 'length':
@@ -491,7 +524,13 @@ function buildChatRequestBody(params: {
   return JSON.stringify(body);
 }
 
-async function throwHttpStatusError(res: Response): Promise<never> {
+async function throwHttpStatusError(
+  res: Response,
+  onProviderTerminalConfirmed?: () => void,
+): Promise<never> {
+  if ((res.status >= 400 && res.status < 500) || res.status === 503) {
+    onProviderTerminalConfirmed?.();
+  }
   const errBody = await readBoundedErrorBody(res);
   const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
   throw createHttpStatusError(
@@ -509,13 +548,17 @@ function buildStreamOptionsCacheKey(baseUrl: string, model: string): string {
 
 async function parseJsonChatResponse(
   res: Response,
-  options: Pick<StreamOptions, 'onDelta' | 'onThinking' | 'onUsage' | 'onFinish'>,
+  options: Pick<
+    StreamOptions,
+    'onDelta' | 'onThinking' | 'onUsage' | 'onFinish' | 'onProviderTerminalConfirmed'
+  >,
 ): Promise<LlmAdapterChatResult> {
   const jsonText = await readBoundedText(res, MAX_JSON_RESPONSE_BYTES);
   const data = JSON.parse(jsonText) as OpenAiResponsePayload | null;
   if (!data || typeof data !== 'object') {
     return { text: '', finishReason: 'unknown' };
   }
+  options.onProviderTerminalConfirmed?.();
   if (data.error !== undefined && data.error !== null) {
     throw createProviderPayloadError(data.error);
   }
@@ -572,7 +615,13 @@ async function consumeOpenAiSseResponse(
   res: Response,
   options: Pick<
     StreamOptions,
-    'signal' | 'idleTimeoutMs' | 'onDelta' | 'onThinking' | 'onUsage' | 'onFinish'
+    | 'signal'
+    | 'idleTimeoutMs'
+    | 'onDelta'
+    | 'onThinking'
+    | 'onUsage'
+    | 'onFinish'
+    | 'onProviderTerminalConfirmed'
   >,
 ): Promise<LlmAdapterChatResult> {
   let fullText = '';
@@ -600,6 +649,7 @@ async function consumeOpenAiSseResponse(
     if (!data) return;
     if (data === '[DONE]') {
       seenDone = true;
+      options.onProviderTerminalConfirmed?.();
       return;
     }
 
@@ -608,6 +658,7 @@ async function consumeOpenAiSseResponse(
       parsed = JSON.parse(data) as OpenAiResponsePayload;
     } catch {
       if (frame.event === 'error') {
+        options.onProviderTerminalConfirmed?.();
         throw new LlmError('PROVIDER_ERROR', data || 'Provider stream error');
       }
       // Ignore non-JSON keepalive lines
@@ -616,15 +667,18 @@ async function consumeOpenAiSseResponse(
 
     if (!parsed || typeof parsed !== 'object') {
       if (frame.event === 'error') {
+        options.onProviderTerminalConfirmed?.();
         throw new LlmError('PROVIDER_ERROR', data || 'Provider stream error');
       }
       return;
     }
 
     if (parsed.error !== undefined && parsed.error !== null) {
+      options.onProviderTerminalConfirmed?.();
       throw createProviderPayloadError(parsed.error);
     }
     if (frame.event === 'error') {
+      options.onProviderTerminalConfirmed?.();
       throw createProviderPayloadError(parsed as OpenAiErrorPayload);
     }
 
@@ -648,9 +702,11 @@ async function consumeOpenAiSseResponse(
         thinkParser.push(contentText);
       }
 
-      if (typeof choice.finish_reason === 'string' && choice.finish_reason.trim().length > 0) {
+      const mapped = mapFinishReason(choice.finish_reason);
+      if (mapped !== undefined) {
         seenExplicitFinish = true;
-        seenFinishReason = mapFinishReason(choice.finish_reason);
+        seenFinishReason = mapped;
+        options.onProviderTerminalConfirmed?.();
       }
     }
 
@@ -736,35 +792,44 @@ export const openAiCompatibleAdapter = {
         withStreamOptions,
       });
 
-    let res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      signal: options.signal,
-      redirect: 'error',
-      body: buildBody(includeStreamOptions),
-    });
+    let res = await dispatchPaidFetch(
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        signal: options.signal,
+        redirect: 'error',
+        body: buildBody(includeStreamOptions),
+      },
+      options,
+    );
 
     if (includeStreamOptions && res.status === 400) {
+      options.onProviderTerminalConfirmed?.();
       const errBody = await readBoundedErrorBody(res);
       if (!isStreamOptionsUnsupported400(errBody) || !canConsumeFallbackAttempt(options)) {
         const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
         throw createHttpStatusError(errBody || 'HTTP 400', 400, retryAfterMs ?? undefined);
       }
       options.onStreamOptionsDowngraded?.();
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        signal: options.signal,
-        redirect: 'error',
-        body: buildBody(false),
-      });
+      res = await dispatchPaidFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers,
+          signal: options.signal,
+          redirect: 'error',
+          body: buildBody(false),
+        },
+        options,
+      );
       if (res.ok && cacheKey) {
         endpointsWithoutStreamOptions.add(cacheKey);
       }
     }
 
     if (!res.ok) {
-      await throwHttpStatusError(res);
+      await throwHttpStatusError(res, options.onProviderTerminalConfirmed);
     }
 
     options.onResponseAccepted?.();
@@ -793,23 +858,27 @@ export const openAiCompatibleAdapter = {
     const capabilities = options.capabilities ?? resolveModelCapabilities(config);
     const headers = buildRequestHeaders(config, true);
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      signal: options.signal,
-      redirect: 'error',
-      body: buildChatRequestBody({
-        config,
-        messages,
-        capabilities,
-        options,
-        stream: false,
-        withStreamOptions: false,
-      }),
-    });
+    const res = await dispatchPaidFetch(
+      endpoint,
+      {
+        method: 'POST',
+        headers,
+        signal: options.signal,
+        redirect: 'error',
+        body: buildChatRequestBody({
+          config,
+          messages,
+          capabilities,
+          options,
+          stream: false,
+          withStreamOptions: false,
+        }),
+      },
+      options,
+    );
 
     if (!res.ok) {
-      await throwHttpStatusError(res);
+      await throwHttpStatusError(res, options.onProviderTerminalConfirmed);
     }
 
     options.onResponseAccepted?.();

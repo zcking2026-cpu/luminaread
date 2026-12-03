@@ -565,11 +565,18 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
     const nextCustomModelPricing: Record<string, ModelPrice> = {
       ...settings.customModelPricing,
     };
-    if (parsedPrimary.price) {
-      nextCustomModelPricing[primaryFp] = parsedPrimary.price;
-    } else {
-      delete nextCustomModelPricing[primaryFp];
-    }
+    const applyParsedPrice = (fp: string, parsedPrice: ModelPrice | null) => {
+      if (parsedPrice) {
+        nextCustomModelPricing[fp] = {
+          ...(settings.customModelPricing[fp] ?? {}),
+          inputPerMillionUsd: parsedPrice.inputPerMillionUsd,
+          outputPerMillionUsd: parsedPrice.outputPerMillionUsd,
+        };
+      } else {
+        delete nextCustomModelPricing[fp];
+      }
+    };
+    applyParsedPrice(primaryFp, parsedPrimary.price);
 
     if (enableFastModel && fastFp !== primaryFp) {
       const parsedFast = parsePriceDraft(fastPriceDraft, '快模型自定义单价');
@@ -577,11 +584,7 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
         setStatusMessage({ kind: 'warn', text: parsedFast.error });
         return;
       }
-      if (parsedFast.price) {
-        nextCustomModelPricing[fastFp] = parsedFast.price;
-      } else {
-        delete nextCustomModelPricing[fastFp];
-      }
+      applyParsedPrice(fastFp, parsedFast.price);
     }
 
     const permTargets: Array<{ baseUrl: string; label: string }> = [

@@ -1,11 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
 import type { ImportNotebookResult } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
 import {
   exportToJson,
   exportToMarkdown,
-  type AnyExportBundle,
   type ExportBundleV2,
 } from '../../shared/utils/export';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
@@ -150,6 +149,7 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [savingNote, setSavingNote] = useState(false);
+  const exportingJsonRef = useRef(false);
 
   const reload = useCallback(async (): Promise<boolean> => {
     setLoadState((prev) => (prev === 'loaded' ? 'loaded' : 'loading'));
@@ -360,35 +360,40 @@ function readFileAsText(file: File): Promise<string> {
       setStatusMsg({ kind: 'warn', text: '学习记录尚未加载完成，暂无法导出。' });
       return;
     }
-    let bundle: AnyExportBundle = {
-      version: 1,
-      exportedAt: Date.now(),
-      words,
-      sentences,
-    };
+    if (exportingJsonRef.current) return;
+    exportingJsonRef.current = true;
     try {
-      const v2Bundle = await sendBgMessage<ExportBundleV2>({ type: 'EXPORT_NOTEBOOK_BUNDLE' });
-      if (isValidExportBundleV2(v2Bundle)) {
+      let bundle: ExportBundleV2;
+      try {
+        const v2Bundle = await sendBgMessage<ExportBundleV2>({ type: 'EXPORT_NOTEBOOK_BUNDLE' });
+        if (!isValidExportBundleV2(v2Bundle)) {
+          setStatusMsg({ kind: 'warn', text: '导出完整 JSON 备份失败，请稍后重试。' });
+          return;
+        }
         bundle = v2Bundle;
+      } catch (err) {
+        const detail = err instanceof Error && err.message ? `：${err.message}` : '，请稍后重试。';
+        setStatusMsg({ kind: 'warn', text: `导出完整 JSON 备份失败${detail}` });
+        return;
       }
-    } catch {
-      // Fall back to local v1 bundle when EXPORT_NOTEBOOK_BUNDLE RPC is unavailable
-    }
-    const json = exportToJson(bundle);
-    const byteLength = new TextEncoder().encode(json).byteLength;
-    triggerDownload(
-      json,
-      `luminaread-backup-${new Date().toISOString().slice(0, 10)}.json`,
-      'application/json;charset=utf-8',
-    );
-    if (byteLength > MAX_EXPORT_BUNDLE_BYTES) {
-      const sizeMb = (byteLength / (1024 * 1024)).toFixed(1);
-      setStatusMsg({
-        kind: 'warn',
-        text: `已导出 JSON 备份（约 ${sizeMb} MB），但文件体积超过 10 MB 恢复上限，无法直接导入恢复；如需后续恢复，请先精简记录或拆分备份。`,
-      });
-    } else {
-      setStatusMsg({ kind: 'calm', text: '已导出完整 JSON 备份。' });
+      const json = exportToJson(bundle);
+      const byteLength = new TextEncoder().encode(json).byteLength;
+      triggerDownload(
+        json,
+        `luminaread-backup-${new Date().toISOString().slice(0, 10)}.json`,
+        'application/json;charset=utf-8',
+      );
+      if (byteLength > MAX_EXPORT_BUNDLE_BYTES) {
+        const sizeMb = (byteLength / (1024 * 1024)).toFixed(1);
+        setStatusMsg({
+          kind: 'warn',
+          text: `已导出 JSON 备份（约 ${sizeMb} MB），但文件体积超过 10 MB 恢复上限，无法直接导入恢复；如需后续恢复，请先精简记录或拆分备份。`,
+        });
+      } else {
+        setStatusMsg({ kind: 'calm', text: '已导出完整 JSON 备份。' });
+      }
+    } finally {
+      exportingJsonRef.current = false;
     }
   };
 

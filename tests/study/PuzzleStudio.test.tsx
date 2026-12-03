@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { handleRuntimeMessage } from '../../src/background/router';
+import { makeWordSenseItemId } from '../../src/shared/types/learning';
+import type { WordEntry } from '../../src/shared/types/models';
 import { resetDbForTest } from '../../src/storage/db';
 import { saveSentenceImitation, saveSentencePuzzle } from '../../src/storage/learning-repo';
 import { listReviewLogs } from '../../src/storage/review-log-repo';
-import { upsertSentence } from '../../src/storage/sentence-repo';
+import { getSentenceById, upsertSentence } from '../../src/storage/sentence-repo';
 import { upsertWordSense } from '../../src/storage/word-repo';
 import { PuzzleStudio } from '../../src/study/components/PuzzleStudio';
 import type { StreamDonePayload, StreamRequest } from '../../src/shared/types/messages';
@@ -696,5 +698,352 @@ describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
     expect(logs[0].targetType).toBe('word');
     expect(logs[0].targetId).toBe(word.id);
     expect(logs[0].id).toBe(`op:${encounterCalls[0].clientOpId}`);
+  });
+
+  it('distinguishes colon-bearing wordId and senseId pairs in WordReviewPanel using canonical makeWordSenseItemId', async () => {
+    const now = Date.now();
+    const firstWord: WordEntry = {
+      id: 'a:b',
+      lemma: 'alpha',
+      displayWord: 'alpha',
+      inflections: ['alpha'],
+      muted: false,
+      createdAt: now,
+      updatedAt: now,
+      senses: [
+        {
+          senseId: 'c',
+          wordForm: 'alpha',
+          contextMeaning: '首个语义',
+          nuanceNote: '来自 a:b + c',
+          otherSenses: [],
+          distractors: [],
+          originalSentence: 'Alpha appears first.',
+          surroundingParagraph: 'Alpha appears first.',
+          sourceUrl: 'https://example.com/a',
+          sourceTitle: 'Source A',
+          followUpHistory: [],
+          masteryLevel: 0,
+          encounterCount: 0,
+          nextEligibleAt: now - 2000,
+          muted: false,
+          createdAt: now - 2000,
+          updatedAt: now - 2000,
+        },
+      ],
+    };
+    const secondWord: WordEntry = {
+      id: 'a',
+      lemma: 'beta',
+      displayWord: 'beta',
+      inflections: ['beta'],
+      muted: false,
+      createdAt: now,
+      updatedAt: now,
+      senses: [
+        {
+          senseId: 'b:c',
+          wordForm: 'beta',
+          contextMeaning: '第二个语义',
+          nuanceNote: '来自 a + b:c',
+          otherSenses: [],
+          distractors: [],
+          originalSentence: 'Beta appears second.',
+          surroundingParagraph: 'Beta appears second.',
+          sourceUrl: 'https://example.com/b',
+          sourceTitle: 'Source B',
+          followUpHistory: [],
+          masteryLevel: 0,
+          encounterCount: 0,
+          nextEligibleAt: now - 1000,
+          muted: false,
+          createdAt: now - 1000,
+          updatedAt: now - 1000,
+        },
+      ],
+    };
+
+    sendMessageMock.mockImplementation(async (req: unknown) => {
+      const typed = req as { type?: string };
+      if (typed.type === 'GET_DUE_WORDS' || typed.type === 'LIST_WORDS') {
+        return { ok: true, data: [firstWord, secondWord] };
+      }
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+    });
+
+    render(<PuzzleStudio openStream={vi.fn()} onOpenSettings={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'alpha' })).toBeInTheDocument();
+    });
+
+    const select = document.getElementById('word-review-select') as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    const optionValues = Array.from(select.options).map((opt) => opt.value);
+    expect(optionValues).toEqual([
+      makeWordSenseItemId('a:b', 'c'),
+      makeWordSenseItemId('a', 'b:c'),
+    ]);
+    expect(optionValues[0]).not.toBe(optionValues[1]);
+
+    // Advancing to next card selects the second distinct colon-bearing entry
+    fireEvent.click(screen.getByRole('button', { name: '下一个词' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'beta' })).toBeInTheDocument();
+    });
+    expect(select.value).toBe(makeWordSenseItemId('a', 'b:c'));
+
+    // Switching explicitly via select returns to the first card
+    fireEvent.change(select, { target: { value: makeWordSenseItemId('a:b', 'c') } });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'alpha' })).toBeInTheDocument();
+    });
+  });
+
+  it('resets imitation streaming state on mode switch abort, ignores stale callbacks by request ID, and allows fresh submission', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+    await saveSentencePuzzle(entry.id, { ...samplePuzzle, sentenceId: entry.id });
+    await saveSentenceImitation(
+      entry.id,
+      'Existing history draft.',
+      'Existing history feedback.',
+    );
+
+    const streamRecords: Array<{
+      abort: ReturnType<typeof vi.fn>;
+      handlers: {
+        onDelta: (t: string) => void;
+        onDone: (p: StreamDonePayload) => void;
+        onError: (e: { message: string; code: string }) => void;
+      };
+    }> = [];
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      const abort = vi.fn();
+      streamRecords.push({ abort, handlers });
+      return { abort };
+    });
+
+    render(<PuzzleStudio openStream={openStream} onOpenSettings={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText(/顺手试写一句（可选）/));
+    fireEvent.change(screen.getByPlaceholderText(/试着用相似的句式/), {
+      target: { value: 'Aborted imitation draft' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+
+    expect(openStream).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: '正在细读…' })).toBeDisabled();
+
+    // Switch practice mode while imitation stream is active -> aborts stream and invalidates requestId
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+    expect(streamRecords[0].abort).toHaveBeenCalledTimes(1);
+
+    // Late/stale callbacks from aborted stream MUST be ignored
+    act(() => {
+      streamRecords[0].handlers.onDelta('stale delta output');
+      streamRecords[0].handlers.onError({ message: 'stale error', code: 'ABORTED' });
+      streamRecords[0].handlers.onDone({
+        fullProse: 'stale completed feedback',
+        imitationPersisted: true,
+      });
+    });
+
+    // Switch back to sentences practice mode
+    fireEvent.click(screen.getByRole('tab', { name: /长难句解谜/ }));
+    await waitFor(() => {
+      expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText(/顺手试写一句（可选）/));
+    expect(screen.queryByText(/stale delta output/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/stale completed feedback/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '正在细读…' })).not.toBeInTheDocument();
+
+    const submitBtn = screen.getByRole('button', { name: '请 AI 温和点评' });
+    fireEvent.change(screen.getByPlaceholderText(/试着用相似的句式/), {
+      target: { value: 'Fresh imitation draft after switch' },
+    });
+    expect(submitBtn).toBeEnabled();
+
+    fireEvent.click(submitBtn);
+    expect(openStream).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      streamRecords[1].handlers.onDelta('新点评流…');
+      streamRecords[1].handlers.onDone({
+        fullProse: '新点评完成！',
+        imitationPersisted: true,
+      });
+    });
+
+    expect(screen.getByText('Fresh imitation draft after switch')).toBeInTheDocument();
+    expect(screen.getByText('新点评完成！')).toBeInTheDocument();
+  });
+
+  it('shows calm non-blocking notice when GENERATE_PUZZLE returns puzzlePersisted: false while still allowing solving', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+    const onRecordReview = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <PuzzleStudio
+        openStream={openStream}
+        onOpenSettings={vi.fn()}
+        onRecordReview={onRecordReview}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(openStream).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '',
+        puzzle: { ...samplePuzzle, sentenceId: entry.id },
+        puzzlePersisted: false,
+      });
+    });
+
+    const notice = screen.getByText('题目已生成，但暂未保存到本地学习记录。');
+    expect(notice).toHaveClass('study-notice');
+    expect(notice).not.toHaveClass('study-notice--warn');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: /What makes the argument compelling/ }),
+    );
+    await waitFor(() => {
+      expect(onRecordReview).toHaveBeenCalledWith(entry.id, true, 'structure', 0);
+    });
+  });
+
+  it('retains imitation draft and feedback when imitationPersisted is false and persists via 重试保存到本地', async () => {
+    const { entry } = await upsertSentence({
+      sentence: samplePuzzle.displaySentence,
+      translation: '让这一论点有说服力的不是新颖，而是克制。',
+      surroundingParagraph: samplePuzzle.displaySentence,
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+      dissection: { coreTrunk: '[What makes...] is not X, but Y', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+    await saveSentencePuzzle(entry.id, { ...samplePuzzle, sentenceId: entry.id });
+
+    let retryCount = 0;
+    sendMessageMock.mockImplementation(async (req: unknown) => {
+      const typed = req as { type?: string };
+      if (typed.type === 'SAVE_SENTENCE_IMITATION') {
+        retryCount += 1;
+        if (retryCount === 1) {
+          return { ok: false, error: '存储写入受限', code: 'STORAGE_ERROR' };
+        }
+      }
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+    });
+
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+
+    render(<PuzzleStudio openStream={openStream} onOpenSettings={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(samplePuzzle.prompt)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /What makes the argument compelling/ }));
+    fireEvent.click(screen.getByText(/顺手试写一句（可选）/));
+
+    const draftText = 'What makes clarity endure is not volume, but precision.';
+    const feedbackText = '对比结构很稳，precision 用词贴切。';
+    const textarea = screen.getByPlaceholderText(/试着用相似的句式/) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: draftText } });
+    fireEvent.click(screen.getByRole('button', { name: /请 AI 温和点评/ }));
+
+    expect(openStream).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: feedbackText,
+        imitationPersisted: false,
+      });
+    });
+
+    // Draft and feedback MUST be retained alongside warning notice & retry button
+    expect(textarea.value).toBe(draftText);
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+    const warnBanner = screen.getByRole('alert');
+    expect(warnBanner).toHaveClass('study-notice--warn');
+    expect(warnBanner).toHaveTextContent('点评已生成，但本地保存失败，草稿与点评已保留。');
+    expect(screen.getByRole('button', { name: '重试保存到本地' })).toBeInTheDocument();
+
+    // 1st retry fails -> draft, feedback, and retry button remain intact
+    fireEvent.click(screen.getByRole('button', { name: '重试保存到本地' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('存储写入受限');
+    });
+    expect(textarea.value).toBe(draftText);
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+
+    // 2nd retry succeeds -> appends returned ImitationRecord, clears draft & warning notice
+    fireEvent.click(screen.getByRole('button', { name: '重试保存到本地' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '重试保存到本地' })).not.toBeInTheDocument();
+    });
+
+    expect(textarea.value).toBe('');
+    expect(screen.getByText(draftText)).toBeInTheDocument();
+    expect(screen.getByText(feedbackText)).toBeInTheDocument();
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'SAVE_SENTENCE_IMITATION',
+      sentenceId: entry.id,
+      draft: draftText,
+      feedback: feedbackText,
+    });
+
+    const persisted = await getSentenceById(entry.id);
+    expect(persisted?.imitations).toHaveLength(1);
+    expect(persisted?.imitations?.[0]).toMatchObject({
+      draft: draftText,
+      feedback: feedbackText,
+    });
   });
 });

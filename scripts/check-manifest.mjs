@@ -196,6 +196,12 @@ export function validateManifestObject(manifest, options = {}) {
     }
   }
 
+  if (manifest.sandbox !== undefined) {
+    errors.push(
+      `${label}: sandbox pages must not be declared (separate CSP policy is disallowed under Option A)`,
+    );
+  }
+
   if (manifest.content_security_policy !== undefined) {
     validateContentSecurityPolicy(manifest.content_security_policy, label, errors);
   }

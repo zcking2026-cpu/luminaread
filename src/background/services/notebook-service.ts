@@ -14,6 +14,7 @@ import {
   exportLearningBundleV2,
   getDueLearningItems,
   listLearningItems,
+  saveSentenceImitation,
 } from '../../storage/learning-repo';
 import {
   recordSentenceReviewAtomic,
@@ -79,7 +80,8 @@ export type NotebookRuntimeRequest = Extract<
       | 'RECORD_WORD_ENCOUNTER'
       | 'APPEND_WORD_FOLLOWUP'
       | 'APPEND_SENTENCE_FOLLOWUP'
-      | 'RECORD_SENTENCE_REVIEW';
+      | 'RECORD_SENTENCE_REVIEW'
+      | 'SAVE_SENTENCE_IMITATION';
   }
 >;
 
@@ -410,6 +412,34 @@ export async function handleNotebookMessage(
         clientOpId: message.clientOpId,
       });
       return { ok: true, data: { entry, log } };
+    }
+
+    case 'SAVE_SENTENCE_IMITATION': {
+      if (!isTrusted) return FORBIDDEN_RESPONSE;
+      try {
+        const record = await saveSentenceImitation(
+          message.sentenceId,
+          message.draft,
+          message.feedback,
+        );
+        if (!record) {
+          return {
+            ok: false,
+            error: '未找到对应的长难句记录，无法保存仿写。',
+            code: 'NOT_FOUND',
+          };
+        }
+        return { ok: true, data: record };
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error && err.message
+              ? err.message
+              : '保存仿写记录失败，请稍后重试。',
+          code: 'STORAGE_ERROR',
+        };
+      }
     }
   }
 }

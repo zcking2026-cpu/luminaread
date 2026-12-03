@@ -621,7 +621,7 @@ describe('NotebookView', () => {
     expect(screen.getByText('否定副词 Rarely 置于句首会触发部分倒装。')).toBeInTheDocument();
   });
 
-  it('exports ExportBundleV2 via EXPORT_NOTEBOOK_BUNDLE when available and falls back to v1 if RPC fails', async () => {
+  it('exports ExportBundleV2 via EXPORT_NOTEBOOK_BUNDLE when available and refuses partial V1 download if RPC fails or returns invalid data', async () => {
     const readBlobText = (blob: Blob): Promise<string> => {
       if (typeof blob.text === 'function') {
         return blob.text();
@@ -685,7 +685,7 @@ describe('NotebookView', () => {
       expect(v2Parsed.learningSources.length).toBeGreaterThanOrEqual(2);
       expect(Array.isArray(v2Parsed.learningEvents)).toBe(true);
 
-      // 2. EXPORT_NOTEBOOK_BUNDLE rejected -> gracefully falls back to version 1 bundle
+      // 2. EXPORT_NOTEBOOK_BUNDLE rejected -> shows warn notice and triggers ZERO additional downloads
       const baseImpl = sendMessageMock.getMockImplementation()!;
       sendMessageMock.mockImplementation(async (req: { type: string; rawJson?: string }) => {
         if (req.type === 'EXPORT_NOTEBOOK_BUNDLE') {
@@ -696,19 +696,87 @@ describe('NotebookView', () => {
 
       fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
       await waitFor(() => {
-        expect(createObjectURLMock).toHaveBeenCalledTimes(2);
+        const warnNotice = screen.getByText(/导出完整 JSON 备份失败/);
+        expect(warnNotice).toHaveClass('study-notice--warn');
+      });
+      expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('已导出完整 JSON 备份。')).not.toBeInTheDocument();
+
+      // 3. EXPORT_NOTEBOOK_BUNDLE returns invalid non-v2 payload -> shows warn notice and triggers ZERO downloads
+      sendMessageMock.mockImplementation(async (req: { type: string; rawJson?: string }) => {
+        if (req.type === 'EXPORT_NOTEBOOK_BUNDLE') {
+          return {
+            ok: true,
+            data: { version: 1, exportedAt: 1, words: [], sentences: [] },
+          };
+        }
+        return baseImpl(req);
       });
 
-      const v1Parsed = JSON.parse(await readBlobText(capturedBlobs[1])) as {
-        version: number;
-        words: unknown[];
-        sentences: unknown[];
-        learningItems?: unknown[];
-      };
-      expect(v1Parsed.version).toBe(1);
-      expect(v1Parsed.words).toHaveLength(1);
-      expect(v1Parsed.sentences).toHaveLength(1);
-      expect(v1Parsed.learningItems).toBeUndefined();
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
+      await waitFor(() => {
+        const warnNotice = screen.getByText('导出完整 JSON 备份失败，请稍后重试。');
+        expect(warnNotice).toHaveClass('study-notice--warn');
+      });
+      expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', {
+        value: origCreateObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        value: origRevokeObjectURL,
+        configurable: true,
+        writable: true,
+      });
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('triggers zero downloads and displays warn notice when EXPORT_NOTEBOOK_BUNDLE fails on first export', async () => {
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURLMock = vi.fn(() => 'blob:should-not-happen');
+    const revokeObjectURLMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: createObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      value: revokeObjectURLMock,
+      configurable: true,
+      writable: true,
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req: { type: string; rawJson?: string }) => {
+      if (req.type === 'EXPORT_NOTEBOOK_BUNDLE') {
+        return { ok: false, error: 'IndexedDB 导出异常', code: 'STORAGE_ERROR' };
+      }
+      return baseImpl(req);
+    });
+
+    try {
+      render(<NotebookView onPracticeSentence={vi.fn()} />);
+      await waitFor(() => {
+        expect(screen.getByText('address')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: '导出 JSON 备份' }));
+      await waitFor(() => {
+        const warnNotice = screen.getByText(/导出完整 JSON 备份失败：IndexedDB 导出异常/);
+        expect(warnNotice).toHaveClass('study-notice--warn');
+      });
+      expect(createObjectURLMock).not.toHaveBeenCalled();
+      expect(anchorClickSpy).not.toHaveBeenCalled();
+      expect(screen.queryByText('已导出完整 JSON 备份。')).not.toBeInTheDocument();
     } finally {
       Object.defineProperty(URL, 'createObjectURL', {
         value: origCreateObjectURL,

@@ -207,6 +207,32 @@ describe('readSseStream', () => {
     ]);
   });
 
+  it('strips at most one leading UTF-8 BOM in a single layer and handles split-byte BOM chunks (F-008)', async () => {
+    // 1) Payload starting with TWO BOMs only strips ONE BOM (second BOM stays on line 1, so line 1 is not a valid data: field)
+    const doubleBomFrames: SseFrame[] = [];
+    await readSseStream(
+      makeChunkedSseResponse(['\uFEFF\uFEFFdata: first\n\n', 'data: second\n\n']),
+      { onFrame: (frame) => doubleBomFrames.push(frame) },
+    );
+    expect(doubleBomFrames.map((f) => f.data)).toEqual(['second']);
+
+    // 2) Split UTF-8 BOM bytes across chunks ([0xEF], [0xBB, 0xBF], 'data: split\n\n') strips the single BOM cleanly
+    const encoder = new TextEncoder();
+    const splitStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([0xef]));
+        controller.enqueue(new Uint8Array([0xbb, 0xbf]));
+        controller.enqueue(encoder.encode('data: split\n\n'));
+        controller.close();
+      },
+    });
+    const splitFrames: SseFrame[] = [];
+    await readSseStream(new Response(splitStream, { status: 200 }), {
+      onFrame: (frame) => splitFrames.push(frame),
+    });
+    expect(splitFrames.map((f) => f.data)).toEqual(['split']);
+  });
+
   it('joins multi-line data fields, preserves event/id/retry, ignores comments, and discards unterminated trailing EOF frames without a blank line', async () => {
     const frames: SseFrame[] = [];
     const response = makeChunkedSseResponse([
@@ -751,6 +777,73 @@ describe('resilience (F-011 paid-safe retry boundary)', () => {
         }),
       ).toBe(false);
     }
+
+    // 7) Caller abort before vs after markRequestDispatched (F-002)
+    const preSendAbortCtrl = new AbortController();
+    preSendAbortCtrl.abort();
+    await expect(
+      runWithResilience({
+        externalSignal: preSendAbortCtrl.signal,
+        totalTimeoutMs: 10_000,
+        maxRetries: 2,
+        isIdempotentMethod: false,
+        execute: async ({ signal }) => {
+          throw Object.assign(new Error(signal.aborted ? 'aborted' : 'other'), {
+            name: 'AbortError',
+          });
+        },
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        isResilientFailure(err) &&
+        err.attempts === 1 &&
+        err.requestDispatched === false &&
+        err.outcome === 'confirmed_unexecuted',
+    );
+
+    const postDispatchAbortCtrl = new AbortController();
+    await expect(
+      runWithResilience({
+        externalSignal: postDispatchAbortCtrl.signal,
+        totalTimeoutMs: 10_000,
+        maxRetries: 2,
+        isIdempotentMethod: false,
+        execute: async (ctx) => {
+          ctx.markRequestDispatched();
+          postDispatchAbortCtrl.abort();
+          throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        },
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        isResilientFailure(err) &&
+        err.attempts === 1 &&
+        err.requestDispatched === true &&
+        err.outcome === 'unknown_outcome',
+    );
+
+    const terminalConfirmedAbortCtrl = new AbortController();
+    await expect(
+      runWithResilience({
+        externalSignal: terminalConfirmedAbortCtrl.signal,
+        totalTimeoutMs: 10_000,
+        maxRetries: 2,
+        isIdempotentMethod: false,
+        execute: async (ctx) => {
+          ctx.markRequestDispatched();
+          ctx.markProviderTerminalConfirmed();
+          terminalConfirmedAbortCtrl.abort();
+          throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        },
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        isResilientFailure(err) &&
+        err.attempts === 1 &&
+        err.requestDispatched === true &&
+        err.providerConfirmedTerminal === true &&
+        err.outcome === 'confirmed_unexecuted',
+    );
   });
 });
 

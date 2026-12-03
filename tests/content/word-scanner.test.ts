@@ -778,4 +778,111 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
       expect(bodyMarks[0].dataset.lrLemma).toBe(chainTokens.slice(chainLen - 6).join(' '));
     }
   });
+
+  it('invalidates stale encounter mark when its contained text changes externally via characterData, releases old lemma, and freshly marks new word within MAX_MARKS_PER_PAGE (F-011)', async () => {
+    const flushMutations = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    document.body.innerHTML = `
+      <article>
+        <p id="p-mutate">A resilient design adapts smoothly under pressure.</p>
+      </article>
+    `;
+
+    const scanner = trackScanner(new WordScanner());
+    const onClick = vi.fn();
+    scanner.onMarkClick(onClick);
+
+    const initialCount = scanner.scan([
+      makeWord('resilient'),
+      makeWord('nuanced'),
+    ]);
+    expect(initialCount).toBe(1);
+
+    const staleMark = document.querySelector<HTMLElement>('.lr-encounter-mark');
+    expect(staleMark).not.toBeNull();
+    expect(staleMark?.textContent).toBe('resilient');
+    expect(staleMark?.dataset.lrLemma).toBe('resilient');
+
+    // Page JS mutates the text node inside the existing .lr-encounter-mark externally
+    const innerTextNode = staleMark!.firstChild as Text;
+    expect(innerTextNode.nodeType).toBe(Node.TEXT_NODE);
+    innerTextNode.data = 'nuanced';
+
+    await flushMutations();
+
+    // Old stale mark is unwrapped/disconnected and replaced by a fresh mark for 'nuanced'
+    expect(staleMark?.isConnected).toBe(false);
+    expect(document.querySelector('[data-lr-lemma="resilient"]')).toBeNull();
+
+    const freshMarks = Array.from(document.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+    expect(freshMarks).toHaveLength(1);
+    expect(freshMarks[0].textContent).toBe('nuanced');
+    expect(freshMarks[0].dataset.lrLemma).toBe('nuanced');
+    expect(document.getElementById('p-mutate')?.textContent).toBe(
+      'A nuanced design adapts smoothly under pressure.',
+    );
+
+    // Click handler reflects the new 'nuanced' mark rather than stale 'resilient'
+    freshMarks[0].click();
+    expect(onClick).toHaveBeenCalledTimes(1);
+    expect(onClick.mock.calls[0][0]).toMatchObject({
+      lemma: 'nuanced',
+      wordForm: 'nuanced',
+    });
+
+    // Old lemma ('resilient') was released and can now be marked in newly added content
+    const reappearP = document.createElement('p');
+    reappearP.id = 'p-reappear';
+    reappearP.textContent = 'A resilient fallback recovers cleanly.';
+    document.querySelector('article')!.appendChild(reappearP);
+
+    await flushMutations();
+
+    const afterReappearMarks = Array.from(
+      document.querySelectorAll<HTMLElement>('.lr-encounter-mark'),
+    );
+    expect(afterReappearMarks).toHaveLength(2);
+    expect(reappearP.querySelector<HTMLElement>('.lr-encounter-mark')?.dataset.lrLemma).toBe(
+      'resilient',
+    );
+
+    // Respects MAX_MARKS_PER_PAGE cap even when mutating a mark at the page limit
+    const capWords = Array.from({ length: MAX_MARKS_PER_PAGE }, (_, i) => makeWord(`capterm${i}`));
+    capWords.push(makeWord('replacement'));
+    document.body.innerHTML = `
+      <article>
+        <p id="p-cap">${capWords
+          .slice(0, MAX_MARKS_PER_PAGE)
+          .map((w) => w.lemma)
+          .join(' ')}</p>
+      </article>
+    `;
+    const capScanner = trackScanner(new WordScanner());
+    expect(capScanner.scan(capWords)).toBe(MAX_MARKS_PER_PAGE);
+
+    const firstCapMark = document.querySelector<HTMLElement>('[data-lr-lemma="capterm0"]')!;
+    (firstCapMark.firstChild as Text).data = 'replacement';
+    await flushMutations();
+
+    expect(firstCapMark.isConnected).toBe(false);
+    expect(document.querySelector('[data-lr-lemma="capterm0"]')).toBeNull();
+    const capMarks = Array.from(document.querySelectorAll<HTMLElement>('.lr-encounter-mark'));
+    expect(capMarks).toHaveLength(MAX_MARKS_PER_PAGE);
+    expect(document.querySelector('[data-lr-lemma="replacement"]')?.textContent).toBe('replacement');
+
+    // Single-word vocabulary (pendingLemmas empty after initial scan) still unwraps mutated marks
+    document.body.innerHTML = `<article><p id="p-single">Only resilient here.</p></article>`;
+    const singleScanner = trackScanner(new WordScanner());
+    expect(singleScanner.scan([makeWord('resilient')])).toBe(1);
+    const singleMark = document.querySelector<HTMLElement>('#p-single .lr-encounter-mark')!;
+    (singleMark.firstChild as Text).data = 'unrelated';
+    await flushMutations();
+
+    expect(singleMark.isConnected).toBe(false);
+    expect(document.querySelectorAll('#p-single .lr-encounter-mark')).toHaveLength(0);
+    expect(document.getElementById('p-single')?.textContent).toBe('Only unrelated here.');
+  });
 });

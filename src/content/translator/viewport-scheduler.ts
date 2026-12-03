@@ -1,5 +1,9 @@
 import { normalizePageUrl } from '../../shared/utils/url';
-import type { BatchExecutor } from './batch-executor';
+import {
+  syncImmediatePrecedingBlockFreshness,
+  teardownTrackedElement,
+  type BatchExecutor,
+} from './batch-executor';
 import {
   collectReadableBlocks,
   extractFormattedSourceText,
@@ -132,41 +136,22 @@ export class ViewportScheduler {
   }
 
   pruneDisconnectedBlocks(): void {
-    const { state, renderer, emitRestoreState } = this.deps;
+    const { state, emitRestoreState } = this.deps;
     let restoreStateChanged = false;
+    let didPrune = false;
 
-    for (const [sourceEl] of renderer.getEntries()) {
-      if (sourceEl.isConnected) continue;
-      renderer.removeBlockAndResetSource(sourceEl);
-      clearTrackedSource(state, sourceEl);
-      const pendingTimer = this.textUpdateTimers.get(sourceEl);
-      if (pendingTimer) {
-        clearTimeout(pendingTimer);
-        this.textUpdateTimers.delete(sourceEl);
-      }
-      this.unobserveElement(sourceEl);
-      state.pendingSet.delete(sourceEl);
-      state.inFlightSet.delete(sourceEl);
-      if (state.uncachedRestoredSet.delete(sourceEl)) {
+    for (const sourceEl of this.collectTrackedCandidates()) {
+      if (sourceEl.isConnected && isEligibleReadableElement(sourceEl)) continue;
+      didPrune = true;
+      if (this.teardownIneligibleElement(sourceEl)) {
         restoreStateChanged = true;
       }
     }
 
-    for (const sourceEl of Array.from(state.observedSet)) {
-      if (sourceEl.isConnected) continue;
-      this.unobserveElement(sourceEl);
-      state.pendingSet.delete(sourceEl);
-      state.inFlightSet.delete(sourceEl);
-      clearTrackedSource(state, sourceEl);
-      if (state.uncachedRestoredSet.delete(sourceEl)) {
-        restoreStateChanged = true;
-      }
-    }
-
-    for (const sourceEl of Array.from(state.uncachedRestoredSet)) {
-      if (sourceEl.isConnected) continue;
-      state.uncachedRestoredSet.delete(sourceEl);
-      restoreStateChanged = true;
+    if (didPrune) {
+      state.orderedReadableBlocks = state.orderedReadableBlocks.filter(
+        (el) => el.isConnected && isEligibleReadableElement(el),
+      );
     }
 
     if (restoreStateChanged && state.restoreCacheOnly) {
@@ -318,19 +303,13 @@ export class ViewportScheduler {
   }
 
   private teardownIneligibleElement(el: HTMLElement): boolean {
-    const { state, renderer } = this.deps;
-    renderer.removeBlockAndResetSource(el);
-    clearTrackedSource(state, el);
-    this.unobserveElement(el);
-    state.pendingSet.delete(el);
-    state.inFlightSet.delete(el);
-    state.bypassElements.delete(el);
-    const pendingTimer = this.textUpdateTimers.get(el);
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      this.textUpdateTimers.delete(el);
-    }
-    return state.uncachedRestoredSet.delete(el);
+    return teardownTrackedElement(
+      this.deps.state,
+      this.deps.renderer,
+      el,
+      (target) => this.unobserveElement(target),
+      this.textUpdateTimers,
+    );
   }
 
   private collectTrackedCandidates(): Set<HTMLElement> {
@@ -353,66 +332,13 @@ export class ViewportScheduler {
   }
 
   private syncImmediatePrecedingBlockFreshness(batch: HTMLElement[]): void {
-    const { state, renderer, emitRestoreState } = this.deps;
-    if (batch.length === 0) return;
-
-    const batchSet = new Set(batch);
-    let firstIdx = -1;
-    for (let i = 0; i < state.orderedReadableBlocks.length; i += 1) {
-      if (batchSet.has(state.orderedReadableBlocks[i])) {
-        firstIdx = i;
-        break;
-      }
-    }
-    if (firstIdx < 0 && document.body) {
-      state.orderedReadableBlocks = collectReadableBlocks(document.body);
-      for (let i = 0; i < state.orderedReadableBlocks.length; i += 1) {
-        if (batchSet.has(state.orderedReadableBlocks[i])) {
-          firstIdx = i;
-          break;
-        }
-      }
-    }
-    if (firstIdx <= 0) return;
-
-    const firstTag = state.orderedReadableBlocks[firstIdx].tagName;
-    if (firstTag === 'H1' || firstTag === 'H2') return;
-
-    let restoreStateChanged = false;
-    for (let i = firstIdx - 1; i >= 0; i -= 1) {
-      const el = state.orderedReadableBlocks[i];
-      if (batchSet.has(el)) continue;
-      if (!el.isConnected || !isEligibleReadableElement(el)) {
-        if (renderer.hasBlock(el) && this.teardownIneligibleElement(el)) {
-          restoreStateChanged = true;
-        }
-        continue;
-      }
-      const tag = el.tagName;
-      if (tag === 'H1' || tag === 'H2') break;
-      if (tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6') continue;
-
-      const { formattedText: liveText, revision: liveRev } = getElementSourceSnapshot(
-        el,
-        state.sessionTranslationStyle,
-      );
-      if (!liveText) continue;
-
-      const prevBlock = renderer.getBlock(el);
-      if (prevBlock && prevBlock.isConnected) {
-        const renderedRev = state.renderedRevisionByElement.get(el);
-        if (renderedRev !== undefined && liveRev !== renderedRev) {
-          prevBlock.dataset.lrStale = 'true';
-        } else if (prevBlock.dataset.lrStale !== undefined) {
-          delete prevBlock.dataset.lrStale;
-        }
-      }
-      break;
-    }
-
-    if (restoreStateChanged && state.restoreCacheOnly) {
-      emitRestoreState();
-    }
+    syncImmediatePrecedingBlockFreshness(
+      batch,
+      this.deps.state,
+      this.deps.renderer,
+      this.deps.emitRestoreState,
+      (el) => this.teardownIneligibleElement(el),
+    );
   }
 
   private handleVisibleBlock(el: HTMLElement): void {
@@ -741,6 +667,7 @@ export class ViewportScheduler {
     }
 
     for (const sourceEl of updatedTrackedSources) {
+      if (!sourceEl.isConnected || !isEligibleReadableElement(sourceEl)) continue;
       this.scheduleTextUpdateFor(sourceEl);
     }
 

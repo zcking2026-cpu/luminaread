@@ -12,6 +12,7 @@ import { readSseStream } from '../sse-reader';
 import {
   classifyLlmError,
   createHttpStatusError,
+  dispatchPaidFetch,
   LlmError,
   normalizeLlmUsage,
   type ClassifiedLlmError,
@@ -102,16 +103,20 @@ function mergeAnthropicUsage(
 function mapAnthropicStopReason(
   stopReason: string | null | undefined,
 ): LlmFinishReason | undefined {
-  switch (stopReason) {
+  if (typeof stopReason !== 'string') return undefined;
+  const trimmed = stopReason.trim();
+  if (!trimmed) return undefined;
+  switch (trimmed) {
     case 'end_turn':
     case 'stop_sequence':
       return 'stop';
     case 'max_tokens':
+    case 'model_context_window_exceeded':
       return 'length';
     case 'refusal':
       return 'content_filter';
     default:
-      return undefined;
+      return 'unknown';
   }
 }
 
@@ -211,7 +216,13 @@ function buildAnthropicRequestBody(
   return JSON.stringify(payload);
 }
 
-async function buildHttpError(res: Response): Promise<Error> {
+async function buildHttpError(
+  res: Response,
+  onProviderTerminalConfirmed?: () => void,
+): Promise<Error> {
+  if ((res.status >= 400 && res.status < 500) || res.status === 503) {
+    onProviderTerminalConfirmed?.();
+  }
   const errBody = await readBoundedErrorBody(res);
   const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? undefined;
   return createHttpStatusError(errBody || `HTTP ${res.status}`, res.status, retryAfterMs);
@@ -227,6 +238,7 @@ async function parseAnthropicSseResponse(
   const runningUsage: RawUsage = {};
   let hasUsage = false;
   let seenMessageStop = false;
+  let sawExplicitStopReason = false;
   let seenStopReason: LlmFinishReason | undefined;
 
   await readSseStream(res, {
@@ -246,6 +258,7 @@ async function parseAnthropicSseResponse(
       if (!parsed || typeof parsed !== 'object') return;
 
       if (parsed.type === 'error' || (frame.event === 'error' && parsed.error)) {
+        options.onProviderTerminalConfirmed?.();
         throw createAnthropicPayloadError(parsed.error);
       }
 
@@ -285,19 +298,25 @@ async function parseAnthropicSseResponse(
         }
         const mapped = mapAnthropicStopReason(parsed.delta?.stop_reason);
         if (mapped !== undefined) {
+          sawExplicitStopReason = true;
           seenStopReason = mapped;
+          options.onProviderTerminalConfirmed?.();
         }
         return;
       }
 
       if (parsed.type === 'message_stop') {
         seenMessageStop = true;
+        options.onProviderTerminalConfirmed?.();
       }
     },
   });
 
-  const resolvedFinish: LlmFinishReason | undefined =
-    seenStopReason ?? (seenMessageStop ? 'stop' : undefined);
+  const resolvedFinish: LlmFinishReason | undefined = sawExplicitStopReason
+    ? seenStopReason
+    : seenMessageStop
+      ? 'stop'
+      : undefined;
   if (resolvedFinish !== undefined) {
     options.onFinish?.(resolvedFinish);
   }
@@ -325,6 +344,7 @@ async function parseAnthropicJsonResponse(
   if (!data || typeof data !== 'object') {
     throw new LlmError('PROVIDER_ERROR', 'Anthropic 返回了无效的 JSON 响应。');
   }
+  options.onProviderTerminalConfirmed?.();
   if (data.type === 'error') {
     throw createAnthropicPayloadError(data.error);
   }
@@ -400,16 +420,20 @@ export const anthropicAdapter = {
       throw new LlmError('INVALID_URL', resolved.error);
     }
 
-    const res = await fetch(resolved.endpointUrl, {
-      method: 'POST',
-      headers: buildAnthropicHeaders(config, true),
-      signal: options.signal,
-      redirect: 'error',
-      body: buildAnthropicRequestBody(config, messages, options, true),
-    });
+    const res = await dispatchPaidFetch(
+      resolved.endpointUrl,
+      {
+        method: 'POST',
+        headers: buildAnthropicHeaders(config, true),
+        signal: options.signal,
+        redirect: 'error',
+        body: buildAnthropicRequestBody(config, messages, options, true),
+      },
+      options,
+    );
 
     if (!res.ok) {
-      throw await buildHttpError(res);
+      throw await buildHttpError(res, options.onProviderTerminalConfirmed);
     }
 
     options.onResponseAccepted?.();
@@ -434,16 +458,20 @@ export const anthropicAdapter = {
       throw new LlmError('INVALID_URL', resolved.error);
     }
 
-    const res = await fetch(resolved.endpointUrl, {
-      method: 'POST',
-      headers: buildAnthropicHeaders(config, true),
-      signal: options.signal,
-      redirect: 'error',
-      body: buildAnthropicRequestBody(config, messages, options, false),
-    });
+    const res = await dispatchPaidFetch(
+      resolved.endpointUrl,
+      {
+        method: 'POST',
+        headers: buildAnthropicHeaders(config, true),
+        signal: options.signal,
+        redirect: 'error',
+        body: buildAnthropicRequestBody(config, messages, options, false),
+      },
+      options,
+    );
 
     if (!res.ok) {
-      throw await buildHttpError(res);
+      throw await buildHttpError(res, options.onProviderTerminalConfirmed);
     }
 
     options.onResponseAccepted?.();

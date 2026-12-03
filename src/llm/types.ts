@@ -40,6 +40,7 @@ const RETRYABLE_LLM_ERROR_CODES = new Set<LlmErrorCode>([
 export interface LlmErrorMeta {
   retryAfterMs?: number;
   unknownOutcome?: boolean;
+  usageBreakdown?: TokenUsageBreakdown;
   preSend?: boolean;
   cause?: unknown;
 }
@@ -47,6 +48,7 @@ export interface LlmErrorMeta {
 export class LlmError extends AppError {
   declare readonly code: LlmErrorCode;
   readonly partialUsage?: TokenUsage;
+  readonly usageBreakdown?: TokenUsageBreakdown;
   readonly retryAfterMs?: number;
   readonly unknownOutcome?: boolean;
   readonly preSend?: boolean;
@@ -65,6 +67,7 @@ export class LlmError extends AppError {
     });
     this.name = 'LlmError';
     this.partialUsage = partialUsage;
+    this.usageBreakdown = meta?.usageBreakdown;
     this.retryAfterMs = meta?.retryAfterMs;
     this.unknownOutcome = meta?.unknownOutcome ?? partialUsage?.unknownOutcome;
     this.preSend = meta?.preSend;
@@ -108,7 +111,26 @@ export interface StreamOptions {
   onUsage?: (usage: RawUsage) => void;
   onFinish?: (reason: LlmFinishReason) => void;
   onEvent?: (event: LlmStreamEvent) => void;
+  onRequestDispatched?: () => void;
   onResponseAccepted?: () => void;
+  onProviderTerminalConfirmed?: () => void;
+}
+
+/**
+ * Checks abort state before invoking `onRequestDispatched` and issuing a paid `fetch`,
+ * ensuring pre-aborted signals remain confirmed pre-send unexecuted.
+ */
+export async function dispatchPaidFetch(
+  url: string,
+  init: RequestInit,
+  options: Pick<StreamOptions, 'signal' | 'onRequestDispatched'>,
+): Promise<Response> {
+  if (options.signal?.aborted) {
+    const reason = options.signal.reason;
+    throw reason instanceof Error ? reason : new LlmError('ABORTED', '请求已取消。');
+  }
+  options.onRequestDispatched?.();
+  return fetch(url, init);
 }
 
 export interface LlmAdapterChatResult {

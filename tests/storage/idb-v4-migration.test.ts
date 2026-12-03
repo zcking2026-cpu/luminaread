@@ -19,6 +19,7 @@ import {
   listLearningItems,
   listLearningSources,
   projectReviewLog,
+  recordLearningReviewAtomic,
   saveSentenceImitation,
   saveSentencePuzzle,
 } from '../../src/storage/learning-repo';
@@ -34,6 +35,7 @@ import {
   listWords,
   removeWordSense,
   setSenseState,
+  setWordMuted,
   upsertWordSense,
 } from '../../src/storage/word-repo';
 import { createInitialFsrsCard } from '../../src/shared/srs/fsrs';
@@ -3301,5 +3303,527 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
       senseId: addedSenseC.senseId,
       itemId: makeWordSenseItemId(o2LiveWord.id, addedSenseC.senseId),
     });
+  });
+
+  it('Drill 17 (Phase 4 F-001 regression): drives V2 restore directly from canonical learningItems & merges learningSources even when words/sentences projections are empty or stale', async () => {
+    const t0 = 1_700_000_000_000;
+    const sourceUrlWord = 'https://f001.example.com/article#part-1';
+    const sourceUrlSent = 'https://f001.example.com/article#part-2';
+    const canonicalSourceId = normalizePageUrl(sourceUrlWord);
+
+    const canonicalFsrsWord = {
+      ...createInitialFsrsCard(t0),
+      stability: 7.5,
+      difficulty: 4.2,
+      reps: 3,
+      state: 'review' as const,
+      lastReviewAt: t0 + 5_000,
+      dueAt: t0 + 50_000,
+    };
+    const canonicalFsrsSent = {
+      ...createInitialFsrsCard(t0),
+      stability: 12.25,
+      difficulty: 3.8,
+      reps: 4,
+      state: 'review' as const,
+      lastReviewAt: t0 + 6_000,
+      dueAt: t0 + 80_000,
+    };
+
+    const canonicalWordItem: LearningItem = {
+      id: makeWordSenseItemId('w-canon-1', 's-canon-2'),
+      kind: 'word_sense',
+      wordId: 'w-canon-1',
+      senseId: 's-canon-2',
+      senseOrder: 2,
+      lemma: 'canonical',
+      displayWord: 'canonical',
+      inflections: ['canonical', 'canonicals'],
+      wordMuted: true,
+      wordCreatedAt: 1_000,
+      wordUpdatedAt: 9_500,
+      sourceId: canonicalSourceId,
+      rawSourceUrl: sourceUrlWord,
+      sourceTitle: 'Item Raw Title',
+      dedupeKey: makeWordSenseDedupeKey('canonical', sourceUrlWord, 'Canonical data drives restore.'),
+      payload: {
+        kind: 'word_sense',
+        wordForm: 'canonical',
+        phonetic: '/kəˈnɒnɪkl/',
+        partOfSpeech: 'adj.',
+        contextMeaning: '规范的；权威的',
+        nuanceNote: '来自 canonical learningItems',
+        otherSenses: ['正典的'],
+        distractors: [{ meaning: '临时的', distinctionNote: '语义相反' }],
+        originalSentence: 'Canonical data drives restore.',
+        surroundingParagraph: 'Canonical data drives restore cleanly without projection drift.',
+        followUpHistory: [
+          { role: 'user', content: 'canonical 常见搭配？', createdAt: t0 + 100 },
+          { role: 'assistant', content: 'canonical representation / canonical form。', createdAt: t0 + 200 },
+        ],
+        userNote: 'canonical note preserved',
+      },
+      fsrs: canonicalFsrsWord,
+      masteryLevel: 3,
+      dueAt: canonicalFsrsWord.dueAt,
+      muted: false,
+      reviewCount: 3,
+      lastReviewedAt: t0 + 5_000,
+      createdAt: t0 + 100,
+      updatedAt: t0 + 5_000,
+    };
+
+    const canonicalPuzzle = makeSamplePuzzle('sent-canon-1');
+    const canonicalSentItem: LearningItem = {
+      id: makeSentenceItemId('sent-canon-1'),
+      kind: 'sentence',
+      sentenceId: 'sent-canon-1',
+      sourceId: canonicalSourceId,
+      rawSourceUrl: sourceUrlSent,
+      sourceTitle: 'Item Raw Title',
+      dedupeKey: makeSentenceDedupeKey(
+        sourceUrlSent,
+        'Only canonical items preserve every FSRS field across backups.',
+      ),
+      payload: {
+        kind: 'sentence',
+        sentence: 'Only canonical items preserve every FSRS field across backups.',
+        translation: '唯有规范条目能在备份间完整保留每个 FSRS 字段。',
+        surroundingParagraph: 'Surrounding paragraph for canonical restore.',
+        dissection: {
+          coreTrunk: 'canonical items preserve every FSRS field',
+          clauses: [
+            {
+              text: 'Only canonical items preserve every FSRS field',
+              role: '主句',
+              explanation: '主句结构',
+            },
+          ],
+          grammarPoints: ['Only + 主语'],
+        },
+        extensions: {
+          patterns: [{ template: 'Only X preserve Y.', explanation: '唯一条件强调' }],
+          examples: [{ en: 'Only pure functions stay predictable.', zh: '唯有纯函数保持可预测。' }],
+          nuanceNote: '强调唯一依赖',
+        },
+        followUpHistory: [
+          { role: 'user', content: 'Only 在句首何时倒装？', createdAt: t0 + 300 },
+          { role: 'assistant', content: '修饰状语放句首才倒装，修饰主语不倒装。', createdAt: t0 + 400 },
+        ],
+        userNote: 'canonical sentence note',
+      },
+      fsrs: canonicalFsrsSent,
+      masteryLevel: 3,
+      dueAt: canonicalFsrsSent.dueAt,
+      muted: true,
+      reviewCount: 4,
+      lastReviewedAt: t0 + 6_000,
+      cachedPuzzles: {
+        structure: {
+          puzzle: canonicalPuzzle,
+          generatedAt: t0 + 4_000,
+          lastAttemptedAt: t0 + 6_000,
+        },
+      },
+      imitations: [
+        {
+          id: 'imit-canon-1',
+          draft: 'Only explicit schemas prevent silent drift.',
+          feedback: '准确使用 Only 修饰主语不倒装结构。',
+          createdAt: t0 + 5_500,
+        },
+      ],
+      createdAt: t0 + 200,
+      updatedAt: t0 + 6_000,
+    };
+
+    // Compatibility projections intentionally empty/stale/disagreeing!
+    const v2StaleProjectionsBundle: ExportBundleV2 = {
+      version: 2,
+      exportedAt: t0 + 10_000,
+      words: [
+        makeWord({
+          id: 'w-stale-ignored',
+          lemma: 'staleignored',
+          displayWord: 'staleignored',
+          senses: [
+            makeSense({
+              senseId: 's-stale-ignored',
+              wordForm: 'staleignored',
+              contextMeaning: '旧投影应被忽略',
+              originalSentence: 'Stale projection should be ignored.',
+              sourceUrl: 'https://stale.example.com/ignored',
+            }),
+          ],
+        }),
+      ],
+      sentences: [],
+      learningItems: [canonicalWordItem, canonicalSentItem],
+      learningSources: [
+        {
+          id: canonicalSourceId,
+          normalizedUrl: canonicalSourceId,
+          title: 'Curated Canonical Guide Title',
+          itemCount: 99, // Intentionally drifted in JSON; import must recompute exact count = 2
+          createdAt: 500,
+          updatedAt: t0 + 20_000,
+        },
+      ],
+      learningEvents: [],
+    };
+
+    const json = JSON.stringify(v2StaleProjectionsBundle);
+    expect(validateExportBundleJson(json).ok).toBe(true);
+    const importRes = await importBundleFromJson(json);
+    expect(importRes).toEqual({
+      wordsAdded: 1,
+      wordsMerged: 0,
+      sentencesAdded: 1,
+      sanitizedUrlsCount: 0,
+    });
+
+    // Stale projection word MUST NOT appear
+    const restoredWords = await listWords();
+    expect(restoredWords).toHaveLength(1);
+    expect(restoredWords[0].id).toBe('w-canon-1');
+    expect(restoredWords[0].lemma).toBe('canonical');
+    expect(restoredWords[0].muted).toBe(true);
+    expect(restoredWords[0].createdAt).toBe(1_000);
+    expect(restoredWords[0].updatedAt).toBe(9_500);
+    expect(restoredWords[0].senses[0].fsrs).toEqual(canonicalFsrsWord);
+    expect(restoredWords[0].senses[0].followUpHistory).toHaveLength(2);
+    expect(restoredWords[0].senses[0].userNote).toBe('canonical note preserved');
+
+    const db = await getDb();
+    const storedWordItem = await db.get(
+      'learningItems',
+      makeWordSenseItemId('w-canon-1', 's-canon-2'),
+    );
+    expect(storedWordItem?.senseOrder).toBe(2);
+    expect(storedWordItem?.wordCreatedAt).toBe(1_000);
+    expect(storedWordItem?.wordUpdatedAt).toBe(9_500);
+
+    const restoredSentence = await getSentenceEntryById('sent-canon-1');
+    expect(restoredSentence).toBeDefined();
+    expect(restoredSentence?.fsrs).toEqual(canonicalFsrsSent);
+    expect(restoredSentence?.muted).toBe(true);
+    expect(restoredSentence?.cachedPuzzles?.structure?.puzzle).toEqual(canonicalPuzzle);
+    expect(restoredSentence?.imitations).toEqual(canonicalSentItem.imitations);
+    expect(restoredSentence?.followUpHistory).toHaveLength(2);
+
+    // Source metadata recovered from learningSources with exact recomputed itemCount = 2
+    const sources = await listLearningSources();
+    expect(sources).toHaveLength(1);
+    expect(sources[0]).toEqual({
+      id: canonicalSourceId,
+      normalizedUrl: canonicalSourceId,
+      title: 'Curated Canonical Guide Title',
+      itemCount: 2,
+      createdAt: 500,
+      updatedAt: t0 + 20_000,
+    });
+
+    // Also verify empty words/sentences projections + deterministic newer-title merge on existing source
+    const mergeNewerSourceBundle: ExportBundleV2 = {
+      version: 2,
+      exportedAt: t0 + 30_000,
+      words: [],
+      sentences: [],
+      learningItems: [
+        {
+          ...canonicalWordItem,
+          id: makeWordSenseItemId('w-canon-2', 's-canon-3'),
+          wordId: 'w-canon-2',
+          senseId: 's-canon-3',
+          lemma: 'secondcanon',
+          displayWord: 'secondcanon',
+          inflections: ['secondcanon'],
+          wordMuted: false,
+          dedupeKey: makeWordSenseDedupeKey(
+            'secondcanon',
+            sourceUrlWord,
+            'Second canonical item on same source.',
+          ),
+          payload: {
+            ...(canonicalWordItem.payload as WordSenseLearningPayload),
+            wordForm: 'secondcanon',
+            contextMeaning: '第二规范词',
+            originalSentence: 'Second canonical item on same source.',
+          },
+        },
+      ],
+      learningSources: [
+        {
+          id: canonicalSourceId,
+          normalizedUrl: canonicalSourceId,
+          title: 'Updated Canonical Title',
+          itemCount: 500,
+          createdAt: 250,
+          updatedAt: t0 + 25_000,
+        },
+      ],
+      learningEvents: [],
+    };
+    const mergeSourceRes = await importBundleFromJson(JSON.stringify(mergeNewerSourceBundle));
+    expect(mergeSourceRes.wordsAdded).toBe(1);
+    const sourcesAfterMerge = await listLearningSources();
+    expect(sourcesAfterMerge).toHaveLength(1);
+    expect(sourcesAfterMerge[0]).toEqual({
+      id: canonicalSourceId,
+      normalizedUrl: canonicalSourceId,
+      title: 'Updated Canonical Title',
+      itemCount: 3,
+      createdAt: 250,
+      updatedAt: t0 + 25_000,
+    });
+  });
+
+  it('Drill 18 (Phase 4 F-003 cross-type ID isolation): live sentence shared-id-42 does NOT mask detached word-level event, forcing incoming word to allocate fresh wordId', async () => {
+    const t0 = 1_700_000_000_000;
+    const sharedId = 'shared-id-42';
+
+    // Seed destination DB with a live sentence id='shared-id-42' AND a detached word-level event (itemId: null, targetType: 'word', targetId: 'shared-id-42')
+    await importBundleFromJson(
+      JSON.stringify({
+        version: 1,
+        exportedAt: t0,
+        words: [],
+        sentences: [
+          makeSentence({
+            id: sharedId,
+            sentence: 'Destination live sentence owns shared-id-42.',
+            sourceUrl: 'https://dest.example.com/sent-42',
+            createdAt: t0,
+            updatedAt: t0,
+          }),
+        ],
+      } satisfies ExportBundle),
+    );
+    const db = await getDb();
+    await db.put('learningEvents', {
+      id: 'event:detached-word-legacy-42',
+      itemId: null,
+      targetType: 'word',
+      targetId: sharedId,
+      senseId: null,
+      puzzleType: 'in-page-meaning',
+      hintsUsed: 0,
+      solved: false,
+      rating: 1,
+      reflection: 'legacy detached word-level event',
+      reviewedAt: t0 + 100,
+    });
+
+    // Merge incoming word whose wordId is ALSO 'shared-id-42'
+    const incomingWordBundle: ExportBundleV2 = {
+      version: 2,
+      exportedAt: t0 + 500,
+      words: [],
+      sentences: [],
+      learningItems: [
+        {
+          id: makeWordSenseItemId(sharedId, 's-in-42'),
+          kind: 'word_sense',
+          wordId: sharedId,
+          senseId: 's-in-42',
+          senseOrder: 0,
+          lemma: 'crosstype',
+          displayWord: 'crosstype',
+          inflections: ['crosstype'],
+          wordMuted: false,
+          wordCreatedAt: t0 + 200,
+          wordUpdatedAt: t0 + 200,
+          sourceId: 'https://incoming.example.com/word-42',
+          rawSourceUrl: 'https://incoming.example.com/word-42',
+          sourceTitle: 'Incoming Word',
+          dedupeKey: makeWordSenseDedupeKey(
+            'crosstype',
+            'https://incoming.example.com/word-42',
+            'Incoming word must not attach to detached word event.',
+          ),
+          payload: {
+            kind: 'word_sense',
+            wordForm: 'crosstype',
+            contextMeaning: '跨类型隔离',
+            nuanceNote: '',
+            otherSenses: [],
+            distractors: [],
+            originalSentence: 'Incoming word must not attach to detached word event.',
+            surroundingParagraph: 'Paragraph.',
+            followUpHistory: [],
+          },
+          fsrs: createInitialFsrsCard(t0 + 200),
+          masteryLevel: 0,
+          dueAt: t0 + 200,
+          muted: false,
+          reviewCount: 0,
+          createdAt: t0 + 200,
+          updatedAt: t0 + 200,
+        },
+      ],
+      learningSources: [],
+      learningEvents: [
+        {
+          id: 'event:incoming-word-42',
+          itemId: makeWordSenseItemId(sharedId, 's-in-42'),
+          targetType: 'word',
+          targetId: sharedId,
+          senseId: 's-in-42',
+          puzzleType: 'in-page-meaning',
+          hintsUsed: 0,
+          solved: true,
+          rating: 4,
+          reviewedAt: t0 + 300,
+        },
+      ],
+    };
+
+    const res = await importBundleFromJson(JSON.stringify(incomingWordBundle));
+    expect(res.wordsAdded).toBe(1);
+
+    const words = await listWords();
+    expect(words).toHaveLength(1);
+    expect(words[0].id).not.toBe(sharedId);
+
+    const liveSent = await getSentenceEntryById(sharedId);
+    expect(liveSent?.sentence).toBe('Destination live sentence owns shared-id-42.');
+
+    const events = await listLearningEvents();
+    expect(events).toHaveLength(2);
+    expect(events.find((e) => e.id === 'event:detached-word-legacy-42')).toMatchObject({
+      itemId: null,
+      targetType: 'word',
+      targetId: sharedId,
+      senseId: null,
+    });
+    expect(events.find((e) => e.id === 'event:incoming-word-42')).toMatchObject({
+      itemId: makeWordSenseItemId(words[0].id, 's-in-42'),
+      targetType: 'word',
+      targetId: words[0].id,
+      senseId: 's-in-42',
+    });
+  });
+
+  it('Drill 19 (Phase 4 F-004 round-trip): commits sentence review with hintsUsed: 25 via recordLearningReviewAtomic, exports V2, and restores cleanly', async () => {
+    const t0 = 1_700_000_000_000;
+    const { entry: sent } = await upsertSentence(
+      {
+        sentence: 'Consistent hint bounds prevent backup rejection after valid review commits.',
+        translation: '一致的提示上限可防止合法复习记录在恢复时被拒。',
+        surroundingParagraph: 'Consistent hint bounds context.',
+        sourceUrl: 'https://f004.example.com/hints',
+        sourceTitle: 'Hints Bounds',
+        dissection: { coreTrunk: 'Consistent hint bounds prevent rejection.', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+      },
+      t0,
+    );
+
+    const reviewRes = await recordLearningReviewAtomic({
+      targetType: 'sentence',
+      targetId: sent.id,
+      solved: true,
+      puzzleType: 'structure',
+      hintsUsed: 25,
+      clientOpId: 'op-f004-hints-25',
+      now: t0 + 1_000,
+    });
+    expect(reviewRes.event.hintsUsed).toBe(25);
+
+    const exportedV2 = await exportLearningBundleV2(t0 + 2_000);
+    const exportedJson = JSON.stringify(exportedV2);
+    expect(validateExportBundleJson(exportedJson).ok).toBe(true);
+
+    await resetDbForTest();
+    const restoreRes = await importBundleFromJson(exportedJson);
+    expect(restoreRes.sentencesAdded).toBe(1);
+
+    const restoredEvents = await listLearningEvents();
+    expect(restoredEvents).toHaveLength(1);
+    expect(restoredEvents[0].hintsUsed).toBe(25);
+  });
+
+  it('Drill 20 (Phase 4 F-008 regression): preserves independent word.createdAt=1000 and word.updatedAt=9000 across v3->v4 migration, listWords, V2 export/restore, and word mutations', async () => {
+    const v3 = await openRawV3Db();
+    await v3.put(
+      'words',
+      makeWord({
+        id: 'w-f008-ts',
+        lemma: 'chronos',
+        displayWord: 'chronos',
+        inflections: ['chronos'],
+        createdAt: 1_000,
+        updatedAt: 9_000,
+        senses: [
+          makeSense({
+            senseId: 's-f008-1',
+            wordForm: 'chronos',
+            contextMeaning: '时间；年代',
+            originalSentence: 'Word timestamps remain independent of sense timestamps.',
+            sourceUrl: 'https://f008.example.com/time#1',
+            createdAt: 2_000,
+            updatedAt: 3_000,
+          }),
+          makeSense({
+            senseId: 's-f008-2',
+            wordForm: 'chronos',
+            contextMeaning: '时序',
+            originalSentence: 'Second sense with narrower timestamps.',
+            sourceUrl: 'https://f008.example.com/time#2',
+            createdAt: 2_500,
+            updatedAt: 4_000,
+          }),
+        ],
+      }),
+    );
+    v3.close();
+
+    const db = await getDb();
+    expect(db.version).toBe(4);
+    const rawItem1 = await db.get('learningItems', makeWordSenseItemId('w-f008-ts', 's-f008-1'));
+    expect(rawItem1?.wordCreatedAt).toBe(1_000);
+    expect(rawItem1?.wordUpdatedAt).toBe(9_000);
+    expect(rawItem1?.createdAt).toBe(2_000);
+    expect(rawItem1?.updatedAt).toBe(3_000);
+
+    const migratedWords = await listWords();
+    expect(migratedWords).toHaveLength(1);
+    expect(migratedWords[0].createdAt).toBe(1_000);
+    expect(migratedWords[0].updatedAt).toBe(9_000);
+    expect(migratedWords[0].senses[0].createdAt).toBe(2_000);
+    expect(migratedWords[0].senses[0].updatedAt).toBe(3_000);
+
+    // V2 export -> reset -> V2 restore preserves exact wordCreatedAt=1000 & wordUpdatedAt=9000
+    const exportedV2 = await exportLearningBundleV2(10_000);
+    expect(exportedV2.words[0].createdAt).toBe(1_000);
+    expect(exportedV2.words[0].updatedAt).toBe(9_000);
+    const v2Json = JSON.stringify(exportedV2);
+    expect(validateExportBundleJson(v2Json).ok).toBe(true);
+
+    await resetDbForTest();
+    await importBundleFromJson(v2Json);
+
+    const restoredWords = await listWords();
+    expect(restoredWords).toHaveLength(1);
+    expect(restoredWords[0].createdAt).toBe(1_000);
+    expect(restoredWords[0].updatedAt).toBe(9_000);
+    expect(restoredWords[0].senses[0].createdAt).toBe(2_000);
+    expect(restoredWords[0].senses[0].updatedAt).toBe(3_000);
+
+    // Word-level mute & sense removal bump wordUpdatedAt monotonically while preserving wordCreatedAt=1000
+    await setWordMuted('w-f008-ts', true);
+    const afterMute = await listWords();
+    expect(afterMute[0].createdAt).toBe(1_000);
+    expect(afterMute[0].updatedAt).toBeGreaterThanOrEqual(9_000);
+    expect(afterMute[0].senses[0].updatedAt).toBe(3_000);
+
+    await removeWordSense('w-f008-ts', 's-f008-1');
+    const afterRemove = await listWords();
+    expect(afterRemove).toHaveLength(1);
+    expect(afterRemove[0].createdAt).toBe(1_000);
+    expect(afterRemove[0].updatedAt).toBeGreaterThanOrEqual(afterMute[0].updatedAt);
+    expect(afterRemove[0].senses).toHaveLength(1);
+    expect(afterRemove[0].senses[0].createdAt).toBe(2_500);
+    expect(afterRemove[0].senses[0].updatedAt).toBe(4_000);
   });
 });

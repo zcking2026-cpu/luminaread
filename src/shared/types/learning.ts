@@ -80,6 +80,8 @@ export interface LearningItem {
   displayWord?: string;
   inflections?: string[];
   wordMuted?: boolean;
+  wordCreatedAt?: number;
+  wordUpdatedAt?: number;
   /** Normalized source article ID for aggregation (`normalizePageUrl(rawSourceUrl)`). */
   sourceId: string;
   /** Original raw source URL preserved verbatim so dedup never conflates distinct #hash/?id= entries. */

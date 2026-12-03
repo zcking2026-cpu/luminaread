@@ -7,6 +7,7 @@ import {
   buildWordContextMessages,
 } from '../../llm/prompts';
 import type { LlmFinishReason, RawUsage } from '../../llm/types';
+import type { ImitationRecord } from '../../shared/types/learning';
 import type {
   RuntimeRequest,
   RuntimeResponse,
@@ -515,13 +516,19 @@ export async function handleStudyStream(
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
 
-      await saveSentencePuzzle(req.sentence.id, boundPuzzle).catch(() => {});
+      let puzzlePersisted = false;
+      try {
+        puzzlePersisted = Boolean(await saveSentencePuzzle(req.sentence.id, boundPuzzle));
+      } catch {
+        puzzlePersisted = false;
+      }
 
       session.emitTerminal({
         type: 'DONE',
         payload: {
           fullProse: raw,
           puzzle: boundPuzzle,
+          puzzlePersisted,
           usage: persistedInfo.usage,
           usagePersisted: persistedInfo.usagePersisted,
         },
@@ -571,7 +578,18 @@ export async function handleStudyStream(
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
 
-      await saveSentenceImitation(req.sentence.id, req.userImitation, cleanProse).catch(() => {});
+      let persistedImitation: ImitationRecord | null = null;
+      let imitationPersisted = false;
+      try {
+        persistedImitation = await saveSentenceImitation(
+          req.sentence.id,
+          req.userImitation,
+          cleanProse,
+        );
+        imitationPersisted = persistedImitation !== null;
+      } catch {
+        imitationPersisted = false;
+      }
 
       if (session.abortEarly(persistedInfo)) return;
 
@@ -580,6 +598,8 @@ export async function handleStudyStream(
         payload: {
           fullProse: cleanProse,
           ...(imitationMeta ? { imitationMeta } : {}),
+          imitationPersisted,
+          ...(persistedImitation ? { persistedImitation } : {}),
           usage: persistedInfo.usage,
           usagePersisted: persistedInfo.usagePersisted,
         },

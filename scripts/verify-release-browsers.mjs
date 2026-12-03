@@ -101,7 +101,26 @@ function findFirstExistingBinary(explicitPaths, pathNames) {
   return null;
 }
 
+function resolveExplicitBinary(envValue, envVarName) {
+  const raw = (envValue || '').trim();
+  if (!raw) return null;
+  if (fs.existsSync(raw)) {
+    return path.resolve(raw);
+  }
+  const resolved = resolveExecutableFromPath(raw);
+  if (resolved) return resolved;
+  throw new Error(`${envVarName} executable not found: "${raw}"`);
+}
+
 function detectChromeBinary() {
+  const explicitChrome = resolveExplicitBinary(
+    process.env.LUMINAREAD_CHROME_BIN,
+    'LUMINAREAD_CHROME_BIN',
+  );
+  if (explicitChrome) {
+    return explicitChrome;
+  }
+
   const envChromePath = (process.env.CHROME_PATH || '').trim();
   if (envChromePath) {
     if (fs.existsSync(envChromePath)) {
@@ -147,6 +166,14 @@ function detectChromeBinary() {
 }
 
 function detectEdgeBinary() {
+  const explicitEdge = resolveExplicitBinary(
+    process.env.LUMINAREAD_EDGE_BIN,
+    'LUMINAREAD_EDGE_BIN',
+  );
+  if (explicitEdge) {
+    return explicitEdge;
+  }
+
   const platform = process.platform;
   if (platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || '';
@@ -184,6 +211,77 @@ function inferBrowserIdFromBinary(binPath) {
   return 'chrome';
 }
 
+function detectBrowserFamily(versionInfo) {
+  const product = typeof versionInfo?.product === 'string' ? versionInfo.product : '';
+  const userAgent = typeof versionInfo?.userAgent === 'string' ? versionInfo.userAgent : '';
+  if (
+    /\bEdg(?:e|A|iOS)?\//i.test(product) ||
+    /\bEdg(?:e|A|iOS)?\//i.test(userAgent)
+  ) {
+    return 'edge';
+  }
+  if (
+    /(?:Headless)?Chrome\//i.test(product) ||
+    /Chrome\//i.test(userAgent)
+  ) {
+    return 'chrome';
+  }
+  return 'unknown';
+}
+
+export function validateBrowserIdentity(requestedBrowserId, versionInfo) {
+  const actualFamily = detectBrowserFamily(versionInfo);
+  if (actualFamily !== requestedBrowserId) {
+    const product = typeof versionInfo?.product === 'string' ? versionInfo.product : 'unknown';
+    const userAgent = typeof versionInfo?.userAgent === 'string' ? versionInfo.userAgent : '';
+    throw new Error(
+      `Browser identity mismatch: requested "${requestedBrowserId}", but runtime Browser.getVersion reported "${actualFamily}" (product="${product}", userAgent="${userAgent}")`,
+    );
+  }
+  return actualFamily;
+}
+
+export function validateSelectedBrowserFamilies(results) {
+  if (!Array.isArray(results) || results.length === 0) {
+    throw new Error('Expected at least one executed browser result');
+  }
+  const families = results.map((entry, index) => {
+    let family = 'unknown';
+    if (typeof entry === 'string') {
+      family = entry.trim().toLowerCase() || 'unknown';
+    } else if (entry && typeof entry === 'object') {
+      if (typeof entry.browserFamily === 'string' && entry.browserFamily) {
+        family = entry.browserFamily;
+      } else if (typeof entry.family === 'string' && entry.family) {
+        family = entry.family;
+      } else if (typeof entry.actualFamily === 'string' && entry.actualFamily) {
+        family = entry.actualFamily;
+      } else if (
+        entry.versionInfo ||
+        typeof entry.product === 'string' ||
+        typeof entry.userAgent === 'string'
+      ) {
+        family = detectBrowserFamily(entry.versionInfo ?? entry);
+      } else if (typeof entry.browserVersion === 'string') {
+        family = detectBrowserFamily({ product: entry.browserVersion, userAgent: '' });
+      }
+    }
+    if (family !== 'chrome' && family !== 'edge') {
+      throw new Error(
+        `Executed browser entry #${index} resolved to unsupported/unknown family "${family}"`,
+      );
+    }
+    return family;
+  });
+
+  if (new Set(families).size !== families.length) {
+    throw new Error(
+      `Duplicate runtime browser families detected (${families.join(', ')}): each selected browser must resolve to a distinct browser family`,
+    );
+  }
+  return families;
+}
+
 function parseCliArgs(argv) {
   let browserMode = 'auto';
   for (let i = 0; i < argv.length; i++) {
@@ -201,6 +299,8 @@ function parseCliArgs(argv) {
           '',
           'Environment:',
           '  LUMINAREAD_BROWSER_BIN    Override path/command to browser executable',
+          '  LUMINAREAD_CHROME_BIN     Override path/command to Chrome/Chromium executable',
+          '  LUMINAREAD_EDGE_BIN       Override path/command to Microsoft Edge executable',
           '  LUMINAREAD_CDP_TRANSPORT  CDP transport mode: "pipe" (default) or "port"',
         ].join('\n'),
       );
@@ -824,12 +924,13 @@ async function runBrowserScenario(browser, extDir, label, runChecks) {
   let cdp = null;
   try {
     let browserVersion = 'unknown';
+    let versionInfo = null;
     if (cdpTransport === 'pipe') {
       if (!proc.stdio[3] || !proc.stdio[4]) {
         throw new Error(`${browser.name} stdio pipes [3, 4] unavailable for --remote-debugging-pipe`);
       }
       cdp = createPipeCdpClient(proc.stdio[3], proc.stdio[4]);
-      const versionInfo = await Promise.race([
+      versionInfo = await Promise.race([
         cdp.send('Browser.getVersion', {}, undefined, 12_000),
         earlyExitPromise,
       ]);
@@ -857,8 +958,17 @@ async function runBrowserScenario(browser, extDir, label, runChecks) {
         throw new Error(`${browser.name} CDP failed to start on port ${port}`);
       }
       cdp = await createCdpClient(version.webSocketDebuggerUrl);
-      browserVersion = version.Browser || 'unknown';
+      versionInfo = await Promise.race([
+        cdp.send('Browser.getVersion', {}, undefined, 12_000),
+        earlyExitPromise,
+      ]);
+      browserVersion = versionInfo?.product || version.Browser || 'unknown';
     }
+
+    const browserFamily = validateBrowserIdentity(browser.id, {
+      product: versionInfo?.product ?? browserVersion,
+      userAgent: versionInfo?.userAgent ?? '',
+    });
 
     const loaded = await cdp.send('Extensions.loadUnpacked', { path: extDir });
     const extId = loaded?.id;
@@ -910,12 +1020,14 @@ async function runBrowserScenario(browser, extDir, label, runChecks) {
       extId,
       swSession,
       browserVersion,
+      browserFamily,
       cdpTransport,
     });
 
     return {
       cdpTransport,
       browserVersion,
+      browserFamily,
       result,
     };
   } finally {
@@ -1615,9 +1727,73 @@ async function runScenario2GrantedRuntime(browser, servers) {
           `Expected safe literal XSS text node in .lr-bilingual-block, got ${JSON.stringify(maliciousDom.blocks)}`,
         );
         assert(
+          maliciousDom.totalRoots === 2,
+          `Expected 2 #luminaread-root nodes (host decoy + extension root) on /malicious before teardown, got ${JSON.stringify(maliciousDom)}`,
+        );
+        assert(
           maliciousDom.extRootCount === 1 && maliciousDom.extRootShadowClosed === true,
           `Extension closed shadow root did not mount cleanly alongside decoy: ${JSON.stringify(maliciousDom)}`,
         );
+
+        // F-003 real-browser check: teardown must remove ONLY extension-owned #luminaread-root and preserve host decoy
+        await evalInSession(
+          cdp,
+          swSession,
+          `(async () => {
+            await chrome.tabs.sendMessage(
+              ${maliciousTabInfo.tabId},
+              { type: 'TEARDOWN_CONTENT_INSTANCE', reason: 'permission_revoked' },
+              { frameId: 0 },
+            );
+          })()`,
+        );
+
+        const maliciousAfterTeardown = await waitForCondition(
+          async () => {
+            const snap = await evalInSession(
+              cdp,
+              maliciousPage.sessionId,
+              `(() => {
+                const roots = Array.from(document.querySelectorAll('#luminaread-root'));
+                const decoy = document.querySelector('#luminaread-root[data-decoy="1"]');
+                const blocks = document.querySelectorAll('.lr-bilingual-block').length;
+                const styles = document.querySelectorAll('#luminaread-page-markers-style').length;
+                return {
+                  totalRoots: roots.length,
+                  decoyCount: document.querySelectorAll('#luminaread-root[data-decoy="1"]').length,
+                  decoyIntact: Boolean(decoy && decoy.textContent === 'decoy' && decoy.shadowRoot === null),
+                  survivingIsDecoy: roots.length === 1 && roots[0] === decoy,
+                  blocks,
+                  styles,
+                };
+              })()`,
+            );
+            return snap.totalRoots === 1 &&
+              snap.decoyCount === 1 &&
+              snap.decoyIntact &&
+              snap.survivingIsDecoy &&
+              snap.blocks === 0 &&
+              snap.styles === 0
+              ? snap
+              : null;
+          },
+          {
+            timeoutMs: 6_000,
+            intervalMs: 120,
+            description: 'malicious page teardown preserving pre-seeded host decoy #luminaread-root',
+          },
+        );
+        assert(
+          maliciousAfterTeardown.totalRoots === 1 &&
+            maliciousAfterTeardown.survivingIsDecoy &&
+            maliciousAfterTeardown.decoyIntact,
+          `Host-owned decoy #luminaread-root did not survive teardown cleanly: ${JSON.stringify(maliciousAfterTeardown)}`,
+        );
+        assert(
+          maliciousAfterTeardown.blocks === 0 && maliciousAfterTeardown.styles === 0,
+          `Expected 0 .lr-bilingual-block / marker styles after malicious teardown, got ${JSON.stringify(maliciousAfterTeardown)}`,
+        );
+
         assert(
           maliciousPage.exceptions.length === 0,
           `Uncaught exceptions on /malicious: ${JSON.stringify(maliciousPage.exceptions)}`,
@@ -1625,7 +1801,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
         maliciousPage.unsubscribe();
         servers.setLlmMode('normal');
 
-        // 7. Dynamic site auto-attach via SET_SITE_AUTO_ATTACH RPC
+        // 7. Dynamic site auto-attach via SET_SITE_AUTO_ATTACH RPC + real packaged popup.html UI click
         const enableAutoAttachRes = await evalInSession(
           cdp,
           studyAdminPage.sessionId,
@@ -1672,6 +1848,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
             description: 'dynamic auto-attach #luminaread-root mount',
           },
         );
+        await cdp.send('Target.activateTarget', { targetId: autoAttachPage.targetId });
         const autoAttachTabInfo = await evalInSession(
           cdp,
           swSession,
@@ -1679,35 +1856,302 @@ async function runScenario2GrantedRuntime(browser, servers) {
             const tabs = await chrome.tabs.query({ url: ${JSON.stringify(pageUrl + '*')} });
             const targetTab = tabs.find((t) => t.url === ${JSON.stringify(autoAttachUrl)});
             if (!targetTab || typeof targetTab.id !== 'number') return null;
+            if (!targetTab.active) {
+              await chrome.tabs.update(targetTab.id, { active: true });
+            }
+            const refreshed = await chrome.tabs.get(targetTab.id);
             const ping = await chrome.tabs.sendMessage(
               targetTab.id,
               { type: 'PING_CONTENT_READY', expectedUrl: ${JSON.stringify(autoAttachUrl)} },
               { frameId: 0 },
             );
-            return { tabId: targetTab.id, ping };
+            return {
+              tabId: refreshed.id,
+              windowId: refreshed.windowId,
+              active: refreshed.active,
+              url: refreshed.url,
+              ping,
+            };
           })()`,
         );
         const autoAttachPing = autoAttachTabInfo?.ping ?? null;
         assert(
           typeof autoAttachTabInfo?.tabId === 'number' &&
+            typeof autoAttachTabInfo?.windowId === 'number' &&
+            autoAttachTabInfo?.active === true &&
             autoAttachPing?.ok === true &&
             autoAttachPing?.ready === true,
-          `Auto-attached content script PING_CONTENT_READY failed: ${JSON.stringify(autoAttachTabInfo)}`,
+          `Auto-attached active tab setup or PING_CONTENT_READY failed: ${JSON.stringify(autoAttachTabInfo)}`,
         );
 
-        const autoAttachModeRes = await evalInSession(
-          cdp,
-          swSession,
-          `(async () => await chrome.tabs.sendMessage(
-            ${autoAttachTabInfo.tabId},
-            { type: 'SET_TRANSLATION_MODE', mode: 'bilingual' },
-            { frameId: 0 },
-          ))()`,
-        );
+        // Open real packaged popup.html UI (try chrome.action.openPopup first; in --headless=new fall back to background tab in autoTab.windowId)
+        const popupUrl = `chrome-extension://${extId}/popup.html`;
+        let popupMode = null;
+        const operatePackagedPopup = async (attemptMode) => {
+          let candidateTabId = null;
+          let candidateTargetId = null;
+          let unsubscribeEvents = () => {};
+          const exceptions = [];
+
+          try {
+            if (attemptMode === 'action_popup') {
+              const openPopupAttempt = await evalInSession(
+                cdp,
+                swSession,
+                `(async () => {
+                  try {
+                    if (typeof chrome.action?.openPopup !== 'function') {
+                      return { opened: false, error: 'chrome.action.openPopup unavailable' };
+                    }
+                    await Promise.race([
+                      chrome.action.openPopup({ windowId: ${autoAttachTabInfo.windowId} }),
+                      new Promise((_, reject) => setTimeout(() => reject(new Error('openPopup timeout')), 2_000)),
+                    ]);
+                    return { opened: true };
+                  } catch (err) {
+                    return { opened: false, error: String(err?.message || err) };
+                  }
+                })()`,
+              );
+              if (openPopupAttempt?.opened !== true) {
+                throw new Error(openPopupAttempt?.error || 'chrome.action.openPopup failed');
+              }
+              const actionPopupTarget = await waitForCondition(
+                async () => {
+                  const targets = await cdp.send('Target.getTargets');
+                  return targets.targetInfos.find(
+                    (t) =>
+                      typeof t.url === 'string' &&
+                      (t.url === popupUrl || t.url.startsWith(`${popupUrl}?`) || t.url.startsWith(`${popupUrl}#`)),
+                  );
+                },
+                {
+                  timeoutMs: 2_000,
+                  intervalMs: 100,
+                  description: 'chrome.action.openPopup popup.html target',
+                },
+              );
+              candidateTargetId = actionPopupTarget.targetId;
+            } else {
+              const createdPopupTab = await evalInSession(
+                cdp,
+                swSession,
+                `(async () => {
+                  const tab = await chrome.tabs.create({
+                    windowId: ${autoAttachTabInfo.windowId},
+                    url: ${JSON.stringify(popupUrl)},
+                    active: false,
+                  });
+                  return {
+                    id: tab.id ?? null,
+                    windowId: tab.windowId ?? null,
+                    active: tab.active,
+                    url: tab.url || tab.pendingUrl || '',
+                  };
+                })()`,
+              );
+              assert(
+                typeof createdPopupTab?.id === 'number' &&
+                  createdPopupTab.windowId === autoAttachTabInfo.windowId &&
+                  createdPopupTab.active === false,
+                `Expected background popup.html tab (active: false) inside article window ${autoAttachTabInfo.windowId}, got ${JSON.stringify(createdPopupTab)}`,
+              );
+              candidateTabId = createdPopupTab.id;
+              const bgPopupTarget = await waitForCondition(
+                async () => {
+                  const targets = await cdp.send('Target.getTargets');
+                  return targets.targetInfos.find(
+                    (t) =>
+                      t.type === 'page' &&
+                      typeof t.url === 'string' &&
+                      (t.url === popupUrl || t.url.startsWith(`${popupUrl}?`) || t.url.startsWith(`${popupUrl}#`)),
+                  );
+                },
+                {
+                  timeoutMs: 8_000,
+                  intervalMs: 100,
+                  description: 'packaged popup.html background tab target',
+                },
+              );
+              candidateTargetId = bgPopupTarget.targetId;
+            }
+
+            const { sessionId: candidateSession } = await cdp.send('Target.attachToTarget', {
+              targetId: candidateTargetId,
+              flatten: true,
+            });
+            let sessionClosed = false;
+            unsubscribeEvents = cdp.onEvent((msg) => {
+              if (
+                (msg.method === 'Target.detachedFromTarget' && msg.params?.sessionId === candidateSession) ||
+                (msg.method === 'Target.targetDestroyed' && msg.params?.targetId === candidateTargetId)
+              ) {
+                sessionClosed = true;
+              }
+              if (msg.sessionId === candidateSession && msg.method === 'Runtime.exceptionThrown') {
+                const details = msg.params?.exceptionDetails;
+                exceptions.push({
+                  text: details?.text || 'Uncaught exception',
+                  description: details?.exception?.description || details?.exception?.value || '',
+                  url: details?.url || '',
+                  lineNumber: details?.lineNumber ?? null,
+                });
+              }
+            });
+            await cdp.send('Runtime.enable', {}, candidateSession);
+
+            const readyTimeoutMs = attemptMode === 'action_popup' ? 3_000 : 10_000;
+            const selectedTab = await waitForCondition(
+              async () => {
+                if (sessionClosed) throw new Error('popup target closed before query');
+                const res = await evalInSession(
+                  cdp,
+                  candidateSession,
+                  `(async () => {
+                    if (typeof chrome === 'undefined' || typeof chrome.tabs?.query !== 'function') return null;
+                    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+                    if (!tab) return null;
+                    return { id: tab.id ?? null, windowId: tab.windowId ?? null, url: tab.url || '' };
+                  })()`,
+                );
+                return res && res.id === autoAttachTabInfo.tabId && res.url === autoAttachUrl
+                  ? res
+                  : null;
+              },
+              {
+                timeoutMs: readyTimeoutMs,
+                intervalMs: 100,
+                description: 'packaged popup chrome.tabs.query({ active: true, currentWindow: true }) selecting ?autoattach=1 tab',
+              },
+            );
+
+            await waitForCondition(
+              async () => {
+                if (sessionClosed) throw new Error('popup target closed before PopupApp ready');
+                const uiSnap = await evalInSession(
+                  cdp,
+                  candidateSession,
+                  `(() => {
+                    const shell = document.querySelector('.popup-shell');
+                    const notice = document.querySelector('.popup-notice');
+                    const group = document.querySelector('[role="group"][aria-label="页面翻译模式"]');
+                    const buttons = group ? Array.from(group.querySelectorAll('button')) : [];
+                    const offBtn = buttons.find((b) => (b.textContent || '').trim() === '原文');
+                    const bilingualBtn = buttons.find((b) => (b.textContent || '').trim() === '双语');
+                    const siteToggleBtn = Array.from(document.querySelectorAll('button.popup-toggle')).find((b) =>
+                      (b.textContent || '').includes('此站点自动开启悬浮球与重遇'),
+                    );
+                    return {
+                      hasShell: Boolean(shell),
+                      hasRestrictedNotice: Boolean(notice),
+                      hasOffActive: offBtn?.getAttribute('aria-pressed') === 'true',
+                      hasBilingualEnabled: Boolean(bilingualBtn && !bilingualBtn.disabled),
+                      siteAutoAttachPressed: siteToggleBtn?.getAttribute('aria-pressed') === 'true',
+                    };
+                  })()`,
+                );
+                return uiSnap.hasShell &&
+                  !uiSnap.hasRestrictedNotice &&
+                  uiSnap.hasOffActive &&
+                  uiSnap.hasBilingualEnabled &&
+                  uiSnap.siteAutoAttachPressed
+                  ? uiSnap
+                  : null;
+              },
+              {
+                timeoutMs: readyTimeoutMs,
+                intervalMs: 120,
+                description: `packaged PopupApp ready with non-restricted auto-attached article tab and enabled bilingual button (${attemptMode})`,
+              },
+            );
+
+            const clicked = await evalInSession(
+              cdp,
+              candidateSession,
+              `(() => {
+                const group = document.querySelector('[role="group"][aria-label="页面翻译模式"]');
+                const bilingualBtn = group
+                  ? Array.from(group.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '双语')
+                  : null;
+                if (!bilingualBtn || bilingualBtn.disabled) return false;
+                bilingualBtn.click();
+                return true;
+              })()`,
+            );
+            assert(clicked === true, 'Failed to click real "双语" button in packaged popup.html');
+
+            await waitForCondition(
+              async () => {
+                if (sessionClosed) throw new Error('popup target closed before pressed state');
+                const pressed = await evalInSession(
+                  cdp,
+                  candidateSession,
+                  `(() => {
+                    const group = document.querySelector('[role="group"][aria-label="页面翻译模式"]');
+                    const bilingualBtn = group
+                      ? Array.from(group.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === '双语')
+                      : null;
+                    return bilingualBtn?.getAttribute('aria-pressed') === 'true' &&
+                      bilingualBtn.classList.contains('popup-segment-btn--active');
+                  })()`,
+                );
+                return pressed === true;
+              },
+              {
+                timeoutMs: 8_000,
+                intervalMs: 120,
+                description: 'packaged popup bilingual button becoming aria-pressed="true"',
+              },
+            );
+
+            return {
+              popupMode: attemptMode,
+              popupSelectedTab: selectedTab,
+              popupClicked: true,
+              popupTabId: candidateTabId,
+              popupTargetId: candidateTargetId,
+              popupExceptions: exceptions,
+              unsubscribePopupEvents: unsubscribeEvents,
+            };
+          } catch (err) {
+            unsubscribeEvents();
+            if (candidateTabId !== null) {
+              await evalInSession(
+                cdp,
+                swSession,
+                `(async () => { try { await chrome.tabs.remove(${candidateTabId}); } catch {} })()`,
+              ).catch(() => {});
+            } else if (candidateTargetId) {
+              await cdp.send('Target.closeTarget', { targetId: candidateTargetId }).catch(() => {});
+            }
+            throw err;
+          }
+        };
+
+        let popupRun;
+        try {
+          popupRun = await operatePackagedPopup('action_popup');
+        } catch {
+          // Some headless browsers (e.g. Edge --headless=new) auto-dismiss transient action popups on focus loss;
+          // fall back to a background popup.html tab in the exact article window so chrome.tabs.query({ active: true, currentWindow: true })
+          // still selects the unmodified active article tab.
+          popupRun = await operatePackagedPopup('background_tab_in_article_window');
+        }
+        popupMode = popupRun.popupMode;
+        const {
+          popupSelectedTab,
+          popupClicked,
+          popupTabId,
+          popupTargetId,
+          popupExceptions,
+          unsubscribePopupEvents,
+        } = popupRun;
         assert(
-          autoAttachModeRes?.ok === true && autoAttachModeRes?.mode === 'bilingual',
-          `Auto-attached SET_TRANSLATION_MODE(bilingual) failed: ${JSON.stringify(autoAttachModeRes)}`,
+          popupSelectedTab.id === autoAttachTabInfo.tabId &&
+            popupSelectedTab.url === autoAttachUrl,
+          `Packaged popup did not resolve active ?autoattach=1 article tab: ${JSON.stringify(popupSelectedTab)}`,
         );
+        assert(popupClicked === true, 'Failed to click real "双语" button in packaged popup.html');
 
         const autoAttachTranslateCheck = await waitForCondition(
           async () => {
@@ -1726,7 +2170,7 @@ async function runScenario2GrantedRuntime(browser, servers) {
             );
             if (
               snap.roots === 1 &&
-              snap.blocks.length >= 1 &&
+              snap.blocks.length >= 2 &&
               snap.blocks.every(
                 (b) =>
                   b.loading === 'false' &&
@@ -1742,13 +2186,44 @@ async function runScenario2GrantedRuntime(browser, servers) {
           {
             timeoutMs: 10_000,
             intervalMs: 150,
-            description: 'auto-attached bilingual translation DOM render on ?autoattach=1',
+            description: 'auto-attached bilingual translation DOM render triggered from packaged popup.html',
           },
         );
         assert(
-          autoAttachTranslateCheck.blocks.length >= 1 &&
-            autoAttachTranslateCheck.blocks.every((b) => b.loading === 'false'),
-          `Expected completed .lr-bilingual-block nodes on auto-attached tab, got ${JSON.stringify(autoAttachTranslateCheck)}`,
+          autoAttachTranslateCheck.blocks.length >= 2 &&
+            autoAttachTranslateCheck.blocks.every(
+              (b) => b.loading === 'false' && b.streaming === 'false' && b.error === 'false',
+            ),
+          `Expected >= 2 completed .lr-bilingual-block nodes on auto-attached tab, got ${JSON.stringify(autoAttachTranslateCheck)}`,
+        );
+
+        unsubscribePopupEvents();
+        assert(
+          popupExceptions.length === 0,
+          `Uncaught exceptions in packaged popup.html during auto-attach flow: ${JSON.stringify(popupExceptions)}`,
+        );
+
+        if (popupTabId !== null) {
+          await evalInSession(
+            cdp,
+            swSession,
+            `(async () => {
+              await chrome.tabs.remove(${popupTabId});
+            })()`,
+          );
+        } else {
+          await cdp.send('Target.closeTarget', { targetId: popupTargetId });
+        }
+        await waitForCondition(
+          async () => {
+            const targets = await cdp.send('Target.getTargets');
+            return !targets.targetInfos.some((t) => t.targetId === popupTargetId);
+          },
+          {
+            timeoutMs: 5_000,
+            intervalMs: 100,
+            description: 'packaged popup target close',
+          },
         );
 
         const disableAutoAttachRes = await evalInSession(
@@ -1864,6 +2339,9 @@ async function runScenario2GrantedRuntime(browser, servers) {
             registeredScriptId: registeredAfterEnable[0].id,
             registeredMatches: registeredAfterEnable[0].matches,
             autoAttachedPingReady: autoAttachPing.ready === true,
+            popupMode,
+            popupSelectedArticleUrl: popupSelectedTab.url,
+            popupClickedBilingual: true,
             autoAttachedTranslatedBlocks: autoAttachTranslateCheck.blocks.length,
             unregisteredAfterDisable: registeredAfterDisable.length === 0,
           },
@@ -1877,6 +2355,10 @@ async function runScenario2GrantedRuntime(browser, servers) {
             xssFired: finalXssType !== 'undefined',
             injectedHtmlNodesInBlocks,
             renderedSafeLiteralText,
+            totalRootsAfterTeardown: maliciousAfterTeardown.totalRoots,
+            decoySurvivedTeardown:
+              maliciousAfterTeardown.survivingIsDecoy && maliciousAfterTeardown.decoyIntact,
+            bilingualBlocksAfterTeardown: maliciousAfterTeardown.blocks,
             uncaughtExceptions: maliciousPage.exceptions.length,
           },
           contentIsolation: {
@@ -1922,20 +2404,39 @@ async function main() {
   };
 
   try {
+    const executedResults = [];
     for (const browser of browsers) {
       const startedAt = Date.now();
       const scenario1 = await runScenario1ProductionDist(browser, servers);
       const scenario2 = await runScenario2GrantedRuntime(browser, servers);
+      assert(
+        scenario1.browserFamily === scenario2.browserFamily,
+        `Browser family drifted between Scenario 1 (${scenario1.browserFamily}) and Scenario 2 (${scenario2.browserFamily}) for ${browser.id}`,
+      );
+      executedResults.push({
+        id: browser.id,
+        browserFamily: scenario1.browserFamily,
+        browserVersion: scenario1.browserVersion,
+      });
       report.browsers[browser.id] = {
         name: browser.name,
         binaryPath: browser.bin,
         cdpTransport: scenario1.cdpTransport,
         browserVersion: scenario1.browserVersion,
+        browserFamily: scenario1.browserFamily,
         durationMs: Date.now() - startedAt,
         productionDist: scenario1.result,
         grantedRuntime: scenario2.result,
       };
     }
+
+    if (browserMode === 'all') {
+      assert(
+        executedResults.length === browsers.length && browsers.length >= 2,
+        `Expected >= 2 browsers in --browser=all mode, got ${executedResults.length}`,
+      );
+    }
+    validateSelectedBrowserFamilies(executedResults);
 
     console.log('RELEASE_BROWSERS_VERIFICATION_PASS');
     console.log(JSON.stringify(report, null, 2));

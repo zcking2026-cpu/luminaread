@@ -24,6 +24,7 @@ import {
   validateFollowUpMeta,
   validateImitationFeedbackMeta,
   validatePositionalBatchTranslations,
+  validateSentencePuzzleOutput,
 } from '../../src/shared/validation/llm-output-schemas';
 
 describe('stream-parser (tolerant streaming & JSON extraction)', () => {
@@ -576,5 +577,207 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(puzzle).not.toBeNull();
     expect(puzzle?.sentenceId).toBe(longSentenceId);
     expect(puzzle?.sentenceId).toHaveLength(400);
+  });
+
+  it('F-005: keeps numbered fallback linear across 3,000 continuation lines with identical trimmed output', () => {
+    const continuationLines = Array.from({ length: 3_000 }, (_, i) => `line ${i}  `);
+    const expectedFirst = ['first', ...continuationLines.map((l) => l.trimEnd())].join('\n');
+    const raw = `[1] first  \n${continuationLines.join('\n')}\n\n[2] second  \n  nested item  `;
+
+    const startMs = performance.now();
+    const parsed = parseBatchTranslations(raw, 2);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(elapsedMs).toBeLessThan(100);
+    expect(parsed).toEqual([expectedFirst, 'second\n  nested item']);
+  });
+
+  it('F-005: bounds marker recognition state on 10,000 leading spaces and <<<P + 10,000 zeros 1-char chunks while keeping valid indented zero-padded markers', () => {
+    // 1) Valid indented zero-padded marker streaming 1 char per chunk
+    const validParser = createSectionedTranslationParser(2);
+    const validInput = '   <<<P001>>>\n第一段\n   <<<P002>>>\n第二段';
+    for (let i = 0; i < validInput.length; i += 1) {
+      validParser.push(validInput[i]);
+    }
+    expect(validParser.finalize()).toEqual({ 0: '第一段', 1: '第二段' });
+
+    // 2) Boundary check: 32 spaces & 10 digits accepted; 33 spaces or 11 digits stay literal
+    const maxValidParser = createSectionedTranslationParser(2);
+    maxValidParser.pushIncremental(`<<<P1>>>\n第一段\n${' '.repeat(32)}<<<P0000000002>>>\n第二段`);
+    expect(maxValidParser.finalize()).toEqual({ 0: '第一段', 1: '第二段' });
+
+    const overIndentParser = createSectionedTranslationParser(2);
+    overIndentParser.pushIncremental(`<<<P1>>>\n第一段\n${' '.repeat(33)}<<<P2>>>\n非标记`);
+    expect(overIndentParser.finalize()).toEqual({
+      0: `第一段\n${' '.repeat(33)}<<<P2>>>\n非标记`,
+    });
+
+    const overDigitsParser = createSectionedTranslationParser(2);
+    overDigitsParser.pushIncremental(`<<<P1>>>\n第一段\n<<<P${'0'.repeat(10)}2>>>\n非标记`);
+    expect(overDigitsParser.finalize()).toEqual({
+      0: `第一段\n<<<P${'0'.repeat(10)}2>>>\n非标记`,
+    });
+
+    // 3) Pathological 10,000 leading spaces arriving 1 char per chunk (before & inside active section)
+    const spaceParser = createSectionedTranslationParser(2);
+    const startSpacesMs = performance.now();
+    for (let i = 0; i < 10_000; i += 1) {
+      spaceParser.push(' ');
+    }
+    spaceParser.push('   <<<P001>>>\n第一段\n');
+    for (let i = 0; i < 10_000; i += 1) {
+      spaceParser.push(' ');
+    }
+    spaceParser.push('\n   <<<P002>>>\n第二段');
+    const spacesResult = spaceParser.finalize();
+    const spacesElapsedMs = performance.now() - startSpacesMs;
+
+    expect(spacesElapsedMs).toBeLessThan(150);
+    expect(spacesResult).toEqual({ 0: '第一段', 1: '第二段' });
+
+    // 4) Pathological <<<P + 10,000 zeros arriving 1 char per chunk
+    const zerosParser = createSectionedTranslationParser(2);
+    const startZerosMs = performance.now();
+    for (const ch of '<<<P') {
+      zerosParser.pushIncremental(ch);
+    }
+    for (let i = 0; i < 10_000; i += 1) {
+      zerosParser.pushIncremental('0');
+    }
+    zerosParser.pushIncremental('\n   <<<P001>>>\n第一段\n');
+    for (const ch of '<<<P') {
+      zerosParser.pushIncremental(ch);
+    }
+    for (let i = 0; i < 10_000; i += 1) {
+      zerosParser.pushIncremental('0');
+    }
+    zerosParser.pushIncremental('\n   <<<P002>>>\n第二段');
+    const zerosResult = zerosParser.finalize();
+    const zerosElapsedMs = performance.now() - startZerosMs;
+
+    expect(zerosElapsedMs).toBeLessThan(150);
+    expect(zerosResult).toEqual({
+      0: `第一段\n<<<P${'0'.repeat(10_000)}`,
+      1: '第二段',
+    });
+  });
+
+  it('F-007: strictly rejects duplicate, ambiguous normalized, and oversized puzzle option IDs and correctOptionId without truncation', () => {
+    const basePuzzle = {
+      type: 'structure',
+      prompt: '核心结构是什么？',
+      displaySentence: 'What matters is clarity.',
+      hints: ['h1', 'h2', 'h3'],
+      walkthrough: '主干是 What matters is clarity.',
+    };
+
+    // 1) Duplicate option IDs even when >= 2 other unique options exist or correctOptionId is distinct
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: 'A', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+            { id: 'B', label: 'Opt B', explanation: 'e3' },
+          ],
+          correctOptionId: 'A',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: 'A', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+            { id: 'B', label: 'Opt B', explanation: 'e3' },
+          ],
+          correctOptionId: 'B',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 2) Ambiguous duplicates after trimming or control-character stripping
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: ' A ', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+            { id: 'B', label: 'Opt B', explanation: 'e3' },
+          ],
+          correctOptionId: 'A',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: 'A\u0000', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+          ],
+          correctOptionId: 'A',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 3) Oversized option ID (> 32 chars, requiring truncation) must reject whole puzzle
+    const longId = 'A'.repeat(40);
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: longId, label: 'Opt Long', explanation: 'e1' },
+            { id: 'B', label: 'Opt B', explanation: 'e2' },
+          ],
+          correctOptionId: longId,
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 4) Oversized correctOptionId (> 32 chars) must NOT truncate to match a 32-char option ID
+    const maxLenId = 'A'.repeat(32);
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: maxLenId, label: 'Opt Max', explanation: 'e1' },
+            { id: 'B', label: 'Opt B', explanation: 'e2' },
+          ],
+          correctOptionId: longId,
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 5) Exact 32-char unique option ID + matching 32-char correctOptionId remains valid
+    const validBoundary = validateSentencePuzzleOutput(
+      {
+        ...basePuzzle,
+        options: [
+          { id: `  ${maxLenId}  `, label: 'Opt Max', explanation: 'e1' },
+          { id: 'B', label: 'Opt B', explanation: 'e2' },
+        ],
+        correctOptionId: maxLenId,
+      },
+      'sent_1',
+    );
+    expect(validBoundary).not.toBeNull();
+    expect(validBoundary?.correctOptionId).toBe(maxLenId);
+    expect(validBoundary?.options.map((o) => o.id)).toEqual([maxLenId, 'B']);
   });
 });

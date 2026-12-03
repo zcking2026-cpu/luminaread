@@ -20,7 +20,9 @@ interface AcNode {
   children: Map<string, AcNode>;
   fail: AcNode | null;
   output: AcOutput | null;
+  baseOutput: AcOutput | null;
   dictLink: AcNode | null;
+  baseDictLink: AcNode | null;
 }
 
 interface TextToken {
@@ -60,7 +62,9 @@ function createAcNode(): AcNode {
     children: new Map(),
     fail: null,
     output: null,
+    baseOutput: null,
     dictLink: null,
+    baseDictLink: null,
   };
 }
 
@@ -78,10 +82,13 @@ function isPureWhitespaceGap(content: string, start: number, end: number): boole
 
 export class WordScanner {
   private marks: HTMLElement[] = [];
+  private markOriginalText = new WeakMap<HTMLElement, string>();
   private clickHandler: ((payload: WordMarkClickPayload) => void) | null = null;
   private acRoot: AcNode | null = null;
   private lemmaToOutputs = new Map<string, AcNode[]>();
+  private compressedDictNodes: AcNode[] = [];
   private markedLemmas = new Set<string>();
+  private solvedLemmas = new Set<string>();
   private pendingLemmas = new Set<string>();
   private maxPhraseTokens = 1;
   private totalMarks = 0;
@@ -101,11 +108,20 @@ export class WordScanner {
     this.scanRoot = null;
   }
 
+  private shouldKeepObserver(): boolean {
+    return (
+      Boolean(this.acRoot) &&
+      (this.marks.length > 0 ||
+        (this.totalMarks < MAX_MARKS_PER_PAGE && this.pendingLemmas.size > 0))
+    );
+  }
+
   clear(): void {
     this.disconnectObserver();
     this.isMutatingSelf = true;
     try {
       for (const mark of this.marks) {
+        this.markOriginalText.delete(mark);
         if (!mark.parentNode) continue;
         const doc = mark.ownerDocument ?? document;
         const textNode = doc.createTextNode(mark.textContent ?? '');
@@ -116,8 +132,11 @@ export class WordScanner {
     } finally {
       this.isMutatingSelf = false;
     }
+    this.markOriginalText = new WeakMap<HTMLElement, string>();
     this.markedLemmas.clear();
+    this.solvedLemmas.clear();
     this.pendingLemmas.clear();
+    this.compressedDictNodes = [];
     this.maxPhraseTokens = 1;
     this.totalMarks = 0;
     this.acRoot = null;
@@ -134,18 +153,43 @@ export class WordScanner {
           node.output = null;
         }
       }
-      this.lemmaToOutputs.delete(lemma);
+    }
+  }
+
+  private reactivateLemma(lemma: string): void {
+    if (!lemma || this.solvedLemmas.has(lemma)) return;
+    const nodes = this.lemmaToOutputs.get(lemma);
+    if (!nodes || nodes.length === 0) return;
+
+    let restoredAny = false;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (node.baseOutput?.lemma === lemma) {
+        node.output = node.baseOutput;
+        restoredAny = true;
+      }
+    }
+    if (!restoredAny) return;
+
+    this.markedLemmas.delete(lemma);
+    this.pendingLemmas.add(lemma);
+
+    if (this.compressedDictNodes.length > 0) {
+      for (let i = 0; i < this.compressedDictNodes.length; i += 1) {
+        const node = this.compressedDictNodes[i];
+        node.dictLink = node.baseDictLink;
+      }
+      this.compressedDictNodes.length = 0;
     }
   }
 
   private removeLemmaFromLookup(lemma: string): void {
     this.deactivateLemma(lemma);
-    if (this.pendingLemmas.size === 0 || !this.acRoot) {
-      this.disconnectObserver();
-    }
+    this.lemmaToOutputs.delete(lemma);
   }
 
   markSolved(lemma: string): void {
+    this.solvedLemmas.add(lemma);
     this.markedLemmas.add(lemma);
     this.removeLemmaFromLookup(lemma);
 
@@ -155,6 +199,7 @@ export class WordScanner {
       const remaining: HTMLElement[] = [];
       for (const mark of this.marks) {
         if (mark.dataset.lrLemma === lemma) {
+          this.markOriginalText.delete(mark);
           if (mark.parentNode) {
             const doc = mark.ownerDocument ?? document;
             const textNode = doc.createTextNode(mark.textContent ?? '');
@@ -173,6 +218,9 @@ export class WordScanner {
 
     if (priorRecords.length > 0 && this.observer) {
       this.handleMutations(priorRecords);
+    }
+    if (!this.shouldKeepObserver()) {
+      this.disconnectObserver();
     }
   }
 
@@ -194,7 +242,9 @@ export class WordScanner {
         node = next;
       }
       if (!overwriteExisting && node.output !== null) return;
-      node.output = { lemma, tokenCount: tokens.length };
+      const out: AcOutput = { lemma, tokenCount: tokens.length };
+      node.output = out;
+      node.baseOutput = out;
       if (tokens.length > this.maxPhraseTokens) {
         this.maxPhraseTokens = tokens.length;
       }
@@ -251,6 +301,7 @@ export class WordScanner {
     for (const child of root.children.values()) {
       child.fail = root;
       child.dictLink = null;
+      child.baseDictLink = null;
       recordOutputNode(child);
       queue.push(child);
     }
@@ -266,6 +317,7 @@ export class WordScanner {
         const target = failNode.children.get(token) ?? root;
         child.fail = target === child ? root : target;
         child.dictLink = child.fail.output !== null ? child.fail : child.fail.dictLink;
+        child.baseDictLink = child.dictLink;
         recordOutputNode(child);
         queue.push(child);
       }
@@ -347,6 +399,9 @@ export class WordScanner {
     let p: AcNode | null = node;
     while (p !== null && p !== cur) {
       const next: AcNode | null = p.dictLink;
+      if (p.dictLink === p.baseDictLink && cur !== p.baseDictLink) {
+        this.compressedDictNodes.push(p);
+      }
       p.dictLink = cur;
       p = next;
     }
@@ -493,6 +548,7 @@ export class WordScanner {
             frag.appendChild(doc.createTextNode(content.slice(lastIdx, hit.start)));
           }
           const span = this.createMarkSpan(doc, hit, content);
+          this.markOriginalText.set(span, hit.matchText);
           frag.appendChild(span);
           this.marks.push(span);
           this.totalMarks += 1;
@@ -510,74 +566,178 @@ export class WordScanner {
     }
   }
 
+  private collectMutatedOwnedMarks(records: MutationRecord[]): Set<HTMLElement> {
+    const invalidatedMarks = new Set<HTMLElement>();
+    for (const record of records) {
+      let markEl: HTMLElement | null = null;
+      if (record.type === 'characterData' && record.target.nodeType === Node.TEXT_NODE) {
+        markEl = record.target.parentElement?.closest('.lr-encounter-mark') as HTMLElement | null;
+      } else if (record.type === 'childList' && record.target instanceof Element) {
+        markEl = record.target.closest('.lr-encounter-mark') as HTMLElement | null;
+      }
+      if (!markEl || !this.markOriginalText.has(markEl) || !this.scanRoot?.contains(markEl)) {
+        continue;
+      }
+      if ((markEl.textContent ?? '') !== this.markOriginalText.get(markEl)) {
+        invalidatedMarks.add(markEl);
+      }
+    }
+    return invalidatedMarks;
+  }
+
+  private unwrapStaleMarks(invalidatedMarks: Set<HTMLElement>): {
+    unwrappedNodes: Node[];
+    parentsToNormalize: Set<Element>;
+  } {
+    const unwrappedNodes: Node[] = [];
+    const parentsToNormalize = new Set<Element>();
+
+    this.isMutatingSelf = true;
+    try {
+      const remainingMarks: HTMLElement[] = [];
+      for (const markEl of this.marks) {
+        if (!invalidatedMarks.has(markEl)) {
+          remainingMarks.push(markEl);
+          continue;
+        }
+        this.markOriginalText.delete(markEl);
+        this.totalMarks = Math.max(0, this.totalMarks - 1);
+        const lemma = markEl.dataset.lrLemma ?? '';
+        if (lemma) {
+          this.reactivateLemma(lemma);
+        }
+        if (!markEl.parentNode) continue;
+
+        const parentEl = markEl.parentElement;
+        if (parentEl) {
+          parentsToNormalize.add(parentEl);
+        }
+        const doc = markEl.ownerDocument ?? document;
+        const children = Array.from(markEl.childNodes);
+        if (children.length > 0) {
+          const frag = doc.createDocumentFragment();
+          for (const child of children) {
+            frag.appendChild(child);
+            unwrappedNodes.push(child);
+          }
+          markEl.parentNode.replaceChild(frag, markEl);
+        } else {
+          markEl.parentNode.removeChild(markEl);
+        }
+      }
+      this.marks = remainingMarks;
+      this.observer?.takeRecords?.();
+    } finally {
+      this.isMutatingSelf = false;
+    }
+
+    return { unwrappedNodes, parentsToNormalize };
+  }
+
+  private enqueueCandidateNode(
+    node: Node,
+    seenCandidates: Set<Node>,
+    addedElements: Set<Element>,
+    candidates: Node[],
+  ): void {
+    if (seenCandidates.has(node) || !this.scanRoot?.contains(node)) return;
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as Element;
+      if (el.closest(SKIP_ANCESTOR_SELECTOR)) return;
+      seenCandidates.add(el);
+      addedElements.add(el);
+      candidates.push(el);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      seenCandidates.add(node);
+      candidates.push(node);
+    }
+  }
+
   private handleMutations(records: MutationRecord[]): void {
-    if (this.isMutatingSelf) return;
-    if (
-      this.totalMarks >= MAX_MARKS_PER_PAGE ||
-      this.pendingLemmas.size === 0 ||
-      !this.acRoot
-    ) {
+    if (this.isMutatingSelf || typeof Element === 'undefined' || typeof Node === 'undefined') {
+      return;
+    }
+    if (!this.acRoot) {
       this.disconnectObserver();
       return;
     }
 
-    const addedElements = new Set<Element>();
-    const candidates: Node[] = [];
-    const seenCandidates = new Set<Node>();
+    const invalidatedMarks = this.collectMutatedOwnedMarks(records);
+    let unwrappedNodes: Node[] = [];
+    let parentsToNormalize = new Set<Element>();
+    if (invalidatedMarks.size > 0) {
+      const unwrapped = this.unwrapStaleMarks(invalidatedMarks);
+      unwrappedNodes = unwrapped.unwrappedNodes;
+      parentsToNormalize = unwrapped.parentsToNormalize;
+    }
 
-    for (const record of records) {
-      if (record.type === 'childList') {
-        if (record.addedNodes.length === 0) continue;
-        for (const node of Array.from(record.addedNodes)) {
-          if (seenCandidates.has(node) || !this.scanRoot?.contains(node)) continue;
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            const el = node as Element;
-            if (el.closest(SKIP_ANCESTOR_SELECTOR)) continue;
-            seenCandidates.add(el);
-            addedElements.add(el);
-            candidates.push(el);
-          } else if (node.nodeType === Node.TEXT_NODE) {
-            seenCandidates.add(node);
-            candidates.push(node);
+    if (this.totalMarks < MAX_MARKS_PER_PAGE && this.pendingLemmas.size > 0) {
+      const addedElements = new Set<Element>();
+      const candidates: Node[] = [];
+      const seenCandidates = new Set<Node>();
+
+      for (const node of unwrappedNodes) {
+        this.enqueueCandidateNode(node, seenCandidates, addedElements, candidates);
+      }
+
+      for (const record of records) {
+        if (record.type === 'childList') {
+          if (record.addedNodes.length === 0) continue;
+          for (const node of Array.from(record.addedNodes)) {
+            this.enqueueCandidateNode(node, seenCandidates, addedElements, candidates);
+          }
+        } else if (record.type === 'characterData') {
+          const target = record.target;
+          if (
+            target.nodeType === Node.TEXT_NODE &&
+            !seenCandidates.has(target) &&
+            this.scanRoot?.contains(target)
+          ) {
+            seenCandidates.add(target);
+            candidates.push(target);
           }
         }
-      } else if (record.type === 'characterData') {
-        const target = record.target;
-        if (
-          target.nodeType === Node.TEXT_NODE &&
-          !seenCandidates.has(target) &&
-          this.scanRoot?.contains(target)
-        ) {
-          seenCandidates.add(target);
-          candidates.push(target);
+      }
+
+      if (candidates.length > 0) {
+        const textNodes: Text[] = [];
+        const seenTextNodes = new Set<Text>();
+
+        for (const node of candidates) {
+          let ancestor: Element | null = node.parentElement;
+          let coveredByAncestor = false;
+          while (ancestor) {
+            if (addedElements.has(ancestor)) {
+              coveredByAncestor = true;
+              break;
+            }
+            ancestor = ancestor.parentElement;
+          }
+          if (coveredByAncestor) continue;
+          this.collectTextNodes(node, textNodes, seenTextNodes);
+        }
+
+        if (textNodes.length > 0) {
+          this.scanTextNodes(textNodes);
         }
       }
     }
 
-    if (candidates.length === 0) return;
-
-    const textNodes: Text[] = [];
-    const seenTextNodes = new Set<Text>();
-
-    for (const node of candidates) {
-      let ancestor: Element | null = node.parentElement;
-      let coveredByAncestor = false;
-      while (ancestor) {
-        if (addedElements.has(ancestor)) {
-          coveredByAncestor = true;
-          break;
+    if (parentsToNormalize.size > 0) {
+      this.isMutatingSelf = true;
+      try {
+        for (const parentEl of parentsToNormalize) {
+          if (parentEl.isConnected) {
+            parentEl.normalize();
+          }
         }
-        ancestor = ancestor.parentElement;
+        this.observer?.takeRecords?.();
+      } finally {
+        this.isMutatingSelf = false;
       }
-      if (coveredByAncestor) continue;
-      this.collectTextNodes(node, textNodes, seenTextNodes);
     }
 
-    if (textNodes.length > 0) {
-      this.scanTextNodes(textNodes);
-    }
-
-    if (this.totalMarks >= MAX_MARKS_PER_PAGE || this.pendingLemmas.size === 0) {
+    if (!this.shouldKeepObserver()) {
       this.disconnectObserver();
     }
   }
@@ -602,11 +762,7 @@ export class WordScanner {
     this.collectTextNodes(root, textNodes);
     this.scanTextNodes(textNodes);
 
-    if (
-      this.totalMarks < MAX_MARKS_PER_PAGE &&
-      this.pendingLemmas.size > 0 &&
-      typeof MutationObserver !== 'undefined'
-    ) {
+    if (this.shouldKeepObserver() && typeof MutationObserver !== 'undefined') {
       this.scanRoot = root;
       this.observer = new MutationObserver((records) => {
         this.handleMutations(records);

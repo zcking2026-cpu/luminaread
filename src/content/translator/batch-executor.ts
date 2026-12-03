@@ -27,10 +27,12 @@ import {
   MISSING_TRANSLATION_MESSAGE,
   setRenderedSource,
   setTrackedSource,
+  TRANSLATING_PLACEHOLDER,
   type BatchProgressCallback,
   type BatchTranslateOptions,
   type BatchUsageCallbackPayload,
   type ForcedRetranslateIntent,
+  type SourceSnapshot,
   type TranslatorBatchConfig,
   type TranslatorRuntimeState,
 } from './types';
@@ -46,6 +48,120 @@ export interface BatchExecutorDeps {
   readonly onObserveElement: (el: HTMLElement) => void;
   readonly onUnobserveElement: (el: HTMLElement) => void;
   readonly onDrainQueue: () => void;
+  readonly onTeardownIneligible?: (el: HTMLElement) => boolean;
+  readonly onRescheduleChanged?: (el: HTMLElement) => void;
+}
+
+/**
+ * Tears down all rendered, observed, queued, and tracked state for an ineligible source element.
+ */
+export function teardownTrackedElement(
+  state: TranslatorRuntimeState,
+  renderer: DomRenderer,
+  el: HTMLElement,
+  onUnobserveElement: (el: HTMLElement) => void,
+  textUpdateTimers?: Map<HTMLElement, ReturnType<typeof setTimeout>>,
+): boolean {
+  renderer.removeBlockAndResetSource(el);
+  clearTrackedSource(state, el);
+  onUnobserveElement(el);
+  state.pendingSet.delete(el);
+  state.inFlightSet.delete(el);
+  state.bypassElements.delete(el);
+  if (textUpdateTimers) {
+    const pendingTimer = textUpdateTimers.get(el);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      textUpdateTimers.delete(el);
+    }
+  }
+  return state.uncachedRestoredSet.delete(el);
+}
+
+/**
+ * Synchronizes immediate preceding block staleness (`data-lr-stale`) and tears down
+ * any ineligible preceding tracked blocks right before `buildPrecedingDomContext` runs.
+ */
+export function syncImmediatePrecedingBlockFreshness(
+  batch: HTMLElement[],
+  state: TranslatorRuntimeState,
+  renderer: DomRenderer,
+  emitRestoreState: () => void,
+  teardownIneligible: (el: HTMLElement) => boolean,
+): void {
+  if (batch.length === 0) return;
+
+  const batchSet = new Set(batch);
+  let firstIdx = -1;
+  for (let i = 0; i < state.orderedReadableBlocks.length; i += 1) {
+    if (batchSet.has(state.orderedReadableBlocks[i])) {
+      firstIdx = i;
+      break;
+    }
+  }
+  if (firstIdx < 0 && document.body) {
+    state.orderedReadableBlocks = collectReadableBlocks(document.body);
+    for (let i = 0; i < state.orderedReadableBlocks.length; i += 1) {
+      if (batchSet.has(state.orderedReadableBlocks[i])) {
+        firstIdx = i;
+        break;
+      }
+    }
+  }
+  if (firstIdx <= 0) return;
+
+  const firstTag = state.orderedReadableBlocks[firstIdx].tagName;
+  if (firstTag === 'H1' || firstTag === 'H2') return;
+
+  let restoreStateChanged = false;
+  let prunedIneligible = false;
+  for (let i = firstIdx - 1; i >= 0; i -= 1) {
+    const el = state.orderedReadableBlocks[i];
+    if (batchSet.has(el)) continue;
+    if (!el.isConnected || !isEligibleReadableElement(el)) {
+      prunedIneligible = true;
+      if (
+        (renderer.hasBlock(el) ||
+          state.observedSet.has(el) ||
+          state.pendingSet.has(el) ||
+          state.inFlightSet.has(el) ||
+          state.sourceTextByElement.has(el)) &&
+        teardownIneligible(el)
+      ) {
+        restoreStateChanged = true;
+      }
+      continue;
+    }
+    const tag = el.tagName;
+    if (tag === 'H1' || tag === 'H2') break;
+    if (tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6') continue;
+
+    const { formattedText: liveText, revision: liveRev } = getElementSourceSnapshot(
+      el,
+      state.sessionTranslationStyle,
+    );
+    if (!liveText) continue;
+
+    const prevBlock = renderer.getBlock(el);
+    if (prevBlock && prevBlock.isConnected) {
+      const renderedRev = state.renderedRevisionByElement.get(el);
+      if (renderedRev !== undefined && liveRev !== renderedRev) {
+        prevBlock.dataset.lrStale = 'true';
+      } else if (prevBlock.dataset.lrStale !== undefined) {
+        delete prevBlock.dataset.lrStale;
+      }
+    }
+    break;
+  }
+
+  if (prunedIneligible) {
+    state.orderedReadableBlocks = state.orderedReadableBlocks.filter(
+      (el) => el.isConnected && isEligibleReadableElement(el),
+    );
+  }
+  if (restoreStateChanged && state.restoreCacheOnly) {
+    emitRestoreState();
+  }
 }
 
 interface BatchRunContext {
@@ -65,7 +181,6 @@ interface BatchRunContext {
   readonly forcedIntent: ForcedRetranslateIntent | null;
   readonly effectiveStyle: TranslationStyle;
   readonly resolvedExpectedPageUrl: string | undefined;
-  readonly contextBefore: string | undefined;
   readonly requestOptions: BatchTranslateOptions;
   hadError: boolean;
 }
@@ -377,11 +492,235 @@ export class BatchExecutor {
     }
   }
 
+  private teardownIneligibleSource(
+    ctx: BatchRunContext,
+    origIdx: number,
+    el: HTMLElement,
+  ): void {
+    const { state, renderer, emitRestoreState, onUnobserveElement, onTeardownIneligible } =
+      this.deps;
+    ctx.completedIndices.add(origIdx);
+    const restoreChanged = onTeardownIneligible
+      ? onTeardownIneligible(el)
+      : teardownTrackedElement(state, renderer, el, onUnobserveElement);
+    if (restoreChanged && state.restoreCacheOnly) {
+      emitRestoreState();
+    }
+  }
+
+  private rescheduleChangedSource(
+    ctx: BatchRunContext,
+    origIdx: number,
+    el: HTMLElement,
+    liveSnap: SourceSnapshot,
+  ): void {
+    const {
+      state,
+      memoryCache,
+      renderer,
+      emitRestoreState,
+      onObserveElement,
+      onRescheduleChanged,
+    } = this.deps;
+    ctx.completedIndices.add(origIdx);
+    state.inFlightSet.delete(el);
+
+    if (onRescheduleChanged) {
+      onRescheduleChanged(el);
+    }
+
+    if (!ctx.isBypass) {
+      const cached = memoryCache.get(
+        liveSnap.formattedText,
+        liveSnap.legacyIdentity,
+        state.sessionTranslationStyle,
+      );
+      if (cached) {
+        setTrackedSource(state, el, liveSnap.formattedText, liveSnap.revision);
+        setRenderedSource(state, el, liveSnap.formattedText, liveSnap.revision);
+        const restoreChanged = state.uncachedRestoredSet.delete(el);
+        renderer.renderTranslation(
+          el,
+          cached.text,
+          {
+            loading: false,
+            streaming: false,
+            isError: false,
+            enableHighlights: cached.markupFormat === 'v1-hl',
+          },
+          state.mode,
+        );
+        const renderedBlock = renderer.getBlock(el);
+        if (renderedBlock && renderedBlock.dataset.lrStale !== undefined) {
+          delete renderedBlock.dataset.lrStale;
+        }
+        if (restoreChanged && state.restoreCacheOnly) {
+          emitRestoreState();
+        }
+        return;
+      }
+    }
+
+    if (isNearViewport(el, renderer.getBlock(el))) {
+      setTrackedSource(state, el, liveSnap.formattedText, liveSnap.revision);
+      if (ctx.isBypass) {
+        state.bypassElements.add(el);
+      }
+      renderer.renderTranslation(
+        el,
+        TRANSLATING_PLACEHOLDER,
+        { loading: true, streaming: false, isError: false },
+        state.mode,
+      );
+      state.pendingSet.add(el);
+      return;
+    }
+
+    renderer.removeBlockAndResetSource(el);
+    clearTrackedSource(state, el);
+    onObserveElement(el);
+  }
+
+  private revalidateLiveItem(
+    ctx: BatchRunContext,
+    origIdx: number,
+  ): 'valid' | 'torn_down' | 'rescheduled' {
+    if (ctx.completedIndices.has(origIdx)) return 'torn_down';
+    const el = ctx.batch[origIdx];
+    if (!el) {
+      ctx.completedIndices.add(origIdx);
+      return 'torn_down';
+    }
+    if (!el.isConnected || !isEligibleReadableElement(el)) {
+      this.teardownIneligibleSource(ctx, origIdx, el);
+      return 'torn_down';
+    }
+    const liveSnap = getElementSourceSnapshot(el, this.deps.state.sessionTranslationStyle);
+    if (!liveSnap.formattedText || !isTranslatableElementText(el, liveSnap.formattedText)) {
+      this.teardownIneligibleSource(ctx, origIdx, el);
+      return 'torn_down';
+    }
+    if (liveSnap.revision !== ctx.batchRevisions[origIdx]) {
+      this.rescheduleChangedSource(ctx, origIdx, el, liveSnap);
+      return 'rescheduled';
+    }
+    return 'valid';
+  }
+
+  private buildLiveContextBefore(
+    survivingElements: HTMLElement[],
+    survivingTexts: string[],
+  ): string | undefined {
+    const { state, memoryCache, renderer, emitRestoreState, onUnobserveElement, onTeardownIneligible } =
+      this.deps;
+    if (survivingElements.length === 0) return undefined;
+
+    const teardownFn =
+      onTeardownIneligible ??
+      ((el: HTMLElement) => teardownTrackedElement(state, renderer, el, onUnobserveElement));
+
+    syncImmediatePrecedingBlockFreshness(
+      survivingElements,
+      state,
+      renderer,
+      emitRestoreState,
+      teardownFn,
+    );
+
+    let contextBefore = buildPrecedingDomContext(
+      survivingElements,
+      state.orderedReadableBlocks,
+      survivingTexts,
+      renderer.getRenderedBlocks(),
+      memoryCache.getGlossary(),
+      state.renderedSourceTextByElement,
+    );
+    if (
+      contextBefore === undefined &&
+      document.body &&
+      !survivingElements.some((el) => state.orderedReadableBlocks.includes(el))
+    ) {
+      state.orderedReadableBlocks = collectReadableBlocks(document.body);
+      syncImmediatePrecedingBlockFreshness(
+        survivingElements,
+        state,
+        renderer,
+        emitRestoreState,
+        teardownFn,
+      );
+      contextBefore = buildPrecedingDomContext(
+        survivingElements,
+        state.orderedReadableBlocks,
+        survivingTexts,
+        renderer.getRenderedBlocks(),
+        memoryCache.getGlossary(),
+        state.renderedSourceTextByElement,
+      );
+    }
+    return contextBefore;
+  }
+
+  private buildLiveCallOptions(
+    ctx: BatchRunContext,
+    contextBefore: string | undefined,
+    legacyTexts: Array<string | undefined> | undefined,
+  ): BatchTranslateOptions {
+    const hasLegacy = Boolean(legacyTexts && legacyTexts.some((t) => t !== undefined));
+    return {
+      ...(ctx.isBypass ? { bypassCache: true } : {}),
+      pageUrl: ctx.capturedPageUrl,
+      ...(ctx.resolvedExpectedPageUrl !== undefined
+        ? { expectedPageUrl: ctx.resolvedExpectedPageUrl }
+        : {}),
+      ...(contextBefore ? { contextBefore } : {}),
+      translationStyle: ctx.effectiveStyle,
+      ...(hasLegacy ? { legacyTexts } : {}),
+      ...(ctx.forcedIntent?.expectedProviderFingerprint !== undefined
+        ? { expectedProviderFingerprint: ctx.forcedIntent.expectedProviderFingerprint }
+        : {}),
+      ...(ctx.forcedIntent?.expectedProfileGeneration !== undefined
+        ? { expectedProfileGeneration: ctx.forcedIntent.expectedProfileGeneration }
+        : {}),
+    };
+  }
+
   private async runDirectBatch(ctx: BatchRunContext): Promise<void> {
     const { emitRestoreState } = this.deps;
+
+    let survivingIndices: number[];
+    let callTexts: string[];
+    let callOptions: BatchTranslateOptions;
+
+    if (ctx.isCacheOnly) {
+      survivingIndices = ctx.batch.map((_el, idx) => idx);
+      callTexts = ctx.texts;
+      callOptions = ctx.requestOptions;
+    } else {
+      survivingIndices = [];
+      callTexts = [];
+      const survivingElements: HTMLElement[] = [];
+      const survivingLegacyTexts: Array<string | undefined> = [];
+      for (let idx = 0; idx < ctx.batch.length; idx += 1) {
+        if (this.revalidateLiveItem(ctx, idx) !== 'valid') continue;
+        survivingIndices.push(idx);
+        callTexts.push(ctx.texts[idx]);
+        survivingElements.push(ctx.batch[idx]);
+        survivingLegacyTexts.push(ctx.legacyTexts?.[idx]);
+      }
+      if (survivingIndices.length === 0) {
+        return;
+      }
+      const freshContextBefore = this.buildLiveContextBefore(survivingElements, callTexts);
+      callOptions = this.buildLiveCallOptions(
+        ctx,
+        freshContextBefore,
+        ctx.legacyTexts ? survivingLegacyTexts : undefined,
+      );
+    }
+
     const { translations, markupFormats: batchMarkupFormats } = await this.invokeProvider(
       ctx,
-      ctx.texts,
+      callTexts,
       (
         ...progressArgs: [
           index: number,
@@ -390,31 +729,34 @@ export class BatchExecutor {
           markupFormat?: TranslationMarkupFormat,
         ]
       ) => {
-        const [idx, text, done, progressMarkupFormat] = progressArgs;
-        if (!this.isSessionActive(ctx.gen, ctx.signal) || !ctx.batch[idx]) return;
+        const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+        const origIdx = survivingIndices[subIdx];
+        if (origIdx === undefined || !this.isSessionActive(ctx.gen, ctx.signal) || !ctx.batch[origIdx]) {
+          return;
+        }
 
         const resolvedFormat = resolveProgressMarkupFormat(
           progressArgs.length,
           progressMarkupFormat,
         );
         if (done) {
-          if (this.finalizeBlock(ctx, idx, text, resolvedFormat)) {
+          if (this.finalizeBlock(ctx, origIdx, text, resolvedFormat)) {
             emitRestoreState();
           }
           return;
         }
-        this.renderStreamingBlock(ctx, idx, text, resolvedFormat === 'v1-hl');
+        this.renderStreamingBlock(ctx, origIdx, text, resolvedFormat === 'v1-hl');
       },
-      ctx.requestOptions,
+      callOptions,
     );
 
     if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
 
     let restoreStateChanged = false;
-    ctx.batch.forEach((_el, idx) => {
-      if (ctx.completedIndices.has(idx)) return;
-      const resolvedFormat = resolveArrayMarkupFormat(batchMarkupFormats, idx);
-      if (this.finalizeBlock(ctx, idx, translations[idx] ?? '', resolvedFormat)) {
+    survivingIndices.forEach((origIdx, subIdx) => {
+      if (ctx.completedIndices.has(origIdx)) return;
+      const resolvedFormat = resolveArrayMarkupFormat(batchMarkupFormats, subIdx);
+      if (this.finalizeBlock(ctx, origIdx, translations[subIdx] ?? '', resolvedFormat)) {
         restoreStateChanged = true;
       }
     });
@@ -587,7 +929,7 @@ export class BatchExecutor {
   }
 
   private async runLiveSplitBatch(ctx: BatchRunContext): Promise<void> {
-    const { emitRestoreState } = this.deps;
+    const { state, config, emitRestoreState, onDrainQueue } = this.deps;
 
     if (!ctx.isBypass) {
       const longCacheIndices: number[] = [];
@@ -610,8 +952,16 @@ export class BatchExecutor {
     const blockStates = new Map<number, SplitBlockState>();
     const workItems: WorkChunkItem[] = [];
 
+    let didRescheduleAfterAwait = false;
     for (let origIdx = 0; origIdx < ctx.batch.length; origIdx += 1) {
       if (ctx.completedIndices.has(origIdx)) continue;
+      const verdict = this.revalidateLiveItem(ctx, origIdx);
+      if (verdict !== 'valid') {
+        if (verdict === 'rescheduled') {
+          didRescheduleAfterAwait = true;
+        }
+        continue;
+      }
       const src = ctx.texts[origIdx];
       if (src.length <= LONG_BLOCK_SPLIT_TARGET && src.length <= MAX_BATCH_ITEM_CHARS) {
         blockStates.set(origIdx, createSplitBlockState(origIdx, [src], false));
@@ -641,25 +991,51 @@ export class BatchExecutor {
     for (let subBatchIdx = 0; subBatchIdx < subBatches.length; subBatchIdx += 1) {
       if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
       const subBatch = subBatches[subBatchIdx];
-      const subTexts = subBatch.map((w) => w.text);
-      const subLegacyTexts = subBatch.map((w) => w.legacyText);
-      const hasSubLegacy = subLegacyTexts.some((t) => t !== undefined);
-      const subOptions: BatchTranslateOptions = {
-        ...(ctx.isBypass ? { bypassCache: true } : {}),
-        pageUrl: ctx.capturedPageUrl,
-        ...(ctx.resolvedExpectedPageUrl !== undefined
-          ? { expectedPageUrl: ctx.resolvedExpectedPageUrl }
-          : {}),
-        ...(subBatchIdx === 0 && ctx.contextBefore ? { contextBefore: ctx.contextBefore } : {}),
-        translationStyle: ctx.effectiveStyle,
-        ...(hasSubLegacy ? { legacyTexts: subLegacyTexts } : {}),
-        ...(ctx.forcedIntent?.expectedProviderFingerprint !== undefined
-          ? { expectedProviderFingerprint: ctx.forcedIntent.expectedProviderFingerprint }
-          : {}),
-        ...(ctx.forcedIntent?.expectedProfileGeneration !== undefined
-          ? { expectedProfileGeneration: ctx.forcedIntent.expectedProfileGeneration }
-          : {}),
-      };
+      const verdictByOrigIdx = new Map<number, boolean>();
+      const survivingSubBatch: WorkChunkItem[] = [];
+      const survivingElements: HTMLElement[] = [];
+      const seenElements = new Set<number>();
+
+      for (const item of subBatch) {
+        let valid = verdictByOrigIdx.get(item.origIdx);
+        if (valid === undefined) {
+          const verdict = this.revalidateLiveItem(ctx, item.origIdx);
+          valid = verdict === 'valid';
+          if (verdict === 'rescheduled') {
+            didRescheduleAfterAwait = true;
+          }
+          if (!valid) {
+            blockStates.delete(item.origIdx);
+          }
+          verdictByOrigIdx.set(item.origIdx, valid);
+        }
+        if (valid) {
+          survivingSubBatch.push(item);
+          if (!seenElements.has(item.origIdx)) {
+            seenElements.add(item.origIdx);
+            survivingElements.push(ctx.batch[item.origIdx]);
+          }
+        }
+      }
+
+      if (survivingSubBatch.length === 0) {
+        continue;
+      }
+
+      if (
+        didRescheduleAfterAwait &&
+        state.pendingSet.size > 0 &&
+        state.activeBatches < config.maxConcurrent
+      ) {
+        didRescheduleAfterAwait = false;
+        onDrainQueue();
+        if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
+      }
+
+      const subTexts = survivingSubBatch.map((w) => w.text);
+      const subLegacyTexts = survivingSubBatch.map((w) => w.legacyText);
+      const freshContextBefore = this.buildLiveContextBefore(survivingElements, subTexts);
+      const subOptions = this.buildLiveCallOptions(ctx, freshContextBefore, subLegacyTexts);
 
       const { translations, markupFormats: subMarkupFormats } = await this.invokeProvider(
         ctx,
@@ -667,7 +1043,7 @@ export class BatchExecutor {
         (...progressArgs) => {
           const [subIdx, text, done, progressMarkupFormat] = progressArgs;
           if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
-          const item = subBatch[subIdx];
+          const item = survivingSubBatch[subIdx];
           if (!item) return;
           const blockState = blockStates.get(item.origIdx);
           if (!blockState) return;
@@ -712,7 +1088,7 @@ export class BatchExecutor {
       const touchedSplitStates = new Set<SplitBlockState>();
       let subRestoreChanged = false;
 
-      subBatch.forEach((item, subIdx) => {
+      survivingSubBatch.forEach((item, subIdx) => {
         const blockState = blockStates.get(item.origIdx);
         if (!blockState || blockState.done[item.chunkIdx]) return;
         const resolvedFormat = resolveArrayMarkupFormat(subMarkupFormats, subIdx);
@@ -860,31 +1236,6 @@ export class BatchExecutor {
       forcedIntent?.expectedPageUrl ?? (capturedPageUrl ? capturedPageUrl : undefined);
     const legacyTexts = buildLegacyLookupTexts(texts, legacyIdentities, effectiveStyle);
 
-    let contextBefore: string | undefined;
-    if (!isCacheOnly) {
-      contextBefore = buildPrecedingDomContext(
-        batch,
-        state.orderedReadableBlocks,
-        texts,
-        renderer.getRenderedBlocks(),
-        memoryCache.getGlossary(),
-      );
-      if (
-        contextBefore === undefined &&
-        document.body &&
-        !batch.some((el) => state.orderedReadableBlocks.includes(el))
-      ) {
-        state.orderedReadableBlocks = collectReadableBlocks(document.body);
-        contextBefore = buildPrecedingDomContext(
-          batch,
-          state.orderedReadableBlocks,
-          texts,
-          renderer.getRenderedBlocks(),
-          memoryCache.getGlossary(),
-        );
-      }
-    }
-
     const requestOptions: BatchTranslateOptions = {
       ...(isCacheOnly ? { cacheOnly: true } : {}),
       ...(isBypass ? { bypassCache: true } : {}),
@@ -892,7 +1243,6 @@ export class BatchExecutor {
       ...(resolvedExpectedPageUrl !== undefined
         ? { expectedPageUrl: resolvedExpectedPageUrl }
         : {}),
-      ...(contextBefore ? { contextBefore } : {}),
       translationStyle: effectiveStyle,
       ...(legacyTexts ? { legacyTexts } : {}),
       ...(forcedIntent?.expectedProviderFingerprint !== undefined
@@ -920,7 +1270,6 @@ export class BatchExecutor {
       forcedIntent,
       effectiveStyle,
       resolvedExpectedPageUrl,
-      contextBefore,
       requestOptions,
       hadError: false,
     };
