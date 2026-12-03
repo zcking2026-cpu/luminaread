@@ -11,7 +11,7 @@ import type {
   TabWordView,
 } from '../shared/types/messages';
 import type { ProviderConfig, PublicSettingsPatch } from '../shared/types/settings';
-import { importBundleFromJson } from '../shared/utils/export';
+import { importBundleFromJson } from '../storage/notebook-import-repo';
 import { isSenseDue, selectDueSense } from '../shared/utils/mastery';
 import { finalizeSectionedTranslationStream } from '../shared/utils/stream-parser';
 import { normalizePageUrl } from '../shared/utils/url';

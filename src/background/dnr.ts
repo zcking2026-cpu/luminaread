@@ -1,3 +1,4 @@
+import { AppError } from '../shared/errors';
 import type {
   ProviderConfig,
   PublicProviderConfig,
@@ -29,11 +30,11 @@ export interface SyncOriginStripRulesOptions {
   sweepAllTempRules?: boolean;
 }
 
-export class DnrConflictBusyError extends Error {
-  readonly code = 'DNR_CONFLICT_BUSY' as const;
+export class DnrConflictBusyError extends AppError {
+  declare readonly code: 'DNR_CONFLICT_BUSY';
 
   constructor(message = '当前存在使用相同端点的进行中请求，请稍后再试。') {
-    super(message);
+    super('DNR_CONFLICT_BUSY', message, { retryable: true });
     this.name = 'DnrConflictBusyError';
   }
 }

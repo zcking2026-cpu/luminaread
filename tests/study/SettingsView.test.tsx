@@ -11,7 +11,7 @@ import {
 } from '../../src/shared/types/settings';
 import type { PermissionStateSnapshot } from '../../src/shared/types/messages';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
-import type { GlobalUsageSummary } from '../../src/storage/usage-repo';
+import type { GlobalUsageSummary } from '../../src/shared/types/usage';
 
 function makeAdminSettings(overrides: Partial<AdminSettingsView> = {}): AdminSettingsView {
   return {

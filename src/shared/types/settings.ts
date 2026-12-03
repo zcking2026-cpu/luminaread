@@ -1,4 +1,4 @@
-import type { ModelPrice } from '../utils/pricing';
+import type { ModelPrice } from './pricing';
 
 export const LEGACY_SETTINGS_STORAGE_KEY = 'luminaread_settings_v1';
 export const PUBLIC_SETTINGS_STORAGE_KEY = 'luminaread_public_settings_v2';

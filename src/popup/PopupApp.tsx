@@ -14,7 +14,7 @@ import {
 } from '../shared/types/settings';
 import { formatPricingCostLabel, formatTokenCount } from '../shared/utils/pricing';
 import { normalizeOriginPattern } from '../shared/validation/url-security';
-import { createEmptyPageUsageSummary, type PageUsageSummary } from '../storage/usage-repo';
+import { createEmptyPageUsageSummary, type PageUsageSummary } from '../shared/types/usage';
 
 const DEFAULT_ADMIN_SETTINGS: AdminSettingsView = {
   ...DEFAULT_PUBLIC_SETTINGS,

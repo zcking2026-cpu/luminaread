@@ -19,7 +19,7 @@ import type {
   TranslationStyle,
 } from './settings';
 import type { PuzzleType, SentencePuzzle } from './puzzle';
-import type { UsageLogEntry } from '../../storage/db';
+import type { UsageLogEntry } from './usage';
 
 export interface ParsedWordPayload {
   lemma: string;

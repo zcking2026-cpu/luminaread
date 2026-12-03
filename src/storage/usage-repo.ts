@@ -1,62 +1,25 @@
-import type { PageUsagePricingStatus } from '../shared/utils/pricing';
-import { normalizePageUrl } from '../shared/utils/url';
+import type { PageUsagePricingStatus } from '../shared/types/pricing';
 import {
-  getDb,
+  createEmptyPageUsageSummary,
+  type GlobalUsageSummary,
+  type PageUsageSummary,
   type UsageLogEntry,
-  type UsageRollupRecord,
-} from './db';
+} from '../shared/types/usage';
+import { normalizePageUrl } from '../shared/utils/url';
+import { getDb, type UsageRollupRecord } from './db';
+
+export { createEmptyPageUsageSummary, type GlobalUsageSummary, type PageUsageSummary };
 
 export const MAX_USAGE_LOG_ENTRIES = 2000;
 export const MAX_CACHE_ONLY_PAGE_ROLLUPS = 2000;
 
 const GLOBAL_ROLLUP_KEY = '__global__';
 
-export interface PageUsageSummary {
-  pageUrl: string;
-  pageTitle: string;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  estimatedCostUsd: number;
-  pricingStatus: PageUsagePricingStatus;
-  requestCount: number;
-  cacheHitCount: number;
-  savedEstimatedTokens: number;
-  usageSource: 'api' | 'estimated' | 'mixed' | 'none';
-  unknownOutcomeCount: number;
-  lastModel: string;
-  lastUpdatedAt: number;
-}
-
-export interface GlobalUsageSummary {
-  totals: PageUsageSummary;
-  pages: PageUsageSummary[];
-}
-
 function makeUsageLogId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `usage_${crypto.randomUUID()}`;
   }
   return `usage_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-export function createEmptyPageUsageSummary(pageUrl = ''): PageUsageSummary {
-  return {
-    pageUrl,
-    pageTitle: '',
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-    estimatedCostUsd: 0,
-    pricingStatus: 'none',
-    requestCount: 0,
-    cacheHitCount: 0,
-    savedEstimatedTokens: 0,
-    usageSource: 'none',
-    unknownOutcomeCount: 0,
-    lastModel: '',
-    lastUpdatedAt: 0,
-  };
 }
 
 export function derivePageUsageSummary(

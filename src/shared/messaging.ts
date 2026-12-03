@@ -1,4 +1,4 @@
-import type { UsageLogEntry } from '../storage/db';
+import type { UsageLogEntry } from './types/usage';
 import type { TranslationMarkupFormat } from './types/settings';
 import type {
   RuntimeRequest,

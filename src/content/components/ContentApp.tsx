@@ -14,7 +14,7 @@ import type { ContentPublicSettings, TranslationStyle } from '../../shared/types
 import { classifySelection, normalizeLemma } from '../../shared/utils/text';
 import { normalizePageUrl } from '../../shared/utils/url';
 import { MAX_PAGE_TITLE_CHARS } from '../../shared/validation/limits';
-import type { PageUsageSummary } from '../../storage/usage-repo';
+import type { PageUsageSummary } from '../../shared/types/usage';
 import type {
   BatchUsageCallbackPayload,
   ForcedRetranslateIntent,

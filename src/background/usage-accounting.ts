@@ -1,12 +1,12 @@
-import type { TokenUsage } from '../llm/types';
+import type { TokenUsage } from '../shared/types/llm';
 import type { ProviderConfig, Settings } from '../shared/types/settings';
+import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
 import {
   calculateUsageCostUsd,
   estimateSavedParagraphTokens,
   resolveModelPrice,
 } from '../shared/utils/pricing';
 import { normalizePageUrl } from '../shared/utils/url';
-import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
 import { recordUsageEvent } from '../storage/usage-repo';
 
 export const ZERO_API_USAGE: TokenUsage = {
@@ -25,8 +25,8 @@ function makeFallbackEntryId(): string {
 
 function isTestEnvironment(): boolean {
   return (
-    process.env.NODE_ENV === 'test' ||
-    (typeof process !== 'undefined' && Boolean(process.env?.VITEST))
+    typeof process !== 'undefined' &&
+    (process.env?.NODE_ENV === 'test' || Boolean(process.env?.VITEST))
   );
 }
 

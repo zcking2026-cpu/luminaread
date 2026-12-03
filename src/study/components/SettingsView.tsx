@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ModelInfo } from '../../llm/types';
 import { sendBgMessage } from '../../shared/messaging';
+import type { ModelInfo } from '../../shared/types/llm';
 import type { PermissionStateSnapshot } from '../../shared/types/messages';
 import {
   DEFAULT_PUBLIC_SETTINGS,
@@ -16,6 +16,10 @@ import {
   type SiteAutoAttachSettings,
 } from '../../shared/types/settings';
 import {
+  createEmptyPageUsageSummary,
+  type GlobalUsageSummary,
+} from '../../shared/types/usage';
+import {
   formatPricingCostLabel,
   formatTokenCount,
   resolveModelPrice,
@@ -23,10 +27,6 @@ import {
 } from '../../shared/utils/pricing';
 import { makeProviderFingerprint } from '../../shared/utils/url';
 import { validateLlmBaseUrl } from '../../shared/validation/url-security';
-import {
-  createEmptyPageUsageSummary,
-  type GlobalUsageSummary,
-} from '../../storage/usage-repo';
 
 export interface SettingsViewProps {
   onSettingsChanged?: (settings: AdminSettingsView | PublicSettings) => void;

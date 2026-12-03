@@ -1,17 +1,13 @@
+import type {
+  ModelPrice,
+  PageUsagePricingStatus,
+  PricingStatus,
+  ResolvedModelPrice,
+} from '../types/pricing';
 import type { ProviderConfig } from '../types/settings';
 import { makeProviderFingerprint } from './url';
 
-export type PricingStatus = 'priced' | 'local-free' | 'unpriced';
-export type PageUsagePricingStatus = PricingStatus | 'mixed' | 'none';
-
-export interface ModelPrice {
-  inputPerMillionUsd: number;
-  outputPerMillionUsd: number;
-}
-
-export interface ResolvedModelPrice extends ModelPrice {
-  pricingStatus: PricingStatus;
-}
+export type { ModelPrice, PageUsagePricingStatus, PricingStatus, ResolvedModelPrice };
 
 export const BUILTIN_MODEL_PRICING: Readonly<Record<string, ModelPrice>> = {
   'gpt-4o-mini': { inputPerMillionUsd: 0.15, outputPerMillionUsd: 0.6 },

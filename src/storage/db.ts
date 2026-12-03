@@ -2,7 +2,9 @@ import { openDB, deleteDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { ReviewLog, SentenceEntry, WordEntry } from '../shared/types/models';
 import type { TranslationMarkupFormat, TranslationStyle } from '../shared/types/settings';
-import type { PricingStatus } from '../shared/utils/pricing';
+import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
+
+export type { UsageLogEntry, UsageRequestKind };
 
 export const DB_NAME = 'luminaread-db';
 export const DB_VERSION = 3;
@@ -74,35 +76,6 @@ export interface UsageRollupRecord {
   savedEstimatedTokens: number;
   lastModel: string;
   lastUpdatedAt: number;
-}
-
-export type UsageRequestKind =
-  | 'TRANSLATE_BATCH'
-  | 'QUICK_TRANSLATE'
-  | 'WORD_LOOKUP'
-  | 'SENTENCE_DISSECT'
-  | 'FOLLOW_UP'
-  | 'GENERATE_PUZZLE'
-  | 'IMITATION_FEEDBACK'
-  | 'TEST_CONNECTION';
-
-export interface UsageLogEntry {
-  id: string;
-  pageUrl: string;
-  pageTitle: string;
-  model: string;
-  kind: UsageRequestKind;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  usageSource: 'api' | 'estimated';
-  estimatedCostUsd: number;
-  pricingStatus: PricingStatus;
-  cacheHitCount: number;
-  savedEstimatedTokens: number;
-  partialOrFailed?: boolean;
-  unknownOutcome?: boolean;
-  createdAt: number;
 }
 
 export interface LuminaSchema extends DBSchema {

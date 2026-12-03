@@ -32,7 +32,7 @@ import {
 import { makeProviderFingerprint } from '../shared/utils/url';
 import { validateStreamRequest } from '../shared/validation/runtime-schemas';
 import { sanitizeHttpUrl } from '../shared/validation/url-security';
-import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
+import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
 import { getPageScopedCachedTranslations } from '../storage/page-state-repo';
 import { appendSentenceFollowUp, upsertSentence } from '../storage/sentence-repo';
 import {

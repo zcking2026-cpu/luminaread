@@ -1,43 +1,23 @@
+import { AppError } from '../shared/errors';
+import type {
+  LlmErrorCode,
+  LlmMessage,
+  ModelInfo,
+  RawUsage,
+  TokenUsage,
+} from '../shared/types/llm';
 import type { ProviderConfig } from '../shared/types/settings';
 
-export interface LlmMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
-}
+export type { LlmErrorCode, LlmMessage, ModelInfo, RawUsage, TokenUsage };
 
-export interface RawUsage {
-  promptTokens?: number;
-  completionTokens?: number;
-  thinkingTokens?: number;
-  cacheCreationInputTokens?: number;
-  cacheReadInputTokens?: number;
-  totalTokens?: number;
-}
+const RETRYABLE_LLM_ERROR_CODES = new Set<LlmErrorCode>([
+  'RATE_LIMIT',
+  'NETWORK_ERROR',
+  'TIMEOUT',
+]);
 
-export interface TokenUsage {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  source: 'api' | 'estimated';
-  unknownOutcome?: boolean;
-}
-
-export type LlmErrorCode =
-  | 'MISSING_CONFIG'
-  | 'INVALID_URL'
-  | 'PERMISSION_DENIED'
-  | 'RESPONSE_TOO_LARGE'
-  | 'AUTH_ERROR'
-  | 'FORBIDDEN_ORIGIN'
-  | 'RATE_LIMIT'
-  | 'NETWORK_ERROR'
-  | 'TIMEOUT'
-  | 'ABORTED'
-  | 'PROVIDER_ERROR';
-
-export class LlmError extends Error {
-  readonly code: LlmErrorCode;
-  readonly status?: number;
+export class LlmError extends AppError {
+  declare readonly code: LlmErrorCode;
   readonly partialUsage?: TokenUsage;
 
   constructor(
@@ -46,10 +26,11 @@ export class LlmError extends Error {
     status?: number,
     partialUsage?: TokenUsage,
   ) {
-    super(message);
+    super(code, message, {
+      status,
+      retryable: RETRYABLE_LLM_ERROR_CODES.has(code),
+    });
     this.name = 'LlmError';
-    this.code = code;
-    this.status = status;
     this.partialUsage = partialUsage;
   }
 }
@@ -61,11 +42,6 @@ export interface StreamOptions {
   onDelta?: (delta: string) => void;
   onUsage?: (usage: RawUsage) => void;
   onResponseAccepted?: () => void;
-}
-
-export interface ModelInfo {
-  id: string;
-  label?: string;
 }
 
 export interface LlmAdapter {

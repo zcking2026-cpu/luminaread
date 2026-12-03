@@ -5,10 +5,9 @@ import {
   exportToJson,
   exportToMarkdown,
   formatMarkdownSafeLink,
-  importBundle,
-  importBundleFromJson,
   type ExportBundle,
 } from '../../src/shared/utils/export';
+import { importBundle, importBundleFromJson } from '../../src/storage/notebook-import-repo';
 import {
   MAX_EXPORT_BUNDLE_BYTES,
   MAX_FOLLOWUP_HISTORY_TURNS,
