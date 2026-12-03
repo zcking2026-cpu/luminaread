@@ -31,6 +31,7 @@ import { appendSentenceFollowUp, upsertSentence } from '../storage/sentence-repo
 import { loadSettings } from '../storage/settings-store';
 import { appendWordFollowUp, upsertWordSense } from '../storage/word-repo';
 import { commitBatchCache, prepareBatchTranslation } from './batch-cache';
+import { buildEffectiveBatchContext } from './batch-context';
 import {
   resolveAuthoritativePageUrl,
   resolveNotebookSourceUrl,
@@ -596,9 +597,20 @@ export function attachStreamPort(port: chrome.runtime.Port): void {
           const emittedCompleted = new Set<number>();
           const lastPartialByLocal = new Map<number, string>();
           let raw = '';
+          const effectiveContextBefore = buildEffectiveBatchContext(
+            req.contextBefore,
+            req.texts,
+            missingIndices,
+            cachedMap,
+          );
 
           const { text: fullRaw, usage } = await translationClient.streamChatWithUsage(
-            buildSectionedBatchMessages(missingTexts, req.pageTitle, translationStyle),
+            buildSectionedBatchMessages(
+              missingTexts,
+              req.pageTitle,
+              translationStyle,
+              effectiveContextBefore,
+            ),
             {
               signal,
               temperature: 0.2,

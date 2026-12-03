@@ -46,6 +46,7 @@ import {
   upsertWordSense,
 } from '../storage/word-repo';
 import { commitBatchCache, prepareBatchTranslation } from './batch-cache';
+import { buildEffectiveBatchContext } from './batch-context';
 import { syncOriginStripRules } from './dnr';
 import {
   isTrustedExtensionSurface,
@@ -284,6 +285,12 @@ export async function handleRuntimeMessage(
         }
 
         const client = createLlmClient(provider);
+        const effectiveContextBefore = buildEffectiveBatchContext(
+          message.contextBefore,
+          message.texts,
+          prepared.missingIndices,
+          prepared.cachedMap,
+        );
         let raw: string;
         let usage: TokenUsage;
         try {
@@ -292,6 +299,7 @@ export async function handleRuntimeMessage(
               prepared.missingTexts,
               message.pageTitle,
               prepared.translationStyle,
+              effectiveContextBefore,
             ),
             { temperature: 0.2 },
           );

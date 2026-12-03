@@ -331,15 +331,23 @@ describe('background stream-handler', () => {
       expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
     });
 
-    // Only missing paragraphs (1, 3, 4) should be sent as <<<P1>>>..<<<P3>>>
+    // Only missing paragraphs (1, 3, 4) should be sent inside <untrusted_source> as <<<P1>>>..<<<P3>>>;
+    // adjacent cached paragraphs (0, 2) may appear ONLY in read-only <untrusted_context> for continuity.
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const reqBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
     const userPrompt: string = reqBody.messages[1].content;
-    expect(userPrompt).toContain('<<<P1>>>\nPara 1');
-    expect(userPrompt).toContain('<<<P2>>>\nPara 3');
-    expect(userPrompt).toContain('<<<P3>>>\nPara 4');
-    expect(userPrompt).not.toContain('Para 0');
-    expect(userPrompt).not.toContain('Para 2');
+    const sourceMatch = userPrompt.match(/<untrusted_source>([\s\S]*?)<\/untrusted_source>/);
+    const sourcePayload = sourceMatch?.[1] ?? '';
+    expect(sourcePayload).toContain('<<<P1>>>\nPara 1');
+    expect(sourcePayload).toContain('<<<P2>>>\nPara 3');
+    expect(sourcePayload).toContain('<<<P3>>>\nPara 4');
+    expect(sourcePayload).not.toContain('Para 0');
+    expect(sourcePayload).not.toContain('Para 2');
+    expect(sourcePayload).not.toContain('Para 5');
+    expect(userPrompt).toContain('<untrusted_context>');
+    expect(userPrompt).toContain('[Prev] Para 0');
+    expect(userPrompt).toContain('[Prev ZH] 缓存段0');
+    expect(userPrompt).toContain('[Before P2] Para 2');
     expect(userPrompt).not.toContain('Para 5');
 
     const progress = mock.posted.filter(
@@ -1739,6 +1747,82 @@ describe('background stream-handler', () => {
       ).toEqual(['v1-hl']);
 
       expect(createClientSpy).not.toHaveBeenCalled();
+    } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('forwards DOM contextBefore, cached leading Chinese continuity, and extracted [Terms] into <untrusted_context> for missing sections', async () => {
+    const pageUrl = 'https://example.com/cot-context-test';
+    const prevPara =
+      'One-shot prompting asks the model to follow one worked example before answering.';
+    const missingPara = 'This method keeps one-shot prompts reliable on multi-step security triage.';
+
+    // Pre-seed prevPara as cached so the live batch only sends missingPara to the LLM
+    const snap = await getCacheEpochSnapshot(pageUrl, 'standard');
+    await commitBatchTranslationsAtomic({
+      pageUrl,
+      pageTitle: 'Prompting Guide',
+      provider: DEFAULT_SETTINGS.primaryProvider,
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: prevPara,
+          translation: '单示例提示（One-shot）会在作答前给模型看 1 个完整例子。',
+        },
+      ],
+      bypassCache: false,
+      startGlobalClearVersion: snap.startGlobalClearVersion,
+      startNextEpoch: snap.startNextEpoch,
+      startPageEpoch: snap.startPageEpoch,
+      startStyleEpoch: snap.startStyleEpoch,
+      startProfileGeneration: snap.startProfileGeneration,
+      startProviderFingerprint: snap.existingProviderFingerprint,
+    });
+
+    let capturedMessages: Array<{ role: string; content: string }> = [];
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
+      () =>
+        ({
+          streamChatWithUsage: vi.fn(
+            async (
+              messages: Array<{ role: string; content: string }>,
+              opts?: { onDelta?: (chunk: string) => void },
+            ) => {
+              capturedMessages = messages;
+              const out = '<<<P1>>>\n这种单示例提示（One-shot）方法能让多步安全初筛更稳定。';
+              opts?.onDelta?.(out);
+              return { text: out, usage: { promptTokens: 80, completionTokens: 30, totalTokens: 110 } };
+            },
+          ),
+        }) as unknown as ReturnType<typeof llmClientModule.createLlmClient>,
+    );
+
+    try {
+      const mock = createMockPort();
+      attachStreamPort(mock.port);
+      mock.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: [prevPara, missingPara],
+        pageTitle: 'Prompting Guide',
+        pageUrl,
+        contextBefore: '[Heading] One-Shot Prompting',
+        translationStyle: 'standard',
+      });
+
+      await vi.waitFor(() => {
+        expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+
+      expect(capturedMessages).toHaveLength(2);
+      expect(capturedMessages[0].content).toContain('CONTEXT DIGESTION, COREFERENCE & ARTICLE-WIDE CONSISTENCY');
+      expect(capturedMessages[1].content).toContain('<untrusted_context>');
+      expect(capturedMessages[1].content).toContain('[Heading] One-Shot Prompting');
+      expect(capturedMessages[1].content).toContain(prevPara);
+      expect(capturedMessages[1].content).toContain('[Prev ZH] 单示例提示（One-shot）会在作答前给模型看 1 个完整例子。');
+      expect(capturedMessages[1].content).toContain('[Terms] One-shot => 单示例提示');
+      expect(capturedMessages[1].content).toContain(`<<<P1>>>\n${missingPara}`);
+      expect(capturedMessages[1].content).not.toContain('<<<P2>>>');
     } finally {
       createClientSpy.mockRestore();
     }

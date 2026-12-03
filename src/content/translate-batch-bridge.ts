@@ -39,6 +39,7 @@ export function createTranslateBatchStreamBridge(
           ...(options?.legacyTexts ? { legacyTexts: options.legacyTexts } : {}),
           pageTitle,
           pageUrl: options?.pageUrl ?? getPageUrl(),
+          ...(options?.contextBefore ? { contextBefore: options.contextBefore } : {}),
           ...(options?.expectedPageUrl !== undefined
             ? { expectedPageUrl: options.expectedPageUrl }
             : {}),

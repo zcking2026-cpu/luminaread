@@ -88,6 +88,7 @@ export type RuntimeRequest =
       texts: string[];
       pageTitle: string;
       pageUrl?: string;
+      contextBefore?: string;
       bypassCache?: boolean;
       translationStyle?: TranslationStyle;
     }
@@ -198,6 +199,7 @@ export type StreamRequest =
       legacyTexts?: Array<string | undefined>;
       pageTitle: string;
       pageUrl?: string;
+      contextBefore?: string;
       expectedPageUrl?: string;
       cacheOnly?: boolean;
       bypassCache?: boolean;

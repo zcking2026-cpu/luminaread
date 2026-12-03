@@ -3175,4 +3175,81 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
 
     translator.destroy();
   });
+
+  it('attaches preceding DOM section heading and prior blocks as contextBefore without bleeding across H2 section boundaries', async () => {
+    document.body.innerHTML = `
+      <main>
+        <h1 id="h1-title">Prompt Engineering Fundamentals</h1>
+        <h2 id="h2-temp">Temperature Control</h2>
+        <p id="p-temp-1">Temperature controls how randomly the model selects the next token during generation.</p>
+        <h2 id="h2-cot">Chain-of-Thought Prompting</h2>
+        <p id="p-cot-1">Chain-of-thought prompting instructs the model to write intermediate reasoning steps before answering.</p>
+        <h3 id="h3-why">Why It Matters</h3>
+        <p id="p-cot-2">This method dramatically improves accuracy on multi-step security triage tasks.</p>
+      </main>
+    `;
+
+    const receivedContexts: Array<{ texts: string[]; contextBefore?: string }> = [];
+    const translateBatch = vi.fn(
+      async (texts: string[], _title: string, _signal: AbortSignal, options?: BatchTranslateOptions) => {
+        receivedContexts.push({ texts, contextBefore: options?.contextBefore });
+        return texts.map((t) =>
+          t.includes('Chain-of-thought prompting instructs')
+            ? '思维链提示（Chain-of-Thought）要求模型先写出推理步骤。'
+            : `译：${t}`,
+        );
+      },
+    );
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle', batchSize: 4 });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const h1 = document.getElementById('h1-title')!;
+    const pCot2 = document.getElementById('p-cot-2')!;
+    const pCot1 = document.getElementById('p-cot-1')!;
+
+    // 1. Top block on the page has no preceding context
+    obs.callback(
+      [{ target: h1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(receivedContexts).toHaveLength(1);
+    });
+    expect(receivedContexts[0].contextBefore).toBeUndefined();
+
+    // 2. First paragraph directly under H2 ("Chain-of-Thought Prompting") gets H1 + H2 headings,
+    //    and stops before crossing H2 so the prior section's paragraph does not bleed in.
+    obs.callback(
+      [{ target: pCot1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(receivedContexts).toHaveLength(2);
+    });
+    const cot1Ctx = receivedContexts[1].contextBefore ?? '';
+    expect(cot1Ctx).toContain('[Heading] Prompt Engineering Fundamentals');
+    expect(cot1Ctx).toContain('[Heading] Chain-of-Thought Prompting');
+    expect(cot1Ctx).not.toContain('Temperature controls how randomly');
+
+    // 3. Later paragraph under H3 inside H2 receives H2 + H3 headings, preceding English block,
+    //    rendered Chinese continuity ([Prev ZH]), AND page-wide established [Terms],
+    //    while still excluding earlier H2 ("Temperature Control") prose!
+    obs.callback(
+      [{ target: pCot2, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(receivedContexts).toHaveLength(3);
+    });
+    const cot2Ctx = receivedContexts[2].contextBefore ?? '';
+    expect(cot2Ctx).toContain('[Heading] Chain-of-Thought Prompting');
+    expect(cot2Ctx).toContain('[Heading] Why It Matters');
+    expect(cot2Ctx).toContain('[Prev] Chain-of-thought prompting instructs');
+    expect(cot2Ctx).toContain('[Prev ZH] 思维链提示（Chain-of-Thought）要求模型先写出推理步骤。');
+    expect(cot2Ctx).toContain('[Terms] Chain-of-Thought => 思维链提示');
+    expect(cot2Ctx).not.toContain('Temperature controls how randomly');
+
+    translator.destroy();
+  });
 });

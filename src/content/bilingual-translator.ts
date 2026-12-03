@@ -4,6 +4,12 @@ import type {
   TranslationMarkupFormat,
   TranslationStyle,
 } from '../shared/types/settings';
+import {
+  extractTermPairs,
+  formatTermsContextLine,
+  selectRelevantTerms,
+  type TermPair,
+} from '../shared/utils/glossary';
 import { parseSafeInlineMarkup } from '../shared/utils/inline-markup';
 import { isTranslatableProseText, isTranslatableTableCellText } from '../shared/utils/text';
 import { normalizePageUrl } from '../shared/utils/url';
@@ -26,6 +32,7 @@ export interface BatchTranslateOptions {
   cacheOnly?: boolean;
   bypassCache?: boolean;
   pageUrl?: string;
+  contextBefore?: string;
   expectedPageUrl?: string;
   translationStyle?: TranslationStyle;
   expectedProviderFingerprint?: string;
@@ -705,6 +712,135 @@ function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] 
   return allBlocks.filter((el) => keptSet.has(el));
 }
 
+const MAX_DOM_CONTEXT_CHARS = 900;
+const MAX_HEADING_CONTEXT_CHARS = 120;
+const MAX_PREV_BLOCK_CONTEXT_CHARS = 220;
+const MAX_PREV_ZH_CONTEXT_CHARS = 180;
+const MAX_PAGE_GLOSSARY_TERMS = 24;
+
+function compactContextSnippet(raw: string, maxChars: number): string {
+  const cleaned = raw
+    .replace(/\[\[\/?hl\]\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  const slice = cleaned.slice(0, maxChars - 1);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(maxChars * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
+}
+
+function getHeadingLevel(el: HTMLElement): number | null {
+  if (!HEADING_TAGS.has(el.tagName)) return null;
+  return Number(el.tagName[1]);
+}
+
+function buildPrecedingDomContext(
+  batch: HTMLElement[],
+  orderedBlocks: HTMLElement[],
+  batchTexts: string[],
+  renderedBlocks: ReadonlyMap<HTMLElement, HTMLElement>,
+  pageGlossary: ReadonlyMap<string, TermPair>,
+): string | undefined {
+  if (batch.length === 0 || orderedBlocks.length === 0) return undefined;
+  const batchSet = new Set(batch);
+  let firstIdx = -1;
+  for (let i = 0; i < orderedBlocks.length; i++) {
+    if (batchSet.has(orderedBlocks[i])) {
+      firstIdx = i;
+      break;
+    }
+  }
+  if (firstIdx <= 0 && pageGlossary.size === 0) return undefined;
+
+  const headingLines: string[] = [];
+  const prevLines: string[] = [];
+  let prevZhLine: string | undefined;
+
+  if (firstIdx > 0) {
+    const firstEl = orderedBlocks[firstIdx];
+    const firstHeadingLevel = getHeadingLevel(firstEl);
+    const startsNewMajorSection = firstHeadingLevel !== null && firstHeadingLevel <= 2;
+
+    let minLevel = firstHeadingLevel ?? 7;
+    for (let i = firstIdx - 1; i >= 0 && headingLines.length < 2; i--) {
+      const el = orderedBlocks[i];
+      if (!el.isConnected || batchSet.has(el)) continue;
+      const level = getHeadingLevel(el);
+      if (level !== null && level < minLevel) {
+        const snippet = compactContextSnippet(extractSourceText(el), MAX_HEADING_CONTEXT_CHARS);
+        if (snippet) {
+          headingLines.unshift(`[Heading] ${snippet}`);
+          minLevel = level;
+        }
+      }
+    }
+
+    let immediatePrevEl: HTMLElement | null = null;
+    if (!startsNewMajorSection) {
+      for (let i = firstIdx - 1; i >= 0 && prevLines.length < 2; i--) {
+        const el = orderedBlocks[i];
+        if (!el.isConnected || batchSet.has(el)) continue;
+        const level = getHeadingLevel(el);
+        if (level !== null) {
+          if (level <= 2) break;
+          continue;
+        }
+        const snippet = compactContextSnippet(extractSourceText(el), MAX_PREV_BLOCK_CONTEXT_CHARS);
+        if (snippet) {
+          if (!immediatePrevEl) immediatePrevEl = el;
+          prevLines.unshift(`[Prev] ${snippet}`);
+        }
+      }
+    }
+
+    if (immediatePrevEl) {
+      const renderedBlock = renderedBlocks.get(immediatePrevEl);
+      if (
+        renderedBlock &&
+        renderedBlock.dataset.lrLoading !== 'true' &&
+        renderedBlock.dataset.lrStreaming !== 'true' &&
+        renderedBlock.dataset.lrError !== 'true'
+      ) {
+        const zhSnippet = compactContextSnippet(
+          renderedBlock.textContent ?? '',
+          MAX_PREV_ZH_CONTEXT_CHARS,
+        );
+        if (zhSnippet) {
+          prevZhLine = `[Prev ZH] ${zhSnippet}`;
+        }
+      }
+    }
+  }
+
+  const termsLine =
+    pageGlossary.size > 0
+      ? formatTermsContextLine(selectRelevantTerms(pageGlossary, batchTexts, 8), 260)
+      : '';
+
+  const lines = [
+    ...headingLines,
+    ...prevLines,
+    ...(prevZhLine ? [prevZhLine] : []),
+    ...(termsLine ? [termsLine] : []),
+  ];
+  if (lines.length === 0) return undefined;
+
+  const out: string[] = [];
+  let total = 0;
+  for (const line of lines) {
+    const sep = out.length > 0 ? 1 : 0;
+    const remaining = MAX_DOM_CONTEXT_CHARS - total - sep;
+    if (remaining <= 20) break;
+    const fitted = line.length <= remaining ? line : compactContextSnippet(line, remaining);
+    if (!fitted) continue;
+    out.push(fitted);
+    total += sep + fitted.length;
+  }
+  return out.length > 0 ? out.join('\n') : undefined;
+}
+
 export class BilingualTranslator {
   private mode: PageTranslationMode = 'off';
   private style: BilingualStyle;
@@ -721,12 +857,14 @@ export class BilingualTranslator {
   private readonly onBatchSettledCallback?: BilingualTranslatorOptions['onBatchSettled'];
   private readonly getPageUrl: () => string;
   private readonly cache = new Map<string, CachedTranslationEntry>();
+  private readonly pageGlossary = new Map<string, TermPair>();
   private readonly injectedBySource = new Map<HTMLElement, HTMLElement>();
   private readonly sourceTextByElement = new Map<HTMLElement, string>();
   private readonly renderedSourceTextByElement = new Map<HTMLElement, string>();
   private sourceRevisionByElement = new WeakMap<HTMLElement, string>();
   private renderedRevisionByElement = new WeakMap<HTMLElement, string>();
   private readonly observedSet = new Set<HTMLElement>();
+  private orderedReadableBlocks: HTMLElement[] = [];
   private readonly pendingSet = new Set<HTMLElement>();
   private readonly inFlightSet = new Set<HTMLElement>();
   private readonly uncachedRestoredSet = new Set<HTMLElement>();
@@ -1036,6 +1174,7 @@ export class BilingualTranslator {
     }
     this.cacheGeneration += 1;
     this.cache.clear();
+    this.pageGlossary.clear();
     this.restoreCacheOnly = false;
     this.uncachedRestoredSet.clear();
     this.cleanupActiveTranslation();
@@ -1056,11 +1195,13 @@ export class BilingualTranslator {
   clearMemoryCache(): void {
     this.cacheGeneration += 1;
     this.cache.clear();
+    this.pageGlossary.clear();
   }
 
   resetForNavigation(): void {
     this.cacheGeneration += 1;
     this.cache.clear();
+    this.pageGlossary.clear();
     this.sessionPageUrl = '';
     this.cleanupActiveTranslation();
     this.restoreCacheOnly = false;
@@ -1158,6 +1299,7 @@ export class BilingualTranslator {
     this.pendingSet.clear();
     this.inFlightSet.clear();
     this.observedSet.clear();
+    this.orderedReadableBlocks = [];
     this.sourceTextByElement.clear();
     this.renderedSourceTextByElement.clear();
     this.sourceRevisionByElement = new WeakMap<HTMLElement, string>();
@@ -1232,6 +1374,7 @@ export class BilingualTranslator {
     if (this.mode === 'off' || !this.observer) return;
     this.pruneDisconnectedBlocks();
     const blocks = collectReadableBlocks(document.body);
+    this.orderedReadableBlocks = blocks;
     for (const el of blocks) {
       if (
         this.observedSet.has(el) ||
@@ -1662,10 +1805,35 @@ export class BilingualTranslator {
           })
         : undefined;
     const hasLegacyTexts = Boolean(legacyTexts && legacyTexts.some((t) => t !== undefined));
+    let contextBefore: string | undefined;
+    if (!isCacheOnly) {
+      contextBefore = buildPrecedingDomContext(
+        batch,
+        this.orderedReadableBlocks,
+        texts,
+        this.injectedBySource,
+        this.pageGlossary,
+      );
+      if (
+        contextBefore === undefined &&
+        document.body &&
+        !batch.some((el) => this.orderedReadableBlocks.includes(el))
+      ) {
+        this.orderedReadableBlocks = collectReadableBlocks(document.body);
+        contextBefore = buildPrecedingDomContext(
+          batch,
+          this.orderedReadableBlocks,
+          texts,
+          this.injectedBySource,
+          this.pageGlossary,
+        );
+      }
+    }
     const requestOptions: BatchTranslateOptions = {
       ...(isCacheOnly ? { cacheOnly: true } : {}),
       ...(isBypass ? { bypassCache: true } : {}),
       pageUrl: capturedPageUrl,
+      ...(contextBefore ? { contextBefore } : {}),
       translationStyle: effectiveStyle,
       ...(hasLegacyTexts ? { legacyTexts } : {}),
       ...(forcedIntent?.expectedPageUrl !== undefined
@@ -2071,6 +2239,20 @@ export class BilingualTranslator {
       enableHighlights: state.enableHighlights ?? true,
       streaming: state.streaming,
     });
+    if (!state.loading && !state.streaming && !state.isError) {
+      this.recordGlossaryTerms(text);
+    }
     this.applyModeToBlock(sourceEl, block);
+  }
+
+  private recordGlossaryTerms(zhText: string): void {
+    if (this.pageGlossary.size >= MAX_PAGE_GLOSSARY_TERMS) return;
+    for (const pair of extractTermPairs(zhText)) {
+      const key = pair.en.toLowerCase();
+      if (!this.pageGlossary.has(key)) {
+        this.pageGlossary.set(key, pair);
+        if (this.pageGlossary.size >= MAX_PAGE_GLOSSARY_TERMS) break;
+      }
+    }
   }
 }
