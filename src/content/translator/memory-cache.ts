@@ -17,6 +17,7 @@ import {
   type CachedTranslationEntry,
 } from './types';
 
+export const MAX_MEMORY_CACHE_ENTRIES = 600;
 const MAX_EVICTION_HISTORY = 32;
 
 export interface MemoryCacheGlossaryOptions {
@@ -82,11 +83,16 @@ function collectChangedGlossaryTerms(
 export class TranslationMemoryCache {
   private readonly cache = new Map<string, CachedTranslationEntry>();
   private readonly pageGlossary = new Map<string, TermPair>();
+  private readonly maxEntries: number;
   private cacheGeneration = 0;
   private glossaryRevision = 0;
   private inferredRevision = 0;
   private userGlossaryEntries: UserGlossaryEntry[] = [];
   private evictedTermsByRevision: Array<{ revision: number; terms: string[] }> = [];
+
+  constructor(maxEntries: number = MAX_MEMORY_CACHE_ENTRIES) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
 
   getGeneration(): number {
     return this.cacheGeneration;
@@ -181,7 +187,12 @@ export class TranslationMemoryCache {
       translationStyle === 'standard' ? legacyIdentity : undefined,
       glossaryOptions?.glossarySig,
     );
-    return this.cache.get(key);
+    const entry = this.cache.get(key);
+    if (entry !== undefined) {
+      this.cache.delete(key);
+      this.cache.set(key, entry);
+    }
+    return entry;
   }
 
   /**
@@ -224,6 +235,7 @@ export class TranslationMemoryCache {
       translationStyle === 'standard' ? legacyIdentity : undefined,
       effectiveGlossarySig,
     );
+    this.cache.delete(key);
     this.cache.set(key, {
       ...entry,
       sourceText: effectiveSourceText,
@@ -233,6 +245,11 @@ export class TranslationMemoryCache {
         ? { inferredRevision: glossaryOptions.inferredRevision }
         : {}),
     });
+    while (this.cache.size > this.maxEntries) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.cache.delete(oldestKey);
+    }
     return true;
   }
 

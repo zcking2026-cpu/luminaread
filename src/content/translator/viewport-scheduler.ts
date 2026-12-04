@@ -4,10 +4,13 @@ import {
   teardownTrackedElement,
   type BatchExecutor,
 } from './batch-executor';
+import { DocumentMutationHub } from './document-mutation-hub';
 import {
+  closestComposed,
   collectReadableBlocks,
   extractFormattedSourceText,
   getElementSourceSnapshot,
+  isComposedDescendant,
   isElementHidden,
   isEligibleReadableElement,
   isNearViewport,
@@ -38,16 +41,17 @@ export interface ViewportSchedulerDeps {
   readonly onNavigationMismatch: () => void;
 }
 
-const OWN_UI_SELECTOR = '#luminaread-root, .lr-bilingual-block, .lr-encounter-mark';
+const OWN_UI_SELECTOR =
+  '#luminaread-root, .lr-bilingual-block, .lr-encounter-mark, [data-lr-shadow-style="true"]';
 
 /**
- * Coordinates IntersectionObserver viewport detection, MutationObserver SPA tracking,
+ * Coordinates IntersectionObserver viewport detection, DocumentMutationHub SPA & Shadow DOM tracking,
  * control attribute invalidation, offscreen deferral, and bounded batch queue draining.
  */
 export class ViewportScheduler {
   private readonly deps: ViewportSchedulerDeps;
   private observer: IntersectionObserver | null = null;
-  private mutationObserver: MutationObserver | null = null;
+  private mutationHub: DocumentMutationHub | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private mutationTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly textUpdateTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
@@ -91,8 +95,8 @@ export class ViewportScheduler {
   cleanupTimersAndObservers(): void {
     this.observer?.disconnect();
     this.observer = null;
-    this.mutationObserver?.disconnect();
-    this.mutationObserver = null;
+    this.mutationHub?.disconnect();
+    this.mutationHub = null;
     this.clearFlushTimer();
     if (this.mutationTimer) {
       clearTimeout(this.mutationTimer);
@@ -114,7 +118,8 @@ export class ViewportScheduler {
     this.observeReadableBlocks();
 
     if (typeof MutationObserver !== 'undefined' && document.body) {
-      this.mutationObserver = this.createMutationObserver();
+      this.mutationHub = this.createMutationHub();
+      this.mutationHub.start(document.body);
     }
   }
 
@@ -122,8 +127,9 @@ export class ViewportScheduler {
     if (!this.observer) {
       this.observer = this.createIntersectionObserver();
     }
-    if (!this.mutationObserver && typeof MutationObserver !== 'undefined' && document.body) {
-      this.mutationObserver = this.createMutationObserver();
+    if (!this.mutationHub && typeof MutationObserver !== 'undefined' && document.body) {
+      this.mutationHub = this.createMutationHub();
+      this.mutationHub.start(document.body);
     }
   }
 
@@ -301,30 +307,71 @@ export class ViewportScheduler {
     );
   }
 
-  private createMutationObserver(): MutationObserver {
-    const mo = new MutationObserver((mutations) => {
-      this.handleMutations(mutations);
+  private createMutationHub(): DocumentMutationHub {
+    return new DocumentMutationHub({
+      onMutations: (mutations) => {
+        this.handleMutations(mutations);
+      },
+      onShadowRootRemoved: (shadowRoot) => {
+        this.handleShadowRootRemoved(shadowRoot);
+      },
+      onSlotChange: (slot, shadowRoot) => {
+        this.handleSlotChange(slot, shadowRoot);
+      },
     });
-    if (document.body) {
-      mo.observe(document.body, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: [
-          'contenteditable',
-          'type',
-          'form',
-          'hidden',
-          'aria-hidden',
-          'open',
-          'aria-expanded',
-          'style',
-          'class',
-        ],
-      });
+  }
+
+  private handleShadowRootRemoved(shadowRoot: ShadowRoot): void {
+    const { state, renderer, emitRestoreState } = this.deps;
+    if (state.mode === 'off') {
+      renderer.cleanupShadowRoot(shadowRoot);
+      return;
     }
-    return mo;
+
+    let restoreStateChanged = false;
+    for (const candidate of this.collectTrackedCandidates()) {
+      if (
+        candidate.getRootNode() === shadowRoot ||
+        renderer.getBlock(candidate)?.getRootNode() === shadowRoot ||
+        isComposedDescendant(shadowRoot.host, candidate)
+      ) {
+        if (
+          candidate.getRootNode() === shadowRoot ||
+          !candidate.isConnected ||
+          !isEligibleReadableElement(candidate)
+        ) {
+          if (this.teardownIneligibleElement(candidate)) {
+            restoreStateChanged = true;
+          }
+        }
+      }
+    }
+
+    state.orderedReadableBlocks = state.orderedReadableBlocks.filter(
+      (el) =>
+        el.getRootNode() !== shadowRoot &&
+        el.isConnected &&
+        isEligibleReadableElement(el),
+    );
+    renderer.cleanupShadowRoot(shadowRoot);
+    if (restoreStateChanged && state.restoreCacheOnly) {
+      emitRestoreState();
+    }
+  }
+
+  private handleSlotChange(slot: HTMLSlotElement, shadowRoot: ShadowRoot): void {
+    const { state } = this.deps;
+    if (state.mode === 'off') return;
+
+    this.pruneDisconnectedBlocks();
+
+    for (const sourceEl of Array.from(state.sourceTextByElement.keys())) {
+      if (sourceEl.getRootNode() === shadowRoot && sourceEl.contains(slot)) {
+        this.recheckSingleSourceBlock(sourceEl);
+      }
+    }
+
+    this.observeReadableBlocks();
   }
 
   teardownIneligibleElement(el: HTMLElement): boolean {
@@ -461,7 +508,7 @@ export class ViewportScheduler {
   private isOwnUiNode(node: Node | null): boolean {
     if (!node) return false;
     const el = node instanceof Element ? node : node.parentElement;
-    return el ? el.closest(OWN_UI_SELECTOR) !== null : false;
+    return el ? closestComposed(el, OWN_UI_SELECTOR) !== null : false;
   }
 
   private isOwnUiRootOrMarker(node: Node | null): boolean {
@@ -498,11 +545,11 @@ export class ViewportScheduler {
     node: Element,
     getTrackedCandidates: () => Set<HTMLElement>,
   ): boolean {
-    if (!this.hasAnyTrackedCandidate() || node.firstElementChild === null) {
+    if (!this.hasAnyTrackedCandidate() || (node.firstElementChild === null && !node.shadowRoot)) {
       return false;
     }
     for (const candidate of getTrackedCandidates()) {
-      if (node === candidate || node.contains(candidate)) {
+      if (isComposedDescendant(node, candidate)) {
         return true;
       }
     }
@@ -643,6 +690,7 @@ export class ViewportScheduler {
     if (state.mode === 'off' || typeof Element === 'undefined') return;
     let hasExternalAddition = false;
     let hasExternalRemoval = false;
+    let shouldSyncShadowRoots = false;
     const updatedTrackedSources = new Set<HTMLElement>();
     let trackedCandidates: Set<HTMLElement> | null = null;
     const getTrackedCandidates = (): Set<HTMLElement> => {
@@ -657,6 +705,7 @@ export class ViewportScheduler {
 
       if (mutation.type === 'attributes') {
         if (mutation.target instanceof Element) {
+          shouldSyncShadowRoots = true;
           const target = mutation.target;
           const attrName = mutation.attributeName ?? '';
           const isHiddenAttr = attrName === 'hidden' || attrName === 'aria-hidden';
@@ -668,7 +717,7 @@ export class ViewportScheduler {
           let didInvalidate = false;
           let restoreStateChanged = false;
           for (const candidate of this.collectTrackedCandidates()) {
-            if (isAriaExpandedAttr || candidate === target || target.contains(candidate)) {
+            if (isAriaExpandedAttr || isComposedDescendant(target, candidate)) {
               if (!isEligibleReadableElement(candidate)) {
                 didInvalidate = true;
                 if (this.teardownIneligibleElement(candidate)) {
@@ -716,7 +765,7 @@ export class ViewportScheduler {
 
           // 3. Rediscover blocks that transitioned from ineligible -> eligible (e.g., unhidden or details opened)
           if (isHiddenAttr) {
-            if (target.closest('[hidden], [aria-hidden="true"]') === null) {
+            if (closestComposed(target, '[hidden], [aria-hidden="true"]') === null) {
               hasExternalAddition = true;
             }
           } else if (isDetailsOpenAttr) {
@@ -764,9 +813,10 @@ export class ViewportScheduler {
         }
       }
 
-      if (!hasExternalAddition && mutation.addedNodes.length > 0) {
+      if (mutation.addedNodes.length > 0) {
         for (const added of Array.from(mutation.addedNodes)) {
           if (this.isOwnUiNode(added)) continue;
+          shouldSyncShadowRoots = true;
           if (
             added instanceof Element ||
             (added.nodeType === Node.TEXT_NODE && (added.textContent?.trim().length ?? 0) > 0)
@@ -777,9 +827,12 @@ export class ViewportScheduler {
         }
       }
 
-      if (!hasExternalRemoval && mutation.removedNodes.length > 0) {
+      if (mutation.removedNodes.length > 0) {
         for (const removed of Array.from(mutation.removedNodes)) {
           if (!(removed instanceof Element)) continue;
+          if (!this.isOwnUiNode(removed)) {
+            shouldSyncShadowRoots = true;
+          }
           // Check tracked sources/subtrees before current-ancestry UI filtering so sources
           // reparented into #luminaread-root or .lr-bilingual-block decoys are still pruned.
           if (
@@ -792,6 +845,10 @@ export class ViewportScheduler {
           }
         }
       }
+    }
+
+    if (shouldSyncShadowRoots && document.body) {
+      this.mutationHub?.syncShadowRoots(document.body);
     }
 
     if (hasExternalRemoval) {
@@ -809,6 +866,9 @@ export class ViewportScheduler {
     }
     this.mutationTimer = setTimeout(() => {
       this.mutationTimer = null;
+      if (document.body) {
+        this.mutationHub?.syncShadowRoots(document.body);
+      }
       this.observeReadableBlocks();
     }, MUTATION_DEBOUNCE_MS);
   }

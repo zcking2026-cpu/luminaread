@@ -84,6 +84,128 @@ export function renderInlineHighlightedText(
   }
 }
 
+export const SHADOW_BLOCK_CSS = `
+.lr-bilingual-block {
+  display: block;
+  margin: 0.35em 0 0.85em 0;
+  padding: 0.25em 0.65em;
+  font-size: 0.94em;
+  line-height: 1.65;
+  color: inherit;
+  opacity: 0.84;
+  border-left: 2px solid rgba(125, 166, 146, 0.55);
+  background: transparent;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  white-space: pre-line;
+  overflow-wrap: break-word;
+  box-sizing: border-box;
+  max-width: 100%;
+  user-select: text;
+}
+.lr-bilingual-block[data-lr-nested-card="true"]:not([data-lr-mode="chinese"]) {
+  margin: 0.75em 0 0 0;
+  padding: 0.65em 0 0 0.75em;
+  font-size: 0.96em;
+  grid-column: 1 / -1;
+  border-top: 1px solid rgba(148, 163, 184, 0.24);
+  border-left: 2px solid rgba(125, 166, 146, 0.68);
+}
+.lr-bilingual-block[data-lr-mode="bilingual"] {
+  opacity: 0.84;
+  border-left: 2px solid rgba(125, 166, 146, 0.55);
+}
+.lr-bilingual-block:not([data-lr-mode="chinese"])[data-lr-style="bordered"] {
+  background: rgba(125, 166, 146, 0.08);
+  border-left: 2.5px solid rgba(125, 166, 146, 0.68);
+  border-radius: 0 6px 6px 0;
+  padding: 0.4em 0.75em;
+}
+.lr-bilingual-block[data-lr-mode="chinese"] {
+  opacity: 1;
+  border-left: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0 0 0.85em 0;
+  font-size: var(--lr-source-font-size, inherit);
+  font-weight: var(--lr-source-font-weight, inherit);
+  line-height: var(--lr-source-line-height, 1.65);
+}
+.lr-bilingual-block strong {
+  font-weight: 600;
+  color: inherit;
+}
+.lr-bilingual-block mark.lr-key-highlight {
+  background: rgba(234, 179, 8, 0.22);
+  color: inherit;
+  border-bottom: 1.5px solid rgba(217, 155, 38, 0.55);
+  padding: 0.04em 0.22em;
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.lr-bilingual-block[data-lr-highlights="off"] mark.lr-key-highlight {
+  background: transparent;
+  border-bottom: none;
+  padding: 0;
+  border-radius: 0;
+}
+.lr-bilingual-block[data-lr-loading="true"] {
+  opacity: 0.65;
+  font-style: italic;
+}
+.lr-bilingual-block[data-lr-streaming="true"] {
+  opacity: 0.9;
+}
+.lr-bilingual-block[data-lr-error="true"],
+.lr-bilingual-block:not([data-lr-mode="chinese"])[data-lr-style="bordered"][data-lr-error="true"] {
+  color: #d96b57;
+  opacity: 0.95;
+  border-left-color: rgba(217, 107, 87, 0.55);
+}
+.lr-block-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+.lr-block-retry-btn {
+  font: inherit;
+  font-size: 0.85em;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.lr-quality-badge {
+  font-size: 0.8em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(234, 179, 8, 0.16);
+}
+[data-lr-hidden-source="true"] {
+  display: none !important;
+}
+[data-lr-hidden-nested="true"] {
+  font-size: 0 !important;
+  line-height: 0 !important;
+}
+[data-lr-hidden-nested="true"] > :not(.lr-bilingual-block):not(img):not(picture):not(video):not(audio):not(figure):not(iframe):not(canvas):not([data-lr-preserve-media="true"]) {
+  display: none !important;
+}
+[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-mode="chinese"] {
+  display: inline;
+  font-size: var(--lr-source-font-size, 1rem);
+  font-weight: var(--lr-source-font-weight, inherit);
+  line-height: var(--lr-source-line-height, 1.65);
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+`.trim();
+
 export interface DomRendererOptions {
   style: BilingualStyle;
   highlightKeyPoints: boolean;
@@ -98,6 +220,8 @@ export interface DomRendererOptions {
  */
 export class DomRenderer {
   private readonly injectedBySource = new Map<HTMLElement, HTMLElement>();
+  private readonly ownedShadowStyles = new Map<ShadowRoot, HTMLStyleElement>();
+  private readonly sourceShadowRoot = new Map<HTMLElement, ShadowRoot>();
   private style: BilingualStyle;
   private highlightKeyPoints: boolean;
   private readonly requireTrustedRetryEvents: boolean;
@@ -290,12 +414,64 @@ export class DomRenderer {
     block.appendChild(actions);
   }
 
+  private ensureShadowStyle(shadowRoot: ShadowRoot): void {
+    const existing = this.ownedShadowStyles.get(shadowRoot);
+    if (existing && existing.isConnected && existing.getRootNode() === shadowRoot) {
+      return;
+    }
+    const existingDomStyle = shadowRoot.querySelector<HTMLStyleElement>(
+      'style[data-lr-shadow-style="true"]',
+    );
+    if (existingDomStyle) {
+      this.ownedShadowStyles.set(shadowRoot, existingDomStyle);
+      return;
+    }
+    const styleEl = document.createElement('style');
+    styleEl.dataset.lrShadowStyle = 'true';
+    styleEl.textContent = SHADOW_BLOCK_CSS;
+    shadowRoot.appendChild(styleEl);
+    this.ownedShadowStyles.set(shadowRoot, styleEl);
+  }
+
+  private removeShadowStyle(shadowRoot: ShadowRoot): void {
+    const owned = this.ownedShadowStyles.get(shadowRoot);
+    if (owned) {
+      owned.remove();
+      this.ownedShadowStyles.delete(shadowRoot);
+    }
+    for (const stray of Array.from(
+      shadowRoot.querySelectorAll('style[data-lr-shadow-style="true"]'),
+    )) {
+      stray.remove();
+    }
+  }
+
+  private hasAnyTrackedBlockInShadowRoot(shadowRoot: ShadowRoot): boolean {
+    for (const [sourceEl, block] of this.injectedBySource.entries()) {
+      if (
+        this.sourceShadowRoot.get(sourceEl) === shadowRoot ||
+        sourceEl.getRootNode() === shadowRoot ||
+        block.getRootNode() === shadowRoot
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   renderTranslation(
     sourceEl: HTMLElement,
     text: string,
     state: RenderTranslationState,
     mode: PageTranslationMode,
   ): void {
+    const rootNode = sourceEl.getRootNode();
+    if (typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot) {
+      this.ensureShadowStyle(rootNode);
+      this.sourceShadowRoot.set(sourceEl, rootNode);
+    } else {
+      this.sourceShadowRoot.delete(sourceEl);
+    }
     const placement = getNestingPlacement(sourceEl);
     const desiredTag = placement.phrasingNest ? 'SPAN' : 'DIV';
     let block = this.injectedBySource.get(sourceEl);
@@ -374,22 +550,74 @@ export class DomRenderer {
 
   removeBlockAndResetSource(sourceEl: HTMLElement): void {
     const existing = this.injectedBySource.get(sourceEl);
+    const trackedRoot = this.sourceShadowRoot.get(sourceEl);
+    const existingRoot = existing?.getRootNode();
+    const shadowRoot =
+      trackedRoot ??
+      (typeof ShadowRoot !== 'undefined' && existingRoot instanceof ShadowRoot
+        ? existingRoot
+        : undefined);
     if (existing) {
       existing.remove();
       this.injectedBySource.delete(sourceEl);
     }
+    this.sourceShadowRoot.delete(sourceEl);
     delete sourceEl.dataset.lrHiddenSource;
     clearHiddenNested(sourceEl);
+    if (shadowRoot && !this.hasAnyTrackedBlockInShadowRoot(shadowRoot)) {
+      this.removeShadowStyle(shadowRoot);
+    }
     this.onBlockRemoved?.(sourceEl);
   }
 
+  cleanupShadowRoot(shadowRoot: ShadowRoot): void {
+    for (const [sourceEl, block] of Array.from(this.injectedBySource.entries())) {
+      if (
+        this.sourceShadowRoot.get(sourceEl) === shadowRoot ||
+        sourceEl.getRootNode() === shadowRoot ||
+        block.getRootNode() === shadowRoot
+      ) {
+        block.remove();
+        this.injectedBySource.delete(sourceEl);
+        this.sourceShadowRoot.delete(sourceEl);
+        delete sourceEl.dataset.lrHiddenSource;
+        clearHiddenNested(sourceEl);
+        this.onBlockRemoved?.(sourceEl);
+      }
+    }
+
+    for (const strayBlock of Array.from(shadowRoot.querySelectorAll('.lr-bilingual-block'))) {
+      strayBlock.remove();
+    }
+    for (const leftover of Array.from(
+      shadowRoot.querySelectorAll<HTMLElement>('[data-lr-hidden-source], [data-lr-hidden-nested]'),
+    )) {
+      delete leftover.dataset.lrHiddenSource;
+      clearHiddenNested(leftover);
+    }
+    this.removeShadowStyle(shadowRoot);
+  }
+
   cleanupAll(): void {
+    const trackedShadowRoots = new Set<ShadowRoot>();
+    for (const sr of this.ownedShadowStyles.keys()) {
+      trackedShadowRoots.add(sr);
+    }
+    for (const sr of this.sourceShadowRoot.values()) {
+      trackedShadowRoots.add(sr);
+    }
+
     for (const [sourceEl, block] of this.injectedBySource.entries()) {
+      const blockRoot = block.getRootNode();
+      if (typeof ShadowRoot !== 'undefined' && blockRoot instanceof ShadowRoot) {
+        trackedShadowRoots.add(blockRoot);
+      }
       block.remove();
       delete sourceEl.dataset.lrHiddenSource;
       clearHiddenNested(sourceEl);
     }
     this.injectedBySource.clear();
+    this.sourceShadowRoot.clear();
 
     for (const leftover of document.querySelectorAll<HTMLElement>(
       '[data-lr-hidden-source], [data-lr-hidden-nested]',
@@ -397,5 +625,19 @@ export class DomRenderer {
       delete leftover.dataset.lrHiddenSource;
       clearHiddenNested(leftover);
     }
+
+    for (const shadowRoot of trackedShadowRoots) {
+      for (const strayBlock of Array.from(shadowRoot.querySelectorAll('.lr-bilingual-block'))) {
+        strayBlock.remove();
+      }
+      for (const leftover of Array.from(
+        shadowRoot.querySelectorAll<HTMLElement>('[data-lr-hidden-source], [data-lr-hidden-nested]'),
+      )) {
+        delete leftover.dataset.lrHiddenSource;
+        clearHiddenNested(leftover);
+      }
+      this.removeShadowStyle(shadowRoot);
+    }
+    this.ownedShadowStyles.clear();
   }
 }

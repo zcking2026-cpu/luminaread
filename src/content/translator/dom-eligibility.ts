@@ -10,13 +10,15 @@ import { isTranslatableProseText, isTranslatableTableCellText } from '../../shar
 import type { NestingPlacement, SourceSnapshot } from './types';
 
 export const LONG_BLOCK_SPLIT_TARGET = 3_500;
+export const MAX_OBSERVED_SHADOW_ROOTS = 64;
+export const MAX_SHADOW_DEPTH = 4;
 
 export const EMBEDDED_MEDIA_SELECTOR = 'img, picture, video, audio, figure, iframe, canvas';
 
 const CANDIDATE_SELECTOR =
-  'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, dt, figcaption, summary, legend, label, div';
+  'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, dt, figcaption, summary, legend, label, div, [role="gridcell"], [role="rowheader"], [role="columnheader"]';
 const EXCLUDED_ANCESTORS =
-  'nav, header, footer, pre, code, kbd, samp, script, style, noscript, svg, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), [hidden], [aria-hidden="true"], #luminaread-root, .lr-bilingual-block';
+  'nav, header, footer, pre, code, kbd, samp, script, style, noscript, svg, math, .katex, .MathJax, mjx-container, .mwe-math-element, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), [hidden], [aria-hidden="true"], #luminaread-root, .lr-bilingual-block';
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const SHORT_LABEL_TAGS = new Set([
   'H1',
@@ -32,13 +34,14 @@ const SHORT_LABEL_TAGS = new Set([
 ]);
 const NEST_INSIDE_TAGS = new Set(['LI', 'TD', 'TH', 'DD', 'DT', 'FIGCAPTION']);
 const PHRASING_NEST_TAGS = new Set(['SUMMARY', 'LEGEND', 'LABEL']);
+const ARIA_GRID_CELL_ROLES = new Set(['gridcell', 'rowheader', 'columnheader']);
 const SEMANTIC_CONTENT_CONTAINERS =
   'aside, [role="complementary"], [role="dialog"], [aria-modal="true"], article, form';
 const LEAF_DIV_FORBIDDEN_CHILDREN =
   'p, div, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, table, pre, section, article, nav, header, footer, aside';
 const CONTROL_CANDIDATE_SELECTOR = 'form, input, textarea, select, button, [contenteditable]';
 const NESTED_CONTAINER_CHILDREN = 'pre, ul, ol, table';
-const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG']);
+const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'MATH', 'MJX-CONTAINER']);
 
 const MIN_NON_BUTTON_TEXT_CHARS = 8;
 const PREFORMATTED_WHITE_SPACE = new Set(['pre', 'pre-wrap', 'pre-line', 'break-spaces']);
@@ -47,6 +50,78 @@ const MAX_DOM_CONTEXT_CHARS = 900;
 const MAX_HEADING_CONTEXT_CHARS = 120;
 const MAX_PREV_BLOCK_CONTEXT_CHARS = 220;
 const MAX_PREV_ZH_CONTEXT_CHARS = 180;
+
+type AncestorVisibilityState = 'visible' | 'vis_hidden' | 'hard_hidden';
+
+function getAssignedSlot(node: Node): HTMLSlotElement | null {
+  if ('assignedSlot' in node) {
+    return (node as Element | Text).assignedSlot ?? null;
+  }
+  return null;
+}
+
+/**
+ * Walks up one step in the flat/composed DOM tree, crossing `<slot>` projections and open `ShadowRoot` hosts.
+ */
+export function getComposedParentElement(node: Node): Element | null {
+  const slot = getAssignedSlot(node);
+  if (slot) {
+    return slot;
+  }
+  if (node.parentElement) {
+    return node.parentElement;
+  }
+  if (typeof ShadowRoot !== 'undefined' && node.parentNode instanceof ShadowRoot) {
+    return node.parentNode.host;
+  }
+  return null;
+}
+
+/**
+ * Finds the nearest element matching `selector` along the flat/composed tree starting from `el`.
+ */
+export function closestComposed(el: Element, selector: string): Element | null {
+  let cur: Element | null = el;
+  while (cur) {
+    if (typeof cur.matches === 'function' && cur.matches(selector)) {
+      return cur;
+    }
+    cur = getComposedParentElement(cur);
+  }
+  return null;
+}
+
+/**
+ * Checks whether `node` is `ancestor` or a flat/composed descendant of `ancestor`.
+ */
+export function isComposedDescendant(ancestor: Element, node: Node): boolean {
+  if (node === ancestor || ancestor.contains(node)) return true;
+  let cur: Element | null = getComposedParentElement(node);
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = getComposedParentElement(cur);
+  }
+  return false;
+}
+
+export function hasExcludedAncestor(el: Element): boolean {
+  return closestComposed(el, EXCLUDED_ANCESTORS) !== null;
+}
+
+function isSlotWithAssignedNodes(el: Element): boolean {
+  if (el.tagName.toUpperCase() !== 'SLOT') return false;
+  const slot = el as HTMLSlotElement;
+  if (typeof slot.assignedNodes !== 'function') return false;
+  const directAssigned = slot.assignedNodes();
+  if (directAssigned.length === 0) return false;
+  const flattened = slot.assignedNodes({ flatten: true });
+  return flattened.some((node) => node.parentNode !== slot);
+}
+
+function isAriaGridCell(el: Element): boolean {
+  const role = el.getAttribute('role')?.trim().toLowerCase() ?? '';
+  return ARIA_GRID_CELL_ROLES.has(role);
+}
 
 function findLastParagraphBreak(text: string, minPos: number, limit: number): number {
   const searchWindow = text.slice(0, Math.min(text.length, limit + 2));
@@ -261,29 +336,62 @@ function isStyledBoxContainer(sourceEl: HTMLElement): boolean {
   return hasBg || hasBorder || hasCardShape || hasPreLines;
 }
 
+function isMultiColumnContainer(cs: CSSStyleDeclaration): boolean {
+  const columnCount = cs.columnCount?.trim().toLowerCase() ?? '';
+  if (columnCount && columnCount !== 'auto' && Number(columnCount) > 1) {
+    return true;
+  }
+  const columnWidth = cs.columnWidth?.trim().toLowerCase() ?? '';
+  if (columnWidth && columnWidth !== 'auto' && parseFloat(columnWidth) > 0) {
+    return true;
+  }
+  return false;
+}
+
+function hasMultiColumnAncestor(sourceEl: HTMLElement): boolean {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return false;
+  }
+  let cur = getComposedParentElement(sourceEl);
+  let depth = 0;
+  while (cur && depth < 6) {
+    if (cur.tagName === 'HTML') break;
+    if (isMultiColumnContainer(window.getComputedStyle(cur))) {
+      return true;
+    }
+    cur = getComposedParentElement(cur);
+    depth += 1;
+  }
+  return false;
+}
+
 /**
  * Determines whether a translation block should be nested inside `sourceEl` or inserted after it,
- * accounting for list/table semantics, embedded media, horizontal flex/grid parents, and chat cards.
+ * accounting for list/table/ARIA-grid semantics, embedded media, horizontal flex/grid parents,
+ * CSS multi-column ancestors, and chat cards.
  */
 export function getNestingPlacement(sourceEl: HTMLElement): NestingPlacement {
+  const composedParent = getComposedParentElement(sourceEl);
   if (
     PHRASING_NEST_TAGS.has(sourceEl.tagName) ||
-    (HEADING_TAGS.has(sourceEl.tagName) && sourceEl.parentElement?.tagName === 'SUMMARY')
+    (HEADING_TAGS.has(sourceEl.tagName) && composedParent?.tagName === 'SUMMARY')
   ) {
     return { nest: true, styledCard: false, phrasingNest: true };
   }
-  if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
+  if (NEST_INSIDE_TAGS.has(sourceEl.tagName) || isAriaGridCell(sourceEl)) {
     return { nest: true, styledCard: false, phrasingNest: false };
   }
   if (hasEmbeddedMedia(sourceEl)) {
     return { nest: true, styledCard: false, phrasingNest: sourceEl.tagName === 'P' };
   }
-  const parent = sourceEl.parentElement;
-  if (parent && isHorizontalLayout(window.getComputedStyle(parent))) {
+  if (composedParent && isHorizontalLayout(window.getComputedStyle(composedParent))) {
     return { nest: true, styledCard: false, phrasingNest: false };
   }
   if (isStyledBoxContainer(sourceEl)) {
     return { nest: true, styledCard: true, phrasingNest: false };
+  }
+  if (hasMultiColumnAncestor(sourceEl)) {
+    return { nest: true, styledCard: false, phrasingNest: false };
   }
   return { nest: false, styledCard: false, phrasingNest: false };
 }
@@ -320,7 +428,7 @@ function isFirstDirectSummary(detailsEl: Element, child: Element): boolean {
 }
 
 function isCollapsedDetailsChild(el: Element): boolean {
-  const parent = el.parentElement;
+  const parent = getComposedParentElement(el);
   if (!parent || parent.tagName.toUpperCase() !== 'DETAILS' || parent.hasAttribute('open')) {
     return false;
   }
@@ -333,6 +441,10 @@ function hasInlineCssHidden(el: Element): boolean {
   if (inlineDisplay === 'none') return true;
   const inlineVisibility = el.style.visibility.trim().toLowerCase();
   return inlineVisibility === 'hidden' || inlineVisibility === 'collapse';
+}
+
+function hasInlineVisibilityVisible(el: Element): boolean {
+  return el instanceof HTMLElement && el.style.visibility.trim().toLowerCase() === 'visible';
 }
 
 function isDirectChildHiddenByNestedChineseMode(el: Element): boolean {
@@ -365,50 +477,93 @@ function hasComputedCssHiddenSelf(el: Element, allowNestedChineseChild: boolean)
   return true;
 }
 
-function hasOwnDisplayNone(el: Element): boolean {
+function getOwnAncestorVisibilityState(el: Element): AncestorVisibilityState {
+  if (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true' ||
+    isCollapsedDetailsChild(el)
+  ) {
+    return 'hard_hidden';
+  }
   if (el instanceof HTMLElement && el.style.display.trim().toLowerCase() === 'none') {
-    return true;
+    return 'hard_hidden';
   }
   if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
-    return false;
+    return 'visible';
   }
-  return window.getComputedStyle(el).display?.trim().toLowerCase() === 'none';
+  const cs = window.getComputedStyle(el);
+  if (cs.display?.trim().toLowerCase() === 'none') {
+    return 'hard_hidden';
+  }
+  const vis = cs.visibility?.trim().toLowerCase();
+  if (vis === 'hidden' || vis === 'collapse') {
+    return 'vis_hidden';
+  }
+  return 'visible';
 }
 
-function isAncestorChainHidden(
-  startParent: Element | null,
-  ancestorHiddenCache?: Map<Element, boolean>,
+function isLocalLightSlotHidden(el: Element): boolean {
+  const parent = el.parentElement;
+  if (!parent || getAssignedSlot(el)) {
+    return false;
+  }
+  if (isSlotWithAssignedNodes(parent)) {
+    return true;
+  }
+  return Boolean(parent.shadowRoot && parent.shadowRoot.mode === 'open');
+}
+
+function isComposedChainHidden(
+  el: Element,
+  ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
 ): boolean {
-  let cur: Element | null = startParent;
+  const allowVisOverride = hasInlineVisibilityVisible(el);
+  if (isLocalLightSlotHidden(el)) {
+    return true;
+  }
+  let cur: Element | null = getComposedParentElement(el);
   const visited: Element[] = [];
-  let hidden = false;
+  let result: AncestorVisibilityState = 'visible';
 
   while (cur) {
-    const cached = ancestorHiddenCache?.get(cur);
-    if (cached !== undefined) {
-      hidden = cached;
+    if (isLocalLightSlotHidden(cur)) {
+      result = 'hard_hidden';
       break;
     }
-    if (isCollapsedDetailsChild(cur) || hasOwnDisplayNone(cur)) {
-      hidden = true;
+    const cached = ancestorHiddenCache?.get(cur);
+    if (cached !== undefined) {
+      result = cached;
+      break;
+    }
+    const own = getOwnAncestorVisibilityState(cur);
+    if (own === 'hard_hidden') {
+      result = 'hard_hidden';
+      visited.push(cur);
+      break;
+    }
+    if (own === 'vis_hidden') {
+      result = 'vis_hidden';
       visited.push(cur);
       break;
     }
     visited.push(cur);
-    cur = cur.parentElement;
+    cur = getComposedParentElement(cur);
   }
 
   if (ancestorHiddenCache) {
     for (const node of visited) {
-      ancestorHiddenCache.set(node, hidden);
+      ancestorHiddenCache.set(node, result);
     }
   }
-  return hidden;
+
+  if (result === 'hard_hidden') return true;
+  if (result === 'vis_hidden') return !allowVisOverride;
+  return false;
 }
 
 function isElementHiddenInternal(
   el: Element,
-  ancestorHiddenCache?: Map<Element, boolean>,
+  ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
 ): boolean {
   if (
     el.hasAttribute('hidden') ||
@@ -419,7 +574,7 @@ function isElementHiddenInternal(
   if (isCollapsedDetailsChild(el) || hasInlineCssHidden(el)) {
     return true;
   }
-  if (isAncestorChainHidden(el.parentElement, ancestorHiddenCache)) {
+  if (isComposedChainHidden(el, ancestorHiddenCache)) {
     return true;
   }
   return hasComputedCssHiddenSelf(el, false);
@@ -427,7 +582,8 @@ function isElementHiddenInternal(
 
 /**
  * Checks whether an element is hidden via `[hidden]`, `[aria-hidden="true"]`,
- * a collapsed `<details>` body, or CSS `display: none` / `visibility: hidden` along its ancestor chain.
+ * a collapsed `<details>` body, inactive `<slot>` fallback / unslotted host child,
+ * or CSS `display: none` / `visibility: hidden` along its flat/composed ancestor chain.
  */
 export function isElementHidden(el: Element): boolean {
   return isElementHiddenInternal(el);
@@ -444,6 +600,19 @@ function isHiddenSubtreeElement(el: Element): boolean {
     return true;
   }
   return hasComputedCssHiddenSelf(el, true);
+}
+
+function isIgnoredTextElement(el: Element): boolean {
+  const tag = el.tagName.toUpperCase();
+  if (IGNORED_TEXT_TAGS.has(tag)) return true;
+  if (
+    el.classList.contains('katex') ||
+    el.classList.contains('MathJax') ||
+    el.classList.contains('mwe-math-element')
+  ) {
+    return true;
+  }
+  return isSlotWithAssignedNodes(el);
 }
 
 function isClosedDetailsRoot(node: Node): boolean {
@@ -466,7 +635,7 @@ function collectTextFromChildren(
       const tag = node.tagName.toUpperCase();
       if (
         node.classList.contains('lr-bilingual-block') ||
-        IGNORED_TEXT_TAGS.has(tag) ||
+        isIgnoredTextElement(node) ||
         isHiddenSubtreeElement(node) ||
         (excludeButtons && tag === 'BUTTON')
       ) {
@@ -515,7 +684,7 @@ function collectFormattedChildren(
       const tag = node.tagName.toUpperCase();
       if (
         node.classList.contains('lr-bilingual-block') ||
-        IGNORED_TEXT_TAGS.has(tag) ||
+        isIgnoredTextElement(node) ||
         isHiddenSubtreeElement(node)
       ) {
         continue;
@@ -674,7 +843,12 @@ function isTableCellElement(el: HTMLElement): boolean {
   return (
     el.tagName === 'TH' ||
     el.tagName === 'TD' ||
-    (el.tagName === 'P' && el.closest('td, th') !== null)
+    isAriaGridCell(el) ||
+    (el.tagName === 'P' &&
+      closestComposed(
+        el,
+        'td, th, [role="gridcell"], [role="rowheader"], [role="columnheader"]',
+      ) !== null)
   );
 }
 
@@ -686,7 +860,7 @@ function collectNonCodeText(root: Node): string {
       const tag = node.tagName.toUpperCase();
       if (
         node.classList.contains('lr-bilingual-block') ||
-        IGNORED_TEXT_TAGS.has(tag) ||
+        isIgnoredTextElement(node) ||
         isHiddenSubtreeElement(node) ||
         tag === 'CODE' ||
         tag === 'KBD' ||
@@ -709,10 +883,10 @@ function isPureCodeCell(el: HTMLElement): boolean {
 
 function isEligibleReadableElementInternal(
   el: HTMLElement,
-  ancestorHiddenCache?: Map<Element, boolean>,
+  ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
 ): boolean {
   if (!el.isConnected) return false;
-  if (el.closest(EXCLUDED_ANCESTORS)) return false;
+  if (hasExcludedAncestor(el)) return false;
   if (isElementHiddenInternal(el, ancestorHiddenCache)) return false;
   if (hasBlockingFormControlDescendant(el)) return false;
   if (el.querySelector('button')) {
@@ -751,28 +925,21 @@ export function isTranslatableElementText(el: HTMLElement, text: string): boolea
 
 function collectReadableBlocksIn(
   root: ParentNode,
-  ancestorHiddenCache?: Map<Element, boolean>,
+  ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
 ): HTMLElement[] {
   if (!root) return [];
   const all = Array.from(root.querySelectorAll<HTMLElement>(CANDIDATE_SELECTOR));
   const rawAccepted: HTMLElement[] = [];
 
   for (const el of all) {
-    if (el.closest(EXCLUDED_ANCESTORS)) continue;
+    if (el.tagName.toUpperCase() === 'SLOT') continue;
+    if (hasExcludedAncestor(el)) continue;
     if (isElementHiddenInternal(el, ancestorHiddenCache)) continue;
     if (hasBlockingFormControlDescendant(el)) continue;
     if (el.querySelector('button')) {
       if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
     }
     if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
-
-    if (el.tagName === 'DIV') {
-      if (el.querySelector(LEAF_DIV_FORBIDDEN_CHILDREN)) continue;
-      const text = extractSourceText(el);
-      if (!isTranslatableProseText(text, { minChars: 12, minLatin: 8 })) continue;
-      rawAccepted.push(el);
-      continue;
-    }
 
     if (SHORT_LABEL_TAGS.has(el.tagName)) {
       if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
@@ -787,6 +954,14 @@ function collectReadableBlocksIn(
       if (isPureCodeCell(el)) continue;
       const text = extractSourceText(el);
       if (!isTranslatableTableCellText(text)) continue;
+      rawAccepted.push(el);
+      continue;
+    }
+
+    if (el.tagName === 'DIV') {
+      if (el.querySelector(LEAF_DIV_FORBIDDEN_CHILDREN)) continue;
+      const text = extractSourceText(el);
+      if (!isTranslatableProseText(text, { minChars: 12, minLatin: 8 })) continue;
       rawAccepted.push(el);
       continue;
     }
@@ -813,16 +988,155 @@ function collectReadableBlocksIn(
   return rawAccepted.filter((el) => !ancestorsToDrop.has(el));
 }
 
+function collectOpenShadowRootsInternal(
+  root: ParentNode,
+  maxRoots: number,
+  maxDepth: number,
+  ancestorHiddenCache: Map<Element, AncestorVisibilityState>,
+): ShadowRoot[] {
+  if (!root || maxRoots <= 0 || maxDepth <= 0) return [];
+  if (
+    root instanceof Element &&
+    (hasExcludedAncestor(root) || isElementHiddenInternal(root, ancestorHiddenCache))
+  ) {
+    return [];
+  }
+
+  const collected: ShadowRoot[] = [];
+  const seen = new Set<ShadowRoot>();
+
+  const tryAddShadowRoot = (host: Element, depth: number): boolean => {
+    if (collected.length >= maxRoots) return false;
+    const sr = host.shadowRoot;
+    if (!sr || sr.mode !== 'open' || seen.has(sr)) return false;
+    if (hasExcludedAncestor(host) || isElementHiddenInternal(host, ancestorHiddenCache)) {
+      return false;
+    }
+    seen.add(sr);
+    collected.push(sr);
+    if (depth < maxDepth) {
+      visitParent(sr, depth);
+    }
+    return true;
+  };
+
+  const visitParent = (parent: ParentNode, currentDepth: number): void => {
+    if (collected.length >= maxRoots) return;
+    if (parent instanceof Element && isSlotWithAssignedNodes(parent)) return;
+
+    for (const child of Array.from(parent.children)) {
+      if (collected.length >= maxRoots) break;
+      if (child.matches('#luminaread-root, .lr-bilingual-block, math, .katex, .MathJax, mjx-container, .mwe-math-element')) {
+        continue;
+      }
+      if (child.shadowRoot && child.shadowRoot.mode === 'open' && currentDepth + 1 <= maxDepth) {
+        tryAddShadowRoot(child, currentDepth + 1);
+      }
+      if (child.firstElementChild !== null && !child.matches(EXCLUDED_ANCESTORS)) {
+        visitParent(child, currentDepth);
+      }
+    }
+  };
+
+  if (root instanceof Element && root !== document.body && root.shadowRoot?.mode === 'open') {
+    tryAddShadowRoot(root, 1);
+  }
+  visitParent(root, 0);
+  return collected;
+}
+
+/**
+ * Discovers eligible open `ShadowRoot`s under `root`, bounded by `maxRoots` and `maxDepth`,
+ * skipping extension UI roots, excluded ancestors, hidden hosts, and inactive `<slot>` fallbacks.
+ */
+export function collectOpenShadowRoots(
+  root: ParentNode = document.body,
+  maxRoots: number = MAX_OBSERVED_SHADOW_ROOTS,
+  maxDepth: number = MAX_SHADOW_DEPTH,
+): ShadowRoot[] {
+  return collectOpenShadowRootsInternal(
+    root,
+    maxRoots,
+    maxDepth,
+    new Map<Element, AncestorVisibilityState>(),
+  );
+}
+
+function getComposedPathFromRoot(el: HTMLElement): Element[] {
+  const path: Element[] = [];
+  let cur: Element | null = el;
+  while (cur) {
+    path.push(cur);
+    cur = getComposedParentElement(cur);
+  }
+  path.reverse();
+  return path;
+}
+
+function compareComposedOrder(
+  a: HTMLElement,
+  b: HTMLElement,
+  pathCache: Map<HTMLElement, Element[]>,
+): number {
+  if (a === b) return 0;
+  let pathA = pathCache.get(a);
+  if (!pathA) {
+    pathA = getComposedPathFromRoot(a);
+    pathCache.set(a, pathA);
+  }
+  let pathB = pathCache.get(b);
+  if (!pathB) {
+    pathB = getComposedPathFromRoot(b);
+    pathCache.set(b, pathB);
+  }
+
+  const minLen = Math.min(pathA.length, pathB.length);
+  let divergeIdx = 0;
+  while (divergeIdx < minLen && pathA[divergeIdx] === pathB[divergeIdx]) {
+    divergeIdx += 1;
+  }
+  if (divergeIdx === minLen) {
+    return pathA.length - pathB.length;
+  }
+
+  const nodeA = pathA[divergeIdx];
+  const nodeB = pathB[divergeIdx];
+  if (nodeA.getRootNode() === nodeB.getRootNode()) {
+    const pos = nodeA.compareDocumentPosition(nodeB);
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+  }
+
+  const lca = divergeIdx > 0 ? pathA[divergeIdx - 1] : null;
+  if (lca && lca.tagName.toUpperCase() === 'SLOT') {
+    const slot = lca as HTMLSlotElement;
+    if (typeof slot.assignedNodes === 'function') {
+      const assigned = slot.assignedNodes({ flatten: true });
+      const idxA = assigned.indexOf(nodeA);
+      const idxB = assigned.indexOf(nodeB);
+      if (idxA !== -1 && idxB !== -1) {
+        return idxA - idxB;
+      }
+    }
+  }
+  if (lca && lca.shadowRoot) {
+    if (nodeA.getRootNode() === lca.shadowRoot) return -1;
+    if (nodeB.getRootNode() === lca.shadowRoot) return 1;
+  }
+  return 0;
+}
+
 function findTopLevelMainElements(
   root: ParentNode,
-  ancestorHiddenCache?: Map<Element, boolean>,
+  ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
 ): HTMLElement[] {
   const candidates = Array.from(root.querySelectorAll<HTMLElement>('main, [role="main"]'));
   return candidates.filter((el) => {
-    if (el.closest(EXCLUDED_ANCESTORS)) return false;
+    if (hasExcludedAncestor(el)) return false;
     if (isElementHiddenInternal(el, ancestorHiddenCache)) return false;
-    const ancestorMain = el.parentElement?.closest('main, [role="main"]');
-    return !ancestorMain || !root.contains(ancestorMain);
+    const parent = getComposedParentElement(el);
+    const ancestorMain = parent ? closestComposed(parent, 'main, [role="main"]') : null;
+    return !ancestorMain || !isComposedDescendant(root as Element, ancestorMain);
   });
 }
 
@@ -831,20 +1145,52 @@ function findTopLevelWrapperUnderBody(
   bodyEl: Element,
   mainEl: HTMLElement,
 ): HTMLElement {
-  let cur: HTMLElement = el;
-  while (cur.parentElement && cur.parentElement !== bodyEl && !cur.parentElement.contains(mainEl)) {
-    cur = cur.parentElement;
+  let cur: Element = el;
+  while (true) {
+    const parent = getComposedParentElement(cur);
+    if (!parent || parent === bodyEl || isComposedDescendant(parent, mainEl)) {
+      break;
+    }
+    cur = parent;
   }
-  return cur;
+  return cur as HTMLElement;
 }
 
 /**
- * Discovers readable translatable blocks under `root`, scoping to a dominant single `<main>`
- * when appropriate while keeping semantic panels and substantive generic wrappers.
+ * Discovers readable translatable blocks under `root` and its eligible open `ShadowRoot`s,
+ * enforcing single render ownership, deduplication, and dominant `<main>` scoping when appropriate.
  */
 export function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
-  const ancestorHiddenCache = new Map<Element, boolean>();
-  const allBlocks = collectReadableBlocksIn(root, ancestorHiddenCache);
+  if (!root) return [];
+  const ancestorHiddenCache = new Map<Element, AncestorVisibilityState>();
+  const shadowRoots = collectOpenShadowRootsInternal(
+    root,
+    MAX_OBSERVED_SHADOW_ROOTS,
+    MAX_SHADOW_DEPTH,
+    ancestorHiddenCache,
+  );
+
+  const dedupedSet = new Set<HTMLElement>();
+  const allBlocks: HTMLElement[] = [];
+  const pushUnique = (blocks: HTMLElement[]) => {
+    for (const el of blocks) {
+      if (!dedupedSet.has(el)) {
+        dedupedSet.add(el);
+        allBlocks.push(el);
+      }
+    }
+  };
+
+  pushUnique(collectReadableBlocksIn(root, ancestorHiddenCache));
+  for (const sr of shadowRoots) {
+    pushUnique(collectReadableBlocksIn(sr, ancestorHiddenCache));
+  }
+
+  if (shadowRoots.length > 0 && allBlocks.length > 1) {
+    const pathCache = new Map<HTMLElement, Element[]>();
+    allBlocks.sort((a, b) => compareComposedOrder(a, b, pathCache));
+  }
+
   if (allBlocks.length === 0) return allBlocks;
 
   const isBodyRoot =
@@ -855,7 +1201,7 @@ export function collectReadableBlocks(root: ParentNode = document.body): HTMLEle
   if (mains.length !== 1) return allBlocks;
 
   const mainEl = mains[0];
-  const mainBlocks = allBlocks.filter((el) => mainEl.contains(el));
+  const mainBlocks = allBlocks.filter((el) => isComposedDescendant(mainEl, el));
   if (mainBlocks.length < 2) return allBlocks;
 
   const allChars = allBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
@@ -870,8 +1216,8 @@ export function collectReadableBlocks(root: ParentNode = document.body): HTMLEle
 
   for (const el of allBlocks) {
     if (keptSet.has(el)) continue;
-    const semanticContainer = el.closest(SEMANTIC_CONTENT_CONTAINERS);
-    if (semanticContainer && !semanticContainer.contains(mainEl)) {
+    const semanticContainer = closestComposed(el, SEMANTIC_CONTENT_CONTAINERS);
+    if (semanticContainer && !isComposedDescendant(semanticContainer, mainEl)) {
       keptSet.add(el);
       continue;
     }
@@ -939,7 +1285,7 @@ export function buildPrecedingDomContext(
   let prevZhLine: string | undefined;
 
   if (firstIdx > 0) {
-    const ancestorHiddenCache = new Map<Element, boolean>();
+    const ancestorHiddenCache = new Map<Element, AncestorVisibilityState>();
     const firstEl = orderedBlocks[firstIdx];
     const firstHeadingLevel = getHeadingLevel(firstEl);
     const startsNewMajorSection = firstHeadingLevel !== null && firstHeadingLevel <= 2;

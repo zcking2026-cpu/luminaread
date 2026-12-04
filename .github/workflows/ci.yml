@@ -40,10 +40,8 @@ jobs:
           pnpm run typecheck
           pnpm run check:arch
 
-      - name: Unit Tests & Coverage Gate
-        run: |
-          pnpm run test:unit
-          pnpm run test:coverage
+      - name: Full Test Suite & Coverage Gate
+        run: pnpm run test:coverage
 
       - name: Upload coverage summary artifact
         if: always()
@@ -52,8 +50,8 @@ jobs:
           name: coverage-summary
           path: coverage/coverage-summary.json
 
-      - name: Integration Tests Gate
-        run: pnpm run test:integration
+      - name: Tier 1 Translation Quality Benchmark Gate
+        run: pnpm run benchmark:translation
 
       - name: Production Build & Dist Isolation Gate
         run: |
@@ -75,3 +73,44 @@ jobs:
           fi
           echo "Detected Chromium binary: $CHROME_BIN"
           LUMINAREAD_BROWSER_BIN="$CHROME_BIN" CHROME_PATH="$CHROME_BIN" node scripts/verify-release-browsers.mjs --browser=chrome
+
+  verify-edge:
+    name: Microsoft Edge E2E Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Microsoft Edge Stable
+        run: |
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | sudo tee /usr/share/keyrings/microsoft-edge.gpg > /dev/null
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-edge.gpg] https://packages.microsoft.com/repos/edge stable main" | sudo tee /etc/apt/sources.list.d/microsoft-edge.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y microsoft-edge-stable
+
+      - name: Build Production Dist
+        run: pnpm run build
+
+      - name: Real Microsoft Edge E2E Gate
+        run: |
+          EDGE_BIN="$(which microsoft-edge || which microsoft-edge-stable || true)"
+          if [ -z "$EDGE_BIN" ]; then
+            echo "Error: microsoft-edge or microsoft-edge-stable binary not found on runner" >&2
+            exit 1
+          fi
+          echo "Detected Microsoft Edge binary: $EDGE_BIN"
+          LUMINAREAD_BROWSER_BIN="$EDGE_BIN" EDGE_PATH="$EDGE_BIN" node scripts/verify-release-browsers.mjs --browser=edge

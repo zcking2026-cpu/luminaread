@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BilingualTranslator } from '../../src/content/bilingual-translator';
+import {
+  BilingualTranslator,
+  type BatchProgressCallback,
+} from '../../src/content/bilingual-translator';
+import { TranslationMemoryCache } from '../../src/content/translator/memory-cache';
 import { DEFAULT_BATCH_SIZE } from '../../src/content/translator/types';
 import { MAX_MARKS_PER_PAGE, WordScanner } from '../../src/content/word-scanner';
 import type { WordEntry } from '../../src/shared/types/models';
@@ -424,5 +428,177 @@ describe('Phase 5 integration: performance & scalability budgets', () => {
       expect(finalized[i]).toBe(expectedSections[i]);
     }
     expect(elapsedMs).toBeLessThan(1_000);
+  });
+
+  it('benchmarks 10 consecutive SPA navigations on a 200-paragraph (10,000-word) article with zero DOM/Shadow residue and bounded 600-entry TranslationMemoryCache LRU', async () => {
+    const SPA_CYCLES = 10;
+    const VISIBLE_COUNT = 8;
+    const initialHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+
+    const collectAllShadowRoots = (root: Document | ShadowRoot): ShadowRoot[] => {
+      const roots: ShadowRoot[] = [];
+      const queue: Array<Document | ShadowRoot> = [root];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        for (const el of Array.from(current.querySelectorAll('*'))) {
+          if (el.shadowRoot) {
+            roots.push(el.shadowRoot);
+            queue.push(el.shadowRoot);
+          }
+        }
+      }
+      return roots;
+    };
+
+    const assertZeroExtensionResidue = (): void => {
+      const roots: Array<Document | ShadowRoot> = [document, ...collectAllShadowRoots(document)];
+      for (const root of roots) {
+        expect(root.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+        expect(root.querySelectorAll('[data-lr-hidden-source]')).toHaveLength(0);
+        expect(root.querySelectorAll('[data-lr-hidden-nested]')).toHaveLength(0);
+        expect(root.querySelectorAll('style[data-lr-shadow-style]')).toHaveLength(0);
+      }
+    };
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _pageTitle: string,
+        _signal: AbortSignal,
+        onProgress: BatchProgressCallback,
+      ) => {
+        const translations = texts.map((_t, idx) => `连续导航译文 ${idx + 1}`);
+        translations.forEach((zh, idx) => {
+          onProgress(idx, zh, true, 'v1-hl', {
+            acceptanceTier: 'accepted',
+            qualityStatus: 'semantic_unverified',
+          });
+        });
+        return {
+          translations,
+          markupFormats: texts.map(() => 'v1-hl' as const),
+          acceptanceTiers: texts.map(() => 'accepted' as const),
+          qualityStatuses: texts.map(() => 'semantic_unverified' as const),
+        };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+    });
+    activeTranslators.push(translator);
+
+    const dummyObserver = {
+      root: null,
+      rootMargin: '240px 0px',
+      thresholds: [0],
+      observe() {},
+      unobserve() {},
+      disconnect() {},
+      takeRecords: () => [],
+    } satisfies IntersectionObserver;
+
+    const discoveryTimesMs: number[] = [];
+    const totalStartMs = performance.now();
+
+    try {
+      for (let cycle = 0; cycle < SPA_CYCLES; cycle += 1) {
+        window.history.replaceState(null, '', `/spa/benchmark-${cycle}`);
+        const { container, paragraphs, totalWordCount } = buildTenThousandWordArticle();
+        expect(paragraphs).toHaveLength(200);
+        expect(totalWordCount).toBe(10_000);
+
+        paragraphs.forEach((p, idx) => {
+          const rect =
+            idx < VISIBLE_COUNT ? makeDomRect(idx * 90, 60) : makeDomRect(2_400 + idx * 90, 60);
+          p.getBoundingClientRect = () => rect;
+        });
+
+        document.body.replaceChildren(container);
+
+        const discoveryStartMs = performance.now();
+        translator.enable();
+        const discoveryMs = performance.now() - discoveryStartMs;
+        discoveryTimesMs.push(discoveryMs);
+
+        const activeIo = ioRecords[ioRecords.length - 1];
+        expect(activeIo).toBeDefined();
+        expect(activeIo.disconnected).toBe(false);
+        expect(activeIo.elements).toHaveLength(200);
+
+        const visibleSlice = paragraphs.slice(0, VISIBLE_COUNT);
+        activeIo.callback(
+          visibleSlice.map((el) => makeIoEntry(el, true)),
+          dummyObserver,
+        );
+
+        await vi.waitFor(
+          () => {
+            const blocks = Array.from(
+              document.querySelectorAll<HTMLElement>('.lr-bilingual-block'),
+            );
+            expect(blocks).toHaveLength(VISIBLE_COUNT);
+            expect(blocks.every((b) => b.dataset.lrLoading === 'false')).toBe(true);
+          },
+          { timeout: 1_500 },
+        );
+
+        // Exercise Chinese-only source hiding on alternating SPA cycles before resetForNavigation()
+        if (cycle % 2 === 1) {
+          translator.setMode('chinese');
+          expect(paragraphs[0].dataset.lrHiddenSource).toBe('true');
+        }
+
+        translator.resetForNavigation();
+        expect(activeIo.disconnected).toBe(true);
+        assertZeroExtensionResidue();
+
+        document.body.innerHTML = '';
+        assertZeroExtensionResidue();
+      }
+
+      translator.destroy();
+      assertZeroExtensionResidue();
+
+      const totalElapsedMs = performance.now() - totalStartMs;
+      const avgDiscoveryMs =
+        discoveryTimesMs.reduce((sum, value) => sum + value, 0) / discoveryTimesMs.length;
+
+      expect(discoveryTimesMs).toHaveLength(SPA_CYCLES);
+      expect(avgDiscoveryMs).toBeLessThanOrEqual(150);
+      expect(totalElapsedMs).toBeLessThan(10_000);
+
+      // Verify TranslationMemoryCache remains bounded (<= 600 entries) under 800-item stress insert
+      const cache = new TranslationMemoryCache();
+      const makeStressSource = (index: number): string =>
+        `Translation memory stress entry ${index} verifying bounded LRU eviction.`;
+
+      for (let i = 0; i < 800; i += 1) {
+        const inserted = cache.set(makeStressSource(i), undefined, 'standard', {
+          text: `缓存条目译文 ${i}`,
+          markupFormat: 'v1-hl',
+          acceptanceTier: 'accepted',
+          qualityStatus: 'semantic_unverified',
+        });
+        expect(inserted).toBe(true);
+      }
+
+      const oldestEntry = cache.get(makeStressSource(0), undefined, 'standard');
+      expect(oldestEntry).toBeUndefined();
+
+      let retainedCount = 0;
+      for (let i = 0; i < 800; i += 1) {
+        if (cache.get(makeStressSource(i), undefined, 'standard') !== undefined) {
+          retainedCount += 1;
+        }
+      }
+
+      expect(retainedCount).toBeGreaterThan(0);
+      expect(retainedCount).toBeLessThanOrEqual(600);
+      expect(cache.get(makeStressSource(799), undefined, 'standard')?.text).toBe('缓存条目译文 799');
+    } finally {
+      window.history.replaceState(null, '', initialHref || '/');
+    }
   });
 });
