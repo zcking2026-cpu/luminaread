@@ -305,10 +305,150 @@ function normalizeExtractedText(raw: string, preserveLineBreaks: boolean): strin
     .trim();
 }
 
-function isHiddenSubtreeElement(el: Element): boolean {
-  return (
+function isFirstDirectSummary(detailsEl: Element, child: Element): boolean {
+  if (child.tagName.toUpperCase() !== 'SUMMARY') return false;
+  let cur = detailsEl.firstElementChild;
+  while (cur) {
+    if (cur.tagName.toUpperCase() === 'SUMMARY') {
+      return cur === child;
+    }
+    cur = cur.nextElementSibling;
+  }
+  return false;
+}
+
+function isCollapsedDetailsChild(el: Element): boolean {
+  const parent = el.parentElement;
+  if (!parent || parent.tagName.toUpperCase() !== 'DETAILS' || parent.hasAttribute('open')) {
+    return false;
+  }
+  return !isFirstDirectSummary(parent, el);
+}
+
+function hasInlineCssHidden(el: Element): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  const inlineDisplay = el.style.display.trim().toLowerCase();
+  if (inlineDisplay === 'none') return true;
+  const inlineVisibility = el.style.visibility.trim().toLowerCase();
+  return inlineVisibility === 'hidden' || inlineVisibility === 'collapse';
+}
+
+function isDirectChildHiddenByNestedChineseMode(el: Element): boolean {
+  const parent = el.parentElement;
+  if (!(parent instanceof HTMLElement) || parent.dataset.lrHiddenNested !== 'true') {
+    return false;
+  }
+  if (el.classList.contains('lr-bilingual-block')) return false;
+  if (el.matches(EMBEDDED_MEDIA_SELECTOR)) return false;
+  if (el instanceof HTMLElement && el.dataset.lrPreserveMedia === 'true') return false;
+  return true;
+}
+
+function hasComputedCssHiddenSelf(el: Element, allowNestedChineseChild: boolean): boolean {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return false;
+  }
+  const cs = window.getComputedStyle(el);
+  const vis = cs.visibility?.trim().toLowerCase();
+  if (vis === 'hidden' || vis === 'collapse') return true;
+  const disp = cs.display?.trim().toLowerCase();
+  if (disp !== 'none') return false;
+  // Chinese mode sets [data-lr-hidden-source="true"] { display: none !important } on the source itself
+  if (el instanceof HTMLElement && el.dataset.lrHiddenSource === 'true') {
+    return false;
+  }
+  if (allowNestedChineseChild && isDirectChildHiddenByNestedChineseMode(el)) {
+    return false;
+  }
+  return true;
+}
+
+function hasOwnDisplayNone(el: Element): boolean {
+  if (el instanceof HTMLElement && el.style.display.trim().toLowerCase() === 'none') {
+    return true;
+  }
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return false;
+  }
+  return window.getComputedStyle(el).display?.trim().toLowerCase() === 'none';
+}
+
+function isAncestorChainHidden(
+  startParent: Element | null,
+  ancestorHiddenCache?: Map<Element, boolean>,
+): boolean {
+  let cur: Element | null = startParent;
+  const visited: Element[] = [];
+  let hidden = false;
+
+  while (cur) {
+    const cached = ancestorHiddenCache?.get(cur);
+    if (cached !== undefined) {
+      hidden = cached;
+      break;
+    }
+    if (isCollapsedDetailsChild(cur) || hasOwnDisplayNone(cur)) {
+      hidden = true;
+      visited.push(cur);
+      break;
+    }
+    visited.push(cur);
+    cur = cur.parentElement;
+  }
+
+  if (ancestorHiddenCache) {
+    for (const node of visited) {
+      ancestorHiddenCache.set(node, hidden);
+    }
+  }
+  return hidden;
+}
+
+function isElementHiddenInternal(
+  el: Element,
+  ancestorHiddenCache?: Map<Element, boolean>,
+): boolean {
+  if (
     el.hasAttribute('hidden') ||
     el.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true'
+  ) {
+    return true;
+  }
+  if (isCollapsedDetailsChild(el) || hasInlineCssHidden(el)) {
+    return true;
+  }
+  if (isAncestorChainHidden(el.parentElement, ancestorHiddenCache)) {
+    return true;
+  }
+  return hasComputedCssHiddenSelf(el, false);
+}
+
+/**
+ * Checks whether an element is hidden via `[hidden]`, `[aria-hidden="true"]`,
+ * a collapsed `<details>` body, or CSS `display: none` / `visibility: hidden` along its ancestor chain.
+ */
+export function isElementHidden(el: Element): boolean {
+  return isElementHiddenInternal(el);
+}
+
+function isHiddenSubtreeElement(el: Element): boolean {
+  if (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true'
+  ) {
+    return true;
+  }
+  if (isCollapsedDetailsChild(el) || hasInlineCssHidden(el)) {
+    return true;
+  }
+  return hasComputedCssHiddenSelf(el, true);
+}
+
+function isClosedDetailsRoot(node: Node): boolean {
+  return (
+    node instanceof Element &&
+    node.tagName.toUpperCase() === 'DETAILS' &&
+    !node.hasAttribute('open')
   );
 }
 
@@ -317,6 +457,7 @@ function collectTextFromChildren(
   excludeButtons: boolean,
   preserveBr: boolean,
 ): string {
+  const closedDetails = isClosedDetailsRoot(root);
   let text = '';
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
@@ -336,7 +477,7 @@ function collectTextFromChildren(
         continue;
       }
       text += collectTextFromChildren(node, excludeButtons, preserveBr);
-    } else if (node.nodeType === Node.TEXT_NODE) {
+    } else if (node.nodeType === Node.TEXT_NODE && !closedDetails) {
       text += node.textContent ?? '';
     }
   }
@@ -365,6 +506,7 @@ function collectFormattedChildren(
   preserveLineBreaks: boolean,
   legacyMode: boolean,
 ): string {
+  const closedDetails = isClosedDetailsRoot(root);
   let out = '';
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
@@ -401,7 +543,7 @@ function collectFormattedChildren(
         continue;
       }
       out += collectFormattedChildren(node, plainLength, inBold, preserveLineBreaks, legacyMode);
-    } else if (node.nodeType === Node.TEXT_NODE) {
+    } else if (node.nodeType === Node.TEXT_NODE && !closedDetails) {
       out += node.textContent ?? '';
     }
   }
@@ -535,6 +677,7 @@ function isTableCellElement(el: HTMLElement): boolean {
 }
 
 function collectNonCodeText(root: Node): string {
+  const closedDetails = isClosedDetailsRoot(root);
   let out = '';
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
@@ -550,7 +693,7 @@ function collectNonCodeText(root: Node): string {
         continue;
       }
       out += collectNonCodeText(node);
-    } else if (node.nodeType === Node.TEXT_NODE) {
+    } else if (node.nodeType === Node.TEXT_NODE && !closedDetails) {
       out += node.textContent ?? '';
     }
   }
@@ -562,15 +705,23 @@ function isPureCodeCell(el: HTMLElement): boolean {
   return collectNonCodeText(el).trim().length === 0;
 }
 
-export function isEligibleReadableElement(el: HTMLElement): boolean {
+function isEligibleReadableElementInternal(
+  el: HTMLElement,
+  ancestorHiddenCache?: Map<Element, boolean>,
+): boolean {
   if (!el.isConnected) return false;
   if (el.closest(EXCLUDED_ANCESTORS)) return false;
+  if (isElementHiddenInternal(el, ancestorHiddenCache)) return false;
   if (hasBlockingFormControlDescendant(el)) return false;
   if (el.querySelector('button')) {
     if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) return false;
   }
   if (el.querySelector(NESTED_CONTAINER_CHILDREN)) return false;
   return true;
+}
+
+export function isEligibleReadableElement(el: HTMLElement): boolean {
+  return isEligibleReadableElementInternal(el);
 }
 
 function isTranslatableHeadingText(text: string): boolean {
@@ -596,13 +747,17 @@ export function isTranslatableElementText(el: HTMLElement, text: string): boolea
   return isTranslatableProseText(text, { minChars: 8, minLatin: 6 });
 }
 
-function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
+function collectReadableBlocksIn(
+  root: ParentNode,
+  ancestorHiddenCache?: Map<Element, boolean>,
+): HTMLElement[] {
   if (!root) return [];
   const all = Array.from(root.querySelectorAll<HTMLElement>(CANDIDATE_SELECTOR));
   const rawAccepted: HTMLElement[] = [];
 
   for (const el of all) {
     if (el.closest(EXCLUDED_ANCESTORS)) continue;
+    if (isElementHiddenInternal(el, ancestorHiddenCache)) continue;
     if (hasBlockingFormControlDescendant(el)) continue;
     if (el.querySelector('button')) {
       if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
@@ -656,10 +811,14 @@ function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
   return rawAccepted.filter((el) => !ancestorsToDrop.has(el));
 }
 
-function findTopLevelMainElements(root: ParentNode): HTMLElement[] {
+function findTopLevelMainElements(
+  root: ParentNode,
+  ancestorHiddenCache?: Map<Element, boolean>,
+): HTMLElement[] {
   const candidates = Array.from(root.querySelectorAll<HTMLElement>('main, [role="main"]'));
   return candidates.filter((el) => {
     if (el.closest(EXCLUDED_ANCESTORS)) return false;
+    if (isElementHiddenInternal(el, ancestorHiddenCache)) return false;
     const ancestorMain = el.parentElement?.closest('main, [role="main"]');
     return !ancestorMain || !root.contains(ancestorMain);
   });
@@ -682,14 +841,15 @@ function findTopLevelWrapperUnderBody(
  * when appropriate while keeping semantic panels and substantive generic wrappers.
  */
 export function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
-  const allBlocks = collectReadableBlocksIn(root);
+  const ancestorHiddenCache = new Map<Element, boolean>();
+  const allBlocks = collectReadableBlocksIn(root, ancestorHiddenCache);
   if (allBlocks.length === 0) return allBlocks;
 
   const isBodyRoot =
     root === document.body || (root instanceof Element && root.tagName.toUpperCase() === 'BODY');
   if (!isBodyRoot) return allBlocks;
 
-  const mains = findTopLevelMainElements(root);
+  const mains = findTopLevelMainElements(root, ancestorHiddenCache);
   if (mains.length !== 1) return allBlocks;
 
   const mainEl = mains[0];
@@ -777,6 +937,7 @@ export function buildPrecedingDomContext(
   let prevZhLine: string | undefined;
 
   if (firstIdx > 0) {
+    const ancestorHiddenCache = new Map<Element, boolean>();
     const firstEl = orderedBlocks[firstIdx];
     const firstHeadingLevel = getHeadingLevel(firstEl);
     const startsNewMajorSection = firstHeadingLevel !== null && firstHeadingLevel <= 2;
@@ -784,7 +945,13 @@ export function buildPrecedingDomContext(
     let minLevel = firstHeadingLevel ?? 7;
     for (let i = firstIdx - 1; i >= 0 && headingLines.length < 2; i--) {
       const el = orderedBlocks[i];
-      if (!el.isConnected || batchSet.has(el) || !isEligibleReadableElement(el)) continue;
+      if (
+        !el.isConnected ||
+        batchSet.has(el) ||
+        !isEligibleReadableElementInternal(el, ancestorHiddenCache)
+      ) {
+        continue;
+      }
       const level = getHeadingLevel(el);
       if (level !== null && level < minLevel) {
         const snippet = compactContextSnippet(extractSourceText(el), MAX_HEADING_CONTEXT_CHARS);
@@ -799,7 +966,13 @@ export function buildPrecedingDomContext(
     if (!startsNewMajorSection) {
       for (let i = firstIdx - 1; i >= 0 && prevLines.length < 2; i--) {
         const el = orderedBlocks[i];
-        if (!el.isConnected || batchSet.has(el) || !isEligibleReadableElement(el)) continue;
+        if (
+          !el.isConnected ||
+          batchSet.has(el) ||
+          !isEligibleReadableElementInternal(el, ancestorHiddenCache)
+        ) {
+          continue;
+        }
         const level = getHeadingLevel(el);
         if (level !== null) {
           if (level <= 2) break;
@@ -813,7 +986,7 @@ export function buildPrecedingDomContext(
       }
     }
 
-    if (immediatePrevEl && isEligibleReadableElement(immediatePrevEl)) {
+    if (immediatePrevEl && isEligibleReadableElementInternal(immediatePrevEl, ancestorHiddenCache)) {
       const renderedBlock = renderedBlocks.get(immediatePrevEl);
       const renderedSourceText = renderedSourceTextByElement?.get(immediatePrevEl);
       const isSourceFresh =

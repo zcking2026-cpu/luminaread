@@ -8,6 +8,7 @@ import {
   collectReadableBlocks,
   extractFormattedSourceText,
   getElementSourceSnapshot,
+  isElementHidden,
   isEligibleReadableElement,
   isNearViewport,
   isTranslatableElementText,
@@ -75,6 +76,14 @@ export class ViewportScheduler {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
+    }
+  }
+
+  cancelScheduledTextUpdate(el: HTMLElement): void {
+    const pendingTimer = this.textUpdateTimers.get(el);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.textUpdateTimers.delete(el);
     }
   }
 
@@ -183,13 +192,16 @@ export class ViewportScheduler {
         return;
       }
 
+      let prunedPendingRestore = false;
       for (const el of Array.from(state.pendingSet)) {
         if (!isEligibleReadableElement(el)) {
-          state.pendingSet.delete(el);
-          state.bypassElements.delete(el);
-          renderer.removeBlockAndResetSource(el);
-          clearTrackedSource(state, el);
+          if (this.teardownIneligibleElement(el)) {
+            prunedPendingRestore = true;
+          }
         }
+      }
+      if (prunedPendingRestore && state.restoreCacheOnly) {
+        this.deps.emitRestoreState();
       }
       if (state.pendingSet.size === 0) break;
 
@@ -298,13 +310,23 @@ export class ViewportScheduler {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['contenteditable', 'type', 'form', 'hidden', 'aria-hidden'],
+        attributeFilter: [
+          'contenteditable',
+          'type',
+          'form',
+          'hidden',
+          'aria-hidden',
+          'open',
+          'aria-expanded',
+          'style',
+          'class',
+        ],
       });
     }
     return mo;
   }
 
-  private teardownIneligibleElement(el: HTMLElement): boolean {
+  teardownIneligibleElement(el: HTMLElement): boolean {
     return teardownTrackedElement(
       this.deps.state,
       this.deps.renderer,
@@ -323,6 +345,7 @@ export class ViewportScheduler {
     for (const el of state.inFlightSet) candidates.add(el);
     for (const el of renderer.getRenderedBlocks().keys()) candidates.add(el);
     for (const el of state.uncachedRestoredSet) candidates.add(el);
+    for (const el of this.textUpdateTimers.keys()) candidates.add(el);
     return candidates;
   }
 
@@ -437,7 +460,8 @@ export class ViewportScheduler {
       state.pendingSet.size > 0 ||
       state.inFlightSet.size > 0 ||
       renderer.getRenderedBlocks().size > 0 ||
-      state.uncachedRestoredSet.size > 0
+      state.uncachedRestoredSet.size > 0 ||
+      this.textUpdateTimers.size > 0
     );
   }
 
@@ -449,7 +473,8 @@ export class ViewportScheduler {
       state.pendingSet.has(el) ||
       state.inFlightSet.has(el) ||
       renderer.hasBlock(el) ||
-      state.uncachedRestoredSet.has(el)
+      state.uncachedRestoredSet.has(el) ||
+      this.textUpdateTimers.has(el)
     );
   }
 
@@ -482,7 +507,7 @@ export class ViewportScheduler {
 
   private recheckSingleSourceBlock(sourceEl: HTMLElement): void {
     const { state, memoryCache, renderer, emitRestoreState } = this.deps;
-    if (state.mode === 'off') return;
+    if (state.mode === 'off' || !state.sourceTextByElement.has(sourceEl)) return;
     if (!isEligibleReadableElement(sourceEl)) {
       if (this.teardownIneligibleElement(sourceEl) && state.restoreCacheOnly) {
         emitRestoreState();
@@ -617,17 +642,17 @@ export class ViewportScheduler {
       if (mutation.type === 'attributes') {
         if (mutation.target instanceof Element) {
           const target = mutation.target;
-          const isHiddenAttr =
-            mutation.attributeName === 'hidden' || mutation.attributeName === 'aria-hidden';
-          const isTargetHidden = isHiddenAttr
-            ? target.closest('[hidden], [aria-hidden="true"]') !== null
-            : false;
+          const attrName = mutation.attributeName ?? '';
+          const isHiddenAttr = attrName === 'hidden' || attrName === 'aria-hidden';
+          const isDetailsOpenAttr = attrName === 'open';
+          const isAriaExpandedAttr = attrName === 'aria-expanded';
+          const isStyleOrClassAttr = attrName === 'style' || attrName === 'class';
 
-          // 1. Ancestor-to-descendant invalidation (e.g., contenteditable, hidden, aria-hidden)
+          // 1. Ancestor-to-descendant invalidation (plus aria-expanded sibling CSS invalidation)
           let didInvalidate = false;
           let restoreStateChanged = false;
           for (const candidate of this.collectTrackedCandidates()) {
-            if (candidate === target || target.contains(candidate)) {
+            if (isAriaExpandedAttr || candidate === target || target.contains(candidate)) {
               if (!isEligibleReadableElement(candidate)) {
                 didInvalidate = true;
                 if (this.teardownIneligibleElement(candidate)) {
@@ -646,7 +671,7 @@ export class ViewportScheduler {
             }
           }
 
-          // 2. Route descendant control or inline hidden attribute mutations to tracked ancestor
+          // 2. Route descendant control or inline hidden/visibility attribute mutations to tracked ancestor
           const trackedAncestor = this.findTrackedSourceForNode(target);
           if (trackedAncestor) {
             if (isHiddenAttr) {
@@ -654,12 +679,47 @@ export class ViewportScheduler {
               if (ancestorBlock) {
                 ancestorBlock.dataset.lrStale = 'true';
               }
+              updatedTrackedSources.add(trackedAncestor);
+            } else if (isDetailsOpenAttr || isAriaExpandedAttr || isStyleOrClassAttr) {
+              const prevRev = state.sourceRevisionByElement.get(trackedAncestor);
+              const liveRev = getElementSourceSnapshot(
+                trackedAncestor,
+                state.sessionTranslationStyle,
+              ).revision;
+              if (prevRev !== undefined && liveRev !== prevRev) {
+                const ancestorBlock = renderer.getBlock(trackedAncestor);
+                if (ancestorBlock) {
+                  ancestorBlock.dataset.lrStale = 'true';
+                }
+                updatedTrackedSources.add(trackedAncestor);
+              }
+            } else {
+              updatedTrackedSources.add(trackedAncestor);
             }
-            updatedTrackedSources.add(trackedAncestor);
           }
 
-          // 3. Rediscover blocks that transitioned from ineligible -> eligible (e.g., unhidden)
-          if (!isHiddenAttr || !isTargetHidden) {
+          // 3. Rediscover blocks that transitioned from ineligible -> eligible (e.g., unhidden or details opened)
+          if (isHiddenAttr) {
+            if (target.closest('[hidden], [aria-hidden="true"]') === null) {
+              hasExternalAddition = true;
+            }
+          } else if (isDetailsOpenAttr) {
+            if (target.tagName.toUpperCase() !== 'DETAILS' || target.hasAttribute('open')) {
+              hasExternalAddition = true;
+            }
+          } else if (isAriaExpandedAttr) {
+            if (target.getAttribute('aria-expanded')?.trim().toLowerCase() !== 'false') {
+              hasExternalAddition = true;
+            }
+          } else if (isStyleOrClassAttr) {
+            if (
+              !trackedAncestor &&
+              !(target instanceof HTMLElement && this.isTrackedCandidate(target)) &&
+              !isElementHidden(target)
+            ) {
+              hasExternalAddition = true;
+            }
+          } else {
             hasExternalAddition = true;
           }
         }

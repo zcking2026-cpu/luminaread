@@ -6,7 +6,7 @@ import {
 import { geminiAdapter } from '../../src/llm/adapters/gemini';
 import { anthropicAdapter } from '../../src/llm/adapters/anthropic';
 import { createLlmClient } from '../../src/llm/client';
-import type { LlmFinishReason, RawUsage } from '../../src/llm/types';
+import { LlmError, type LlmFinishReason, type RawUsage } from '../../src/llm/types';
 import type { ProviderConfig } from '../../src/shared/types/settings';
 
 function makeSseResponse(chunks: string[], status = 200): Response {
@@ -1401,5 +1401,396 @@ describe('LLM adapters', () => {
     expect(sseText).toBe('SSE unspecified');
     expect(sseFinish).toEqual([]);
     expect(sseTerminal).not.toHaveBeenCalled();
+  });
+
+  it('handles HTTP 422 stream_options fallback strictly: downgrades and caches on FastAPI detail[].loc while refusing unrelated 422s and arrays (P0-5a)', async () => {
+    // 1) Genuine FastAPI HTTP 422 extra_forbidden on ["body", "stream_options"] -> retries without stream_options -> caches after 2xx
+    const fastApi422 = JSON.stringify({
+      detail: [
+        {
+          type: 'extra_forbidden',
+          loc: ['body', 'stream_options'],
+          msg: 'Extra inputs are not permitted',
+          input: { include_usage: true },
+        },
+      ],
+    });
+    const fetch422Ok = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(fastApi422, { status: 422 }))
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"Recovered 422"}}]}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+      )
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"Cached 422"}}]}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+      );
+    vi.stubGlobal('fetch', fetch422Ok);
+
+    const onDowngraded = vi.fn();
+    const onAccepted = vi.fn();
+    const first = await openAiCompatibleAdapter.streamChat(
+      baseOpenAiConfig,
+      [{ role: 'user', content: 'hi' }],
+      { onStreamOptionsDowngraded: onDowngraded, onResponseAccepted: onAccepted },
+    );
+    expect(first).toBe('Recovered 422');
+    expect(onDowngraded).toHaveBeenCalledTimes(1);
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+    expect(fetch422Ok).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetch422Ok.mock.calls[0][1].body)).stream_options).toEqual({
+      include_usage: true,
+    });
+    expect(JSON.parse(String(fetch422Ok.mock.calls[1][1].body)).stream_options).toBeUndefined();
+
+    // Subsequent call reuses cached downgrade without sending stream_options
+    const second = await openAiCompatibleAdapter.streamChat(
+      { ...baseOpenAiConfig, baseUrl: 'http://127.0.0.1:8000/v1' },
+      [{ role: 'user', content: 'hi again' }],
+      {},
+    );
+    expect(second).toBe('Cached 422');
+    expect(fetch422Ok).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(fetch422Ok.mock.calls[2][1].body)).stream_options).toBeUndefined();
+
+    // 2) Unrelated HTTP 422 (temperature, non-object JSON array, dotted subfield) MUST NOT resend or poison cache
+    const noResend422Bodies = [
+      JSON.stringify({
+        detail: [
+          {
+            type: 'value_error',
+            loc: ['body', 'temperature'],
+            msg: 'Input should be less than or equal to 2',
+          },
+        ],
+      }),
+      JSON.stringify([
+        {
+          loc: ['body', 'stream_options'],
+          type: 'extra_forbidden',
+          msg: 'Extra inputs are not permitted',
+        },
+      ]),
+      JSON.stringify({
+        error: {
+          param: 'stream_options.foo',
+          message: 'Unsupported parameter',
+        },
+      }),
+      JSON.stringify({
+        error: {
+          message: 'Unsupported parameter: other.stream_options',
+        },
+      }),
+    ];
+
+    for (const body of noResend422Bodies) {
+      resetStreamOptionsDowngradeCacheForTest();
+      const noResendFetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(body, { status: 422 }))
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Still has options"}}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        );
+      vi.stubGlobal('fetch', noResendFetch);
+      const downgradedSpy = vi.fn();
+
+      await expect(
+        openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: 'hi' }], {
+          onStreamOptionsDowngraded: downgradedSpy,
+        }),
+      ).rejects.toMatchObject({ status: 422 });
+      expect(noResendFetch).toHaveBeenCalledTimes(1);
+      expect(downgradedSpy).not.toHaveBeenCalled();
+
+      const next = await openAiCompatibleAdapter.streamChat(
+        baseOpenAiConfig,
+        [{ role: 'user', content: 'hi' }],
+        {},
+      );
+      expect(next).toBe('Still has options');
+      expect(noResendFetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(noResendFetch.mock.calls[1][1].body)).stream_options).toEqual({
+        include_usage: true,
+      });
+    }
+
+    // 3) HTTP 422 -> 422 fallback failure does NOT cache downgrade, and budget exhaustion / maxRetries: 0 stops cleanly
+    resetStreamOptionsDowngradeCacheForTest();
+    const fail422Fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(fastApi422, { status: 422 }))
+      .mockResolvedValueOnce(new Response('still invalid', { status: 422 }))
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"Uncached"}}]}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+      );
+    vi.stubGlobal('fetch', fail422Fetch);
+
+    await expect(
+      openAiCompatibleAdapter.streamChat(baseOpenAiConfig, [{ role: 'user', content: 'hi' }], {}),
+    ).rejects.toMatchObject({ status: 422 });
+    const afterFailed422 = await openAiCompatibleAdapter.streamChat(
+      baseOpenAiConfig,
+      [{ role: 'user', content: 'hi' }],
+      {},
+    );
+    expect(afterFailed422).toBe('Uncached');
+    expect(fail422Fetch).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(fail422Fetch.mock.calls[2][1].body)).stream_options).toEqual({
+      include_usage: true,
+    });
+
+    resetStreamOptionsDowngradeCacheForTest();
+    const zeroRetry422Fetch = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(fastApi422, { status: 422 }));
+    vi.stubGlobal('fetch', zeroRetry422Fetch);
+
+    await expect(
+      createLlmClient(baseOpenAiConfig).streamChat([{ role: 'user', content: 'hi' }], {
+        maxRetries: 0,
+      }),
+    ).rejects.toMatchObject({ status: 422 });
+    expect(zeroRetry422Fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('throws structured LlmError without raw SyntaxError on malformed/truncated HTTP 200 JSON in parseJsonChatResponse and listModels (P0-5a)', async () => {
+    const malformedBodies = [
+      '{"choices":[{"message":{"content":"truncated',
+      '<html><body>502 Bad Gateway</body></html>',
+      '[{"choices":[]}]',
+    ];
+
+    for (const body of malformedBodies) {
+      // 1) chat() JSON response -> LlmError('NETWORK_ERROR'), never SyntaxError
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValueOnce(
+          new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        ),
+      );
+      let caughtChat: unknown;
+      try {
+        await openAiCompatibleAdapter.chat(baseOpenAiConfig, [{ role: 'user', content: 'hi' }], {});
+      } catch (err) {
+        caughtChat = err;
+      }
+      expect(caughtChat).toBeInstanceOf(LlmError);
+      expect(caughtChat).not.toBeInstanceOf(SyntaxError);
+      expect((caughtChat as LlmError).code).toBe('NETWORK_ERROR');
+
+      // 2) streamChat() application/json fallback -> LlmError('NETWORK_ERROR'), never SyntaxError
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValueOnce(
+          new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } }),
+        ),
+      );
+      let caughtStreamJson: unknown;
+      try {
+        await openAiCompatibleAdapter.streamChat(
+          baseOpenAiConfig,
+          [{ role: 'user', content: 'hi' }],
+          {},
+        );
+      } catch (err) {
+        caughtStreamJson = err;
+      }
+      expect(caughtStreamJson).toBeInstanceOf(LlmError);
+      expect(caughtStreamJson).not.toBeInstanceOf(SyntaxError);
+      expect((caughtStreamJson as LlmError).code).toBe('NETWORK_ERROR');
+    }
+
+    // 3) createLlmClient().complete() preserves partialUsage & unknownOutcome: true without auto-retrying
+    const clientFetch = vi.fn().mockResolvedValueOnce(
+      new Response('{"choices":[{"message":{"content":"cut off', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', clientFetch);
+
+    let caughtClient: unknown;
+    try {
+      await createLlmClient(baseOpenAiConfig).complete([{ role: 'user', content: 'Translate this.' }]);
+    } catch (err) {
+      caughtClient = err;
+    }
+    expect(clientFetch).toHaveBeenCalledTimes(1);
+    expect(caughtClient).toBeInstanceOf(LlmError);
+    expect((caughtClient as LlmError).code).toBe('NETWORK_ERROR');
+    expect((caughtClient as LlmError).unknownOutcome).toBe(true);
+    expect((caughtClient as LlmError).partialUsage?.unknownOutcome).toBe(true);
+    expect((caughtClient as LlmError).partialUsage?.promptTokens).toBeGreaterThan(0);
+
+    // 4) listModels() with malformed/HTML 200 JSON throws structured LlmError cleanly without SyntaxError
+    for (const badModelsBody of ['{"data":[{"id":"sol6.2"', '<html>login</html>']) {
+      const listFetch = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(badModelsBody, { status: 200 }))
+        .mockResolvedValueOnce(new Response(badModelsBody, { status: 200 }));
+      vi.stubGlobal('fetch', listFetch);
+
+      let caughtAdapterList: unknown;
+      try {
+        await openAiCompatibleAdapter.listModels(baseOpenAiConfig);
+      } catch (err) {
+        caughtAdapterList = err;
+      }
+      expect(caughtAdapterList).toBeInstanceOf(LlmError);
+      expect(caughtAdapterList).not.toBeInstanceOf(SyntaxError);
+      expect((caughtAdapterList as LlmError).code).toBe('PROVIDER_ERROR');
+
+      let caughtClientList: unknown;
+      try {
+        await createLlmClient(baseOpenAiConfig).listModels();
+      } catch (err) {
+        caughtClientList = err;
+      }
+      expect(caughtClientList).toBeInstanceOf(LlmError);
+      expect(caughtClientList).not.toBeInstanceOf(SyntaxError);
+      expect((caughtClientList as LlmError).code).toBe('PROVIDER_ERROR');
+      expect(listFetch).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('preserves literal <think> tags for non-thinking models (gpt-4o-mini) while routing <think> into onThinking for reasoning models (deepseek-r1, qwq) (P0-5a)', async () => {
+    const gpt4oMiniCfg: ProviderConfig = {
+      ...baseOpenAiConfig,
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      stripOriginHeader: false,
+    };
+    const deepseekR1Cfg: ProviderConfig = {
+      ...baseOpenAiConfig,
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-r1',
+      stripOriginHeader: false,
+    };
+    const qwqCfg: ProviderConfig = {
+      ...baseOpenAiConfig,
+      baseUrl: 'https://api.example.com/v1',
+      model: 'qwq-32b',
+      stripOriginHeader: false,
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        // 1) gpt-4o-mini streaming SSE with split <think> tags
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Use <thi"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"nk>example</thi"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"nk> tags."},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        )
+        // 2) gpt-4o-mini JSON chat() with <think> tags
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Literal <think>example</think> prose.' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        // 3) gpt-4o-mini streamChat() receiving application/json fallback
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Fallback <think>example</think>.' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        )
+        // 4) deepseek-r1 streaming SSE with split <think> tags
+        .mockResolvedValueOnce(
+          makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"nk>hidden step</thi"}}]}\n\n',
+            'data: {"choices":[{"delta":{"content":"nk>Visible reply"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        )
+        // 5) qwq-32b JSON chat() with <think> tags
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: '<think>qwq thought</think>QwQ answer' }, finish_reason: 'stop' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+    );
+
+    const nonThinkingDeltas: string[] = [];
+    const nonThinkingSpy = vi.fn();
+    const sseRes = await openAiCompatibleAdapter.streamChat(
+      gpt4oMiniCfg,
+      [{ role: 'user', content: 'translate' }],
+      {
+        onDelta: (d) => nonThinkingDeltas.push(d),
+        onThinking: nonThinkingSpy,
+      },
+    );
+    expect(sseRes).toBe('Use <think>example</think> tags.');
+    expect(nonThinkingDeltas.join('')).toBe('Use <think>example</think> tags.');
+    expect(nonThinkingSpy).not.toHaveBeenCalled();
+
+    const jsonThinkingSpy = vi.fn();
+    const jsonRes = await openAiCompatibleAdapter.chat(
+      gpt4oMiniCfg,
+      [{ role: 'user', content: 'translate' }],
+      { onThinking: jsonThinkingSpy },
+    );
+    expect(jsonRes.text).toBe('Literal <think>example</think> prose.');
+    expect(jsonRes.thinking).toBeUndefined();
+    expect(jsonThinkingSpy).not.toHaveBeenCalled();
+
+    const jsonFallbackThinkingSpy = vi.fn();
+    const jsonFallbackText = await openAiCompatibleAdapter.streamChat(
+      gpt4oMiniCfg,
+      [{ role: 'user', content: 'translate' }],
+      { onThinking: jsonFallbackThinkingSpy },
+    );
+    expect(jsonFallbackText).toBe('Fallback <think>example</think>.');
+    expect(jsonFallbackThinkingSpy).not.toHaveBeenCalled();
+
+    const r1ThinkingChunks: string[] = [];
+    const r1Deltas: string[] = [];
+    const r1Text = await openAiCompatibleAdapter.streamChat(
+      deepseekR1Cfg,
+      [{ role: 'user', content: 'reason' }],
+      {
+        onDelta: (d) => r1Deltas.push(d),
+        onThinking: (t) => r1ThinkingChunks.push(t),
+      },
+    );
+    expect(r1Text).toBe('Visible reply');
+    expect(r1Deltas.join('')).toBe('Visible reply');
+    expect(r1ThinkingChunks.join('')).toBe('hidden step');
+
+    const qwqThinkingChunks: string[] = [];
+    const qwqRes = await openAiCompatibleAdapter.chat(
+      qwqCfg,
+      [{ role: 'user', content: 'reason' }],
+      { onThinking: (t) => qwqThinkingChunks.push(t) },
+    );
+    expect(qwqRes.text).toBe('QwQ answer');
+    expect(qwqRes.thinking).toBe('qwq thought');
+    expect(qwqThinkingChunks.join('')).toBe('qwq thought');
   });
 });

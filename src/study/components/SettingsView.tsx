@@ -30,6 +30,10 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         models={sync.models}
         loadingModels={sync.loadingModels}
         testing={sync.testing}
+        fastModels={sync.fastModels}
+        loadingFastModels={sync.loadingFastModels}
+        testingFast={sync.testingFast}
+        fastStatusMessage={sync.fastStatusMessage}
         statusMessage={sync.statusMessage}
         onListModels={sync.handleListModels}
         onTestConnection={sync.handleTestConnection}

@@ -1329,4 +1329,183 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
       });
     });
   });
+
+  it('supports fast provider protocol selector (anthropic/gemini), fast-slot LIST_MODELS and TEST_CONNECTION diagnostics, and saves protocol', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'LIST_MODELS' && (req as { slot?: string }).slot === 'fast') {
+        return {
+          ok: true,
+          data: [{ id: 'claude-3-5-haiku' }, { id: 'gemini-2.5-flash' }],
+        };
+      }
+      if (req.type === 'TEST_CONNECTION' && (req as { slot?: string }).slot === 'fast') {
+        return { ok: true, data: { ok: true, latencyMs: 77 } };
+      }
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('codex/gpt-6.2-sol')).toBeInTheDocument();
+    });
+
+    // Enabling fast model initially matches primaryFp -> deduplicated notice shown instead of 2nd price editor
+    fireEvent.click(screen.getByLabelText(/单独配置“整页双语翻译”轻量快模型/));
+    expect(screen.getByText(/快模型与主模型配置相同.*共用上方自定义单价/)).toBeInTheDocument();
+    expect(screen.getAllByLabelText(/输入单价/)).toHaveLength(1);
+
+    // Configure fastDraft to Anthropic protocol on a different endpoint/model
+    const fastProtocolSelect = screen.getByLabelText('翻译接口协议') as HTMLSelectElement;
+    expect(fastProtocolSelect.value).toBe('openai-compatible');
+    fireEvent.change(fastProtocolSelect, { target: { value: 'anthropic' } });
+    expect(fastProtocolSelect.value).toBe('anthropic');
+
+    fireEvent.change(screen.getByLabelText('翻译接口地址'), {
+      target: { value: 'https://api.anthropic.com/v1' },
+    });
+    fireEvent.change(screen.getByLabelText('翻译模型名称'), {
+      target: { value: 'claude-3-5-haiku' },
+    });
+    fireEvent.change(screen.getByLabelText('API Key（可选）'), {
+      target: { value: 'sk-ant-fast-secret' },
+    });
+
+    // Built-in tiered pricing indicator should appear for claude-3-5-haiku
+    expect(screen.getByText(/已启用细分费率（内置分层单价）.*缓存读取 \$0\.08.*缓存写入 \$1/)).toBeInTheDocument();
+    expect(screen.getAllByLabelText(/输入单价/)).toHaveLength(2);
+
+    // Pull fast-slot models
+    fireEvent.click(screen.getByRole('button', { name: '拉取模型列表' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'gemini-2.5-flash' })).toBeInTheDocument();
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'LIST_MODELS',
+        slot: 'fast',
+        provider: expect.objectContaining({
+          type: 'anthropic',
+          baseUrl: 'https://api.anthropic.com/v1',
+          model: 'claude-3-5-haiku',
+        }),
+        apiKeyAction: { mode: 'replace', apiKey: 'sk-ant-fast-secret' },
+      }),
+    );
+
+    // Switch fast protocol to gemini and select gemini-2.5-flash from fast model chips
+    fireEvent.change(fastProtocolSelect, { target: { value: 'gemini' } });
+    fireEvent.click(screen.getByRole('button', { name: 'gemini-2.5-flash' }));
+    expect(screen.getByLabelText('翻译模型名称')).toHaveValue('gemini-2.5-flash');
+
+    // Test fast-slot connection
+    fireEvent.click(screen.getByRole('button', { name: '测试快模型连接' }));
+    await waitFor(() => {
+      expect(screen.getByText(/快模型连接成功，响应耗时 77 ms（模型：gemini-2\.5-flash）/)).toBeInTheDocument();
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'TEST_CONNECTION',
+        slot: 'fast',
+        provider: expect.objectContaining({
+          type: 'gemini',
+          baseUrl: 'https://api.anthropic.com/v1',
+          model: 'gemini-2.5-flash',
+        }),
+        apiKeyAction: { mode: 'replace', apiKey: 'sk-ant-fast-secret' },
+      }),
+    );
+
+    // Save configuration and verify fastTranslationProvider.type === 'gemini'
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => {
+      const saveCall = sendMessageMock.mock.calls.find((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCall).toBeDefined();
+      const patch = saveCall![0].patch as PublicSettingsPatch;
+      expect(patch.fastTranslationProvider).toEqual(
+        expect.objectContaining({
+          type: 'gemini',
+          baseUrl: 'https://api.anthropic.com/v1',
+          model: 'gemini-2.5-flash',
+        }),
+      );
+      expect(patch.fastApiKeyAction).toEqual({ mode: 'replace', apiKey: 'sk-ant-fast-secret' });
+    });
+  });
+
+  it('deduplicates fast pricing editor when fastFp equals primaryFp and shows detailed tiered rate indicator for custom overrides', async () => {
+    const sharedProvider: PublicProviderConfig = {
+      ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+      id: 'openai',
+      name: 'OpenAI',
+      type: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      stripOriginHeader: false,
+    };
+    const sharedFp = makeProviderFingerprint(sharedProvider);
+
+    let stored = makeAdminSettings({
+      primaryProvider: sharedProvider,
+      fastTranslationProvider: {
+        ...sharedProvider,
+        id: 'fast-model',
+        name: '整页翻译快模型',
+      },
+      customModelPricing: {
+        [sharedFp]: {
+          inputPerMillionUsd: 0.15,
+          outputPerMillionUsd: 0.6,
+          cachedInputPerMillionUsd: 0.075,
+          cacheCreationPerMillionUsd: 0.2,
+          reasoningPerMillionUsd: 1.5,
+        },
+      },
+    });
+
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: stored };
+      if (req.type === 'SAVE_SETTINGS' && req.patch) {
+        stored = { ...stored, ...req.patch };
+        return { ok: true, data: stored };
+      }
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('0.15')).toBeInTheDocument();
+    });
+
+    // Same fingerprint -> single price editor + deduplication notice + detailed rate indicator
+    expect(screen.getAllByLabelText(/输入单价/)).toHaveLength(1);
+    expect(screen.getAllByLabelText(/输出单价/)).toHaveLength(1);
+    expect(screen.getByText(/快模型与主模型配置相同.*共用上方自定义单价/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /已启用细分费率（自定义分层单价，保存基础单价时自动保留）：缓存读取 \$0\.075 · 缓存写入 \$0\.2 · 推理输出 \$1\.5/,
+      ),
+    ).toBeInTheDocument();
+
+    // Saving modified base rates preserves all detailed tiered rates on sharedFp
+    fireEvent.change(screen.getByLabelText(/输入单价/), { target: { value: '0.3' } });
+    fireEvent.change(screen.getByLabelText(/输出单价/), { target: { value: '1.2' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(1);
+      const pricing = saveCalls[0][0].patch.customModelPricing as Record<string, unknown>;
+      expect(pricing[sharedFp]).toEqual({
+        inputPerMillionUsd: 0.3,
+        outputPerMillionUsd: 1.2,
+        cachedInputPerMillionUsd: 0.075,
+        cacheCreationPerMillionUsd: 0.2,
+        reasoningPerMillionUsd: 1.5,
+      });
+    });
+  });
 });

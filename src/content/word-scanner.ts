@@ -109,10 +109,11 @@ export class WordScanner {
   }
 
   private shouldKeepObserver(): boolean {
+    if (!this.acRoot) return false;
+    if (this.scanRoot && !this.scanRoot.isConnected) return false;
     return (
-      Boolean(this.acRoot) &&
-      (this.marks.length > 0 ||
-        (this.totalMarks < MAX_MARKS_PER_PAGE && this.pendingLemmas.size > 0))
+      this.marks.length > 0 ||
+      (this.totalMarks < MAX_MARKS_PER_PAGE && this.pendingLemmas.size > 0)
     );
   }
 
@@ -653,6 +654,33 @@ export class WordScanner {
     }
   }
 
+  private pruneDisconnectedMarks(): number {
+    if (this.marks.length === 0) return 0;
+    let prunedCount = 0;
+    const remainingMarks: HTMLElement[] = [];
+
+    for (const markEl of this.marks) {
+      const stillInRoot =
+        markEl.isConnected && (this.scanRoot === null || this.scanRoot.contains(markEl));
+      if (stillInRoot) {
+        remainingMarks.push(markEl);
+        continue;
+      }
+      prunedCount += 1;
+      this.markOriginalText.delete(markEl);
+      this.totalMarks = Math.max(0, this.totalMarks - 1);
+      const lemma = markEl.dataset.lrLemma ?? '';
+      if (lemma) {
+        this.reactivateLemma(lemma);
+      }
+    }
+
+    if (prunedCount > 0) {
+      this.marks = remainingMarks;
+    }
+    return prunedCount;
+  }
+
   private handleMutations(records: MutationRecord[]): void {
     if (this.isMutatingSelf || typeof Element === 'undefined' || typeof Node === 'undefined') {
       return;
@@ -661,6 +689,8 @@ export class WordScanner {
       this.disconnectObserver();
       return;
     }
+
+    const prunedDisconnected = this.pruneDisconnectedMarks();
 
     const invalidatedMarks = this.collectMutatedOwnedMarks(records);
     let unwrappedNodes: Node[] = [];
@@ -672,54 +702,58 @@ export class WordScanner {
     }
 
     if (this.totalMarks < MAX_MARKS_PER_PAGE && this.pendingLemmas.size > 0) {
-      const addedElements = new Set<Element>();
-      const candidates: Node[] = [];
-      const seenCandidates = new Set<Node>();
+      const textNodes: Text[] = [];
+      const seenTextNodes = new Set<Text>();
 
-      for (const node of unwrappedNodes) {
-        this.enqueueCandidateNode(node, seenCandidates, addedElements, candidates);
-      }
+      if (prunedDisconnected > 0 && this.scanRoot?.isConnected) {
+        this.collectTextNodes(this.scanRoot, textNodes, seenTextNodes);
+      } else {
+        const addedElements = new Set<Element>();
+        const candidates: Node[] = [];
+        const seenCandidates = new Set<Node>();
 
-      for (const record of records) {
-        if (record.type === 'childList') {
-          if (record.addedNodes.length === 0) continue;
-          for (const node of Array.from(record.addedNodes)) {
-            this.enqueueCandidateNode(node, seenCandidates, addedElements, candidates);
-          }
-        } else if (record.type === 'characterData') {
-          const target = record.target;
-          if (
-            target.nodeType === Node.TEXT_NODE &&
-            !seenCandidates.has(target) &&
-            this.scanRoot?.contains(target)
-          ) {
-            seenCandidates.add(target);
-            candidates.push(target);
-          }
+        for (const node of unwrappedNodes) {
+          this.enqueueCandidateNode(node, seenCandidates, addedElements, candidates);
         }
-      }
 
-      if (candidates.length > 0) {
-        const textNodes: Text[] = [];
-        const seenTextNodes = new Set<Text>();
-
-        for (const node of candidates) {
-          let ancestor: Element | null = node.parentElement;
-          let coveredByAncestor = false;
-          while (ancestor) {
-            if (addedElements.has(ancestor)) {
-              coveredByAncestor = true;
-              break;
+        for (const record of records) {
+          if (record.type === 'childList') {
+            if (record.addedNodes.length === 0) continue;
+            for (const node of Array.from(record.addedNodes)) {
+              this.enqueueCandidateNode(node, seenCandidates, addedElements, candidates);
             }
-            ancestor = ancestor.parentElement;
+          } else if (record.type === 'characterData') {
+            const target = record.target;
+            if (
+              target.nodeType === Node.TEXT_NODE &&
+              !seenCandidates.has(target) &&
+              this.scanRoot?.contains(target)
+            ) {
+              seenCandidates.add(target);
+              candidates.push(target);
+            }
           }
-          if (coveredByAncestor) continue;
-          this.collectTextNodes(node, textNodes, seenTextNodes);
         }
 
-        if (textNodes.length > 0) {
-          this.scanTextNodes(textNodes);
+        if (candidates.length > 0) {
+          for (const node of candidates) {
+            let ancestor: Element | null = node.parentElement;
+            let coveredByAncestor = false;
+            while (ancestor) {
+              if (addedElements.has(ancestor)) {
+                coveredByAncestor = true;
+                break;
+              }
+              ancestor = ancestor.parentElement;
+            }
+            if (coveredByAncestor) continue;
+            this.collectTextNodes(node, textNodes, seenTextNodes);
+          }
         }
+      }
+
+      if (textNodes.length > 0) {
+        this.scanTextNodes(textNodes);
       }
     }
 

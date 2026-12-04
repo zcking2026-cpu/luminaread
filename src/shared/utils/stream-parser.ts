@@ -17,7 +17,8 @@ import {
 export const META_DELIMITER = '<<<LUMINAREAD_JSON>>>';
 export const SECTION_MARKER_PREFIX = '<<<P';
 export const SECTION_MARKER_REGEX = /^[ \t]*<<<P(\d+)>>>[ \t]*/gm;
-const MAX_META_JSON_CHARS = 8_192;
+export const MAX_META_JSON_CHARS = 8_192;
+export const MAX_ANALYSIS_META_JSON_CHARS = 24_576;
 
 export function splitStreamProseAndMeta(
   raw: string,
@@ -96,11 +97,12 @@ export function parseWordAnalysis(
   fallbackWord: string,
 ): { prose: string; structured: ParsedWordPayload | null } {
   const { prose, jsonText } = splitStreamOutput(raw);
-  if (!jsonText) {
+  const trimmedJson = jsonText?.trim();
+  if (!trimmedJson || trimmedJson.length > MAX_ANALYSIS_META_JSON_CHARS) {
     return { prose, structured: null };
   }
 
-  const parsed = extractJsonObject(jsonText);
+  const parsed = extractJsonObject(trimmedJson);
   return {
     prose,
     structured: validateWordAnalysisOutput(parsed, fallbackWord),
@@ -111,11 +113,12 @@ export function parseSentenceAnalysis(
   raw: string,
 ): { prose: string; structured: ParsedSentencePayload | null } {
   const { prose, jsonText } = splitStreamOutput(raw);
-  if (!jsonText) {
+  const trimmedJson = jsonText?.trim();
+  if (!trimmedJson || trimmedJson.length > MAX_ANALYSIS_META_JSON_CHARS) {
     return { prose, structured: null };
   }
 
-  const parsed = extractJsonObject(jsonText);
+  const parsed = extractJsonObject(trimmedJson);
   return {
     prose,
     structured: validateSentenceAnalysisOutput(parsed),
@@ -1573,6 +1576,10 @@ export function finalizeSectionedTranslationStream(
 }
 
 export function parseSentencePuzzle(raw: string, sentenceId: string): SentencePuzzle | null {
-  const parsed = extractJsonObject(raw);
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_ANALYSIS_META_JSON_CHARS) {
+    return null;
+  }
+  const parsed = extractJsonObject(trimmed);
   return validateSentencePuzzleOutput(parsed, sentenceId);
 }

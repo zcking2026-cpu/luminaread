@@ -7,6 +7,8 @@ import { isSenseDue, MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mast
 
 export interface WordReviewPanelProps {
   onDataChanged?: () => void;
+  onSubmitWordReview?: (attempt: PendingWordReviewAttempt) => Promise<WordSense | null | void>;
+  lastSavedWordSense?: SavedWordSenseRecord | null;
 }
 
 interface WordReviewCard {
@@ -18,7 +20,7 @@ interface WordReviewCard {
   isDue: boolean;
 }
 
-interface PendingWordReviewAttempt {
+export interface PendingWordReviewAttempt {
   wordId: string;
   senseId: string;
   solved: boolean;
@@ -26,9 +28,107 @@ interface PendingWordReviewAttempt {
   clientOpId: string;
 }
 
-interface FailedWordReviewItem {
+export interface FailedWordReviewItem {
   attempt: PendingWordReviewAttempt;
   error: string;
+}
+
+export interface SavedWordSenseRecord {
+  wordId: string;
+  senseId: string;
+  sense: WordSense;
+  seq: number;
+}
+
+export interface UseWordReviewQueueOptions {
+  onDataChanged?: () => void | Promise<void>;
+}
+
+export function useWordReviewQueue({ onDataChanged }: UseWordReviewQueueOptions = {}) {
+  const [failedReviews, setFailedReviews] = useState<FailedWordReviewItem[]>([]);
+  const [savingOpIds, setSavingOpIds] = useState<string[]>([]);
+  const [lastSavedSense, setLastSavedSense] = useState<SavedWordSenseRecord | null>(null);
+  const mountedRef = useRef(true);
+  const inFlightOpsRef = useRef<Set<string>>(new Set());
+  const saveSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const submitWordReview = useCallback(
+    async (attempt: PendingWordReviewAttempt): Promise<WordSense | null> => {
+      const opId = attempt.clientOpId;
+      if (inFlightOpsRef.current.has(opId)) return null;
+      inFlightOpsRef.current.add(opId);
+      if (mountedRef.current) {
+        setSavingOpIds((prev) => (prev.includes(opId) ? prev : [...prev, opId]));
+      }
+      try {
+        const updatedSense = await sendBgMessage<WordSense>({
+          type: 'RECORD_WORD_ENCOUNTER',
+          wordId: attempt.wordId,
+          senseId: attempt.senseId,
+          solved: attempt.solved,
+          puzzleType: 'study-word-review',
+          hintsUsed: attempt.hintsUsed,
+          clientOpId: opId,
+        });
+        if (!mountedRef.current) return null;
+        setFailedReviews((prev) => prev.filter((item) => item.attempt.clientOpId !== opId));
+        if (
+          updatedSense &&
+          typeof updatedSense === 'object' &&
+          typeof updatedSense.masteryLevel === 'number'
+        ) {
+          saveSeqRef.current += 1;
+          setLastSavedSense({
+            wordId: attempt.wordId,
+            senseId: attempt.senseId,
+            sense: updatedSense,
+            seq: saveSeqRef.current,
+          });
+        }
+        await onDataChanged?.();
+        return updatedSense ?? null;
+      } catch (err) {
+        if (!mountedRef.current) return null;
+        const message =
+          err instanceof Error && err.message ? err.message : '生词复习记录保存失败，请点击重试。';
+        setFailedReviews((prev) => {
+          const exists = prev.some((item) => item.attempt.clientOpId === opId);
+          if (exists) {
+            return prev.map((item) =>
+              item.attempt.clientOpId === opId ? { attempt, error: message } : item,
+            );
+          }
+          return [...prev, { attempt, error: message }];
+        });
+        return null;
+      } finally {
+        inFlightOpsRef.current.delete(opId);
+        if (mountedRef.current) {
+          setSavingOpIds((prev) => prev.filter((id) => id !== opId));
+        }
+      }
+    },
+    [onDataChanged],
+  );
+
+  const dismissFailedReview = useCallback((clientOpId: string) => {
+    setFailedReviews((prev) => prev.filter((item) => item.attempt.clientOpId !== clientOpId));
+  }, []);
+
+  return {
+    failedReviews,
+    savingOpIds,
+    lastSavedSense,
+    submitWordReview,
+    dismissFailedReview,
+  };
 }
 
 function getCardKey(wordId: string, senseId: string): string {
@@ -165,7 +265,11 @@ function renderHighlightedSentence(sentence: string, target: string) {
   );
 }
 
-export function WordReviewPanel({ onDataChanged }: WordReviewPanelProps) {
+export function WordReviewPanel({
+  onDataChanged,
+  onSubmitWordReview,
+  lastSavedWordSense,
+}: WordReviewPanelProps) {
   const [cards, setCards] = useState<WordReviewCard[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedCardKey, setSelectedCardKey] = useState<string | null>(null);
@@ -176,11 +280,14 @@ export function WordReviewPanel({ onDataChanged }: WordReviewPanelProps) {
   const [hintOpen, setHintOpen] = useState(false);
   const [hintsUsed, setHintsUsed] = useState<0 | 1>(0);
 
-  const [failedReviews, setFailedReviews] = useState<FailedWordReviewItem[]>([]);
-  const [savingOpIds, setSavingOpIds] = useState<string[]>([]);
+  const localWordReviewQueue = useWordReviewQueue({ onDataChanged });
+  const isExternallyManaged = onSubmitWordReview !== undefined;
+  const effectiveLastSavedSense = isExternallyManaged
+    ? (lastSavedWordSense ?? null)
+    : localWordReviewQueue.lastSavedSense;
+  const lastAppliedSaveSeqRef = useRef<number>(effectiveLastSavedSense?.seq ?? 0);
 
   const mountedRef = useRef(true);
-  const inFlightOpsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -235,71 +342,58 @@ export function WordReviewPanel({ onDataChanged }: WordReviewPanelProps) {
     [activeCard],
   );
 
+  const applyUpdatedSenseToCards = useCallback(
+    (wordId: string, senseId: string, updatedSense: WordSense) => {
+      const targetKey = getCardKey(wordId, senseId);
+      setCards((prev) =>
+        prev.map((card) =>
+          card.key === targetKey
+            ? {
+                ...card,
+                sense: { ...card.sense, ...updatedSense },
+                isDue: isSenseDue({ ...card.sense, ...updatedSense }),
+              }
+            : card,
+        ),
+      );
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!effectiveLastSavedSense) return;
+    if (effectiveLastSavedSense.seq <= lastAppliedSaveSeqRef.current) return;
+    lastAppliedSaveSeqRef.current = effectiveLastSavedSense.seq;
+    applyUpdatedSenseToCards(
+      effectiveLastSavedSense.wordId,
+      effectiveLastSavedSense.senseId,
+      effectiveLastSavedSense.sense,
+    );
+  }, [applyUpdatedSenseToCards, effectiveLastSavedSense]);
+
   const submitWordReview = useCallback(
     async (attempt: PendingWordReviewAttempt): Promise<void> => {
-      const opId = attempt.clientOpId;
-      if (inFlightOpsRef.current.has(opId)) return;
-      inFlightOpsRef.current.add(opId);
-      if (mountedRef.current) {
-        setSavingOpIds((prev) => (prev.includes(opId) ? prev : [...prev, opId]));
-      }
-      try {
-        const updatedSense = await sendBgMessage<WordSense>({
-          type: 'RECORD_WORD_ENCOUNTER',
-          wordId: attempt.wordId,
-          senseId: attempt.senseId,
-          solved: attempt.solved,
-          puzzleType: 'study-word-review',
-          hintsUsed: attempt.hintsUsed,
-          clientOpId: opId,
-        });
-        if (!mountedRef.current) return;
-        setFailedReviews((prev) => prev.filter((item) => item.attempt.clientOpId !== opId));
+      if (isExternallyManaged && onSubmitWordReview) {
+        const updatedSense = await onSubmitWordReview(attempt);
         if (
+          mountedRef.current &&
           updatedSense &&
           typeof updatedSense === 'object' &&
           typeof updatedSense.masteryLevel === 'number'
         ) {
-          const targetKey = getCardKey(attempt.wordId, attempt.senseId);
-          setCards((prev) =>
-            prev.map((card) =>
-              card.key === targetKey
-                ? {
-                    ...card,
-                    sense: { ...card.sense, ...updatedSense },
-                    isDue: isSenseDue({ ...card.sense, ...updatedSense }),
-                  }
-                : card,
-            ),
-          );
+          applyUpdatedSenseToCards(attempt.wordId, attempt.senseId, updatedSense);
         }
-        onDataChanged?.();
-      } catch (err) {
-        if (!mountedRef.current) return;
-        const message =
-          err instanceof Error && err.message ? err.message : '生词复习记录保存失败，请点击重试。';
-        setFailedReviews((prev) => {
-          const exists = prev.some((item) => item.attempt.clientOpId === opId);
-          if (exists) {
-            return prev.map((item) =>
-              item.attempt.clientOpId === opId ? { attempt, error: message } : item,
-            );
-          }
-          return [...prev, { attempt, error: message }];
-        });
-      } finally {
-        inFlightOpsRef.current.delete(opId);
-        if (mountedRef.current) {
-          setSavingOpIds((prev) => prev.filter((id) => id !== opId));
-        }
+        return;
       }
+      await localWordReviewQueue.submitWordReview(attempt);
     },
-    [onDataChanged],
+    [
+      applyUpdatedSenseToCards,
+      isExternallyManaged,
+      localWordReviewQueue,
+      onSubmitWordReview,
+    ],
   );
-
-  const dismissFailedReview = useCallback((clientOpId: string) => {
-    setFailedReviews((prev) => prev.filter((item) => item.attempt.clientOpId !== clientOpId));
-  }, []);
 
   const hasAnswered = selectedChoiceId !== null || selfCheckSolved !== null;
 
@@ -414,36 +508,39 @@ export function WordReviewPanel({ onDataChanged }: WordReviewPanelProps) {
         </div>
       </section>
 
-      {failedReviews.map((item) => {
-        const isRetrying = savingOpIds.includes(item.attempt.clientOpId);
-        return (
-          <div
-            key={item.attempt.clientOpId}
-            className="study-notice study-notice--warn"
-            role="alert"
-          >
-            <div>{item.error}</div>
-            <div className="study-row" style={{ marginTop: 10 }}>
-              <button
-                type="button"
-                className="study-btn study-btn--primary"
-                disabled={isRetrying}
-                onClick={() => void submitWordReview(item.attempt)}
-              >
-                重试保存复习记录
-              </button>
-              <button
-                type="button"
-                className="study-btn"
-                disabled={isRetrying}
-                onClick={() => dismissFailedReview(item.attempt.clientOpId)}
-              >
-                忽略此条
-              </button>
+      {!isExternallyManaged &&
+        localWordReviewQueue.failedReviews.map((item) => {
+          const isRetrying = localWordReviewQueue.savingOpIds.includes(item.attempt.clientOpId);
+          return (
+            <div
+              key={item.attempt.clientOpId}
+              className="study-notice study-notice--warn"
+              role="alert"
+            >
+              <div>{item.error}</div>
+              <div className="study-row" style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="study-btn study-btn--primary"
+                  disabled={isRetrying}
+                  onClick={() => void localWordReviewQueue.submitWordReview(item.attempt)}
+                >
+                  重试保存复习记录
+                </button>
+                <button
+                  type="button"
+                  className="study-btn"
+                  disabled={isRetrying}
+                  onClick={() =>
+                    localWordReviewQueue.dismissFailedReview(item.attempt.clientOpId)
+                  }
+                >
+                  忽略此条
+                </button>
+              </div>
             </div>
-          </div>
-        );
-      })}
+          );
+        })}
 
       <section className="study-card">
         <div className="study-row study-row--between">

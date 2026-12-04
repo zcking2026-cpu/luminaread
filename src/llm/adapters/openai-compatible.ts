@@ -18,6 +18,7 @@ import {
   normalizeLlmUsage,
   type ClassifiedLlmError,
   type LlmAdapterChatResult,
+  type LlmErrorCode,
   type LlmFinishReason,
   type LlmMessage,
   type LlmModelCapabilities,
@@ -549,17 +550,30 @@ function buildStreamOptionsCacheKey(baseUrl: string, model: string): string {
   return `${normBase}::${model.trim().toLowerCase()}`;
 }
 
+function parseJsonResponseText<T>(rawText: string, code: LlmErrorCode, message: string): T {
+  try {
+    return JSON.parse(rawText) as T;
+  } catch (err) {
+    throw new LlmError(code, message, undefined, undefined, { cause: err });
+  }
+}
+
 async function parseJsonChatResponse(
   res: Response,
   options: Pick<
     StreamOptions,
     'onDelta' | 'onThinking' | 'onUsage' | 'onFinish' | 'onProviderTerminalConfirmed'
   >,
+  supportsThinking: boolean,
 ): Promise<LlmAdapterChatResult> {
   const jsonText = await readBoundedText(res, MAX_JSON_RESPONSE_BYTES);
-  const data = JSON.parse(jsonText) as OpenAiResponsePayload | null;
-  if (!data || typeof data !== 'object') {
-    return { text: '', finishReason: 'unknown' };
+  const data = parseJsonResponseText<OpenAiResponsePayload | null>(
+    jsonText,
+    'NETWORK_ERROR',
+    'OpenAI 兼容接口返回了无效的 JSON 响应。',
+  );
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new LlmError('NETWORK_ERROR', 'OpenAI 兼容接口返回了无效的 JSON 响应。');
   }
   options.onProviderTerminalConfirmed?.();
   if (data.error !== undefined && data.error !== null) {
@@ -592,9 +606,13 @@ async function parseJsonChatResponse(
     emitThinking(contentThinking);
   }
   if (contentText) {
-    const thinkParser = new ThinkTagStreamParser(emitText, emitThinking);
-    thinkParser.push(contentText);
-    thinkParser.finish();
+    if (supportsThinking) {
+      const thinkParser = new ThinkTagStreamParser(emitText, emitThinking);
+      thinkParser.push(contentText);
+      thinkParser.finish();
+    } else {
+      emitText(contentText);
+    }
   }
 
   const usage = parseOpenAiUsage(data.usage);
@@ -626,6 +644,7 @@ async function consumeOpenAiSseResponse(
     | 'onFinish'
     | 'onProviderTerminalConfirmed'
   >,
+  supportsThinking: boolean,
 ): Promise<LlmAdapterChatResult> {
   let fullText = '';
   let fullThinking = '';
@@ -645,7 +664,9 @@ async function consumeOpenAiSseResponse(
     options.onThinking?.(chunk);
   };
 
-  const thinkParser = new ThinkTagStreamParser(emitText, emitThinking);
+  const thinkParser = supportsThinking
+    ? new ThinkTagStreamParser(emitText, emitThinking)
+    : null;
 
   const onFrame = (frame: SseFrame): void => {
     const data = frame.data.trim();
@@ -702,7 +723,11 @@ async function consumeOpenAiSseResponse(
         emitThinking(contentThinking);
       }
       if (contentText) {
-        thinkParser.push(contentText);
+        if (thinkParser) {
+          thinkParser.push(contentText);
+        } else {
+          emitText(contentText);
+        }
       }
 
       const mapped = mapFinishReason(choice.finish_reason);
@@ -727,7 +752,7 @@ async function consumeOpenAiSseResponse(
     onFrame,
   });
 
-  thinkParser.finish();
+  thinkParser?.finish();
   const resolvedFinish: LlmFinishReason | undefined = seenExplicitFinish
     ? (seenFinishReason ?? 'unknown')
     : seenDone
@@ -807,12 +832,16 @@ export const openAiCompatibleAdapter = {
       options,
     );
 
-    if (includeStreamOptions && res.status === 400) {
+    if (includeStreamOptions && (res.status === 400 || res.status === 422)) {
       options.onProviderTerminalConfirmed?.();
       const errBody = await readBoundedErrorBody(res);
       if (!isStreamOptionsUnsupported400(errBody) || !canConsumeFallbackAttempt(options)) {
         const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
-        throw createHttpStatusError(errBody || 'HTTP 400', 400, retryAfterMs ?? undefined);
+        throw createHttpStatusError(
+          errBody || `HTTP ${res.status}`,
+          res.status,
+          retryAfterMs ?? undefined,
+        );
       }
       options.onStreamOptionsDowngraded?.();
       res = await dispatchPaidFetch(
@@ -840,11 +869,11 @@ export const openAiCompatibleAdapter = {
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
     // Graceful fallback if local gateway ignores stream=true and returns plain JSON
     if (contentType.includes('application/json')) {
-      const result = await parseJsonChatResponse(res, options);
+      const result = await parseJsonChatResponse(res, options, capabilities.supportsThinking);
       return result.text;
     }
 
-    const result = await consumeOpenAiSseResponse(res, options);
+    const result = await consumeOpenAiSseResponse(res, options, capabilities.supportsThinking);
     return result.text;
   },
 
@@ -888,10 +917,10 @@ export const openAiCompatibleAdapter = {
 
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
     if (contentType.includes('text/event-stream')) {
-      return consumeOpenAiSseResponse(res, options);
+      return consumeOpenAiSseResponse(res, options, capabilities.supportsThinking);
     }
 
-    return parseJsonChatResponse(res, options);
+    return parseJsonChatResponse(res, options, capabilities.supportsThinking);
   },
 
   async listModels(config: ProviderConfig, signal?: AbortSignal): Promise<ModelInfo[]> {
@@ -906,11 +935,15 @@ export const openAiCompatibleAdapter = {
       await throwHttpStatusError(res);
     }
     const jsonText = await readBoundedText(res, MAX_JSON_RESPONSE_BYTES);
-    const json = JSON.parse(jsonText) as {
+    const json = parseJsonResponseText<{
       error?: OpenAiErrorPayload | string | null;
       data?: Array<{ id?: string }>;
-    } | null;
-    if (!json || typeof json !== 'object') return [];
+    } | null>(
+      jsonText,
+      'PROVIDER_ERROR',
+      'OpenAI 兼容接口模型列表响应不是有效的 JSON。',
+    );
+    if (!json || typeof json !== 'object' || Array.isArray(json)) return [];
     if (json.error !== undefined && json.error !== null) {
       throw createProviderPayloadError(json.error);
     }

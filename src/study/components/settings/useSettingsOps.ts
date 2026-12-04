@@ -17,6 +17,7 @@ import {
   isPermissionStateSnapshot,
   toPublicProviderPatch,
   type CommandShortcutInfo,
+  type ProviderSlot,
   type SettingsNotice,
 } from './settings-sync-model';
 
@@ -24,6 +25,9 @@ export interface UseSettingsOpsParams {
   primaryProvider: PublicProviderConfig;
   primaryApiKeyInput: string;
   primaryApiKeyClearRequested: boolean;
+  fastDraft: PublicProviderConfig;
+  fastApiKeyInput: string;
+  fastApiKeyClearRequested: boolean;
   setStatusMessage: (notice: SettingsNotice | null) => void;
   onSiteAutoAttachUpdated: (siteAutoAttach: SiteAutoAttachSettings) => void;
 }
@@ -32,6 +36,9 @@ export function useSettingsOps({
   primaryProvider,
   primaryApiKeyInput,
   primaryApiKeyClearRequested,
+  fastDraft,
+  fastApiKeyInput,
+  fastApiKeyClearRequested,
   setStatusMessage,
   onSiteAutoAttachUpdated,
 }: UseSettingsOpsParams) {
@@ -40,6 +47,10 @@ export function useSettingsOps({
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [fastModels, setFastModels] = useState<ModelInfo[]>([]);
+  const [loadingFastModels, setLoadingFastModels] = useState(false);
+  const [testingFast, setTestingFast] = useState(false);
+  const [fastStatusMessage, setFastStatusMessage] = useState<SettingsNotice | null>(null);
   const [cacheCount, setCacheCount] = useState(0);
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<SettingsNotice | null>(null);
@@ -104,70 +115,101 @@ export function useSettingsOps({
     }
   }, []);
 
-  const handleListModels = async () => {
-    setStatusMessage(null);
-    const perm = await ensureProviderOriginPermission(primaryProvider.baseUrl, '主模型接口');
+  const getSlotDiagnosticContext = (slot: ProviderSlot) =>
+    slot === 'fast'
+      ? {
+          provider: fastDraft,
+          apiKeyInput: fastApiKeyInput,
+          apiKeyClearRequested: fastApiKeyClearRequested,
+          permissionLabel: '快模型接口',
+          listErrorFallback: '拉取快模型列表失败',
+          testErrorFallback: '快模型连接测试失败',
+          successPrefix: '快模型连接成功',
+          setModels: setFastModels,
+          setLoadingModels: setLoadingFastModels,
+          setTesting: setTestingFast,
+          setNotice: setFastStatusMessage,
+        }
+      : {
+          provider: primaryProvider,
+          apiKeyInput: primaryApiKeyInput,
+          apiKeyClearRequested: primaryApiKeyClearRequested,
+          permissionLabel: '主模型接口',
+          listErrorFallback: '拉取模型列表失败',
+          testErrorFallback: '连接测试失败',
+          successPrefix: '连接成功',
+          setModels,
+          setLoadingModels,
+          setTesting,
+          setNotice: setStatusMessage,
+        };
+
+  const handleListModels = async (slot: ProviderSlot = 'primary') => {
+    const ctx = getSlotDiagnosticContext(slot);
+    ctx.setNotice(null);
+    const perm = await ensureProviderOriginPermission(ctx.provider.baseUrl, ctx.permissionLabel);
     if (!perm.ok) {
-      setStatusMessage({ kind: 'warn', text: perm.error });
+      ctx.setNotice({ kind: 'warn', text: perm.error });
       return;
     }
 
-    setLoadingModels(true);
+    ctx.setLoadingModels(true);
     try {
-      const apiKeyAction = computeApiKeyAction(primaryApiKeyInput, primaryApiKeyClearRequested);
+      const apiKeyAction = computeApiKeyAction(ctx.apiKeyInput, ctx.apiKeyClearRequested);
       const list = await sendBgMessage<ModelInfo[]>({
         type: 'LIST_MODELS',
-        provider: toPublicProviderPatch(primaryProvider),
-        slot: 'primary',
+        provider: toPublicProviderPatch(ctx.provider),
+        slot,
         apiKeyAction,
       });
-      setModels(list);
+      ctx.setModels(list);
       if (list.length === 0) {
-        setStatusMessage({
+        ctx.setNotice({
           kind: 'calm',
           text: '接口未返回模型列表（部分服务不支持 /models），直接手动输入模型名即可。',
         });
       }
       void refreshPermissionState();
     } catch (err) {
-      setStatusMessage({
+      ctx.setNotice({
         kind: 'warn',
-        text: err instanceof Error ? err.message : '拉取模型列表失败',
+        text: err instanceof Error ? err.message : ctx.listErrorFallback,
       });
     } finally {
-      setLoadingModels(false);
+      ctx.setLoadingModels(false);
     }
   };
 
-  const handleTestConnection = async () => {
-    setStatusMessage(null);
-    const perm = await ensureProviderOriginPermission(primaryProvider.baseUrl, '主模型接口');
+  const handleTestConnection = async (slot: ProviderSlot = 'primary') => {
+    const ctx = getSlotDiagnosticContext(slot);
+    ctx.setNotice(null);
+    const perm = await ensureProviderOriginPermission(ctx.provider.baseUrl, ctx.permissionLabel);
     if (!perm.ok) {
-      setStatusMessage({ kind: 'warn', text: perm.error });
+      ctx.setNotice({ kind: 'warn', text: perm.error });
       return;
     }
 
-    setTesting(true);
+    ctx.setTesting(true);
     try {
-      const apiKeyAction = computeApiKeyAction(primaryApiKeyInput, primaryApiKeyClearRequested);
+      const apiKeyAction = computeApiKeyAction(ctx.apiKeyInput, ctx.apiKeyClearRequested);
       const res = await sendBgMessage<{ ok: true; latencyMs: number }>({
         type: 'TEST_CONNECTION',
-        provider: toPublicProviderPatch(primaryProvider),
-        slot: 'primary',
+        provider: toPublicProviderPatch(ctx.provider),
+        slot,
         apiKeyAction,
       });
-      setStatusMessage({
+      ctx.setNotice({
         kind: 'calm',
-        text: `连接成功，响应耗时 ${res.latencyMs} ms（模型：${primaryProvider.model}）`,
+        text: `${ctx.successPrefix}，响应耗时 ${res.latencyMs} ms（模型：${ctx.provider.model}）`,
       });
       void refreshPermissionState();
     } catch (err) {
-      setStatusMessage({
+      ctx.setNotice({
         kind: 'warn',
-        text: err instanceof Error ? err.message : '连接测试失败',
+        text: err instanceof Error ? err.message : ctx.testErrorFallback,
       });
     } finally {
-      setTesting(false);
+      ctx.setTesting(false);
     }
   };
 
@@ -317,6 +359,11 @@ export function useSettingsOps({
     }
   };
 
+  const clearFastDiagnostics = useCallback(() => {
+    setFastModels([]);
+    setFastStatusMessage(null);
+  }, []);
+
   return {
     permissionState,
     permissionNotice,
@@ -325,6 +372,11 @@ export function useSettingsOps({
     models,
     loadingModels,
     testing,
+    fastModels,
+    loadingFastModels,
+    testingFast,
+    fastStatusMessage,
+    clearFastDiagnostics,
     handleListModels,
     handleTestConnection,
     handleAuthorizeProviderOrigin,

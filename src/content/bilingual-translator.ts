@@ -80,6 +80,8 @@ export class BilingualTranslator {
       onObserveElement: (el) => this.scheduler.observeElement(el),
       onUnobserveElement: (el) => this.scheduler.unobserveElement(el),
       onDrainQueue: () => this.scheduler.drainQueue(),
+      onTeardownIneligible: (el) => this.scheduler.teardownIneligibleElement(el),
+      onRescheduleChanged: (el) => this.scheduler.cancelScheduledTextUpdate(el),
     });
 
     this.scheduler = new ViewportScheduler({

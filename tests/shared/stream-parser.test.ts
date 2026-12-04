@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   META_DELIMITER,
+  MAX_META_JSON_CHARS,
+  MAX_ANALYSIS_META_JSON_CHARS,
   SECTION_MARKER_PREFIX,
   SECTION_MARKER_REGEX,
   splitStreamOutput,
@@ -24,7 +26,9 @@ import {
   validateFollowUpMeta,
   validateImitationFeedbackMeta,
   validatePositionalBatchTranslations,
+  validateSentenceAnalysisOutput,
   validateSentencePuzzleOutput,
+  validateWordAnalysisOutput,
 } from '../../src/shared/validation/llm-output-schemas';
 
 describe('stream-parser (tolerant streaming & JSON extraction)', () => {
@@ -863,5 +867,224 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(validBoundary).not.toBeNull();
     expect(validBoundary?.correctOptionId).toBe(maxLenId);
     expect(validBoundary?.options.map((o) => o.id)).toEqual([maxLenId, 'B']);
+  });
+
+  it('P0-5h-parser: enforces MAX_ANALYSIS_META_JSON_CHARS before JSON extraction in parseWordAnalysis, parseSentenceAnalysis, and parseSentencePuzzle', () => {
+    expect(MAX_META_JSON_CHARS).toBe(8_192);
+    expect(MAX_ANALYSIS_META_JSON_CHARS).toBe(24_576);
+
+    const oversizedWordJson = JSON.stringify({
+      lemma: 'restraint',
+      contextMeaning: '克制',
+      nuanceNote: 'a'.repeat(MAX_ANALYSIS_META_JSON_CHARS),
+    });
+    expect(oversizedWordJson.length).toBeGreaterThan(MAX_ANALYSIS_META_JSON_CHARS);
+    const wordRes = parseWordAnalysis(
+      `这是词义讲解。\n${META_DELIMITER}\n${oversizedWordJson}`,
+      'restraint',
+    );
+    expect(wordRes.prose).toBe('这是词义讲解。');
+    expect(wordRes.structured).toBeNull();
+
+    const oversizedSentenceJson = JSON.stringify({
+      translation: '译文',
+      dissection: {
+        coreTrunk: 'x'.repeat(MAX_ANALYSIS_META_JSON_CHARS),
+        clauses: [],
+        grammarPoints: [],
+      },
+      extensions: { patterns: [], examples: [] },
+    });
+    expect(oversizedSentenceJson.length).toBeGreaterThan(MAX_ANALYSIS_META_JSON_CHARS);
+    const sentRes = parseSentenceAnalysis(
+      `这是句法讲解。\n${META_DELIMITER}\n${oversizedSentenceJson}`,
+    );
+    expect(sentRes.prose).toBe('这是句法讲解。');
+    expect(sentRes.structured).toBeNull();
+
+    const oversizedPuzzleJson = JSON.stringify({
+      type: 'structure',
+      prompt: 'Q?',
+      displaySentence: 'd'.repeat(MAX_ANALYSIS_META_JSON_CHARS),
+      options: [
+        { id: 'a', label: 'A', explanation: 'e1' },
+        { id: 'b', label: 'B', explanation: 'e2' },
+      ],
+      correctOptionId: 'a',
+      hints: ['h1', 'h2', 'h3'],
+      walkthrough: 'w',
+    });
+    expect(oversizedPuzzleJson.length).toBeGreaterThan(MAX_ANALYSIS_META_JSON_CHARS);
+    expect(parseSentencePuzzle(oversizedPuzzleJson, 'sent_1')).toBeNull();
+  });
+
+  it('P0-5h-parser: strips <script>, onerror=, and javascript: payloads across word, sentence, and puzzle outputs while preserving legitimate English code snippets', () => {
+    const wordWithXss = parseWordAnalysis(
+      `讲解正文。\n${META_DELIMITER}\n${JSON.stringify({
+        lemma: '<script>alert(1)</script>render',
+        displayWord: 'render<img src=x onerror=alert(1)>',
+        phonetic: '/ˈrendər/<script>x()</script>',
+        partOfSpeech: 'v.',
+        contextMeaning: '渲染<script>alert(1)</script>输出',
+        nuanceNote: 'In JavaScript, Array<T> maps cleanly. <img src=x onerror="evil()">javascript:alert(2)',
+        otherSenses: ['提供<script>bad()</script>', 'javascript:提交'],
+        distractors: [
+          {
+            meaning: '忽略<img onerror=hack()>',
+            distinctionNote: '与 javascript:alert(1) 无关，<script>x</script>应过滤',
+          },
+        ],
+      })}`,
+      'Array<T>',
+    );
+    expect(wordWithXss.structured).toEqual({
+      lemma: 'render',
+      displayWord: 'render<img src=x>',
+      inflections: [],
+      phonetic: '/ˈrendər/',
+      partOfSpeech: 'v.',
+      contextMeaning: '渲染输出',
+      nuanceNote: 'In JavaScript, Array<T> maps cleanly. <img src=x>alert(2)',
+      otherSenses: ['提供', '提交'],
+      distractors: [
+        {
+          meaning: '忽略<img>',
+          distinctionNote: '与 alert(1) 无关，应过滤',
+        },
+      ],
+    });
+    // Word with only executable payload in contextMeaning rejects cleanly
+    expect(
+      validateWordAnalysisOutput({ contextMeaning: '<script>alert(1)</script>' }, 'render'),
+    ).toBeNull();
+
+    const sentenceWithXss = parseSentenceAnalysis(
+      `句解正文。\n${META_DELIMITER}\n${JSON.stringify({
+        translation: '使用 Array<string> 进行映射。<script>alert(1)</script>',
+        dissection: {
+          coreTrunk: 'In JavaScript, map transforms Array<T>.<img src=x onerror=alert(1)>',
+          clauses: [
+            {
+              text: 'when Array<T> resolves',
+              role: '时间状语从句<script>x</script>',
+              explanation: '说明条件 javascript:alert(1)',
+            },
+          ],
+          grammarPoints: ['Generic <T> syntax <img onerror=evil()>'],
+        },
+        extensions: {
+          patterns: [
+            {
+              template: 'map<T>(fn)<script>bad()</script>',
+              explanation: '泛型模式 javascript:void(0)',
+            },
+          ],
+          examples: [
+            {
+              en: 'In JavaScript, const list: Array<string> = [];<script>x</script>',
+              zh: '创建字符串数组。<img src=x onerror=alert(1)>',
+            },
+          ],
+          nuanceNote: '保留 <T> 语义，剔除 <script>evil()</script> 和 javascript:payload',
+        },
+      })}`,
+    );
+    expect(sentenceWithXss.structured).toEqual({
+      translation: '使用 Array<string> 进行映射。',
+      dissection: {
+        coreTrunk: 'In JavaScript, map transforms Array<T>.<img src=x>',
+        clauses: [
+          {
+            text: 'when Array<T> resolves',
+            role: '时间状语从句',
+            explanation: '说明条件 alert(1)',
+          },
+        ],
+        grammarPoints: ['Generic <T> syntax <img>'],
+      },
+      extensions: {
+        patterns: [
+          {
+            template: 'map<T>(fn)',
+            explanation: '泛型模式 void(0)',
+          },
+        ],
+        examples: [
+          {
+            en: 'In JavaScript, const list: Array<string> = [];',
+            zh: '创建字符串数组。<img src=x>',
+          },
+        ],
+        nuanceNote: '保留 <T> 语义，剔除  和 payload',
+      },
+    });
+    expect(
+      validateSentenceAnalysisOutput({
+        translation: '<script>alert(1)</script>',
+        dissection: { coreTrunk: '<script>evil()</script>' },
+      }),
+    ).toBeNull();
+
+    const puzzleWithXss = parseSentencePuzzle(
+      JSON.stringify({
+        type: 'structure',
+        prompt: 'In JavaScript, what does Array<T> represent?<script>alert(1)</script>',
+        displaySentence: 'const items: Array<string> = [];<img src=x onerror=alert(1)>',
+        options: [
+          {
+            id: 'a',
+            label: 'Generic array<script>evil()</script>',
+            explanation: '正确 <img onerror=alert(1)> javascript:void(0)',
+          },
+          {
+            id: 'b',
+            label: 'javascript:invalid option',
+            explanation: '错误<script>x()</script>',
+          },
+        ],
+        correctOptionId: 'a',
+        hints: [
+          '线索一<script>evil()</script>',
+          '线索二 <img src=x onerror=alert(1)>',
+          '线索三 javascript:alert(1)',
+        ],
+        walkthrough: 'In JavaScript, Array<T> is generic.<script>bad()</script>',
+      }),
+      'sent_xss',
+    );
+    expect(puzzleWithXss).toMatchObject({
+      sentenceId: 'sent_xss',
+      prompt: 'In JavaScript, what does Array<T> represent?',
+      displaySentence: 'const items: Array<string> = [];<img src=x>',
+      options: [
+        {
+          id: 'a',
+          label: 'Generic array',
+          explanation: '正确 <img> void(0)',
+        },
+        {
+          id: 'b',
+          label: 'invalid option',
+          explanation: '错误',
+        },
+      ],
+      correctOptionId: 'a',
+      hints: ['线索一', '线索二 <img src=x>', '线索三 alert(1)'],
+      walkthrough: 'In JavaScript, Array<T> is generic.',
+    });
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          type: 'structure',
+          prompt: '<script>alert(1)</script>',
+          options: [
+            { id: 'a', label: 'Opt A', explanation: 'e1' },
+            { id: 'b', label: 'Opt B', explanation: 'e2' },
+          ],
+          correctOptionId: 'a',
+        },
+        'sent_xss',
+      ),
+    ).toBeNull();
   });
 });

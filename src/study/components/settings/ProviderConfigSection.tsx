@@ -5,7 +5,13 @@ import {
   type ProviderType,
   type PublicProviderConfig,
 } from '../../../shared/types/settings';
-import type { SettingsNotice } from './settings-sync-model';
+import type { ProviderSlot, SettingsNotice } from './settings-sync-model';
+
+const PROVIDER_PROTOCOL_OPTIONS: ReadonlyArray<{ value: ProviderType; label: string }> = [
+  { value: 'openai-compatible', label: 'OpenAI 兼容（Magpie / Ollama / DeepSeek 等）' },
+  { value: 'gemini', label: 'Google Gemini 原生' },
+  { value: 'anthropic', label: 'Anthropic Claude 原生' },
+];
 
 export interface ProviderConfigSectionProps {
   primaryProvider: PublicProviderConfig;
@@ -26,9 +32,13 @@ export interface ProviderConfigSectionProps {
   models: ModelInfo[];
   loadingModels: boolean;
   testing: boolean;
+  fastModels?: ModelInfo[];
+  loadingFastModels?: boolean;
+  testingFast?: boolean;
+  fastStatusMessage?: SettingsNotice | null;
   statusMessage: SettingsNotice | null;
-  onListModels: () => void | Promise<void>;
-  onTestConnection: () => void | Promise<void>;
+  onListModels: (slot?: ProviderSlot) => void | Promise<void>;
+  onTestConnection: (slot?: ProviderSlot) => void | Promise<void>;
   onSave: () => void | Promise<void>;
   enableFastModel: boolean;
   onToggleEnableFastModel: (enabled: boolean) => void;
@@ -122,6 +132,10 @@ export function ProviderConfigSection({
   models,
   loadingModels,
   testing,
+  fastModels = [],
+  loadingFastModels = false,
+  testingFast = false,
+  fastStatusMessage = null,
   statusMessage,
   onListModels,
   onTestConnection,
@@ -197,9 +211,11 @@ export function ProviderConfigSection({
               value={primaryProvider.type}
               onChange={(e) => onUpdatePrimary({ type: e.target.value as ProviderType })}
             >
-              <option value="openai-compatible">OpenAI 兼容（Magpie / Ollama / DeepSeek 等）</option>
-              <option value="gemini">Google Gemini 原生</option>
-              <option value="anthropic">Anthropic Claude 原生</option>
+              {PROVIDER_PROTOCOL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
           </label>
 
@@ -255,7 +271,7 @@ export function ProviderConfigSection({
             type="button"
             className="study-btn"
             disabled={loadingModels}
-            onClick={() => void onListModels()}
+            onClick={() => void onListModels('primary')}
           >
             {loadingModels ? '拉取中…' : '拉取模型列表 (/models)'}
           </button>
@@ -263,7 +279,7 @@ export function ProviderConfigSection({
             type="button"
             className="study-btn"
             disabled={testing}
-            onClick={() => void onTestConnection()}
+            onClick={() => void onTestConnection('primary')}
           >
             {testing ? '测试中…' : '测试连接'}
           </button>
@@ -312,6 +328,23 @@ export function ProviderConfigSection({
                   onChange={(e) => onUpdateFastDraft({ model: e.target.value })}
                 />
               </label>
+            </div>
+
+            <div className="study-grid">
+              <label className="study-field">
+                <span className="study-label">翻译接口协议</span>
+                <select
+                  className="study-select"
+                  value={fastDraft.type}
+                  onChange={(e) => onUpdateFastDraft({ type: e.target.value as ProviderType })}
+                >
+                  {PROVIDER_PROTOCOL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <ApiKeyField
                 label="API Key（可选）"
                 value={fastApiKeyInput}
@@ -342,6 +375,49 @@ export function ProviderConfigSection({
               />
               <span>快模型自动剥离 Origin 请求头（直连本地 Magpie / Ollama 避免 403 拦截）</span>
             </label>
+
+            {fastModels.length > 0 && (
+              <div className="study-row">
+                <span className="study-muted">已拉取快模型（点击选用）：</span>
+                {fastModels.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`study-btn ${fastDraft.model === m.id ? 'study-btn--soft' : ''}`}
+                    onClick={() => onUpdateFastDraft({ model: m.id })}
+                  >
+                    {m.id}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="study-row">
+              <button
+                type="button"
+                className="study-btn"
+                disabled={loadingFastModels}
+                onClick={() => void onListModels('fast')}
+              >
+                {loadingFastModels ? '拉取中…' : '拉取模型列表'}
+              </button>
+              <button
+                type="button"
+                className="study-btn"
+                disabled={testingFast}
+                onClick={() => void onTestConnection('fast')}
+              >
+                {testingFast ? '测试中…' : '测试快模型连接'}
+              </button>
+            </div>
+
+            {fastStatusMessage && (
+              <div
+                className={`study-notice ${fastStatusMessage.kind === 'warn' ? 'study-notice--warn' : ''}`}
+              >
+                {fastStatusMessage.text}
+              </div>
+            )}
           </>
         )}
       </section>

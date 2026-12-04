@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -853,6 +855,313 @@ describe('Phase 5 integration: malicious webpage security & large SPA dynamic DO
         expect(restoredBlock?.className).toBe('lr-bilingual-block');
         expect(restoredBlock?.dataset.lrLoading).toBe('false');
         expect(restoredBlock?.textContent).toBe('敏感第一段旧译文');
+      });
+    });
+
+    it('cancels pending 450ms textUpdateTimer when an element becomes ineligible or is rescheduled before timeout (P0-5b)', async () => {
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <p id="p-timer-1">First tracked paragraph before mutation and teardown.</p>
+            <p id="p-timer-2">Second tracked paragraph triggering preceding freshness sync.</p>
+          </article>
+        </main>
+      `;
+
+      const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+      translator.enable();
+
+      const p1 = document.getElementById('p-timer-1')!;
+      const p2 = document.getElementById('p-timer-2')!;
+      expect(ioRecords).toHaveLength(1);
+
+      // 1. Translate p1 initially
+      triggerVisible(ioRecords[0], [p1]);
+      await vi.waitFor(() => {
+        const block = p1.nextElementSibling as HTMLElement | null;
+        expect(block?.className).toBe('lr-bilingual-block');
+        expect(block?.dataset.lrLoading).toBe('false');
+      });
+      const initialCalls = translateBatch.mock.calls.length;
+
+      // 2. Mutate p1 text so ViewportScheduler schedules a 450ms textUpdateTimer
+      p1.textContent = 'Stale updated text scheduled for 450ms timer before teardown.';
+      await flushMicrotasks();
+
+      // 3. Synchronously make p1 ineligible BEFORE 450ms and trigger p2 in the same turn so
+      //    BatchExecutor.buildLiveContextBefore -> syncImmediatePrecedingBlockFreshness -> onTeardownIneligible(p1) fires!
+      p1.hidden = true;
+      triggerVisible(ioRecords[0], [p2]);
+
+      await vi.waitFor(() => {
+        const p2Block = p2.nextElementSibling as HTMLElement | null;
+        expect(p2Block?.className).toBe('lr-bilingual-block');
+        expect(p2Block?.dataset.lrLoading).toBe('false');
+      });
+
+      // p1 was torn down cleanly and excluded from p2's batch
+      expect(p1.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(false);
+      expect(translateBatch.mock.calls.length).toBe(initialCalls + 1);
+
+      // Re-expose p1 (still not intersected in IO) and wait past 450ms: stale timer must NOT fire!
+      p1.hidden = false;
+      await new Promise((resolveFn) => setTimeout(resolveFn, 560));
+
+      const staleCalls = translateBatch.mock.calls.filter((call) =>
+        call[0].some((t) => t.includes('Stale updated text scheduled for 450ms timer')),
+      );
+      expect(staleCalls).toHaveLength(0);
+      expect(p1.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(false);
+
+      // 4. Also verify onRescheduleChanged cancels pending 450ms timer for an in-flight split long block
+      const longText = Array.from(
+        { length: 70 },
+        (_, i) => `Reschedule sentence ${i + 1} verifies stale timer cancellation on reschedule.`,
+      ).join(' ');
+      expect(longText.length).toBeGreaterThan(LONG_BLOCK_SPLIT_TARGET);
+
+      document.body.innerHTML = `<main><article><p id="p-long-resched">${longText}</p></article></main>`;
+      let resolveCacheLookup: ((res: string[]) => void) | null = null;
+      const reschedCalls: string[][] = [];
+      const translateBatchResched = vi.fn(
+        async (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          opts?: BatchTranslateOptions,
+        ) => {
+          if (opts?.cacheOnly) {
+            return new Promise<string[]>((resolveFn) => {
+              resolveCacheLookup = resolveFn;
+            });
+          }
+          reschedCalls.push([...texts]);
+          return texts.map((t) => `重排译文：${t}`);
+        },
+      );
+
+      const translator2 = trackTranslator(
+        new BilingualTranslator({ translateBatch: translateBatchResched, style: 'subtle' }),
+      );
+      translator2.enable();
+      const pLong = document.getElementById('p-long-resched')!;
+      triggerVisible(ioRecords[1], [pLong]);
+
+      await vi.waitFor(() => {
+        expect(resolveCacheLookup).not.toBeNull();
+      });
+
+      // Mutate pLong while cacheOnly lookup is pending (schedules 450ms timer via MutationObserver),
+      // then resolve cacheOnly immediately so revalidateLiveItem -> rescheduleChangedSource runs before 450ms!
+      pLong.textContent = 'Replacement concise paragraph after cache lookup started.';
+      await flushMicrotasks();
+      resolveCacheLookup!(['']);
+
+      await vi.waitFor(() => {
+        const block = pLong.nextElementSibling as HTMLElement | null;
+        expect(block?.dataset.lrLoading).toBe('false');
+        expect(block?.textContent).toBe(
+          '重排译文：Replacement concise paragraph after cache lookup started.',
+        );
+      });
+
+      // Wait past 450ms debounce and confirm zero duplicate retranslations from any stale timer
+      await new Promise((resolveFn) => setTimeout(resolveFn, 560));
+      expect(reschedCalls).toEqual([['Replacement concise paragraph after cache lookup started.']]);
+    });
+
+    it('excludes collapsed <details> bodies and CSS-hidden elements from translation and contextBefore, rediscovers on expand/unhide, and preserves Chinese-mode lrHiddenSource (P0-5c)', async () => {
+      const pageMarkersCss = readFileSync(
+        resolve(__dirname, '../../src/content/styles/page-markers.css'),
+        'utf8',
+      );
+      const markersStyle = document.createElement('style');
+      markersStyle.id = 'luminaread-page-markers-style';
+      markersStyle.textContent = pageMarkersCss;
+      document.head.appendChild(markersStyle);
+
+      const hostStyle = document.createElement('style');
+      hostStyle.textContent = `
+        .host-css-hidden { display: none; }
+        .host-vis-hidden { visibility: hidden; }
+      `;
+      document.head.appendChild(hostStyle);
+
+      document.body.innerHTML = `
+        <main>
+          <article>
+            <details id="p05c-det">
+              <summary id="p05c-sum">Visible summary title <span style="display: none">HIDDEN_SUM_SPAN</span></summary>
+              <p id="p05c-det-p">Secret collapsed details body paragraph.</p>
+            </details>
+            <div id="p05c-inline-panel" style="display: none">
+              <p id="p05c-inline-p">Hidden inline display none panel paragraph.</p>
+            </div>
+            <div id="p05c-class-panel" class="host-css-hidden">
+              <p id="p05c-class-p">Hidden class display none panel paragraph.</p>
+            </div>
+            <div id="p05c-vis-panel" class="host-vis-hidden">
+              <p id="p05c-vis-p">Hidden visibility hidden panel paragraph.</p>
+            </div>
+            <p id="p05c-mixed">Visible lead prose <span style="display: none">SECRET_INLINE_DISPLAY</span> and <span style="visibility: hidden">SECRET_INLINE_VIS</span> visible tail.</p>
+            <p id="p05c-zh-source">Chinese mode source paragraph stays eligible despite lrHiddenSource display none.</p>
+            <p id="p05c-after">Trailing visible paragraph verifying clean contextBefore isolation.</p>
+          </article>
+        </main>
+      `;
+
+      const capturedBatches: Array<{ texts: string[]; contextBefore: string | undefined }> = [];
+      const translateBatch = vi.fn(
+        async (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          options?: BatchTranslateOptions,
+        ) => {
+          capturedBatches.push({
+            texts: [...texts],
+            contextBefore: options?.contextBefore,
+          });
+          return texts.map((t) => {
+            if (t.includes('Chinese mode source paragraph')) {
+              return '中文模式保留译文';
+            }
+            return `译文：${t}`;
+          });
+        },
+      );
+
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+      translator.setMode('chinese');
+
+      const det = document.getElementById('p05c-det') as HTMLDetailsElement;
+      const sum = document.getElementById('p05c-sum')!;
+      const detP = document.getElementById('p05c-det-p')!;
+      const inlinePanel = document.getElementById('p05c-inline-panel')!;
+      const inlineP = document.getElementById('p05c-inline-p')!;
+      const classPanel = document.getElementById('p05c-class-panel')!;
+      const classP = document.getElementById('p05c-class-p')!;
+      const visPanel = document.getElementById('p05c-vis-panel')!;
+      const visP = document.getElementById('p05c-vis-p')!;
+      const mixedP = document.getElementById('p05c-mixed')!;
+      const zhSourceP = document.getElementById('p05c-zh-source')!;
+      const afterP = document.getElementById('p05c-after')!;
+
+      expect(ioRecords).toHaveLength(1);
+      const initialObservedIds = Array.from(ioRecords[0].elements).map((el) => el.id);
+      expect(initialObservedIds).toEqual(['p05c-sum', 'p05c-mixed', 'p05c-zh-source', 'p05c-after']);
+      expect(initialObservedIds).not.toContain('p05c-det-p');
+      expect(initialObservedIds).not.toContain('p05c-inline-p');
+      expect(initialObservedIds).not.toContain('p05c-class-p');
+      expect(initialObservedIds).not.toContain('p05c-vis-p');
+
+      // 1. Translate visible <summary>, mixed inline paragraph, and Chinese-mode source paragraph
+      triggerVisible(ioRecords[0], [sum, mixedP, zhSourceP]);
+      await vi.waitFor(() => {
+        expect(sum.querySelector<HTMLElement>('.lr-bilingual-block')?.dataset.lrLoading).toBe(
+          'false',
+        );
+        expect((mixedP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe('false');
+        expect((zhSourceP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe(
+          'false',
+        );
+      });
+
+      // Confirm page-markers.css actually applied display: none to lrHiddenSource!
+      expect(zhSourceP.dataset.lrHiddenSource).toBe('true');
+      expect(getComputedStyle(zhSourceP).display).toBe('none');
+      expect(capturedBatches[0].texts).toEqual([
+        'Visible summary title',
+        'Visible lead prose and visible tail.',
+        'Chinese mode source paragraph stays eligible despite lrHiddenSource display none.',
+      ]);
+
+      // 2. Trigger trailing paragraph: zhSourceP MUST remain translated (not falsely torn down)
+      //    and contribute [Prev]/[Prev ZH], while collapsed <details> and CSS-hidden text never leak
+      triggerVisible(ioRecords[0], [afterP]);
+      await vi.waitFor(() => {
+        expect((afterP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe('false');
+      });
+
+      expect(zhSourceP.dataset.lrHiddenSource).toBe('true');
+      expect(zhSourceP.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+      const afterContext = capturedBatches[1].contextBefore ?? '';
+      expect(afterContext).toContain(
+        '[Prev] Chinese mode source paragraph stays eligible despite lrHiddenSource display none.',
+      );
+      expect(afterContext).toContain('[Prev ZH] 中文模式保留译文');
+      expect(afterContext).not.toContain('Secret collapsed details body');
+      expect(afterContext).not.toContain('Hidden inline display none');
+      expect(afterContext).not.toContain('Hidden class display none');
+      expect(afterContext).not.toContain('Hidden visibility hidden');
+      expect(afterContext).not.toContain('HIDDEN_SUM_SPAN');
+      expect(afterContext).not.toContain('SECRET_INLINE_DISPLAY');
+      expect(afterContext).not.toContain('SECRET_INLINE_VIS');
+
+      // 3. Expanding <details> discovers and translates detP; collapsing tears down detP while keeping <summary>
+      det.open = true;
+      await vi.waitFor(
+        () => {
+          expect(ioRecords[0].elements.has(detP)).toBe(true);
+        },
+        { timeout: 1_200 },
+      );
+
+      triggerVisible(ioRecords[0], [detP]);
+      await vi.waitFor(() => {
+        const detBlock = detP.nextElementSibling as HTMLElement | null;
+        expect(detBlock?.className).toBe('lr-bilingual-block');
+        expect(detBlock?.dataset.lrLoading).toBe('false');
+      });
+
+      det.open = false;
+      await vi.waitFor(() => {
+        expect(detP.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+          false,
+        );
+        expect(detP.dataset.lrHiddenSource).toBeUndefined();
+        expect(ioRecords[0].elements.has(detP)).toBe(false);
+      });
+      expect(sum.querySelector<HTMLElement>('.lr-bilingual-block')?.dataset.lrLoading).toBe(
+        'false',
+      );
+
+      // 4. Unhiding CSS-hidden panels rediscovers and translates them; re-hiding tears them down
+      inlinePanel.style.display = '';
+      classPanel.classList.remove('host-css-hidden');
+      visPanel.classList.remove('host-vis-hidden');
+
+      await vi.waitFor(
+        () => {
+          expect(ioRecords[0].elements.has(inlineP)).toBe(true);
+          expect(ioRecords[0].elements.has(classP)).toBe(true);
+          expect(ioRecords[0].elements.has(visP)).toBe(true);
+        },
+        { timeout: 1_200 },
+      );
+
+      triggerVisible(ioRecords[0], [inlineP, classP, visP]);
+      await vi.waitFor(() => {
+        expect((inlineP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe('false');
+        expect((classP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe('false');
+        expect((visP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading).toBe('false');
+      });
+
+      inlinePanel.style.display = 'none';
+      visPanel.classList.add('host-vis-hidden');
+      await vi.waitFor(() => {
+        expect(inlineP.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+          false,
+        );
+        expect(visP.nextElementSibling?.classList.contains('lr-bilingual-block') ?? false).toBe(
+          false,
+        );
+        expect(classP.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
       });
     });
   });

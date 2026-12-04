@@ -152,54 +152,16 @@ function sanitizeString(value: string, maxChars: number): string {
   return cleaned.slice(0, maxChars).trimEnd();
 }
 
-function readBoundedString(raw: unknown, maxChars: number): string | null {
-  if (typeof raw !== 'string') {
-    return null;
-  }
-  return sanitizeString(raw, maxChars);
-}
-
-function readOptionalBoundedString(raw: unknown, maxChars: number): string | undefined {
-  const value = readBoundedString(raw, maxChars);
-  return value && value.length > 0 ? value : undefined;
-}
-
-function readBoundedStringList(
-  raw: unknown,
-  maxItems: number,
-  maxItemChars: number,
-  deduplicate: boolean,
-): string[] {
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  const result: string[] = [];
-  const seen = deduplicate ? new Set<string>() : null;
-  const scanLimit = Math.min(raw.length, Math.max(maxItems * 8, MAX_SCAN_ARRAY_ITEMS));
-
-  for (let i = 0; i < scanLimit && result.length < maxItems; i += 1) {
-    const item = readBoundedString(raw[i], maxItemChars);
-    if (!item) continue;
-    if (seen) {
-      if (seen.has(item)) continue;
-      seen.add(item);
-    }
-    result.push(item);
-  }
-  return result;
-}
-
 function readSanitizedBoundedString(raw: unknown, maxChars: number): string | null {
   if (typeof raw !== 'string') {
     return null;
   }
-  const cleaned = stripExecutablePatterns(
-    raw.replace(NON_PRINTABLE_CONTROL_CHARS_REGEX, ''),
-  ).trim();
-  if (cleaned.length <= maxChars) {
-    return cleaned;
-  }
-  return cleaned.slice(0, maxChars).trimEnd();
+  return sanitizeBoundedProse(raw, maxChars);
+}
+
+function readOptionalSanitizedBoundedString(raw: unknown, maxChars: number): string | undefined {
+  const value = readSanitizedBoundedString(raw, maxChars);
+  return value && value.length > 0 ? value : undefined;
 }
 
 function readSanitizedBoundedStringList(
@@ -252,7 +214,7 @@ export function validateWordAnalysisOutput(
     return null;
   }
 
-  const contextMeaning = readBoundedString(
+  const contextMeaning = readSanitizedBoundedString(
     getOwnProp(raw, 'contextMeaning'),
     MAX_WORD_CONTEXT_MEANING_CHARS,
   );
@@ -260,31 +222,37 @@ export function validateWordAnalysisOutput(
     return null;
   }
 
-  const sanitizedFallback = sanitizeString(fallbackWord, MAX_WORD_DISPLAY_CHARS);
-  const rawLemma = readBoundedString(getOwnProp(raw, 'lemma'), MAX_WORD_LEMMA_CHARS * 2);
+  const sanitizedFallback = sanitizeBoundedProse(fallbackWord, MAX_WORD_DISPLAY_CHARS);
+  const rawLemma = readSanitizedBoundedString(getOwnProp(raw, 'lemma'), MAX_WORD_LEMMA_CHARS * 2);
   const normalizedFromRaw = rawLemma ? normalizeLemma(rawLemma) : '';
   const normalizedLemma = normalizedFromRaw || normalizeLemma(sanitizedFallback);
   const lemma = sanitizeString(normalizedLemma, MAX_WORD_LEMMA_CHARS);
 
-  const rawDisplayWord = readBoundedString(getOwnProp(raw, 'displayWord'), MAX_WORD_DISPLAY_CHARS);
+  const rawDisplayWord = readSanitizedBoundedString(
+    getOwnProp(raw, 'displayWord'),
+    MAX_WORD_DISPLAY_CHARS,
+  );
   const displayWord = rawDisplayWord || lemma || sanitizedFallback;
 
-  const phonetic = readOptionalBoundedString(getOwnProp(raw, 'phonetic'), MAX_WORD_PHONETIC_CHARS);
-  const partOfSpeech = readOptionalBoundedString(
+  const phonetic = readOptionalSanitizedBoundedString(
+    getOwnProp(raw, 'phonetic'),
+    MAX_WORD_PHONETIC_CHARS,
+  );
+  const partOfSpeech = readOptionalSanitizedBoundedString(
     getOwnProp(raw, 'partOfSpeech'),
     MAX_WORD_POS_CHARS,
   );
   const nuanceNote =
-    readBoundedString(getOwnProp(raw, 'nuanceNote'), MAX_WORD_NUANCE_NOTE_CHARS) ?? '';
+    readSanitizedBoundedString(getOwnProp(raw, 'nuanceNote'), MAX_WORD_NUANCE_NOTE_CHARS) ?? '';
 
-  const inflections = readBoundedStringList(
+  const inflections = readSanitizedBoundedStringList(
     getOwnProp(raw, 'inflections'),
     MAX_WORD_INFLECTIONS,
     MAX_WORD_INFLECTION_CHARS,
     true,
   );
 
-  const otherSenses = readBoundedStringList(
+  const otherSenses = readSanitizedBoundedStringList(
     getOwnProp(raw, 'otherSenses'),
     MAX_WORD_OTHER_SENSES,
     MAX_WORD_OTHER_SENSE_CHARS,
@@ -298,14 +266,16 @@ export function validateWordAnalysisOutput(
     for (let i = 0; i < scanLimit && distractors.length < MAX_WORD_DISTRACTORS; i += 1) {
       const item = rawDistractors[i];
       if (!isPlainObject(item)) continue;
-      const meaning = readBoundedString(
+      const meaning = readSanitizedBoundedString(
         getOwnProp(item, 'meaning'),
         MAX_WORD_DISTRACTOR_MEANING_CHARS,
       );
       if (!meaning) continue;
       const distinctionNote =
-        readBoundedString(getOwnProp(item, 'distinctionNote'), MAX_WORD_DISTRACTOR_NOTE_CHARS) ??
-        '';
+        readSanitizedBoundedString(
+          getOwnProp(item, 'distinctionNote'),
+          MAX_WORD_DISTRACTOR_NOTE_CHARS,
+        ) ?? '';
       distractors.push({ meaning, distinctionNote });
     }
   }
@@ -329,7 +299,8 @@ export function validateSentenceAnalysisOutput(raw: unknown): ParsedSentencePayl
   }
 
   const translation =
-    readBoundedString(getOwnProp(raw, 'translation'), MAX_SENTENCE_TRANSLATION_CHARS) ?? '';
+    readSanitizedBoundedString(getOwnProp(raw, 'translation'), MAX_SENTENCE_TRANSLATION_CHARS) ??
+    '';
 
   const rawDissectionProp = getOwnProp(raw, 'dissection');
   const rawDissection = isPlainObject(rawDissectionProp) ? rawDissectionProp : {};
@@ -338,7 +309,10 @@ export function validateSentenceAnalysisOutput(raw: unknown): ParsedSentencePayl
   const rawExtensions = isPlainObject(rawExtensionsProp) ? rawExtensionsProp : {};
 
   const coreTrunk =
-    readBoundedString(getOwnProp(rawDissection, 'coreTrunk'), MAX_SENTENCE_CORE_TRUNK_CHARS) ?? '';
+    readSanitizedBoundedString(
+      getOwnProp(rawDissection, 'coreTrunk'),
+      MAX_SENTENCE_CORE_TRUNK_CHARS,
+    ) ?? '';
 
   if (!translation && !coreTrunk) {
     return null;
@@ -351,10 +325,12 @@ export function validateSentenceAnalysisOutput(raw: unknown): ParsedSentencePayl
     for (let i = 0; i < scanLimit && clauses.length < MAX_SENTENCE_CLAUSES; i += 1) {
       const item = rawClauses[i];
       if (!isPlainObject(item)) continue;
-      const text = readBoundedString(getOwnProp(item, 'text'), MAX_SENTENCE_CLAUSE_TEXT_CHARS) ?? '';
-      const role = readBoundedString(getOwnProp(item, 'role'), MAX_SENTENCE_CLAUSE_ROLE_CHARS) ?? '';
+      const text =
+        readSanitizedBoundedString(getOwnProp(item, 'text'), MAX_SENTENCE_CLAUSE_TEXT_CHARS) ?? '';
+      const role =
+        readSanitizedBoundedString(getOwnProp(item, 'role'), MAX_SENTENCE_CLAUSE_ROLE_CHARS) ?? '';
       const explanation =
-        readBoundedString(
+        readSanitizedBoundedString(
           getOwnProp(item, 'explanation'),
           MAX_SENTENCE_CLAUSE_EXPLANATION_CHARS,
         ) ?? '';
@@ -363,7 +339,7 @@ export function validateSentenceAnalysisOutput(raw: unknown): ParsedSentencePayl
     }
   }
 
-  const grammarPoints = readBoundedStringList(
+  const grammarPoints = readSanitizedBoundedStringList(
     getOwnProp(rawDissection, 'grammarPoints'),
     MAX_SENTENCE_GRAMMAR_POINTS,
     MAX_SENTENCE_GRAMMAR_POINT_CHARS,
@@ -377,13 +353,13 @@ export function validateSentenceAnalysisOutput(raw: unknown): ParsedSentencePayl
     for (let i = 0; i < scanLimit && patterns.length < MAX_SENTENCE_PATTERNS; i += 1) {
       const item = rawPatterns[i];
       if (!isPlainObject(item)) continue;
-      const template = readBoundedString(
+      const template = readSanitizedBoundedString(
         getOwnProp(item, 'template'),
         MAX_SENTENCE_PATTERN_TEMPLATE_CHARS,
       );
       if (!template) continue;
       const explanation =
-        readBoundedString(
+        readSanitizedBoundedString(
           getOwnProp(item, 'explanation'),
           MAX_SENTENCE_PATTERN_EXPLANATION_CHARS,
         ) ?? '';
@@ -398,14 +374,15 @@ export function validateSentenceAnalysisOutput(raw: unknown): ParsedSentencePayl
     for (let i = 0; i < scanLimit && examples.length < MAX_SENTENCE_EXAMPLES; i += 1) {
       const item = rawExamples[i];
       if (!isPlainObject(item)) continue;
-      const en = readBoundedString(getOwnProp(item, 'en'), MAX_SENTENCE_EXAMPLE_EN_CHARS);
+      const en = readSanitizedBoundedString(getOwnProp(item, 'en'), MAX_SENTENCE_EXAMPLE_EN_CHARS);
       if (!en) continue;
-      const zh = readBoundedString(getOwnProp(item, 'zh'), MAX_SENTENCE_EXAMPLE_ZH_CHARS) ?? '';
+      const zh =
+        readSanitizedBoundedString(getOwnProp(item, 'zh'), MAX_SENTENCE_EXAMPLE_ZH_CHARS) ?? '';
       examples.push({ en, zh });
     }
   }
 
-  const nuanceNote = readOptionalBoundedString(
+  const nuanceNote = readOptionalSanitizedBoundedString(
     getOwnProp(rawExtensions, 'nuanceNote'),
     MAX_SENTENCE_NUANCE_NOTE_CHARS,
   );
@@ -450,13 +427,16 @@ export function validateSentencePuzzleOutput(
       ? typeVal
       : 'structure';
 
-  const prompt = readBoundedString(getOwnProp(raw, 'prompt'), MAX_PUZZLE_PROMPT_CHARS);
+  const prompt = readSanitizedBoundedString(getOwnProp(raw, 'prompt'), MAX_PUZZLE_PROMPT_CHARS);
   if (!prompt) {
     return null;
   }
 
   const displaySentence =
-    readBoundedString(getOwnProp(raw, 'displaySentence'), MAX_PUZZLE_DISPLAY_SENTENCE_CHARS) ?? '';
+    readSanitizedBoundedString(
+      getOwnProp(raw, 'displaySentence'),
+      MAX_PUZZLE_DISPLAY_SENTENCE_CHARS,
+    ) ?? '';
 
   const rawOptions = getOwnProp(raw, 'options');
   if (
@@ -481,13 +461,19 @@ export function validateSentencePuzzleOutput(
       return null;
     }
 
-    const label = readBoundedString(getOwnProp(item, 'label'), MAX_PUZZLE_OPTION_LABEL_CHARS);
+    const label = readSanitizedBoundedString(
+      getOwnProp(item, 'label'),
+      MAX_PUZZLE_OPTION_LABEL_CHARS,
+    );
     if (!label) {
       return null;
     }
 
     const explanation =
-      readBoundedString(getOwnProp(item, 'explanation'), MAX_PUZZLE_OPTION_EXPLANATION_CHARS) ?? '';
+      readSanitizedBoundedString(
+        getOwnProp(item, 'explanation'),
+        MAX_PUZZLE_OPTION_EXPLANATION_CHARS,
+      ) ?? '';
 
     seenOptionIds.add(id);
     options.push({ id, label, explanation });
@@ -513,16 +499,16 @@ export function validateSentencePuzzleOutput(
   }
 
   const walkthrough =
-    readBoundedString(getOwnProp(raw, 'walkthrough'), MAX_PUZZLE_WALKTHROUGH_CHARS) ?? '';
+    readSanitizedBoundedString(getOwnProp(raw, 'walkthrough'), MAX_PUZZLE_WALKTHROUGH_CHARS) ?? '';
 
-  const validHints = readBoundedStringList(
+  const validHints = readSanitizedBoundedStringList(
     getOwnProp(raw, 'hints'),
     3,
     MAX_PUZZLE_HINT_CHARS,
     false,
   );
   const fallbackThirdHint = walkthrough
-    ? sanitizeString(walkthrough, MAX_PUZZLE_HINT_CHARS) || DEFAULT_PUZZLE_HINTS[2]
+    ? sanitizeBoundedProse(walkthrough, MAX_PUZZLE_HINT_CHARS) || DEFAULT_PUZZLE_HINTS[2]
     : DEFAULT_PUZZLE_HINTS[2];
 
   const hints: [string, string, string] = [

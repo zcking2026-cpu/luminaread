@@ -12,6 +12,7 @@ import { PuzzleStudio } from './PuzzleStudio';
 import { SettingsView } from './SettingsView';
 import { StudyNav, type StudyTabId } from './StudyNav';
 import { useSentenceReviewQueue } from './useSentenceReviewQueue';
+import { useWordReviewQueue } from './WordReviewPanel';
 
 export interface StudyAppProps {
   openStream?: OpenStreamFn;
@@ -52,6 +53,9 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
   const reviewQueue = useSentenceReviewQueue({
     onDataChanged: refreshDueCount,
   });
+  const wordReviewQueue = useWordReviewQueue({
+    onDataChanged: refreshDueCount,
+  });
 
   useEffect(() => {
     void refreshDueCount();
@@ -71,6 +75,23 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
     }
   };
 
+  const failedBanners = [
+    ...reviewQueue.failedReviews.map((item) => ({
+      key: `sentence:${item.attempt.clientOpId}`,
+      error: item.error,
+      isRetrying: reviewQueue.savingOpIds.includes(item.attempt.clientOpId),
+      onRetry: () => void reviewQueue.submitReview(item.attempt),
+      onDismiss: () => reviewQueue.dismissFailedReview(item.attempt.clientOpId),
+    })),
+    ...wordReviewQueue.failedReviews.map((item) => ({
+      key: `word:${item.attempt.clientOpId}`,
+      error: item.error,
+      isRetrying: wordReviewQueue.savingOpIds.includes(item.attempt.clientOpId),
+      onRetry: () => void wordReviewQueue.submitWordReview(item.attempt),
+      onDismiss: () => wordReviewQueue.dismissFailedReview(item.attempt.clientOpId),
+    })),
+  ];
+
   return (
     <div className="study-shell">
       <StudyNav
@@ -80,38 +101,31 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
         dueWordCount={dueWordCount}
       />
 
-      {reviewQueue.failedReviews.length > 0 && (
+      {failedBanners.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
-          {reviewQueue.failedReviews.map((item) => {
-            const isRetrying = reviewQueue.savingOpIds.includes(item.attempt.clientOpId);
-            return (
-              <div
-                key={item.attempt.clientOpId}
-                className="study-notice study-notice--warn"
-                role="alert"
-              >
-                <div>{item.error}</div>
-                <div className="study-row" style={{ marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="study-btn study-btn--primary"
-                    disabled={isRetrying}
-                    onClick={() => void reviewQueue.submitReview(item.attempt)}
-                  >
-                    重试保存复习记录
-                  </button>
-                  <button
-                    type="button"
-                    className="study-btn"
-                    disabled={isRetrying}
-                    onClick={() => reviewQueue.dismissFailedReview(item.attempt.clientOpId)}
-                  >
-                    忽略此条
-                  </button>
-                </div>
+          {failedBanners.map((banner) => (
+            <div key={banner.key} className="study-notice study-notice--warn" role="alert">
+              <div>{banner.error}</div>
+              <div className="study-row" style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="study-btn study-btn--primary"
+                  disabled={banner.isRetrying}
+                  onClick={banner.onRetry}
+                >
+                  重试保存复习记录
+                </button>
+                <button
+                  type="button"
+                  className="study-btn"
+                  disabled={banner.isRetrying}
+                  onClick={banner.onDismiss}
+                >
+                  忽略此条
+                </button>
               </div>
-            );
-          })}
+            </div>
+          ))}
         </div>
       )}
 
@@ -123,6 +137,8 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
             onOpenSettings={() => selectTab('settings')}
             onDataChanged={() => void refreshDueCount()}
             onSubmitReview={reviewQueue.submitReview}
+            onSubmitWordReview={wordReviewQueue.submitWordReview}
+            lastSavedWordSense={wordReviewQueue.lastSavedSense}
             openStream={openStream}
             sessionCache={puzzleSessionCacheRef.current}
             dueWordCount={dueWordCount}

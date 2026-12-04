@@ -62,7 +62,7 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
   });
 
   it('matches lemma and inflections on first occurrence only, skips code/inputs/bilingual blocks, emits click payload, and restores DOM on clear', () => {
-    const scanner = new WordScanner();
+    const scanner = trackScanner(new WordScanner());
     const onClick = vi.fn();
     scanner.onMarkClick(onClick);
 
@@ -111,7 +111,7 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
         <p>word0 and word1 and word2 and word3 in visible article.</p>
       </article>
     `;
-    const scanner = new WordScanner();
+    const scanner = trackScanner(new WordScanner());
     const count = scanner.scan([
       makeWord('word0'),
       makeWord('word1'),
@@ -132,7 +132,7 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
   });
 
   it('accepts minimal ScanVocabularyEntry[] without requiring full WordEntry senses', () => {
-    const scanner = new WordScanner();
+    const scanner = trackScanner(new WordScanner());
     const onClick = vi.fn();
     scanner.onMarkClick(onClick);
 
@@ -884,5 +884,138 @@ describe('WordScanner (DOM-safe zero-LLM scanning)', () => {
     expect(singleMark.isConnected).toBe(false);
     expect(document.querySelectorAll('#p-single .lr-encounter-mark')).toHaveLength(0);
     expect(document.getElementById('p-single')?.textContent).toBe('Only unrelated here.');
+  });
+
+  it('prunes disconnected marks when an ancestor section is removed, decrements count below MAX_MARKS_PER_PAGE, reactivates lemmas, and disconnects when exhausted (P0-5d)', async () => {
+    const flushMutations = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    const NativeMutationObserver = globalThis.MutationObserver;
+    const moRecords: Array<{ active: boolean; disconnectCount: number }> = [];
+    class TrackedMutationObserver implements MutationObserver {
+      private readonly inner: MutationObserver;
+      private readonly record = { active: false, disconnectCount: 0 };
+
+      constructor(cb: MutationCallback) {
+        this.inner = new NativeMutationObserver(cb);
+        moRecords.push(this.record);
+      }
+
+      observe(target: Node, options?: MutationObserverInit): void {
+        this.record.active = true;
+        this.inner.observe(target, options);
+      }
+
+      disconnect(): void {
+        this.record.active = false;
+        this.record.disconnectCount += 1;
+        this.inner.disconnect();
+      }
+
+      takeRecords(): MutationRecord[] {
+        return this.inner.takeRecords();
+      }
+    }
+    vi.stubGlobal('MutationObserver', TrackedMutationObserver);
+
+    try {
+      const words = Array.from({ length: MAX_MARKS_PER_PAGE + 1 }, (_, i) =>
+        makeWord(`pruneterm${i}`),
+      );
+      const removedSlice = words.slice(0, 2);
+      const extraRemovedWord = words[2];
+      const keptSlice = words.slice(3, MAX_MARKS_PER_PAGE);
+      const extraWord = words[MAX_MARKS_PER_PAGE];
+
+      document.body.innerHTML = `
+        <article id="spa-prune-article">
+          <section id="sec-remove">
+            <p>${removedSlice.map((w) => w.lemma).join(' and ')}.</p>
+          </section>
+          <section id="sec-remove-extra">
+            <p>${extraRemovedWord.lemma}.</p>
+          </section>
+          <section id="sec-keep">
+            <p>${keptSlice.map((w) => w.lemma).join(' ')}.</p>
+          </section>
+        </article>
+      `;
+
+      const scanner = trackScanner(new WordScanner());
+      const onClick = vi.fn();
+      scanner.onMarkClick(onClick);
+      expect(scanner.scan(words)).toBe(MAX_MARKS_PER_PAGE);
+      expect(moRecords).toHaveLength(1);
+      expect(moRecords[0].active).toBe(true);
+
+      // Remove ancestor <section> containing 2 marks -> prunes them and drops active marks from 15 to 13
+      const secRemove = document.getElementById('sec-remove')!;
+      secRemove.remove();
+      await flushMutations();
+
+      expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(MAX_MARKS_PER_PAGE - 2);
+      expect(document.querySelector('[data-lr-lemma="pruneterm0"]')).toBeNull();
+      expect(document.querySelector('[data-lr-lemma="pruneterm1"]')).toBeNull();
+      expect(moRecords[0].active).toBe(true);
+
+      // Newly inserted content marks the 2 reactivated lemmas up to MAX_MARKS_PER_PAGE (15), stopping before extraWord
+      const replacementP = document.createElement('p');
+      replacementP.id = 'p-replacement';
+      replacementP.textContent = `Freshly mounted ${removedSlice[0].lemma}, ${removedSlice[1].lemma}, and ${extraWord.lemma}.`;
+      document.getElementById('spa-prune-article')!.appendChild(replacementP);
+      await flushMutations();
+
+      expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(MAX_MARKS_PER_PAGE);
+      const newTerm0Mark = replacementP.querySelector<HTMLElement>('[data-lr-lemma="pruneterm0"]');
+      expect(newTerm0Mark?.textContent).toBe('pruneterm0');
+      expect(replacementP.querySelector<HTMLElement>('[data-lr-lemma="pruneterm1"]')?.textContent).toBe(
+        'pruneterm1',
+      );
+      expect(replacementP.querySelector(`[data-lr-lemma="${extraWord.lemma}"]`)).toBeNull();
+
+      // Removing another section frees 1 slot -> rescan immediately marks pending extraWord in replacementP
+      document.getElementById('sec-remove-extra')!.remove();
+      await flushMutations();
+      expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(MAX_MARKS_PER_PAGE);
+      expect(
+        replacementP.querySelector<HTMLElement>(`[data-lr-lemma="${extraWord.lemma}"]`)?.textContent,
+      ).toBe(extraWord.lemma);
+
+      newTerm0Mark?.click();
+      expect(onClick).toHaveBeenCalledTimes(1);
+      expect(onClick.mock.calls[0][0].lemma).toBe('pruneterm0');
+
+      // When single remaining lemma is solved & no pending lemmas exist, observer disconnects cleanly
+      document.body.innerHTML = `
+        <article id="single-article">
+          <section id="sec-solo"><p>Solo resilient word here.</p></section>
+        </article>
+      `;
+      const soloScanner = trackScanner(new WordScanner());
+      expect(soloScanner.scan([makeWord('resilient')])).toBe(1);
+      expect(moRecords[1].active).toBe(true);
+
+      document.getElementById('sec-solo')!.remove();
+      await flushMutations();
+      expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
+      // 'resilient' is still pending in vocabulary so observer stays active for replacement content
+      expect(moRecords[1].active).toBe(true);
+
+      // Insert replacement, then markSolved('resilient') -> 0 marks & 0 pendingLemmas -> observer disconnects
+      const soloNext = document.createElement('p');
+      soloNext.textContent = 'Replacement resilient word.';
+      document.getElementById('single-article')!.appendChild(soloNext);
+      await flushMutations();
+      expect(soloNext.querySelectorAll('.lr-encounter-mark')).toHaveLength(1);
+
+      soloScanner.markSolved('resilient');
+      expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
+      expect(moRecords[1].active).toBe(false);
+      expect(moRecords[1].disconnectCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

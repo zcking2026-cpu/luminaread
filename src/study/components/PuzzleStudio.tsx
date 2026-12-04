@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openBgStream, sendBgMessage, type OpenStreamFn } from '../../shared/messaging';
-import type { SentenceEntry } from '../../shared/types/models';
+import type { SentenceEntry, WordSense } from '../../shared/types/models';
 import type { PuzzleType, SentencePuzzle } from '../../shared/types/puzzle';
 import type { ImitationRecord } from '../../shared/types/srs';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
@@ -8,7 +8,11 @@ import {
   useSentenceReviewQueue,
   type PendingReviewAttempt,
 } from './useSentenceReviewQueue';
-import { WordReviewPanel } from './WordReviewPanel';
+import {
+  WordReviewPanel,
+  type PendingWordReviewAttempt,
+  type SavedWordSenseRecord,
+} from './WordReviewPanel';
 
 type StudyMode = 'sentences' | 'words';
 
@@ -41,6 +45,8 @@ export interface PuzzleStudioProps {
     hintsUsed: number,
   ) => Promise<void>;
   onSubmitReview?: (attempt: PendingReviewAttempt) => Promise<void>;
+  onSubmitWordReview?: (attempt: PendingWordReviewAttempt) => Promise<WordSense | null | void>;
+  lastSavedWordSense?: SavedWordSenseRecord | null;
   sessionCache?: Map<string, SentencePuzzle>;
   dueWordCount?: number;
 }
@@ -75,6 +81,8 @@ export function PuzzleStudio({
   openStream = openBgStream,
   onRecordReview,
   onSubmitReview,
+  onSubmitWordReview,
+  lastSavedWordSense,
   sessionCache,
   dueWordCount = 0,
 }: PuzzleStudioProps) {
@@ -512,7 +520,11 @@ export function PuzzleStudio({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
         {modeSwitchBar}
         {localFailedReviewBanners}
-        <WordReviewPanel onDataChanged={onDataChanged} />
+        <WordReviewPanel
+          onDataChanged={onDataChanged}
+          onSubmitWordReview={onSubmitWordReview}
+          lastSavedWordSense={lastSavedWordSense}
+        />
       </div>
     );
   }

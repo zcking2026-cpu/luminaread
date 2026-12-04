@@ -61,6 +61,8 @@ export interface SettingsNotice {
   text: string;
 }
 
+export type ProviderSlot = 'primary' | 'fast';
+
 export interface CommandShortcutInfo {
   name: string;
   shortcut: string;

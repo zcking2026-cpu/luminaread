@@ -1349,4 +1349,56 @@ describe('PuzzleStudio (calm AI sentence thinking puzzles)', () => {
       feedback: thirdFeedback,
     });
   });
+
+  it('delegates word review submission to external onSubmitWordReview prop when provided', async () => {
+    const { word, sense } = await upsertWordSense({
+      lemma: 'candor',
+      displayWord: 'candor',
+      wordForm: 'candor',
+      inflections: [],
+      phonetic: '/ˈkændər/',
+      partOfSpeech: 'n.',
+      contextMeaning: '坦率，直言不讳',
+      nuanceNote: '强调真诚不加掩饰。',
+      otherSenses: [],
+      distractors: [],
+      originalSentence: 'She spoke with quiet candor.',
+      surroundingParagraph: 'She spoke with quiet candor.',
+      sourceUrl: 'https://example.com/candor',
+      sourceTitle: 'Notes on Candor',
+    });
+
+    const onSubmitWordReview = vi.fn().mockResolvedValue(null);
+    render(
+      <PuzzleStudio
+        openStream={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onSubmitWordReview={onSubmitWordReview}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'candor' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '记得这个语境义项' }));
+    await waitFor(() => {
+      expect(onSubmitWordReview).toHaveBeenCalledTimes(1);
+    });
+    expect(onSubmitWordReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        wordId: word.id,
+        senseId: sense.senseId,
+        solved: true,
+        hintsUsed: 0,
+        clientOpId: expect.stringMatching(/^word_review_/),
+      }),
+    );
+    expect(
+      sendMessageMock.mock.calls.some(
+        (call) => (call[0] as { type?: string })?.type === 'RECORD_WORD_ENCOUNTER',
+      ),
+    ).toBe(false);
+  });
 });

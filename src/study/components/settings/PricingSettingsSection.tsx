@@ -1,5 +1,5 @@
 import type { PublicProviderConfig } from '../../../shared/types/settings';
-import { resolveModelPrice, type ModelPrice } from '../../../shared/utils/pricing';
+import { resolveDetailedModelPrice, type ModelPrice } from '../../../shared/utils/pricing';
 import { makeProviderFingerprint } from '../../../shared/utils/url';
 
 export interface PriceDraft {
@@ -66,8 +66,25 @@ export function ProviderPricingEditor({
   draft,
   onChange,
 }: ProviderPricingEditorProps) {
-  const baseline = resolveModelPrice(provider);
-  const resolved = resolveModelPrice(provider, customPricing);
+  const baseline = resolveDetailedModelPrice(provider);
+  const resolved = resolveDetailedModelPrice(provider, customPricing);
+
+  const fp = makeProviderFingerprint(provider);
+  const legacyKey = provider.model.trim();
+  const hasCustomOverride =
+    Object.prototype.hasOwnProperty.call(customPricing, fp) ||
+    Boolean(legacyKey && Object.prototype.hasOwnProperty.call(customPricing, legacyKey));
+
+  const detailedRateParts: string[] = [];
+  if (resolved.cachedInputPerMillionUsd !== undefined) {
+    detailedRateParts.push(`缓存读取 $${resolved.cachedInputPerMillionUsd}`);
+  }
+  if (resolved.cacheCreationPerMillionUsd !== undefined) {
+    detailedRateParts.push(`缓存写入 $${resolved.cacheCreationPerMillionUsd}`);
+  }
+  if (resolved.reasoningPerMillionUsd !== undefined) {
+    detailedRateParts.push(`推理输出 $${resolved.reasoningPerMillionUsd}`);
+  }
 
   const inputPlaceholder =
     baseline.pricingStatus === 'unpriced'
@@ -117,6 +134,13 @@ export function ProviderPricingEditor({
           />
         </label>
       </div>
+      {detailedRateParts.length > 0 && (
+        <div className="study-muted" style={{ fontSize: 12 }}>
+          已启用细分费率（
+          {hasCustomOverride ? '自定义分层单价，保存基础单价时自动保留' : '内置分层单价'}
+          ）：{detailedRateParts.join(' · ')}（USD / 1M tok）
+        </div>
+      )}
     </div>
   );
 }
@@ -142,6 +166,10 @@ export function PricingSettingsSection({
   onPrimaryPriceDraftChange,
   onFastPriceDraftChange,
 }: PricingSettingsSectionProps) {
+  const primaryFp = makeProviderFingerprint(primaryProvider);
+  const fastFp = makeProviderFingerprint(fastProvider);
+  const sharesPrimaryPricing = enableFastModel && fastFp === primaryFp;
+
   return (
     <section className="study-card">
       <div>
@@ -159,15 +187,20 @@ export function PricingSettingsSection({
         onChange={onPrimaryPriceDraftChange}
       />
 
-      {enableFastModel && (
-        <ProviderPricingEditor
-          title="快模型自定义单价（与主模型按指纹隔离，互不干扰）"
-          provider={fastProvider}
-          customPricing={customModelPricing}
-          draft={fastPriceDraft}
-          onChange={onFastPriceDraftChange}
-        />
-      )}
+      {enableFastModel &&
+        (sharesPrimaryPricing ? (
+          <div className="study-notice">
+            快模型与主模型配置相同（{primaryFp}），共用上方自定义单价。
+          </div>
+        ) : (
+          <ProviderPricingEditor
+            title="快模型自定义单价（与主模型按指纹隔离，互不干扰）"
+            provider={fastProvider}
+            customPricing={customModelPricing}
+            draft={fastPriceDraft}
+            onChange={onFastPriceDraftChange}
+          />
+        ))}
     </section>
   );
 }

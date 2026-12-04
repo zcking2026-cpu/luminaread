@@ -6,6 +6,7 @@ import type { SentencePuzzle } from '../../src/shared/types/puzzle';
 import { resetDbForTest } from '../../src/storage/db';
 import { listReviewLogs } from '../../src/storage/review-log-repo';
 import { upsertSentence } from '../../src/storage/sentence-repo';
+import { upsertWordSense } from '../../src/storage/word-repo';
 import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { StudyApp } from '../../src/study/components/StudyApp';
 
@@ -226,5 +227,134 @@ describe('StudyApp cross-tab review retry persistence', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '忽略此条' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('retains a failed word review (RECORD_WORD_ENCOUNTER) across switching to Notebook and back to 生词复习 and retries with the exact original clientOpId', async () => {
+    const { word, sense } = await upsertWordSense({
+      lemma: 'restraint',
+      displayWord: 'restraint',
+      wordForm: 'restraint',
+      inflections: ['restraints'],
+      phonetic: '/rɪˈstreɪnt/',
+      partOfSpeech: 'n.',
+      contextMeaning: '克制，节制',
+      nuanceNote: '强调保持分寸。',
+      otherSenses: ['约束装置'],
+      distractors: [
+        { meaning: '新奇与独特', distinctionNote: '那是 novelty 的含义。' },
+        { meaning: '仓促与草率', distinctionNote: '与克制相反。' },
+      ],
+      originalSentence:
+        'What makes the argument compelling is not its novelty, but its restraint.',
+      surroundingParagraph:
+        'What makes the argument compelling is not its novelty, but its restraint.',
+      sourceUrl: 'https://example.com/clarity',
+      sourceTitle: 'On Clarity',
+    });
+
+    let resolveFirstEncounter: ((res: unknown) => void) | null = null;
+    let encounterAttempts = 0;
+    sendMessageMock.mockImplementation(async (req: unknown) => {
+      const typed = req as { type?: string };
+      if (typed.type === 'RECORD_WORD_ENCOUNTER') {
+        encounterAttempts += 1;
+        if (encounterAttempts === 1) {
+          return new Promise((resolve) => {
+            resolveFirstEncounter = resolve;
+          });
+        }
+      }
+      return handleRuntimeMessage(req, TRUSTED_STUDY_SENDER);
+    });
+
+    render(<StudyApp openStream={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /生词复习/ })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'restraint' })).toBeInTheDocument();
+    });
+
+    // Submit word review, then switch to Notebook BEFORE RECORD_WORD_ENCOUNTER settles
+    fireEvent.click(screen.getByRole('button', { name: '克制，节制' }));
+    await waitFor(() => {
+      expect(resolveFirstEncounter).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /学习记录档案/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /导出 JSON 备份/ })).toBeInTheDocument();
+    });
+
+    // Deferred RPC fails after WordReviewPanel & PuzzleStudio unmounted
+    await act(async () => {
+      resolveFirstEncounter!({ ok: false, error: '切页期间生词保存失败', code: 'NETWORK_ERROR' });
+    });
+
+    await waitFor(() => {
+      const alertBanner = screen.getByRole('alert');
+      expect(alertBanner).toHaveTextContent('切页期间生词保存失败');
+      expect(screen.getByRole('button', { name: '重试保存复习记录' })).toBeInTheDocument();
+    });
+
+    // Switch back to Study tab -> sub-mode sentences -> 生词复习: failed review persists
+    fireEvent.click(screen.getByRole('tab', { name: /长难句冷静解谜/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /生词复习/ })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('切页期间生词保存失败');
+
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'restraint' })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('切页期间生词保存失败');
+
+    // Also verify sub-mode round-trip (生词复习 -> 长难句解谜 -> 生词复习) keeps it
+    fireEvent.click(screen.getByRole('tab', { name: '长难句解谜' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('切页期间生词保存失败');
+    fireEvent.click(screen.getByRole('tab', { name: /生词复习/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'restraint' })).toBeInTheDocument();
+    });
+
+    // Retry from 生词复习 — must reuse exact original wordId, senseId, and clientOpId
+    fireEvent.click(screen.getByRole('button', { name: '重试保存复习记录' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    const encounterCalls = sendMessageMock.mock.calls
+      .map(
+        (call) =>
+          call[0] as {
+            type?: string;
+            wordId?: string;
+            senseId?: string;
+            solved?: boolean;
+            puzzleType?: string;
+            clientOpId?: string;
+          },
+      )
+      .filter((req) => req.type === 'RECORD_WORD_ENCOUNTER');
+    expect(encounterCalls).toHaveLength(2);
+    expect(encounterCalls[0].wordId).toBe(word.id);
+    expect(encounterCalls[0].senseId).toBe(sense.senseId);
+    expect(encounterCalls[0].solved).toBe(true);
+    expect(encounterCalls[0].puzzleType).toBe('study-word-review');
+    expect(encounterCalls[1].wordId).toBe(word.id);
+    expect(encounterCalls[1].senseId).toBe(sense.senseId);
+    expect(encounterCalls[1].clientOpId).toBe(encounterCalls[0].clientOpId);
+
+    const logs = await listReviewLogs();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].targetType).toBe('word');
+    expect(logs[0].targetId).toBe(word.id);
+    expect(logs[0].senseId).toBe(sense.senseId);
+    expect(logs[0].id).toBe(`op:${encounterCalls[0].clientOpId}`);
   });
 });

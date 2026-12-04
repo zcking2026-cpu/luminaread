@@ -97,9 +97,19 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
     primaryProvider: settings.primaryProvider,
     primaryApiKeyInput,
     primaryApiKeyClearRequested,
+    fastDraft,
+    fastApiKeyInput,
+    fastApiKeyClearRequested,
     setStatusMessage,
     onSiteAutoAttachUpdated: handleSiteAutoAttachUpdated,
   });
+
+  const handleToggleEnableFastModel = (enabled: boolean) => {
+    setEnableFastModel(enabled);
+    if (!enabled) {
+      ops.clearFastDiagnostics();
+    }
+  };
 
   const pruneCompletedSaveEchoes = () => {
     const dirtyState: Record<DirtyField, { dirty: boolean; editRev: number }> = {
@@ -764,7 +774,7 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
   return {
     settings,
     enableFastModel,
-    setEnableFastModel,
+    setEnableFastModel: handleToggleEnableFastModel,
     fastDraft,
     updateFastDraft,
     selectedPreset,
@@ -789,6 +799,10 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
     models: ops.models,
     loadingModels: ops.loadingModels,
     testing: ops.testing,
+    fastModels: ops.fastModels,
+    loadingFastModels: ops.loadingFastModels,
+    testingFast: ops.testingFast,
+    fastStatusMessage: ops.fastStatusMessage,
     statusMessage,
     applyPreset,
     updatePrimary,
