@@ -158,6 +158,14 @@ export const DEFAULT_COST_BUDGET_CONFIG: CostBudgetConfig = {
   unpricedPolicy: 'allow_with_token_limit',
 };
 
+export type PreferenceScope = 'global' | 'site' | 'article';
+
+export interface ScopedTranslationPreference {
+  translationStyle?: TranslationStyle;
+  preferredTranslationMode?: PreferredPageTranslationMode;
+  updatedAt: number;
+}
+
 export interface Settings {
   primaryProvider: ProviderConfig;
   fastTranslationProvider: ProviderConfig | null;
@@ -179,6 +187,10 @@ export interface Settings {
   autoRestorePageTranslation: boolean;
   customModelPricing: Record<string, ModelPrice>;
   budgetConfig: CostBudgetConfig;
+  persistScopedPreferences?: boolean;
+  sitePreferences?: Record<string, ScopedTranslationPreference>;
+  articlePreferences?: Record<string, ScopedTranslationPreference>;
+  proactiveAssistEnabled?: boolean;
 }
 
 export interface PublicSettings {
@@ -202,6 +214,10 @@ export interface PublicSettings {
   autoRestorePageTranslation: boolean;
   customModelPricing: Record<string, ModelPrice>;
   budgetConfig: CostBudgetConfig;
+  persistScopedPreferences?: boolean;
+  sitePreferences?: Record<string, ScopedTranslationPreference>;
+  articlePreferences?: Record<string, ScopedTranslationPreference>;
+  proactiveAssistEnabled?: boolean;
   settingsSyncVersion: number;
   siteAutoAttach: SiteAutoAttachSettings;
 }
@@ -232,6 +248,9 @@ export interface ContentPublicSettings {
   autoRestorePageTranslation: boolean;
   isCurrentDomainMuted: boolean;
   isDockHiddenOnCurrentDomain: boolean;
+  persistScopedPreferences?: boolean;
+  proactiveAssistEnabled?: boolean;
+  effectivePreferenceScope?: PreferenceScope;
 }
 
 export type PublicProviderPatch = Partial<
@@ -396,6 +415,10 @@ export const DEFAULT_SETTINGS: Settings = {
   autoRestorePageTranslation: true,
   customModelPricing: {},
   budgetConfig: { ...DEFAULT_COST_BUDGET_CONFIG },
+  persistScopedPreferences: true,
+  sitePreferences: {},
+  articlePreferences: {},
+  proactiveAssistEnabled: false,
 };
 
 export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
@@ -429,6 +452,10 @@ export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
   autoRestorePageTranslation: true,
   customModelPricing: {},
   budgetConfig: { ...DEFAULT_COST_BUDGET_CONFIG },
+  persistScopedPreferences: true,
+  sitePreferences: {},
+  articlePreferences: {},
+  proactiveAssistEnabled: false,
   settingsSyncVersion: 0,
   siteAutoAttach: {
     allSites: false,

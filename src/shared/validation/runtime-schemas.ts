@@ -5,6 +5,8 @@ import type {
   TranslationErrorCategory,
   TranslationErrorReportInput,
   TranslationRevisionInput,
+  TranslationRevisionRecord,
+  UserGlossaryEntry,
   UserGlossaryEntryInput,
 } from '../types/context';
 import {
@@ -12,6 +14,7 @@ import {
   makeWordSenseItemId,
   type AnyExportBundle,
   type CachedSentencePuzzles,
+  type ConceptLearningPayload,
   type FsrsCardState,
   type FsrsRating,
   type FsrsState,
@@ -20,8 +23,11 @@ import {
   type LearningItem,
   type LearningItemKind,
   type LearningSource,
+  type LegacyLearningItemKind,
+  type LegacyLearningItemPayload,
   type PersistedPuzzle,
   type SentenceLearningPayload,
+  type UpsertConceptCardInput,
   type WordSenseLearningPayload,
 } from '../types/learning';
 import type {
@@ -55,16 +61,19 @@ import {
   type ApiKeyAction,
   type BilingualStyle,
   type CostBudgetConfig,
+  type PreferenceScope,
   type PreferredPageTranslationMode,
   type ProviderConfig,
   type ProviderType,
   type PublicProviderPatch,
   type PublicSettingsPatch,
+  type ScopedTranslationPreference,
   type SiteAutoAttachSettings,
   type ThemePreference,
   type TranslationStyle,
   type UnpricedBudgetPolicy,
 } from '../types/settings';
+import { normalizeGlossaryTerm } from '../utils/glossary';
 import { MASTERY_MAX } from '../utils/mastery';
 import type { ModelPrice } from '../types/pricing';
 import { normalizeLemma } from '../utils/text';
@@ -133,9 +142,26 @@ const MAX_DERIVED_WORD_SENSE_ITEM_ID_CHARS =
   MAX_PERSISTED_RECORD_ID_CHARS * 3;
 const MAX_DERIVED_SENTENCE_ITEM_ID_CHARS =
   'sentence:'.length + MAX_PERSISTED_RECORD_ID_CHARS;
+const MAX_DERIVED_CONCEPT_ITEM_ID_CHARS =
+  'concept:'.length + MAX_PERSISTED_RECORD_ID_CHARS * 3;
 const MAX_DERIVED_EVENT_ID_CHARS =
   'event:'.length + MAX_PERSISTED_RECORD_ID_CHARS;
 const MAX_DERIVED_ITEM_ID_CHARS = MAX_DERIVED_WORD_SENSE_ITEM_ID_CHARS;
+const MAX_SCOPED_PREF_KEY_CHARS = 512;
+const MAX_SCOPED_PREFERENCE_ENTRIES = 200;
+const MAX_CONCEPT_NAME_CHARS = 160;
+const MAX_CONCEPT_FIELD_CHARS = 800;
+const MAX_CONCEPT_EXAMPLES = 8;
+const MAX_CONCEPT_EXAMPLE_CHARS = 400;
+const MAX_CONCEPT_MISCONCEPTIONS = 8;
+const MAX_CONCEPT_MISCONCEPTION_CHARS = 400;
+const MAX_CONCEPT_RELATED = 12;
+const MAX_CONCEPT_RELATED_CHARS = 120;
+const MAX_CONCEPT_PARAGRAPH_CHARS = 1200;
+const MAX_CONCEPT_NOTE_CHARS = 800;
+const MAX_IMPORT_CONCEPTS = 5_000;
+const MAX_IMPORT_GLOSSARY = 5_000;
+const MAX_IMPORT_REVISIONS = 5_000;
 const MAX_TOKEN_CHARS = 256;
 const MAX_URL_CHARS = 2048;
 // Raw URLs up to MAX_URL_CHARS expand up to 9x under UTF-8 percent-encoding in normalizePageUrl()/new URL()
@@ -235,7 +261,11 @@ const UNPRICED_BUDGET_POLICIES: readonly UnpricedBudgetPolicy[] = [
   'block_when_usd_cap_set',
 ];
 const RESET_BUDGET_SCOPES: readonly ('all' | 'day' | 'page')[] = ['all', 'day', 'page'];
+const PREFERENCE_SCOPES: readonly PreferenceScope[] = ['global', 'site', 'article'];
 const GLOSSARY_SCOPES: readonly GlossaryScope[] = ['global', 'site', 'article'];
+const GLOSSARY_ENTRY_SOURCES: readonly ('user' | 'builtin_domain')[] = ['user', 'builtin_domain'];
+const ALL_LEARNING_ITEM_KINDS: readonly LearningItemKind[] = ['word_sense', 'sentence', 'concept'];
+const LEGACY_LEARNING_ITEM_KINDS: readonly LegacyLearningItemKind[] = ['word_sense', 'sentence'];
 const GLOSSARY_DOMAINS: readonly GlossaryDomain[] = [
   'general',
   'cybersecurity',
@@ -1701,6 +1731,58 @@ function validateInferredTermSnapshot(
   });
 }
 
+function validateScopedPreferenceMap(
+  raw: unknown,
+  field: string,
+): ValidationResult<Record<string, ScopedTranslationPreference>> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_SCOPED_PREFERENCE_ENTRIES) {
+    return failTooLarge(`字段 ${field} 条目数超过上限（${MAX_SCOPED_PREFERENCE_ENTRIES}）。`);
+  }
+  const out: Record<string, ScopedTranslationPreference> = {};
+  for (const [key, val] of entries) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      return failInvalid(`字段 ${field} 包含禁止的键名：${key}`);
+    }
+    if (key.trim().length === 0) {
+      return failInvalid(`字段 ${field} 包含空键名。`);
+    }
+    if (key.length > MAX_SCOPED_PREF_KEY_CHARS) {
+      return failTooLarge(`字段 ${field} 键名长度超过上限（${MAX_SCOPED_PREF_KEY_CHARS} 字符）。`);
+    }
+    if (!isPlainObject(val)) {
+      return failInvalid(`字段 ${field}[${key}] 必须是对象。`);
+    }
+    const translationStyle = validateOptionalEnum(
+      val.translationStyle,
+      `${field}[${key}].translationStyle`,
+      TRANSLATION_STYLES,
+    );
+    if (!translationStyle.ok) return translationStyle;
+    const preferredTranslationMode = validateOptionalEnum(
+      val.preferredTranslationMode,
+      `${field}[${key}].preferredTranslationMode`,
+      PREFERRED_MODES,
+    );
+    if (!preferredTranslationMode.ok) return preferredTranslationMode;
+    const updatedAt = validateFiniteNumber(val.updatedAt, `${field}[${key}].updatedAt`, {
+      min: 0,
+    });
+    if (!updatedAt.ok) return updatedAt;
+    out[key] = {
+      ...(translationStyle.value !== undefined ? { translationStyle: translationStyle.value } : {}),
+      ...(preferredTranslationMode.value !== undefined
+        ? { preferredTranslationMode: preferredTranslationMode.value }
+        : {}),
+      updatedAt: updatedAt.value,
+    };
+  }
+  return ok(out);
+}
+
 function validateSiteAutoAttachPatch(
   raw: unknown,
   field: string,
@@ -1921,6 +2003,39 @@ function validateSettingsPatch(raw: unknown): ValidationResult<PublicSettingsPat
     out.budgetConfig = budget.value;
   }
 
+  const persistScopedPreferences = validateOptionalBoolean(
+    raw.persistScopedPreferences,
+    'patch.persistScopedPreferences',
+  );
+  if (!persistScopedPreferences.ok) return persistScopedPreferences;
+  if (persistScopedPreferences.value !== undefined) {
+    out.persistScopedPreferences = persistScopedPreferences.value;
+  }
+
+  const proactiveAssistEnabled = validateOptionalBoolean(
+    raw.proactiveAssistEnabled,
+    'patch.proactiveAssistEnabled',
+  );
+  if (!proactiveAssistEnabled.ok) return proactiveAssistEnabled;
+  if (proactiveAssistEnabled.value !== undefined) {
+    out.proactiveAssistEnabled = proactiveAssistEnabled.value;
+  }
+
+  if (raw.sitePreferences !== undefined) {
+    const sitePrefs = validateScopedPreferenceMap(raw.sitePreferences, 'patch.sitePreferences');
+    if (!sitePrefs.ok) return sitePrefs;
+    out.sitePreferences = sitePrefs.value;
+  }
+
+  if (raw.articlePreferences !== undefined) {
+    const articlePrefs = validateScopedPreferenceMap(
+      raw.articlePreferences,
+      'patch.articlePreferences',
+    );
+    if (!articlePrefs.ok) return articlePrefs;
+    out.articlePreferences = articlePrefs.value;
+  }
+
   return ok(out);
 }
 
@@ -2089,6 +2204,115 @@ function validateUpsertSentenceInput(raw: unknown): ValidationResult<UpsertSente
     dissection: dissection.value,
     extensions: extensions.value,
     ...(followUpHistory !== undefined ? { followUpHistory } : {}),
+  });
+}
+
+function validateUpsertConceptCardInput(raw: unknown): ValidationResult<UpsertConceptCardInput> {
+  if (!isPlainObject(raw)) {
+    return failInvalid('字段 input 必须是对象。');
+  }
+
+  const id = validateOptionalString(raw.id, 'input.id', {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+
+  const conceptName = validateString(raw.conceptName, 'input.conceptName', {
+    maxLen: MAX_CONCEPT_NAME_CHARS,
+    nonEmpty: true,
+  });
+  if (!conceptName.ok) return conceptName;
+
+  const domain = validateOptionalEnum(raw.domain, 'input.domain', GLOSSARY_DOMAINS);
+  if (!domain.ok) return domain;
+
+  const definition = validateString(raw.definition, 'input.definition', {
+    maxLen: MAX_CONCEPT_FIELD_CHARS,
+    nonEmpty: true,
+  });
+  if (!definition.ok) return definition;
+
+  const plainExplanation = validateString(raw.plainExplanation, 'input.plainExplanation', {
+    maxLen: MAX_CONCEPT_FIELD_CHARS,
+    nonEmpty: true,
+  });
+  if (!plainExplanation.ok) return plainExplanation;
+
+  const practicalRole = validateString(raw.practicalRole, 'input.practicalRole', {
+    maxLen: MAX_CONCEPT_FIELD_CHARS,
+    nonEmpty: true,
+  });
+  if (!practicalRole.ok) return practicalRole;
+
+  let examples: string[] | undefined;
+  if (raw.examples !== undefined) {
+    const res = validateStringArray(raw.examples, 'input.examples', {
+      maxItems: MAX_CONCEPT_EXAMPLES,
+      maxItemLen: MAX_CONCEPT_EXAMPLE_CHARS,
+    });
+    if (!res.ok) return res;
+    examples = res.value;
+  }
+
+  let misconceptions: string[] | undefined;
+  if (raw.misconceptions !== undefined) {
+    const res = validateStringArray(raw.misconceptions, 'input.misconceptions', {
+      maxItems: MAX_CONCEPT_MISCONCEPTIONS,
+      maxItemLen: MAX_CONCEPT_MISCONCEPTION_CHARS,
+    });
+    if (!res.ok) return res;
+    misconceptions = res.value;
+  }
+
+  let relatedConcepts: string[] | undefined;
+  if (raw.relatedConcepts !== undefined) {
+    const res = validateStringArray(raw.relatedConcepts, 'input.relatedConcepts', {
+      maxItems: MAX_CONCEPT_RELATED,
+      maxItemLen: MAX_CONCEPT_RELATED_CHARS,
+    });
+    if (!res.ok) return res;
+    relatedConcepts = res.value;
+  }
+
+  const surroundingParagraph = validateOptionalString(
+    raw.surroundingParagraph,
+    'input.surroundingParagraph',
+    { maxLen: MAX_CONCEPT_PARAGRAPH_CHARS },
+  );
+  if (!surroundingParagraph.ok) return surroundingParagraph;
+
+  const sourceUrl = validateString(raw.sourceUrl, 'input.sourceUrl', {
+    maxLen: MAX_URL_CHARS,
+  });
+  if (!sourceUrl.ok) return sourceUrl;
+
+  const sourceTitle = validateString(raw.sourceTitle, 'input.sourceTitle', {
+    maxLen: MAX_PAGE_TITLE_CHARS,
+  });
+  if (!sourceTitle.ok) return sourceTitle;
+
+  const userNote = validateOptionalString(raw.userNote, 'input.userNote', {
+    maxLen: MAX_CONCEPT_NOTE_CHARS,
+  });
+  if (!userNote.ok) return userNote;
+
+  return ok({
+    ...(id.value !== undefined ? { id: id.value } : {}),
+    conceptName: conceptName.value,
+    ...(domain.value !== undefined ? { domain: domain.value } : {}),
+    definition: definition.value,
+    plainExplanation: plainExplanation.value,
+    practicalRole: practicalRole.value,
+    ...(examples !== undefined ? { examples } : {}),
+    ...(misconceptions !== undefined ? { misconceptions } : {}),
+    ...(relatedConcepts !== undefined ? { relatedConcepts } : {}),
+    ...(surroundingParagraph.value !== undefined
+      ? { surroundingParagraph: surroundingParagraph.value }
+      : {}),
+    sourceUrl: sourceUrl.value,
+    sourceTitle: sourceTitle.value,
+    ...(userNote.value !== undefined ? { userNote: userNote.value } : {}),
   });
 }
 
@@ -2346,14 +2570,37 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       return ok({ type: 'IMPORT_NOTEBOOK_BUNDLE', rawJson: rawJson.value });
     }
 
-    case 'EXPORT_NOTEBOOK_BUNDLE':
-      return ok({ type: 'EXPORT_NOTEBOOK_BUNDLE' });
+    case 'EXPORT_NOTEBOOK_BUNDLE': {
+      let formatVersion: 2 | 3 | undefined;
+      if (raw.formatVersion !== undefined) {
+        if (raw.formatVersion !== 2 && raw.formatVersion !== 3) {
+          return failInvalid('字段 formatVersion 仅支持 2 或 3。');
+        }
+        formatVersion = raw.formatVersion;
+      }
+      return ok({
+        type: 'EXPORT_NOTEBOOK_BUNDLE',
+        ...(formatVersion !== undefined ? { formatVersion } : {}),
+      });
+    }
+
+    case 'UPSERT_CONCEPT_CARD': {
+      const input = validateUpsertConceptCardInput(raw.input);
+      if (!input.ok) return input;
+      return ok({ type: 'UPSERT_CONCEPT_CARD', input: input.value });
+    }
+
+    case 'DELETE_CONCEPT_CARD': {
+      const id = validateString(raw.id, 'id', {
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!id.ok) return id;
+      return ok({ type: 'DELETE_CONCEPT_CARD', id: id.value });
+    }
 
     case 'LIST_LEARNING_ITEMS': {
-      const kind = validateOptionalEnum<LearningItemKind>(raw.kind, 'kind', [
-        'word_sense',
-        'sentence',
-      ]);
+      const kind = validateOptionalEnum<LearningItemKind>(raw.kind, 'kind', ALL_LEARNING_ITEM_KINDS);
       if (!kind.ok) return kind;
       return ok({
         type: 'LIST_LEARNING_ITEMS',
@@ -2362,10 +2609,7 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
     }
 
     case 'GET_DUE_LEARNING_ITEMS': {
-      const kind = validateOptionalEnum<LearningItemKind>(raw.kind, 'kind', [
-        'word_sense',
-        'sentence',
-      ]);
+      const kind = validateOptionalEnum<LearningItemKind>(raw.kind, 'kind', ALL_LEARNING_ITEM_KINDS);
       if (!kind.ok) return kind;
       return ok({
         type: 'GET_DUE_LEARNING_ITEMS',
@@ -2818,6 +3062,41 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       const mode = validateEnum(raw.mode, 'mode', PREFERRED_MODES);
       if (!mode.ok) return mode;
       return ok({ type: 'SET_PREFERRED_TRANSLATION_MODE', mode: mode.value });
+    }
+
+    case 'SET_SCOPED_PREFERENCE': {
+      const scope = validateEnum(raw.scope, 'scope', PREFERENCE_SCOPES);
+      if (!scope.ok) return scope;
+      const scopeKey = validateOptionalString(raw.scopeKey, 'scopeKey', {
+        maxLen: MAX_SCOPED_PREF_KEY_CHARS,
+      });
+      if (!scopeKey.ok) return scopeKey;
+      const translationStyle = validateOptionalEnum(
+        raw.translationStyle,
+        'translationStyle',
+        TRANSLATION_STYLES,
+      );
+      if (!translationStyle.ok) return translationStyle;
+      const preferredTranslationMode = validateOptionalEnum(
+        raw.preferredTranslationMode,
+        'preferredTranslationMode',
+        PREFERRED_MODES,
+      );
+      if (!preferredTranslationMode.ok) return preferredTranslationMode;
+      const clear = validateOptionalBoolean(raw.clear, 'clear');
+      if (!clear.ok) return clear;
+      return ok({
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: scope.value,
+        ...(scopeKey.value !== undefined ? { scopeKey: scopeKey.value } : {}),
+        ...(translationStyle.value !== undefined
+          ? { translationStyle: translationStyle.value }
+          : {}),
+        ...(preferredTranslationMode.value !== undefined
+          ? { preferredTranslationMode: preferredTranslationMode.value }
+          : {}),
+        ...(clear.value !== undefined ? { clear: clear.value } : {}),
+      });
     }
 
     case 'SET_SITE_AUTO_ATTACH': {
@@ -3871,6 +4150,300 @@ function validateSentenceLearningPayload(
   });
 }
 
+function validateConceptLearningPayload(
+  raw: unknown,
+  field: string,
+): ValidationResult<ConceptLearningPayload> {
+  if (!isPlainObject(raw) || raw.kind !== 'concept') {
+    return failInvalid(`字段 ${field} 必须是 concept payload 对象。`);
+  }
+  const conceptName = validateString(raw.conceptName, `${field}.conceptName`, {
+    maxLen: MAX_CONCEPT_NAME_CHARS * 2,
+    nonEmpty: true,
+  });
+  if (!conceptName.ok) return conceptName;
+  const normalizedNameRaw = validateString(raw.normalizedName, `${field}.normalizedName`, {
+    maxLen: MAX_CONCEPT_NAME_CHARS * 2,
+    nonEmpty: true,
+  });
+  if (!normalizedNameRaw.ok) return normalizedNameRaw;
+  const normalizedName = normalizedNameRaw.value.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!normalizedName) {
+    return failInvalid(`字段 ${field}.normalizedName 不能为空。`);
+  }
+  const domain = validateEnum(raw.domain, `${field}.domain`, GLOSSARY_DOMAINS);
+  if (!domain.ok) return domain;
+  const definition = validateString(raw.definition, `${field}.definition`, {
+    maxLen: MAX_CONCEPT_FIELD_CHARS * 3,
+    nonEmpty: true,
+  });
+  if (!definition.ok) return definition;
+  const plainExplanation = validateString(raw.plainExplanation, `${field}.plainExplanation`, {
+    maxLen: MAX_CONCEPT_FIELD_CHARS * 3,
+    nonEmpty: true,
+  });
+  if (!plainExplanation.ok) return plainExplanation;
+  const practicalRole = validateString(raw.practicalRole, `${field}.practicalRole`, {
+    maxLen: MAX_CONCEPT_FIELD_CHARS * 3,
+    nonEmpty: true,
+  });
+  if (!practicalRole.ok) return practicalRole;
+  const examples = validateStringArray(raw.examples, `${field}.examples`, {
+    maxItems: MAX_EXAMPLES,
+    maxItemLen: MAX_CONCEPT_EXAMPLE_CHARS * 3,
+  });
+  if (!examples.ok) return examples;
+  const misconceptions = validateStringArray(raw.misconceptions, `${field}.misconceptions`, {
+    maxItems: MAX_EXAMPLES,
+    maxItemLen: MAX_CONCEPT_MISCONCEPTION_CHARS * 3,
+  });
+  if (!misconceptions.ok) return misconceptions;
+  const relatedConcepts = validateStringArray(raw.relatedConcepts, `${field}.relatedConcepts`, {
+    maxItems: MAX_OTHER_SENSES,
+    maxItemLen: MAX_CONCEPT_RELATED_CHARS * 2,
+  });
+  if (!relatedConcepts.ok) return relatedConcepts;
+  const surroundingParagraph = validateString(
+    raw.surroundingParagraph,
+    `${field}.surroundingParagraph`,
+    { maxLen: MAX_PARAGRAPH_CHARS * 2 },
+  );
+  if (!surroundingParagraph.ok) return surroundingParagraph;
+  const followUpHistory = validateFollowUpMessages(
+    raw.followUpHistory,
+    `${field}.followUpHistory`,
+  );
+  if (!followUpHistory.ok) return followUpHistory;
+  const userNote = validateOptionalString(raw.userNote, `${field}.userNote`, {
+    maxLen: MAX_USER_NOTE_CHARS,
+  });
+  if (!userNote.ok) return userNote;
+
+  return ok({
+    kind: 'concept',
+    conceptName: conceptName.value,
+    normalizedName,
+    domain: domain.value,
+    definition: definition.value,
+    plainExplanation: plainExplanation.value,
+    practicalRole: practicalRole.value,
+    examples: examples.value,
+    misconceptions: misconceptions.value,
+    relatedConcepts: relatedConcepts.value,
+    surroundingParagraph: surroundingParagraph.value,
+    followUpHistory: followUpHistory.value,
+    ...(userNote.value !== undefined ? { userNote: userNote.value } : {}),
+  });
+}
+
+function validateUserGlossaryEntryForBackup(
+  raw: unknown,
+  field: string,
+): ValidationResult<{ entry: UserGlossaryEntry; sanitizedUrlsCount: number }> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const id = validateString(raw.id, `${field}.id`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+  const sourceTerm = validateString(raw.sourceTerm, `${field}.sourceTerm`, {
+    maxLen: MAX_GLOSSARY_TERM_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceTerm.ok) return sourceTerm;
+  const normalizedSourceTermRaw = validateString(
+    raw.normalizedSourceTerm,
+    `${field}.normalizedSourceTerm`,
+    {
+      maxLen: MAX_GLOSSARY_TERM_CHARS,
+      nonEmpty: true,
+    },
+  );
+  if (!normalizedSourceTermRaw.ok) return normalizedSourceTermRaw;
+  const normalizedSourceTerm = normalizeGlossaryTerm(normalizedSourceTermRaw.value);
+  if (!normalizedSourceTerm) {
+    return failInvalid(`字段 ${field}.normalizedSourceTerm 规范化后不能为空。`);
+  }
+  const targetTranslation = validateString(raw.targetTranslation, `${field}.targetTranslation`, {
+    maxLen: MAX_GLOSSARY_TRANSLATION_CHARS,
+    nonEmpty: true,
+  });
+  if (!targetTranslation.ok) return targetTranslation;
+  const alternatives = validateStringArray(raw.alternatives, `${field}.alternatives`, {
+    maxItems: MAX_GLOSSARY_ALTERNATIVES,
+    maxItemLen: MAX_GLOSSARY_TRANSLATION_CHARS,
+  });
+  if (!alternatives.ok) return alternatives;
+  const domain = validateEnum(raw.domain, `${field}.domain`, GLOSSARY_DOMAINS);
+  if (!domain.ok) return domain;
+  const scope = validateEnum(raw.scope, `${field}.scope`, GLOSSARY_SCOPES);
+  if (!scope.ok) return scope;
+  const scopeKeyRaw = validateString(raw.scopeKey, `${field}.scopeKey`, {
+    maxLen: MAX_URL_CHARS,
+  });
+  if (!scopeKeyRaw.ok) return scopeKeyRaw;
+
+  let scopeKey = '';
+  let sanitizedUrlsCount = 0;
+  if (scope.value === 'global') {
+    if (scopeKeyRaw.value.trim() !== '') {
+      return failInvalid(`字段 ${field}.scopeKey 在 global 作用域下必须为空字符串。`);
+    }
+  } else {
+    const sanitizedScope = sanitizeSourceUrlWithCounter(scopeKeyRaw.value);
+    scopeKey = sanitizedScope.url;
+    if (sanitizedScope.sanitized) sanitizedUrlsCount = 1;
+  }
+
+  const source = validateEnum(raw.source, `${field}.source`, GLOSSARY_ENTRY_SOURCES);
+  if (!source.ok) return source;
+  const confirmed = validateBoolean(raw.confirmed, `${field}.confirmed`);
+  if (!confirmed.ok) return confirmed;
+  const notes = validateOptionalString(raw.notes, `${field}.notes`, {
+    maxLen: MAX_GLOSSARY_NOTES_CHARS,
+  });
+  if (!notes.ok) return notes;
+  const createdAt = validateFiniteNumber(raw.createdAt, `${field}.createdAt`);
+  if (!createdAt.ok) return createdAt;
+  const updatedAt = validateFiniteNumber(raw.updatedAt, `${field}.updatedAt`);
+  if (!updatedAt.ok) return updatedAt;
+
+  return ok({
+    entry: {
+      id: id.value,
+      sourceTerm: sourceTerm.value,
+      normalizedSourceTerm,
+      targetTranslation: targetTranslation.value,
+      alternatives: alternatives.value,
+      domain: domain.value,
+      scope: scope.value,
+      scopeKey,
+      source: source.value,
+      confirmed: confirmed.value,
+      ...(notes.value !== undefined ? { notes: notes.value } : {}),
+      createdAt: createdAt.value,
+      updatedAt: updatedAt.value,
+    },
+    sanitizedUrlsCount,
+  });
+}
+
+function validateTranslationRevisionForBackup(
+  raw: unknown,
+  field: string,
+): ValidationResult<{ revision: TranslationRevisionRecord; sanitizedUrlsCount: number }> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const id = validateString(raw.id, `${field}.id`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+  const pageUrlRaw = validateString(raw.pageUrl, `${field}.pageUrl`, {
+    maxLen: MAX_URL_CHARS,
+  });
+  if (!pageUrlRaw.ok) return pageUrlRaw;
+  const { url: pageUrl, sanitized } = sanitizeSourceUrlWithCounter(pageUrlRaw.value);
+  const style = validateEnum(raw.style, `${field}.style`, TRANSLATION_STYLES);
+  if (!style.ok) return style;
+  const occurrenceKey = validateString(raw.occurrenceKey, `${field}.occurrenceKey`, {
+    maxLen: MAX_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!occurrenceKey.ok) return occurrenceKey;
+  const sectionPathHash = validateString(raw.sectionPathHash, `${field}.sectionPathHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!sectionPathHash.ok) return sectionPathHash;
+  const tagName = validateString(raw.tagName, `${field}.tagName`, {
+    maxLen: MAX_REVISION_TAG_CHARS,
+    nonEmpty: true,
+  });
+  if (!tagName.ok) return tagName;
+  const sourceHash = validateString(raw.sourceHash, `${field}.sourceHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceHash.ok) return sourceHash;
+  const duplicateOccurrenceIndex = validateFiniteNumber(
+    raw.duplicateOccurrenceIndex,
+    `${field}.duplicateOccurrenceIndex`,
+    { integer: true, min: 0, max: MAX_REVISION_DUPLICATE_GROUP_SIZE },
+  );
+  if (!duplicateOccurrenceIndex.ok) return duplicateOccurrenceIndex;
+  const duplicateGroupSize = validateFiniteNumber(
+    raw.duplicateGroupSize,
+    `${field}.duplicateGroupSize`,
+    { integer: true, min: 1, max: MAX_REVISION_DUPLICATE_GROUP_SIZE },
+  );
+  if (!duplicateGroupSize.ok) return duplicateGroupSize;
+  if (duplicateOccurrenceIndex.value >= duplicateGroupSize.value) {
+    return failInvalid(`字段 ${field}.duplicateOccurrenceIndex 必须小于 duplicateGroupSize。`);
+  }
+  const sourceRevision = validateFiniteNumber(raw.sourceRevision, `${field}.sourceRevision`, {
+    integer: true,
+    min: 0,
+    max: MAX_UINT32,
+  });
+  if (!sourceRevision.ok) return sourceRevision;
+  const anchorContextHash = validateString(raw.anchorContextHash, `${field}.anchorContextHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!anchorContextHash.ok) return anchorContextHash;
+  const sourceText = validateString(raw.sourceText, `${field}.sourceText`, {
+    maxLen: MAX_REVISION_TEXT_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceText.ok) return sourceText;
+  const originalTranslation = validateString(
+    raw.originalTranslation,
+    `${field}.originalTranslation`,
+    { maxLen: MAX_REVISION_TEXT_CHARS },
+  );
+  if (!originalTranslation.ok) return originalTranslation;
+  const revisedTranslation = validateString(raw.revisedTranslation, `${field}.revisedTranslation`, {
+    maxLen: MAX_REVISION_TEXT_CHARS,
+    nonEmpty: true,
+  });
+  if (!revisedTranslation.ok) return revisedTranslation;
+  const note = validateOptionalString(raw.note, `${field}.note`, {
+    maxLen: MAX_USER_NOTE_CHARS,
+  });
+  if (!note.ok) return note;
+  const createdAt = validateFiniteNumber(raw.createdAt, `${field}.createdAt`);
+  if (!createdAt.ok) return createdAt;
+  const updatedAt = validateFiniteNumber(raw.updatedAt, `${field}.updatedAt`);
+  if (!updatedAt.ok) return updatedAt;
+
+  return ok({
+    revision: {
+      id: id.value,
+      pageUrl,
+      style: style.value,
+      occurrenceKey: occurrenceKey.value,
+      sectionPathHash: sectionPathHash.value,
+      tagName: tagName.value,
+      sourceHash: sourceHash.value,
+      duplicateOccurrenceIndex: duplicateOccurrenceIndex.value,
+      duplicateGroupSize: duplicateGroupSize.value,
+      sourceRevision: sourceRevision.value,
+      anchorContextHash: anchorContextHash.value,
+      sourceText: sourceText.value,
+      originalTranslation: originalTranslation.value,
+      revisedTranslation: revisedTranslation.value,
+      ...(note.value !== undefined ? { note: note.value } : {}),
+      createdAt: createdAt.value,
+      updatedAt: updatedAt.value,
+    },
+    sanitizedUrlsCount: sanitized ? 1 : 0,
+  });
+}
+
 function validateLearningEventEntry(
   raw: unknown,
   field: string,
@@ -3960,17 +4533,26 @@ function validateLearningEventEntry(
   });
 }
 
+type LegacyLearningItem = LearningItem & {
+  kind: LegacyLearningItemKind;
+  payload: LegacyLearningItemPayload;
+};
+
 function validateLearningItemV2Entry(
   raw: unknown,
   field: string,
-): ValidationResult<{ item: LearningItem; sanitizedUrlsCount: number }> {
+): ValidationResult<{ item: LegacyLearningItem; sanitizedUrlsCount: number }> {
   if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
   const id = validateString(raw.id, `${field}.id`, {
     maxLen: MAX_DERIVED_ITEM_ID_CHARS,
     nonEmpty: true,
   });
   if (!id.ok) return id;
-  const kind = validateEnum<LearningItemKind>(raw.kind, `${field}.kind`, ['word_sense', 'sentence']);
+  const kind = validateEnum<LegacyLearningItemKind>(
+    raw.kind,
+    `${field}.kind`,
+    LEGACY_LEARNING_ITEM_KINDS,
+  );
   if (!kind.ok) return kind;
   const sourceId = validateString(raw.sourceId, `${field}.sourceId`, {
     maxLen: MAX_DERIVED_SOURCE_ID_CHARS,
@@ -4071,7 +4653,7 @@ function validateLearningItemV2Entry(
     const payload = validateWordSenseLearningPayload(raw.payload, `${field}.payload`);
     if (!payload.ok) return payload;
 
-    const item: LearningItem = {
+    const item: LegacyLearningItem = {
       id: id.value,
       kind: 'word_sense',
       wordId: wordId.value,
@@ -4147,7 +4729,7 @@ function validateLearningItemV2Entry(
     imitations = imitRes.value;
   }
 
-  const item: LearningItem = {
+  const item: LegacyLearningItem = {
     id: id.value,
     kind: 'sentence',
     sentenceId: sentenceId.value,
@@ -4164,6 +4746,108 @@ function validateLearningItemV2Entry(
     ...(lastReviewedAt.value !== undefined ? { lastReviewedAt: lastReviewedAt.value } : {}),
     ...(cachedPuzzles !== undefined ? { cachedPuzzles } : {}),
     ...(imitations !== undefined ? { imitations } : {}),
+    createdAt: createdAt.value,
+    updatedAt: updatedAt.value,
+  };
+
+  return ok({ item, sanitizedUrlsCount: sanitized ? 1 : 0 });
+}
+
+function validateLearningItemV3Entry(
+  raw: unknown,
+  field: string,
+): ValidationResult<{ item: LearningItem; sanitizedUrlsCount: number }> {
+  if (!isPlainObject(raw)) return failInvalid(`字段 ${field} 必须是对象。`);
+  if (raw.kind === 'word_sense' || raw.kind === 'sentence') {
+    return validateLearningItemV2Entry(raw, field);
+  }
+  if (raw.kind !== 'concept') {
+    return failInvalid(`字段 ${field}.kind 的枚举值无效。`);
+  }
+
+  const id = validateString(raw.id, `${field}.id`, {
+    maxLen: MAX_DERIVED_CONCEPT_ITEM_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+  if (!id.value.startsWith('concept:') || id.value.length <= 'concept:'.length) {
+    return failInvalid(`字段 ${field}.id 必须是有效的 concept: 主键。`);
+  }
+  if (
+    raw.wordId !== undefined ||
+    raw.senseId !== undefined ||
+    raw.senseOrder !== undefined ||
+    raw.lemma !== undefined ||
+    raw.displayWord !== undefined ||
+    raw.inflections !== undefined ||
+    raw.wordMuted !== undefined ||
+    raw.wordCreatedAt !== undefined ||
+    raw.wordUpdatedAt !== undefined ||
+    raw.sentenceId !== undefined ||
+    raw.cachedPuzzles !== undefined ||
+    raw.imitations !== undefined
+  ) {
+    return failInvalid(`字段 ${field} 包含与 concept 不兼容的生词或长难句字段。`);
+  }
+
+  const sourceId = validateString(raw.sourceId, `${field}.sourceId`, {
+    maxLen: MAX_DERIVED_SOURCE_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceId.ok) return sourceId;
+  const rawSourceUrlCheck = validateString(raw.rawSourceUrl, `${field}.rawSourceUrl`, {});
+  if (!rawSourceUrlCheck.ok) return rawSourceUrlCheck;
+  const { url: rawSourceUrl, sanitized } = sanitizeSourceUrlWithCounter(rawSourceUrlCheck.value);
+  const sourceTitle = validateString(raw.sourceTitle, `${field}.sourceTitle`, {});
+  if (!sourceTitle.ok) return sourceTitle;
+  const dedupeKey = validateString(raw.dedupeKey, `${field}.dedupeKey`, { nonEmpty: true });
+  if (!dedupeKey.ok) return dedupeKey;
+  const fsrs = validateFsrsCardState(raw.fsrs, `${field}.fsrs`);
+  if (!fsrs.ok) return fsrs;
+  const masteryLevel = validateFiniteNumber(raw.masteryLevel, `${field}.masteryLevel`, {
+    integer: true,
+    min: 0,
+    max: MASTERY_MAX,
+  });
+  if (!masteryLevel.ok) return masteryLevel;
+  let dueAt: number | null;
+  if (raw.dueAt === null) {
+    dueAt = null;
+  } else {
+    const dueAtRes = validateFiniteNumber(raw.dueAt, `${field}.dueAt`);
+    if (!dueAtRes.ok) return dueAtRes;
+    dueAt = dueAtRes.value;
+  }
+  const muted = validateBoolean(raw.muted, `${field}.muted`);
+  if (!muted.ok) return muted;
+  const reviewCount = validateFiniteNumber(raw.reviewCount, `${field}.reviewCount`, {
+    integer: true,
+    min: 0,
+  });
+  if (!reviewCount.ok) return reviewCount;
+  const lastReviewedAt = validateOptionalFiniteNumber(raw.lastReviewedAt, `${field}.lastReviewedAt`);
+  if (!lastReviewedAt.ok) return lastReviewedAt;
+  const createdAt = validateFiniteNumber(raw.createdAt, `${field}.createdAt`);
+  if (!createdAt.ok) return createdAt;
+  const updatedAt = validateFiniteNumber(raw.updatedAt, `${field}.updatedAt`);
+  if (!updatedAt.ok) return updatedAt;
+  const payload = validateConceptLearningPayload(raw.payload, `${field}.payload`);
+  if (!payload.ok) return payload;
+
+  const item: LearningItem = {
+    id: id.value,
+    kind: 'concept',
+    sourceId: sourceId.value,
+    rawSourceUrl,
+    sourceTitle: sourceTitle.value,
+    dedupeKey: dedupeKey.value,
+    payload: payload.value,
+    fsrs: fsrs.value,
+    masteryLevel: masteryLevel.value,
+    dueAt,
+    muted: muted.value,
+    reviewCount: reviewCount.value,
+    ...(lastReviewedAt.value !== undefined ? { lastReviewedAt: lastReviewedAt.value } : {}),
     createdAt: createdAt.value,
     updatedAt: updatedAt.value,
   };
@@ -4196,8 +4880,8 @@ function validateExportBundleObjectInternal(
     }
   }
 
-  if (raw.version !== 1 && raw.version !== 2) {
-    return failInvalid('导入失败：JSON 备份格式版本不受支持（仅支持 version: 1 或 2）。');
+  if (raw.version !== 1 && raw.version !== 2 && raw.version !== 3) {
+    return failInvalid('导入失败：JSON 备份格式版本不受支持（仅支持 version: 1、2 或 3）。');
   }
 
   if (!Array.isArray(raw.words) || !Array.isArray(raw.sentences)) {
@@ -4256,58 +4940,34 @@ function validateExportBundleObjectInternal(
     });
   }
 
+  const versionLabel = raw.version === 3 ? 'v3' : 'v2';
+  const maxItemsCap =
+    raw.version === 3
+      ? MAX_IMPORT_WORDS + MAX_IMPORT_SENTENCES + MAX_IMPORT_CONCEPTS
+      : MAX_IMPORT_WORDS + MAX_IMPORT_SENTENCES;
+
   if (
     !Array.isArray(raw.learningItems) ||
     !Array.isArray(raw.learningSources) ||
     !Array.isArray(raw.learningEvents)
   ) {
     return failInvalid(
-      '导入失败：v2 JSON 备份缺少 learningItems、learningSources 或 learningEvents 数组。',
+      `导入失败：${versionLabel} JSON 备份缺少 learningItems、learningSources 或 learningEvents 数组。`,
     );
   }
-  if (raw.learningItems.length > MAX_IMPORT_WORDS + MAX_IMPORT_SENTENCES) {
-    return failTooLarge('导入失败：v2 学习条目数超过上限。');
+  if (raw.learningItems.length > maxItemsCap) {
+    return failTooLarge(`导入失败：${versionLabel} 学习条目数超过上限。`);
   }
-  if (raw.learningSources.length > MAX_IMPORT_WORDS + MAX_IMPORT_SENTENCES) {
-    return failTooLarge('导入失败：v2 来源条目数超过上限。');
+  if (raw.learningSources.length > maxItemsCap) {
+    return failTooLarge(`导入失败：${versionLabel} 来源条目数超过上限。`);
   }
   if (raw.learningEvents.length > 50_000) {
-    return failTooLarge('导入失败：v2 复习事件数超过上限。');
+    return failTooLarge(`导入失败：${versionLabel} 复习事件数超过上限。`);
   }
 
-  const learningItems: LearningItem[] = [];
   const seenLearningItemIds = new Set<string>();
   const seenWordSensePairsByWordId = new Map<string, Set<string>>();
   const seenLearningSentenceIds = new Set<string>();
-  for (let i = 0; i < raw.learningItems.length; i += 1) {
-    const itemRes = validateLearningItemV2Entry(raw.learningItems[i], `learningItems[${i}]`);
-    if (!itemRes.ok) return itemRes;
-    const item = itemRes.value.item;
-    if (seenLearningItemIds.has(item.id)) {
-      return failInvalid(`导入失败：learningItems 包含重复的 id：${item.id}`);
-    }
-    seenLearningItemIds.add(item.id);
-    if (item.kind === 'word_sense' && item.wordId && item.senseId) {
-      let seenSenses = seenWordSensePairsByWordId.get(item.wordId);
-      if (!seenSenses) {
-        seenSenses = new Set<string>();
-        seenWordSensePairsByWordId.set(item.wordId, seenSenses);
-      }
-      if (seenSenses.has(item.senseId)) {
-        return failInvalid(
-          `导入失败：learningItems 包含重复的 (wordId, senseId)：(${item.wordId}, ${item.senseId})`,
-        );
-      }
-      seenSenses.add(item.senseId);
-    } else if (item.kind === 'sentence' && item.sentenceId) {
-      if (seenLearningSentenceIds.has(item.sentenceId)) {
-        return failInvalid(`导入失败：learningItems 包含重复的 sentenceId：${item.sentenceId}`);
-      }
-      seenLearningSentenceIds.add(item.sentenceId);
-    }
-    learningItems.push(item);
-    sanitizedUrlsCount += itemRes.value.sanitizedUrlsCount;
-  }
 
   const learningSources: LearningSource[] = [];
   const seenLearningSourceIds = new Set<string>();
@@ -4334,15 +4994,133 @@ function validateExportBundleObjectInternal(
     learningEvents.push(evtRes.value);
   }
 
+  if (raw.version === 2) {
+    const learningItemsV2: LegacyLearningItem[] = [];
+    for (let i = 0; i < raw.learningItems.length; i += 1) {
+      const itemRes = validateLearningItemV2Entry(raw.learningItems[i], `learningItems[${i}]`);
+      if (!itemRes.ok) return itemRes;
+      const item = itemRes.value.item;
+      if (seenLearningItemIds.has(item.id)) {
+        return failInvalid(`导入失败：learningItems 包含重复的 id：${item.id}`);
+      }
+      seenLearningItemIds.add(item.id);
+      if (item.kind === 'word_sense' && item.wordId && item.senseId) {
+        let seenSenses = seenWordSensePairsByWordId.get(item.wordId);
+        if (!seenSenses) {
+          seenSenses = new Set<string>();
+          seenWordSensePairsByWordId.set(item.wordId, seenSenses);
+        }
+        if (seenSenses.has(item.senseId)) {
+          return failInvalid(
+            `导入失败：learningItems 包含重复的 (wordId, senseId)：(${item.wordId}, ${item.senseId})`,
+          );
+        }
+        seenSenses.add(item.senseId);
+      } else if (item.kind === 'sentence' && item.sentenceId) {
+        if (seenLearningSentenceIds.has(item.sentenceId)) {
+          return failInvalid(`导入失败：learningItems 包含重复的 sentenceId：${item.sentenceId}`);
+        }
+        seenLearningSentenceIds.add(item.sentenceId);
+      }
+      learningItemsV2.push(item);
+      sanitizedUrlsCount += itemRes.value.sanitizedUrlsCount;
+    }
+
+    return ok({
+      bundle: {
+        version: 2,
+        exportedAt: exportedAt.value,
+        words,
+        sentences,
+        learningItems: learningItemsV2,
+        learningSources,
+        learningEvents,
+      },
+      sanitizedUrlsCount,
+    });
+  }
+
+  if (!Array.isArray(raw.userGlossary) || !Array.isArray(raw.translationRevisions)) {
+    return failInvalid('导入失败：v3 JSON 备份缺少 userGlossary 或 translationRevisions 数组。');
+  }
+  if (raw.userGlossary.length > MAX_IMPORT_GLOSSARY) {
+    return failTooLarge(`导入失败：v3 自定义术语条目数超过上限（${MAX_IMPORT_GLOSSARY}）。`);
+  }
+  if (raw.translationRevisions.length > MAX_IMPORT_REVISIONS) {
+    return failTooLarge(`导入失败：v3 译文修订条目数超过上限（${MAX_IMPORT_REVISIONS}）。`);
+  }
+
+  const learningItemsV3: LearningItem[] = [];
+  for (let i = 0; i < raw.learningItems.length; i += 1) {
+    const itemRes = validateLearningItemV3Entry(raw.learningItems[i], `learningItems[${i}]`);
+    if (!itemRes.ok) return itemRes;
+    const item = itemRes.value.item;
+    if (seenLearningItemIds.has(item.id)) {
+      return failInvalid(`导入失败：learningItems 包含重复的 id：${item.id}`);
+    }
+    seenLearningItemIds.add(item.id);
+    if (item.kind === 'word_sense' && item.wordId && item.senseId) {
+      let seenSenses = seenWordSensePairsByWordId.get(item.wordId);
+      if (!seenSenses) {
+        seenSenses = new Set<string>();
+        seenWordSensePairsByWordId.set(item.wordId, seenSenses);
+      }
+      if (seenSenses.has(item.senseId)) {
+        return failInvalid(
+          `导入失败：learningItems 包含重复的 (wordId, senseId)：(${item.wordId}, ${item.senseId})`,
+        );
+      }
+      seenSenses.add(item.senseId);
+    } else if (item.kind === 'sentence' && item.sentenceId) {
+      if (seenLearningSentenceIds.has(item.sentenceId)) {
+        return failInvalid(`导入失败：learningItems 包含重复的 sentenceId：${item.sentenceId}`);
+      }
+      seenLearningSentenceIds.add(item.sentenceId);
+    }
+    learningItemsV3.push(item);
+    sanitizedUrlsCount += itemRes.value.sanitizedUrlsCount;
+  }
+
+  const userGlossary: UserGlossaryEntry[] = [];
+  const seenGlossaryIds = new Set<string>();
+  for (let i = 0; i < raw.userGlossary.length; i += 1) {
+    const gRes = validateUserGlossaryEntryForBackup(raw.userGlossary[i], `userGlossary[${i}]`);
+    if (!gRes.ok) return gRes;
+    if (seenGlossaryIds.has(gRes.value.entry.id)) {
+      return failInvalid(`导入失败：userGlossary 包含重复的 id：${gRes.value.entry.id}`);
+    }
+    seenGlossaryIds.add(gRes.value.entry.id);
+    userGlossary.push(gRes.value.entry);
+    sanitizedUrlsCount += gRes.value.sanitizedUrlsCount;
+  }
+
+  const translationRevisions: TranslationRevisionRecord[] = [];
+  const seenRevisionIds = new Set<string>();
+  for (let i = 0; i < raw.translationRevisions.length; i += 1) {
+    const rRes = validateTranslationRevisionForBackup(
+      raw.translationRevisions[i],
+      `translationRevisions[${i}]`,
+    );
+    if (!rRes.ok) return rRes;
+    if (seenRevisionIds.has(rRes.value.revision.id)) {
+      return failInvalid(`导入失败：translationRevisions 包含重复的 id：${rRes.value.revision.id}`);
+    }
+    seenRevisionIds.add(rRes.value.revision.id);
+    translationRevisions.push(rRes.value.revision);
+    sanitizedUrlsCount += rRes.value.sanitizedUrlsCount;
+  }
+
   return ok({
     bundle: {
-      version: 2,
+      version: 3,
       exportedAt: exportedAt.value,
       words,
       sentences,
-      learningItems,
+      learningItems: learningItemsV3,
       learningSources,
       learningEvents,
+      userGlossary,
+      translationRevisions,
     },
     sanitizedUrlsCount,
   });

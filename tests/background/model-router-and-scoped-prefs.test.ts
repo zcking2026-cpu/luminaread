@@ -1,0 +1,794 @@
+import 'fake-indexeddb/auto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { resetDnrStateForTest } from '../../src/background/dnr';
+import {
+  resolveTranslationTaskKind,
+  routeModelForTask,
+} from '../../src/background/model-router';
+import { resetRouterStateForTest } from '../../src/background/router';
+import { handleDiagnosticsMessage } from '../../src/background/services/diagnostics-service';
+import type { ServiceContext } from '../../src/background/services/page-scope';
+import { handleSettingsMessage } from '../../src/background/services/settings-service';
+import { handleTranslationMessage } from '../../src/background/services/translation-service';
+import { attachStreamPort } from '../../src/background/stream-handler';
+import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
+import * as capabilitiesModule from '../../src/llm/capabilities';
+import type { StreamEvent } from '../../src/shared/types/messages';
+import type {
+  ContentPublicSettings,
+  ProviderConfig,
+  ScopedTranslationPreference,
+} from '../../src/shared/types/settings';
+import {
+  BUILTIN_MODEL_PRICING,
+  resolveDetailedModelPrice,
+} from '../../src/shared/utils/pricing';
+import {
+  createSectionedTranslationParser,
+  finalizeSectionedTranslationDetailed,
+  finalizeSectionedTranslationStream,
+} from '../../src/shared/utils/stream-parser';
+import { makeProviderFingerprint } from '../../src/shared/utils/url';
+import { resetDbForTest } from '../../src/storage/db';
+import { getPageScopedCachedTranslations } from '../../src/storage/page-state-repo';
+import {
+  loadPublicSettings,
+  projectContentSettings,
+  resetSettingsStoreForTest,
+  resolveScopedReadingPreference,
+  savePublicSettings,
+  saveSettings,
+  setHighlightKeyPoints,
+  setPreferredTranslationMode,
+  setScopedPreference,
+  toContentPublicSettings,
+} from '../../src/storage/settings-store';
+
+const EXT_ID = 'p5-part-a-ext';
+
+const primaryProvider: ProviderConfig = {
+  id: 'primary',
+  name: 'Primary Reasoning',
+  type: 'openai-compatible',
+  baseUrl: 'http://127.0.0.1:4100/v1',
+  apiKey: '',
+  model: 'gpt-5',
+  stripOriginHeader: true,
+};
+
+const fastProvider: ProviderConfig = {
+  id: 'fast',
+  name: 'Fast Translator',
+  type: 'openai-compatible',
+  baseUrl: 'http://127.0.0.1:4200/v1',
+  apiKey: '',
+  model: 'gpt-4o-mini',
+  stripOriginHeader: true,
+};
+
+const studySender: chrome.runtime.MessageSender = {
+  id: EXT_ID,
+  frameId: 0,
+  url: `chrome-extension://${EXT_ID}/study.html`,
+  tab: {
+    id: 200,
+    url: `chrome-extension://${EXT_ID}/study.html`,
+  } as chrome.tabs.Tab,
+};
+
+function makeTrustedScope(): ServiceContext {
+  return {
+    ctx: { kind: 'study', tabId: 200 },
+    sender: studySender,
+    isTrusted: true,
+  };
+}
+
+function makeContentScope(tabId: number, tabUrl: string, documentId = 'doc-1'): ServiceContext {
+  const origin = new URL(tabUrl).origin;
+  return {
+    ctx: {
+      kind: 'content',
+      tabId,
+      origin,
+      tabUrl,
+      documentId,
+    },
+    sender: {
+      id: EXT_ID,
+      frameId: 0,
+      url: tabUrl,
+      documentId,
+      tab: { id: tabId, url: tabUrl } as chrome.tabs.Tab,
+    },
+    isTrusted: false,
+  };
+}
+
+function createMockPort(sender: chrome.runtime.MessageSender = studySender) {
+  const messageListeners: Array<(msg: unknown) => void> = [];
+  const disconnectListeners: Array<() => void> = [];
+  const posted: StreamEvent[] = [];
+
+  const port = {
+    name: 'luminaread-stream',
+    sender,
+    postMessage: vi.fn((msg: StreamEvent) => {
+      posted.push(msg);
+    }),
+    onMessage: { addListener: (fn: (msg: unknown) => void) => messageListeners.push(fn) },
+    onDisconnect: { addListener: (fn: () => void) => disconnectListeners.push(fn) },
+    disconnect: vi.fn(),
+  };
+
+  return {
+    port: port as unknown as chrome.runtime.Port,
+    posted,
+    emitMessage: (msg: unknown) => messageListeners.forEach((fn) => fn(msg)),
+  };
+}
+
+function makeSseResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: chunk } }] })}\n\n`),
+        );
+      }
+      controller.enqueue(
+        encoder.encode(
+          `data: ${JSON.stringify({
+            choices: [{ delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 30, completion_tokens: 20, total_tokens: 50 },
+          })}\n\n`,
+        ),
+      );
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+describe('Phase 5 Wave 1 Part A — Multi-Tier Model Router', () => {
+  it('routes ordinary translation to fast (when configured) and high-accuracy / complex / summary tasks to primary', () => {
+    for (const style of ['standard', 'concise', 'plain', 'learning'] as const) {
+      expect(resolveTranslationTaskKind({ style })).toBe('ordinary_translation');
+    }
+    expect(resolveTranslationTaskKind({ style: 'professional' })).toBe('high_accuracy_translation');
+    expect(resolveTranslationTaskKind({ style: 'faithful' })).toBe('high_accuracy_translation');
+    expect(resolveTranslationTaskKind({ style: 'standard', isRecovery: true })).toBe(
+      'high_accuracy_translation',
+    );
+    expect(resolveTranslationTaskKind({ style: 'concise', isConciseFallback: true })).toBe(
+      'high_accuracy_translation',
+    );
+
+    const withFast = { primaryProvider, fastTranslationProvider: fastProvider };
+    const withoutFast = { primaryProvider, fastTranslationProvider: null };
+    const incompleteFast = {
+      primaryProvider,
+      fastTranslationProvider: { ...fastProvider, model: '   ' },
+    };
+
+    // ordinary_translation -> fast when configured, primary otherwise
+    const ordWithFast = routeModelForTask(withFast, 'ordinary_translation');
+    expect(ordWithFast.slot).toBe('fast');
+    expect(ordWithFast.provider).toBe(fastProvider);
+    expect(ordWithFast.localFirst).toBe(false);
+    expect(ordWithFast.shouldStream).toBe(true);
+    expect(ordWithFast.supportsThinking).toBe(false);
+    expect(ordWithFast.supportsListModels).toBe(true);
+    expect(ordWithFast.capabilities.maxOutputTokens).toBe(8192);
+
+    expect(routeModelForTask(withoutFast, 'ordinary_translation').slot).toBe('primary');
+    expect(routeModelForTask(incompleteFast, 'ordinary_translation').slot).toBe('primary');
+
+    // high_accuracy_translation, complex_understanding, article_summary -> ALWAYS primary even with fast configured
+    const highAcc = routeModelForTask(withFast, 'high_accuracy_translation');
+    expect(highAcc.slot).toBe('primary');
+    expect(highAcc.provider).toBe(primaryProvider);
+    expect(highAcc.reason).toBe('high_accuracy_requires_primary');
+    expect(highAcc.supportsThinking).toBe(true);
+    expect(highAcc.capabilities.maxTokensParam).toBe('max_completion_tokens');
+    expect(highAcc.localFirst).toBe(false);
+
+    const complex = routeModelForTask(withFast, 'complex_understanding');
+    expect(complex.slot).toBe('primary');
+    expect(complex.provider).toBe(primaryProvider);
+    expect(complex.localFirst).toBe(false);
+
+    const summary = routeModelForTask(withFast, 'article_summary');
+    expect(summary.slot).toBe('primary');
+    expect(summary.provider).toBe(primaryProvider);
+    expect(summary.localFirst).toBe(false);
+
+    // terminology_lookup -> localFirst: true, fallback fast ?? primary
+    const termWithFast = routeModelForTask(withFast, 'terminology_lookup');
+    expect(termWithFast.localFirst).toBe(true);
+    expect(termWithFast.slot).toBe('fast');
+    expect(termWithFast.provider).toBe(fastProvider);
+
+    const termWithoutFast = routeModelForTask(withoutFast, 'terminology_lookup');
+    expect(termWithoutFast.localFirst).toBe(true);
+    expect(termWithoutFast.slot).toBe('primary');
+    expect(termWithoutFast.provider).toBe(primaryProvider);
+  });
+
+  it('consumes resolveModelCapabilities across Anthropic, Gemini, and OpenAI reasoning providers', () => {
+    const claudeDecision = routeModelForTask(
+      {
+        primaryProvider: {
+          ...primaryProvider,
+          type: 'anthropic',
+          baseUrl: 'https://api.anthropic.com/v1',
+          model: 'claude-sonnet-4-20250514',
+        },
+        fastTranslationProvider: null,
+      },
+      'complex_understanding',
+    );
+    expect(claudeDecision.supportsThinking).toBe(true);
+    expect(claudeDecision.shouldStream).toBe(true);
+    expect(claudeDecision.supportsListModels).toBe(true);
+    expect(claudeDecision.capabilities.maxOutputTokens).toBe(8192);
+
+    const geminiDecision = routeModelForTask(
+      {
+        primaryProvider: {
+          ...primaryProvider,
+          type: 'gemini',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          model: 'gemini-2.5-flash',
+        },
+        fastTranslationProvider: null,
+      },
+      'article_summary',
+    );
+    expect(geminiDecision.supportsThinking).toBe(true);
+    expect(geminiDecision.shouldStream).toBe(true);
+    expect(geminiDecision.capabilities.maxOutputTokens).toBe(8192);
+  });
+});
+
+describe('Phase 5 Wave 1 Part A — Service Routing, Coexisting styleBuckets, and Diagnostics Capabilities', () => {
+  const storageMap: Record<string, unknown> = {};
+  const sentTabMessages: Array<{ tabId: number; message: unknown }> = [];
+  let openTabs: chrome.tabs.Tab[] = [];
+
+  beforeEach(async () => {
+    await resetDbForTest();
+    await resetSettingsStoreForTest();
+    resetTrustStateForTest();
+    resetConcurrencyForTest();
+    resetRouterStateForTest();
+    resetDnrStateForTest();
+    for (const k of Object.keys(storageMap)) delete storageMap[k];
+    sentTabMessages.length = 0;
+    openTabs = [];
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (key?: string) =>
+            key ? { [key]: storageMap[key] } : { ...storageMap },
+          ),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageMap, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete storageMap[key];
+          }),
+        },
+      },
+      tabs: {
+        query: vi.fn(async () => openTabs),
+        sendMessage: vi.fn(async (tabId: number, message: unknown) => {
+          sentTabMessages.push({ tabId, message });
+        }),
+      },
+      permissions: {
+        contains: vi.fn(async () => true),
+        getAll: vi.fn(async () => ({ origins: ['http://127.0.0.1/*'] })),
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn(async () => []),
+        updateDynamicRules: vi.fn(async () => {}),
+      },
+    });
+  });
+
+  it('routes standard to fast and professional/faithful to primary while coexisting cleanly in styleBuckets (F-007)', async () => {
+    await saveSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+      translationStyle: 'standard',
+    });
+
+    const pageUrl = 'https://docs.example.com/multi-tier-article';
+    const sourceText = 'Zero-trust networks verify every request before granting access.';
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(makeSseResponse(['<<<P1>>>\n零信任网络在授权前会验证每次请求。']))
+      .mockResolvedValueOnce(makeSseResponse(['<<<P1>>>\n零信任网络在授予访问权限前对每个请求实施验证。']));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Standard style -> routes to fastProvider (:4200)
+    const stdPort = createMockPort();
+    attachStreamPort(stdPort.port);
+    stdPort.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: [sourceText],
+      pageTitle: 'Security Architecture',
+      pageUrl,
+      translationStyle: 'standard',
+    });
+    await vi.waitFor(() => expect(stdPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+    expect(String(fetchMock.mock.calls[0][0])).toBe('http://127.0.0.1:4200/v1/chat/completions');
+
+    // 2. Switch to professional style -> routes to primaryProvider (:4100)
+    await savePublicSettings({ translationStyle: 'professional' });
+    const proPort = createMockPort();
+    attachStreamPort(proPort.port);
+    proPort.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: [sourceText],
+      pageTitle: 'Security Architecture',
+      pageUrl,
+      translationStyle: 'professional',
+    });
+    await vi.waitFor(() => expect(proPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+    expect(String(fetchMock.mock.calls[1][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
+
+    // 3. Both standard (fast) and professional (primary) entries coexist in styleBuckets with accurate ResolvedTranslationIdentity!
+    const fastLookup = await getPageScopedCachedTranslations({
+      pageUrl,
+      provider: { ...fastProvider, translationStyle: 'standard' },
+      texts: [sourceText],
+      restrictToPageKeys: true,
+    });
+    expect(fastLookup.translations[0]).toBe('零信任网络在授权前会验证每次请求。');
+    expect(fastLookup.resolvedIdentities[0].providerFingerprint).toBe(
+      makeProviderFingerprint(fastProvider),
+    );
+
+    // 4. cacheOnly restore for professional hits primary's entry with 0 network calls!
+    fetchMock.mockClear();
+    const cacheOnlyPort = createMockPort();
+    attachStreamPort(cacheOnlyPort.port);
+    cacheOnlyPort.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: [sourceText],
+      pageTitle: 'Security Architecture',
+      pageUrl,
+      cacheOnly: true,
+      translationStyle: 'professional',
+    });
+    await vi.waitFor(() => expect(cacheOnlyPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+    expect(fetchMock).not.toHaveBeenCalled();
+    const cacheDone = cacheOnlyPort.posted.find((e) => e.type === 'DONE') as Extract<
+      StreamEvent,
+      { type: 'DONE' }
+    >;
+    expect(cacheDone.payload.translations).toEqual([
+      '零信任网络在授予访问权限前对每个请求实施验证。',
+    ]);
+  });
+
+  it('checks supportsListModels capability in handleDiagnosticsMessage for LIST_MODELS', async () => {
+    await saveSettings({ primaryProvider });
+    const spy = vi.spyOn(capabilitiesModule, 'resolveModelCapabilities').mockReturnValueOnce({
+      supportsTemperature: true,
+      supportsStreaming: true,
+      supportsStreamUsageOptions: true,
+      supportsThinking: false,
+      maxOutputTokens: 8192,
+      maxTokensParam: 'max_tokens',
+      supportsSystemRole: true,
+      supportsListModels: false,
+    });
+    try {
+      const res = await handleDiagnosticsMessage(
+        {
+          type: 'LIST_MODELS',
+          provider: primaryProvider,
+        },
+        makeTrustedScope(),
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe('UNSUPPORTED_CAPABILITY');
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('enforces 3-level preference precedence (article > site > global), independent preferenceGeneration (F-007), opt-out clearing, and content-tab origin isolation', async () => {
+    const tab1Url = 'https://docs.example.com/guide/intro';
+    const tab2Url = 'https://docs.example.com/guide/advanced';
+    const otherSiteUrl = 'https://news.other.org/story';
+    openTabs = [
+      { id: 11, url: tab1Url } as chrome.tabs.Tab,
+      { id: 12, url: tab2Url } as chrome.tabs.Tab,
+      { id: 13, url: otherSiteUrl } as chrome.tabs.Tab,
+    ];
+    await recordActiveDocument(11, { documentId: 'doc-11', url: tab1Url });
+
+    const initial = await loadPublicSettings();
+    expect(initial.persistScopedPreferences).toBe(true);
+    expect(initial.proactiveAssistEnabled).toBe(false);
+    expect(initial.preferenceGeneration).toBe(0);
+    expect(initial.providerConfigGeneration).toBe(0);
+    expect(initial.profileGeneration).toBe(0);
+
+    // 1. Set site preference for docs.example.com -> increments ONLY preferenceGeneration!
+    const afterSite = await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'Docs.Example.com',
+      translationStyle: 'professional',
+      preferredTranslationMode: 'chinese',
+    });
+    expect(afterSite.preferenceGeneration).toBe(1);
+    expect(afterSite.providerConfigGeneration).toBe(0);
+    expect(afterSite.profileGeneration).toBe(0);
+    expect(afterSite.sitePreferences?.['docs.example.com']).toMatchObject({
+      translationStyle: 'professional',
+      preferredTranslationMode: 'chinese',
+    });
+
+    // 2. Set article preference for tab1Url (style only -> inherits mode from site!) -> increments ONLY preferenceGeneration!
+    const afterArticle = await setScopedPreference({
+      scope: 'article',
+      scopeKey: `${tab1Url}?utm_source=test#top`,
+      translationStyle: 'faithful',
+    });
+    expect(afterArticle.preferenceGeneration).toBe(2);
+    expect(afterArticle.providerConfigGeneration).toBe(0);
+    expect(afterArticle.profileGeneration).toBe(0);
+
+    // Precedence check: article > site > global
+    expect(resolveScopedReadingPreference(afterArticle, tab1Url)).toEqual({
+      translationStyle: 'faithful',
+      preferredTranslationMode: 'chinese',
+      scope: 'article',
+    });
+    expect(resolveScopedReadingPreference(afterArticle, tab2Url)).toEqual({
+      translationStyle: 'professional',
+      preferredTranslationMode: 'chinese',
+      scope: 'site',
+    });
+    expect(resolveScopedReadingPreference(afterArticle, otherSiteUrl)).toEqual({
+      translationStyle: 'standard',
+      preferredTranslationMode: 'bilingual',
+      scope: 'global',
+    });
+
+    // projectContentSettings / toContentPublicSettings projects scoped values without leaking maps
+    const projectedTab1 = toContentPublicSettings(afterArticle, tab1Url);
+    expect(projectedTab1.translationStyle).toBe('faithful');
+    expect(projectedTab1.preferredTranslationMode).toBe('chinese');
+    expect(projectedTab1.effectivePreferenceScope).toBe('article');
+    expect(projectedTab1.persistScopedPreferences).toBe(true);
+    expect(projectedTab1.proactiveAssistEnabled).toBe(false);
+    expect(JSON.stringify(projectContentSettings(afterArticle, otherSiteUrl))).not.toContain(
+      'docs.example.com',
+    );
+
+    // SET_PREFERRED_TRANSLATION_MODE and SET_HIGHLIGHT_KEY_POINTS increment ONLY preferenceGeneration!
+    const afterMode = await setPreferredTranslationMode('annotated');
+    expect(afterMode.preferenceGeneration).toBe(3);
+    expect(afterMode.providerConfigGeneration).toBe(0);
+    expect(afterMode.profileGeneration).toBe(0);
+
+    const afterHl = await setHighlightKeyPoints(false);
+    expect(afterHl.preferenceGeneration).toBe(4);
+    expect(afterHl.providerConfigGeneration).toBe(0);
+    expect(afterHl.profileGeneration).toBe(0);
+
+    // 3. Content tab CANNOT set a foreign site or foreign article scopeKey -> FORBIDDEN!
+    const contentScope11 = makeContentScope(11, tab1Url, 'doc-11');
+    const foreignSiteRes = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'site',
+        scopeKey: 'news.other.org',
+        translationStyle: 'concise',
+      },
+      contentScope11,
+    );
+    expect(foreignSiteRes).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    const foreignArticleRes = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'article',
+        scopeKey: tab2Url,
+        translationStyle: 'concise',
+      },
+      contentScope11,
+    );
+    expect(foreignArticleRes).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // Content tab CAN update its own article & broadcasts per-tab projected settings
+    sentTabMessages.length = 0;
+    const ownArticleRes = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'article',
+        scopeKey: `${tab1Url}?utm_medium=social#section`,
+        translationStyle: 'plain',
+      },
+      contentScope11,
+    );
+    expect(ownArticleRes.ok).toBe(true);
+    if (ownArticleRes.ok) {
+      const view = ownArticleRes.data as ContentPublicSettings;
+      expect(view.translationStyle).toBe('plain');
+      expect(view.effectivePreferenceScope).toBe('article');
+      expect(view.preferenceGeneration).toBe(5);
+      expect(view.providerConfigGeneration).toBe(0);
+      expect(view.profileGeneration).toBe(0);
+    }
+
+    // Verify per-tab scoped broadcast sent different styles to tab 11 (article=plain), tab 12 (site=professional), tab 13 (global=standard)
+    const broadcastByTab = new Map<number, ContentPublicSettings>();
+    for (const item of sentTabMessages) {
+      const msg = item.message as { type: string; settings: ContentPublicSettings };
+      if (msg.type === 'PUBLIC_SETTINGS_UPDATED') {
+        broadcastByTab.set(item.tabId, msg.settings);
+      }
+    }
+    expect(broadcastByTab.get(11)?.translationStyle).toBe('plain');
+    expect(broadcastByTab.get(11)?.effectivePreferenceScope).toBe('article');
+    expect(broadcastByTab.get(12)?.translationStyle).toBe('professional');
+    expect(broadcastByTab.get(12)?.effectivePreferenceScope).toBe('site');
+    expect(broadcastByTab.get(13)?.translationStyle).toBe('standard');
+    expect(broadcastByTab.get(13)?.effectivePreferenceScope).toBe('global');
+
+    // 4. Disabling persistScopedPreferences clears stored maps & blocks new scoped writes
+    const disabled = await savePublicSettings({ persistScopedPreferences: false });
+    expect(disabled.persistScopedPreferences).toBe(false);
+    expect(disabled.sitePreferences).toEqual({});
+    expect(disabled.articlePreferences).toEqual({});
+    expect(resolveScopedReadingPreference(disabled, tab1Url)).toEqual({
+      translationStyle: 'standard',
+      preferredTranslationMode: 'annotated',
+      scope: 'global',
+    });
+
+    const genBeforeBlockedWrite = disabled.preferenceGeneration ?? 0;
+    const afterBlockedWrite = await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'docs.example.com',
+      translationStyle: 'concise',
+    });
+    expect(afterBlockedWrite.sitePreferences).toEqual({});
+    expect(afterBlockedWrite.preferenceGeneration).toBe(genBeforeBlockedWrite);
+
+    // Clear when disabled remains safe
+    const afterSafeClear = await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'docs.example.com',
+      clear: true,
+    });
+    expect(afterSafeClear.sitePreferences).toEqual({});
+  });
+
+  it('supports clearing scoped preferences, enforces 200 site / 300 article LRU caps, and routes RPC/study calls accurately', async () => {
+    await saveSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+      translationStyle: 'standard',
+      persistScopedPreferences: true,
+    });
+
+    // 1. Clear article override falls back to site override without bumping providerConfigGeneration or profileGeneration
+    const url = 'https://docs.example.com/lru-test';
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'docs.example.com',
+      translationStyle: 'plain',
+    });
+    const withArticle = await setScopedPreference({
+      scope: 'article',
+      scopeKey: url,
+      translationStyle: 'faithful',
+    });
+    const genBeforeClear = withArticle.preferenceGeneration ?? 0;
+    const provGenBeforeClear = withArticle.providerConfigGeneration ?? 0;
+    const profGenBeforeClear = withArticle.profileGeneration;
+    const afterClear = await setScopedPreference({
+      scope: 'article',
+      scopeKey: url,
+      clear: true,
+    });
+    expect(afterClear.preferenceGeneration).toBe(genBeforeClear + 1);
+    expect(afterClear.providerConfigGeneration).toBe(provGenBeforeClear);
+    expect(afterClear.profileGeneration).toBe(profGenBeforeClear);
+    expect(resolveScopedReadingPreference(afterClear, url)).toEqual({
+      translationStyle: 'plain',
+      preferredTranslationMode: 'bilingual',
+      scope: 'site',
+    });
+
+    // 2. LRU cap: >200 sites keeps newest 200; >300 articles keeps newest 300
+    const manySites: Record<string, ScopedTranslationPreference> = {};
+    for (let i = 0; i < 210; i += 1) {
+      manySites[`site-${i}.example.com`] = { translationStyle: 'concise', updatedAt: i + 1 };
+    }
+    const manyArticles: Record<string, ScopedTranslationPreference> = {};
+    for (let i = 0; i < 315; i += 1) {
+      manyArticles[`https://docs.example.com/article-${i}`] = {
+        translationStyle: 'faithful',
+        updatedAt: i + 1,
+      };
+    }
+    const capped = await savePublicSettings({
+      sitePreferences: manySites,
+      articlePreferences: manyArticles,
+    });
+    expect(Object.keys(capped.sitePreferences ?? {})).toHaveLength(200);
+    expect(capped.sitePreferences?.['site-0.example.com']).toBeUndefined();
+    expect(capped.sitePreferences?.['site-209.example.com']).toBeDefined();
+    expect(Object.keys(capped.articlePreferences ?? {})).toHaveLength(300);
+    expect(capped.articlePreferences?.['https://docs.example.com/article-0']).toBeUndefined();
+    expect(capped.articlePreferences?.['https://docs.example.com/article-314']).toBeDefined();
+
+    // 3. TRANSLATE_BATCH RPC routes faithful -> primary (:4100) and standard -> fast (:4200),
+    //    and WORD_LOOKUP routes -> primary (:4100) even when fast is configured
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '<<<P1>>>\n忠实严格译文。' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        makeSseResponse([
+          '语境释义：克制。\n<<<LUMINAREAD_JSON>>>\n{"lemma":"restraint","displayWord":"restraint","inflections":[],"contextMeaning":"克制","nuanceNote":"语气冷静","otherSenses":[],"distractors":[]}',
+        ]),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const rpcRes = await handleTranslationMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Strict technical claim.'],
+        pageTitle: 'Spec',
+        pageUrl: 'https://docs.example.com/rpc-faithful',
+        translationStyle: 'faithful',
+      },
+      makeTrustedScope(),
+    );
+    expect(rpcRes.ok).toBe(true);
+    expect(String(fetchMock.mock.calls[0][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
+
+    const studyPort = createMockPort();
+    attachStreamPort(studyPort.port);
+    studyPort.emitMessage({
+      kind: 'WORD_LOOKUP',
+      word: 'restraint',
+      sentence: 'Its strength lies in restraint.',
+      paragraph: 'Its strength lies in restraint.',
+      sourceUrl: 'https://docs.example.com/essay',
+      sourceTitle: 'Essay',
+      autoSave: false,
+    });
+    await vi.waitFor(() => expect(studyPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+    expect(String(fetchMock.mock.calls[1][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
+  });
+});
+
+describe('Phase 5 Wave 1 Part A — Expanded Pricing & Bare \\r Stream-Parser Normalization', () => {
+  it('includes all 17 existing pricing keys plus expanded GPT-5 / o-series / Claude 3.7+4 / Gemini Flash-Lite entries with dot-notation aliases', () => {
+    const existing17 = [
+      'gpt-4o-mini',
+      'gpt-4o',
+      'gpt-4.1-mini',
+      'gpt-4.1-nano',
+      'gpt-4.1',
+      'deepseek-chat',
+      'deepseek-v3',
+      'deepseek-reasoner',
+      'deepseek-r1',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'claude-3-5-sonnet',
+      'claude-sonnet-4',
+      'claude-3-5-haiku',
+      'claude-haiku-4',
+      'moonshot-v1-8k',
+      'qwen2.5-72b-instruct',
+    ];
+    for (const key of existing17) {
+      expect(BUILTIN_MODEL_PRICING[key]).toBeDefined();
+    }
+
+    const cases: Array<[string, number, number]> = [
+      ['gpt-5', 1.25, 10.0],
+      ['openai/gpt-5-mini-2025-08-07', 0.25, 2.0],
+      ['gpt-5-nano', 0.05, 0.4],
+      ['o1', 15.0, 60.0],
+      ['o3', 2.0, 8.0],
+      ['o3-mini', 1.1, 4.4],
+      ['o4-mini', 1.1, 4.4],
+      ['claude-3-7-sonnet-20250219', 3.0, 15.0],
+      ['anthropic/claude-3.7-sonnet', 3.0, 15.0],
+      ['anthropic/claude-3.5-sonnet', 3.0, 15.0],
+      ['claude-3.5-haiku', 0.8, 4.0],
+      ['claude-opus-4-20250514', 15.0, 75.0],
+      ['claude-opus-4-1-20250805', 15.0, 75.0],
+      ['models/gemini-2.5-flash-lite', 0.1, 0.4],
+    ];
+
+    for (const [model, expectedIn, expectedOut] of cases) {
+      const resolved = resolveDetailedModelPrice({
+        type: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        model,
+      });
+      expect(resolved.pricingStatus, `model=${model}`).toBe('priced');
+      expect(resolved.inputPerMillionUsd, `model=${model}`).toBe(expectedIn);
+      expect(resolved.outputPerMillionUsd, `model=${model}`).toBe(expectedOut);
+    }
+  });
+
+  it('normalizes bare \\r and split \\r+\\n chunk boundaries before <<<Pn>>> markers in SectionedTranslationStreamParser (F-005)', () => {
+    // 1. Bare \r between markers in a single chunk
+    const bareCrPayload = '<<<P1>>>\r第一段译文\r<<<P2>>>\r第二段译文';
+    const parser1 = createSectionedTranslationParser(2);
+    const step1 = parser1.push(bareCrPayload);
+    expect(step1.newlyCompleted).toEqual([{ index: 0, text: '第一段译文' }]);
+    expect(step1.partial).toEqual({ index: 1, text: '第二段译文' });
+    expect(parser1.finalize()).toEqual({ 0: '第一段译文', 1: '第二段译文' });
+
+    // 2. Bare \r streamed 1 character per chunk (including leading code fence with bare \r)
+    const fencedBareCr = '```text\r<<<P1>>>\r第一行\r第二行\r<<<P2>>>\r末尾段\r```';
+    const parser2 = createSectionedTranslationParser(2);
+    for (let i = 0; i < fencedBareCr.length; i += 1) {
+      parser2.push(fencedBareCr[i]);
+    }
+    expect(parser2.finalize()).toEqual({
+      0: '第一行\n第二行',
+      1: '末尾段',
+    });
+
+    // 3. CRLF (\r\n) split across chunk boundary must NOT double newlines
+    const splitCrlfParser = createSectionedTranslationParser(2);
+    splitCrlfParser.push('<<<P1>>>\r');
+    splitCrlfParser.push('\n行一\r');
+    splitCrlfParser.push('\n行二\r');
+    const splitStep = splitCrlfParser.push('\n<<<P2>>>\r\n第二段');
+    expect(splitStep.newlyCompleted).toEqual([{ index: 0, text: '行一\n行二' }]);
+    expect(splitCrlfParser.finalize()).toEqual({
+      0: '行一\n行二',
+      1: '第二段',
+    });
+
+    // 4. Batch finalizers also normalize bare \r cleanly
+    expect(finalizeSectionedTranslationStream(bareCrPayload, 2)).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+    });
+    expect(finalizeSectionedTranslationDetailed(bareCrPayload, 2)).toEqual({
+      0: { text: '第一段译文', alignmentSource: 'section_marker' },
+      1: { text: '第二段译文', alignmentSource: 'section_marker' },
+    });
+  });
+});

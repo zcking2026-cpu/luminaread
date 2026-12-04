@@ -8,14 +8,17 @@ import type {
   TranslationRevisionInput,
   TranslationRevisionRecord,
   UnappliedRevisionEntry,
+  UserGlossaryEntry,
 } from '../../shared/types/context';
 import type { ContentPageTranslationStateView, PageTranslationMode } from '../../shared/types/messages';
 import type {
   BilingualStyle,
   ContentPublicSettings,
+  PreferenceScope,
   PreferredPageTranslationMode,
   TranslationStyle,
 } from '../../shared/types/settings';
+import type { SetScopedPreferenceParams } from './usePublicSettingsSync';
 import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../shared/types/usage';
 import { normalizePageUrl } from '../../shared/utils/url';
 import { MAX_PAGE_TITLE_CHARS } from '../../shared/validation/limits';
@@ -46,6 +49,7 @@ export interface UsePageTranslationControllerOptions {
     isPageStillCurrent: () => boolean,
   ) => Promise<TranslationStyle | null>;
   setHighlightKeyPointsSetting: (enabled: boolean) => void;
+  setScopedPreferenceSetting?: (params: SetScopedPreferenceParams) => Promise<void>;
 }
 
 function isValidPageUsageSummary(val: unknown): val is PageUsageSummary {
@@ -99,6 +103,7 @@ export function usePageTranslationController({
   setPreferredTranslationModeSetting,
   commitTranslationStyleRpc,
   setHighlightKeyPointsSetting,
+  setScopedPreferenceSetting,
 }: UsePageTranslationControllerOptions) {
   const [translationMode, setTranslationMode] = useState<PageTranslationMode>(() =>
     translator.getMode(),
@@ -121,6 +126,7 @@ export function usePageTranslationController({
   const [usagePersistWarning, setUsagePersistWarning] = useState(false);
   const [feedbackModal, setFeedbackModal] = useState<BlockFeedbackModalState | null>(null);
   const [unappliedRevisions, setUnappliedRevisions] = useState<UnappliedRevisionEntry[]>([]);
+  const [glossaryEntries, setGlossaryEntries] = useState<UserGlossaryEntry[]>([]);
 
   const intentSeqRef = useRef<number>(0);
   const pendingAutoRestoreBaselineIntentRef = useRef<number | null>(null);
@@ -188,6 +194,7 @@ export function usePageTranslationController({
           normalizePageUrl(window.location.href) === targetUrl &&
           isValidGlossarySnapshot(snapshot)
         ) {
+          setGlossaryEntries(snapshot.entries);
           translator.applyGlossarySnapshot?.(snapshot);
         }
       } catch {
@@ -364,6 +371,7 @@ export function usePageTranslationController({
       setUsagePersistWarning(false);
       setFeedbackModal(null);
       setUnappliedRevisions([]);
+      setGlossaryEntries([]);
       setPageUsage(createEmptyPageUsageSummary(nextUrl));
 
       void loadPageStateAndUsage(nextUrl);
@@ -546,6 +554,25 @@ export function usePageTranslationController({
       translator.setHighlightKeyPoints(nextEnabled);
     },
     [setHighlightKeyPointsSetting, translator],
+  );
+
+  const handleSelectPreferenceScope = useCallback(
+    async (targetScope: PreferenceScope) => {
+      syncPageUrlIfChanged();
+      if (!setScopedPreferenceSetting) return;
+      const effectiveMode: PreferredPageTranslationMode =
+        translationModeRef.current === 'off'
+          ? settingsRef.current.preferredTranslationMode
+          : translationModeRef.current;
+      await setScopedPreferenceSetting({
+        targetScope,
+        domain: window.location.hostname.trim().toLowerCase(),
+        pageUrl: activePageUrlRef.current,
+        translationStyle: settingsRef.current.translationStyle,
+        preferredTranslationMode: effectiveMode,
+      });
+    },
+    [activePageUrlRef, setScopedPreferenceSetting, settingsRef, syncPageUrlIfChanged],
   );
 
   const handleContinueLive = useCallback(() => {
@@ -813,6 +840,7 @@ export function usePageTranslationController({
     usagePersistWarning,
     feedbackModal,
     unappliedRevisions,
+    glossaryEntries,
     closeFeedbackModal,
     openUnappliedRevisionsModal,
     handleSaveRevision,
@@ -828,6 +856,7 @@ export function usePageTranslationController({
     toggleBilingualFromCommand,
     handleSelectTranslationStyle,
     handleToggleHighlightKeyPoints,
+    handleSelectPreferenceScope,
     handleContinueLive,
     continueLiveFromCommand,
     handleRetranslate,

@@ -11,11 +11,10 @@ import type { ProviderConfig } from '../../src/shared/types/settings';
 import {
   createSectionedTranslationParser,
   finalizeSectionedTranslationStream,
-  parseSectionedTranslationStream,
   stripQuickTranslateWrappers,
 } from '../../src/shared/utils/stream-parser';
 import {
-  validateBatchTranslationsArray,
+  validatePositionalBatchTranslations,
   validateSentenceAnalysisOutput,
   validateSentencePuzzleOutput,
   validateWordAnalysisOutput,
@@ -513,8 +512,12 @@ describe('Phase 3 strict LLM output schemas, line-anchored incremental parser, a
     // Sentence analysis requires translation or coreTrunk
     expect(validateSentenceAnalysisOutput({ translation: '', dissection: {} })).toBeNull();
 
-    // Batch array validator drops non-string objects instead of stringifying "[object Object]"
-    expect(validateBatchTranslationsArray([{ bad: true }, '有效译文', 123], 3)).toEqual(['有效译文']);
+    // Positional batch array validator drops non-string objects without shifting slot indices
+    expect(validatePositionalBatchTranslations([{ bad: true }, '有效译文', 123], 3)).toEqual([
+      undefined,
+      '有效译文',
+      undefined,
+    ]);
   });
 
   it('anchors <<<Pk>>> at line start, parses incrementally in O(N), excludes truncated trailing section on finalize({ truncated: true }), and preserves non-streaming short <u tails', () => {
@@ -524,10 +527,10 @@ describe('Phase 3 strict LLM output schemas, line-anchored incremental parser, a
       0: '说明里提到了 <<<P2>>> 但不是新段落。',
       1: '真正的第二段。',
     });
-    expect(parseSectionedTranslationStream(midLine, 2)).toEqual({
-      completed: { 0: '说明里提到了 <<<P2>>> 但不是新段落。' },
-      partial: { index: 1, text: '真正的第二段。' },
-    });
+    const midParser = createSectionedTranslationParser(2);
+    const midStep = midParser.push(midLine);
+    expect(midStep.completed).toEqual({ 0: '说明里提到了 <<<P2>>> 但不是新段落。' });
+    expect(midStep.partial).toEqual({ index: 1, text: '真正的第二段。' });
 
     // Incremental parser with truncated: true omits unclosed trailing section 2
     const inc = createSectionedTranslationParser(2);

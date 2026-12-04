@@ -12,6 +12,7 @@ import {
   type BilingualStyle,
   type ContentPublicSettings,
   type CostBudgetConfig,
+  type PreferenceScope,
   type PreferredPageTranslationMode,
   type ProviderConfig,
   type ProviderType,
@@ -19,6 +20,7 @@ import {
   type PublicProviderPatch,
   type PublicSettings,
   type PublicSettingsPatch,
+  type ScopedTranslationPreference,
   type Settings,
   type SiteAutoAttachSettings,
   type ThemePreference,
@@ -26,7 +28,11 @@ import {
   type UnpricedBudgetPolicy,
 } from '../shared/types/settings';
 import { isValidModelPrice, type ModelPrice } from '../shared/utils/pricing';
-import { makeProviderFingerprint, makeTranslationCacheProfile } from '../shared/utils/url';
+import {
+  makeProviderFingerprint,
+  makeTranslationCacheProfile,
+  normalizePageUrl,
+} from '../shared/utils/url';
 import {
   MAX_BUDGET_LIMIT_TOKENS,
   MAX_BUDGET_LIMIT_USD,
@@ -35,7 +41,11 @@ import {
   MAX_MUTED_DOMAINS,
   MAX_SITE_AUTO_ATTACH_ORIGINS,
 } from '../shared/validation/limits';
-import { normalizeOriginPattern, validateLlmBaseUrl } from '../shared/validation/url-security';
+import {
+  normalizeOriginPattern,
+  sanitizeHttpUrl,
+  validateLlmBaseUrl,
+} from '../shared/validation/url-security';
 import { getDb } from './db';
 import {
   getLatestSecretRevision,
@@ -54,6 +64,9 @@ import {
 const MIN_DOCK_TOP_RATIO = 0.08;
 const MAX_DOCK_TOP_RATIO = 0.9;
 const MAX_DOMAIN_LENGTH = 253;
+const MAX_SITE_PREFERENCES = 200;
+const MAX_ARTICLE_PREFERENCES = 300;
+const MAX_ARTICLE_KEY_LENGTH = 2048;
 const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const DEFAULT_FAST_PUBLIC_PROVIDER: PublicProviderConfig = {
@@ -252,6 +265,110 @@ function sanitizePreferredTranslationMode(value: unknown): PreferredPageTranslat
     return value;
   }
   return DEFAULT_PUBLIC_SETTINGS.preferredTranslationMode;
+}
+
+function isValidPreferredTranslationMode(value: unknown): value is PreferredPageTranslationMode {
+  return value === 'chinese' || value === 'bilingual' || value === 'annotated';
+}
+
+export function normalizeSitePreferenceKey(rawKey: string): string {
+  const host = extractHostnameForMatching(rawKey);
+  if (!host || host.length > MAX_DOMAIN_LENGTH || FORBIDDEN_RECORD_KEYS.has(host)) {
+    return '';
+  }
+  return host;
+}
+
+export function normalizeArticlePreferenceKey(rawKey: string): string {
+  if (typeof rawKey !== 'string') return '';
+  const trimmed = rawKey.trim();
+  if (!trimmed || trimmed.length > MAX_ARTICLE_KEY_LENGTH) return '';
+  const safeUrl = sanitizeHttpUrl(trimmed);
+  if (!safeUrl) return '';
+  const normalized = normalizePageUrl(safeUrl);
+  if (!normalized || normalized.length > MAX_ARTICLE_KEY_LENGTH || FORBIDDEN_RECORD_KEYS.has(normalized)) {
+    return '';
+  }
+  return normalized;
+}
+
+function sanitizeScopedPreferenceMap(
+  raw: unknown,
+  kind: 'site' | 'article',
+  maxEntries: number,
+): Record<string, ScopedTranslationPreference> {
+  if (!isPlainRecord(raw)) {
+    return {};
+  }
+  const deduped = new Map<string, ScopedTranslationPreference>();
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    if (!isPlainRecord(rawVal)) continue;
+    const normalizedKey =
+      kind === 'site'
+        ? normalizeSitePreferenceKey(rawKey)
+        : normalizeArticlePreferenceKey(rawKey);
+    if (!normalizedKey) continue;
+
+    const translationStyle = isValidTranslationStyle(rawVal.translationStyle)
+      ? rawVal.translationStyle
+      : undefined;
+    const preferredTranslationMode = isValidPreferredTranslationMode(rawVal.preferredTranslationMode)
+      ? rawVal.preferredTranslationMode
+      : undefined;
+    if (translationStyle === undefined && preferredTranslationMode === undefined) continue;
+
+    const updatedAt = sanitizeNonNegativeInt(rawVal.updatedAt, 0);
+    const entry: ScopedTranslationPreference = {
+      ...(translationStyle !== undefined ? { translationStyle } : {}),
+      ...(preferredTranslationMode !== undefined ? { preferredTranslationMode } : {}),
+      updatedAt,
+    };
+
+    const existing = deduped.get(normalizedKey);
+    if (!existing || entry.updatedAt >= existing.updatedAt) {
+      deduped.set(normalizedKey, entry);
+    }
+  }
+
+  const entries = Array.from(deduped.entries());
+  if (entries.length > maxEntries) {
+    entries.sort((a, b) => {
+      if (b[1].updatedAt !== a[1].updatedAt) {
+        return b[1].updatedAt - a[1].updatedAt;
+      }
+      return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+    });
+    entries.length = maxEntries;
+  }
+
+  const clean: Record<string, ScopedTranslationPreference> = {};
+  for (const [key, entry] of entries) {
+    clean[key] = entry;
+  }
+  return clean;
+}
+
+function areScopedPreferenceMapsEqual(
+  a?: Record<string, ScopedTranslationPreference>,
+  b?: Record<string, ScopedTranslationPreference>,
+): boolean {
+  const mapA = a ?? {};
+  const mapB = b ?? {};
+  const keysA = Object.keys(mapA);
+  const keysB = Object.keys(mapB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(mapB, key)) return false;
+    const entryA = mapA[key];
+    const entryB = mapB[key];
+    if (
+      entryA?.translationStyle !== entryB?.translationStyle ||
+      entryA?.preferredTranslationMode !== entryB?.preferredTranslationMode
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sanitizeTranslationStyle(value: unknown): TranslationStyle {
@@ -546,6 +663,22 @@ function sanitizePublicSettings(raw: unknown): PublicSettings {
         : DEFAULT_PUBLIC_SETTINGS.autoRestorePageTranslation,
     customModelPricing: sanitizeCustomModelPricing(raw.customModelPricing),
     budgetConfig: sanitizeBudgetConfig(raw.budgetConfig),
+    persistScopedPreferences:
+      typeof raw.persistScopedPreferences === 'boolean'
+        ? raw.persistScopedPreferences
+        : (DEFAULT_PUBLIC_SETTINGS.persistScopedPreferences ?? true),
+    sitePreferences:
+      raw.persistScopedPreferences === false
+        ? {}
+        : sanitizeScopedPreferenceMap(raw.sitePreferences, 'site', MAX_SITE_PREFERENCES),
+    articlePreferences:
+      raw.persistScopedPreferences === false
+        ? {}
+        : sanitizeScopedPreferenceMap(raw.articlePreferences, 'article', MAX_ARTICLE_PREFERENCES),
+    proactiveAssistEnabled:
+      typeof raw.proactiveAssistEnabled === 'boolean'
+        ? raw.proactiveAssistEnabled
+        : (DEFAULT_PUBLIC_SETTINGS.proactiveAssistEnabled ?? false),
     settingsSyncVersion: sanitizeNonNegativeInt(
       raw.settingsSyncVersion,
       DEFAULT_PUBLIC_SETTINGS.settingsSyncVersion,
@@ -800,12 +933,82 @@ function extractHostnameForMatching(currentUrlOrHostname?: string): string {
   }
 }
 
+export interface ResolvedScopedReadingPreference {
+  translationStyle: TranslationStyle;
+  preferredTranslationMode: PreferredPageTranslationMode;
+  scope: PreferenceScope;
+}
+
+export function resolveScopedReadingPreference(
+  settings: Pick<
+    PublicSettings,
+    | 'translationStyle'
+    | 'preferredTranslationMode'
+    | 'persistScopedPreferences'
+    | 'sitePreferences'
+    | 'articlePreferences'
+  >,
+  pageUrl?: string,
+): ResolvedScopedReadingPreference {
+  const globalStyle = sanitizeTranslationStyle(settings.translationStyle);
+  const globalMode = sanitizePreferredTranslationMode(settings.preferredTranslationMode);
+
+  if (settings.persistScopedPreferences === false || !pageUrl) {
+    return {
+      translationStyle: globalStyle,
+      preferredTranslationMode: globalMode,
+      scope: 'global',
+    };
+  }
+
+  const articleKey = normalizeArticlePreferenceKey(pageUrl);
+  const siteKey = normalizeSitePreferenceKey(pageUrl);
+
+  const articlePref = articleKey ? settings.articlePreferences?.[articleKey] : undefined;
+  const sitePref = siteKey ? settings.sitePreferences?.[siteKey] : undefined;
+
+  const hasArticleStyle = Boolean(articlePref && isValidTranslationStyle(articlePref.translationStyle));
+  const hasArticleMode = Boolean(
+    articlePref && isValidPreferredTranslationMode(articlePref.preferredTranslationMode),
+  );
+  const hasSiteStyle = Boolean(sitePref && isValidTranslationStyle(sitePref.translationStyle));
+  const hasSiteMode = Boolean(
+    sitePref && isValidPreferredTranslationMode(sitePref.preferredTranslationMode),
+  );
+
+  const translationStyle: TranslationStyle = hasArticleStyle
+    ? articlePref!.translationStyle!
+    : hasSiteStyle
+      ? sitePref!.translationStyle!
+      : globalStyle;
+
+  const preferredTranslationMode: PreferredPageTranslationMode = hasArticleMode
+    ? articlePref!.preferredTranslationMode!
+    : hasSiteMode
+      ? sitePref!.preferredTranslationMode!
+      : globalMode;
+
+  const scope: PreferenceScope =
+    hasArticleStyle || hasArticleMode
+      ? 'article'
+      : hasSiteStyle || hasSiteMode
+        ? 'site'
+        : 'global';
+
+  return {
+    translationStyle,
+    preferredTranslationMode,
+    scope,
+  };
+}
+
 export function projectContentSettings(
   pub: PublicSettings,
   currentUrlOrHostname?: string,
 ): ContentPublicSettings {
   const effective = pub.fastTranslationProvider ?? pub.primaryProvider;
   const hostname = extractHostnameForMatching(currentUrlOrHostname);
+  const scopedPref = resolveScopedReadingPreference(pub, currentUrlOrHostname);
 
   return {
     settingsSyncVersion: pub.settingsSyncVersion,
@@ -819,8 +1022,8 @@ export function projectContentSettings(
     globalDoNotDisturb: pub.globalDoNotDisturb,
     theme: pub.theme,
     bilingualStyle: pub.bilingualStyle,
-    preferredTranslationMode: pub.preferredTranslationMode,
-    translationStyle: pub.translationStyle,
+    preferredTranslationMode: scopedPref.preferredTranslationMode,
+    translationStyle: scopedPref.translationStyle,
     highlightKeyPoints: pub.highlightKeyPoints,
     showFloatingDock: pub.showFloatingDock,
     floatingDockTopRatio: pub.floatingDockTopRatio,
@@ -829,8 +1032,13 @@ export function projectContentSettings(
       hostname !== '' && pub.mutedDomains.some((d) => d.trim().toLowerCase() === hostname),
     isDockHiddenOnCurrentDomain:
       hostname !== '' && pub.hiddenDockDomains.some((d) => d.trim().toLowerCase() === hostname),
+    persistScopedPreferences: pub.persistScopedPreferences ?? true,
+    proactiveAssistEnabled: pub.proactiveAssistEnabled ?? false,
+    effectivePreferenceScope: scopedPref.scope,
   };
 }
+
+export const toContentPublicSettings = projectContentSettings;
 
 /**
  * Single background ordering boundary shared by settings publication, committed-profile
@@ -1164,6 +1372,24 @@ async function applyPublicSettingsPatch(
 
   const prevProviderConfigGen = sanitizeNonNegativeInt(current.providerConfigGeneration, 0);
   const prevPreferenceGen = sanitizeNonNegativeInt(current.preferenceGeneration, 0);
+  const nextPersistScopedPreferences =
+    typeof patch.persistScopedPreferences === 'boolean'
+      ? patch.persistScopedPreferences
+      : (current.persistScopedPreferences ?? true);
+  const nextProactiveAssistEnabled =
+    typeof patch.proactiveAssistEnabled === 'boolean'
+      ? patch.proactiveAssistEnabled
+      : (current.proactiveAssistEnabled ?? false);
+  const nextSitePreferences = !nextPersistScopedPreferences
+    ? {}
+    : patch.sitePreferences !== undefined
+      ? sanitizeScopedPreferenceMap(patch.sitePreferences, 'site', MAX_SITE_PREFERENCES)
+      : sanitizeScopedPreferenceMap(current.sitePreferences, 'site', MAX_SITE_PREFERENCES);
+  const nextArticlePreferences = !nextPersistScopedPreferences
+    ? {}
+    : patch.articlePreferences !== undefined
+      ? sanitizeScopedPreferenceMap(patch.articlePreferences, 'article', MAX_ARTICLE_PREFERENCES)
+      : sanitizeScopedPreferenceMap(current.articlePreferences, 'article', MAX_ARTICLE_PREFERENCES);
 
   const nextPublic: PublicSettings = {
     primaryProvider: primaryResolved.provider ?? nextPrimaryBase,
@@ -1223,6 +1449,10 @@ async function applyPublicSettingsPatch(
         ? sanitizeCustomModelPricing(patch.customModelPricing)
         : { ...current.customModelPricing },
     budgetConfig: nextBudgetConfig,
+    persistScopedPreferences: nextPersistScopedPreferences,
+    sitePreferences: nextSitePreferences,
+    articlePreferences: nextArticlePreferences,
+    proactiveAssistEnabled: nextProactiveAssistEnabled,
     settingsSyncVersion: current.settingsSyncVersion + 1,
     siteAutoAttach: nextSiteAutoAttach,
   };
@@ -1235,7 +1465,14 @@ async function applyPublicSettingsPatch(
   const providerConfigChanged =
     didProviderConfigChange(current.primaryProvider, nextPublic.primaryProvider) ||
     didProviderConfigChange(current.fastTranslationProvider, nextPublic.fastTranslationProvider);
-  const preferenceChanged = current.translationStyle !== nextPublic.translationStyle;
+  const preferenceChanged =
+    current.translationStyle !== nextPublic.translationStyle ||
+    current.preferredTranslationMode !== nextPublic.preferredTranslationMode ||
+    current.highlightKeyPoints !== nextPublic.highlightKeyPoints ||
+    (current.persistScopedPreferences ?? true) !== nextPersistScopedPreferences ||
+    (current.proactiveAssistEnabled ?? false) !== nextProactiveAssistEnabled ||
+    !areScopedPreferenceMapsEqual(current.sitePreferences, nextSitePreferences) ||
+    !areScopedPreferenceMapsEqual(current.articlePreferences, nextArticlePreferences);
 
   if (profileChanged) {
     nextPublic.profileGeneration = current.profileGeneration + 1;
@@ -1533,6 +1770,10 @@ async function assembleFullSettings(pub: PublicSettings): Promise<Settings> {
     autoRestorePageTranslation: pub.autoRestorePageTranslation,
     customModelPricing: { ...pub.customModelPricing },
     budgetConfig: { ...pub.budgetConfig },
+    persistScopedPreferences: pub.persistScopedPreferences ?? true,
+    sitePreferences: { ...(pub.sitePreferences ?? {}) },
+    articlePreferences: { ...(pub.articlePreferences ?? {}) },
+    proactiveAssistEnabled: pub.proactiveAssistEnabled ?? false,
   };
 }
 
@@ -1633,5 +1874,90 @@ export function setHighlightKeyPoints(enabled: boolean): Promise<PublicSettings>
     applyPublicSettingsPatch(() => ({
       highlightKeyPoints: Boolean(enabled),
     })),
+  );
+}
+
+export interface SetScopedPreferenceInput {
+  scope: PreferenceScope;
+  scopeKey?: string;
+  translationStyle?: TranslationStyle;
+  preferredTranslationMode?: PreferredPageTranslationMode;
+  clear?: boolean;
+}
+
+export function setScopedPreference(input: SetScopedPreferenceInput): Promise<PublicSettings> {
+  return runSerializedProfileOp(() =>
+    applyPublicSettingsPatch((current) => {
+      if (input.scope === 'global') {
+        const patch: PublicSettingsPatch = {};
+        if (input.translationStyle !== undefined) {
+          patch.translationStyle = normalizeTranslationStyle(
+            input.translationStyle,
+            current.translationStyle,
+          );
+        }
+        if (input.preferredTranslationMode !== undefined) {
+          patch.preferredTranslationMode = sanitizePreferredTranslationMode(
+            input.preferredTranslationMode,
+          );
+        }
+        return patch;
+      }
+
+      const isSite = input.scope === 'site';
+      const normalizedKey = isSite
+        ? normalizeSitePreferenceKey(input.scopeKey ?? '')
+        : normalizeArticlePreferenceKey(input.scopeKey ?? '');
+      if (!normalizedKey) {
+        return {};
+      }
+
+      const currentMap: Record<string, ScopedTranslationPreference> = isSite
+        ? { ...(current.sitePreferences ?? {}) }
+        : { ...(current.articlePreferences ?? {}) };
+
+      if (input.clear === true) {
+        if (!Object.prototype.hasOwnProperty.call(currentMap, normalizedKey)) {
+          return {};
+        }
+        delete currentMap[normalizedKey];
+        return isSite ? { sitePreferences: currentMap } : { articlePreferences: currentMap };
+      }
+
+      if (current.persistScopedPreferences === false) {
+        return {};
+      }
+
+      const existing = currentMap[normalizedKey];
+      const nextStyle =
+        input.translationStyle !== undefined
+          ? normalizeTranslationStyle(input.translationStyle, current.translationStyle)
+          : existing?.translationStyle;
+      const nextMode =
+        input.preferredTranslationMode !== undefined
+          ? sanitizePreferredTranslationMode(input.preferredTranslationMode)
+          : existing?.preferredTranslationMode;
+
+      if (nextStyle === undefined && nextMode === undefined) {
+        return {};
+      }
+
+      const maxExistingUpdatedAt = Object.values(currentMap).reduce(
+        (max, entry) =>
+          entry && typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+            ? Math.max(max, entry.updatedAt)
+            : max,
+        0,
+      );
+      const now = Math.max(Date.now(), maxExistingUpdatedAt + 1);
+
+      currentMap[normalizedKey] = {
+        ...(nextStyle !== undefined ? { translationStyle: nextStyle } : {}),
+        ...(nextMode !== undefined ? { preferredTranslationMode: nextMode } : {}),
+        updatedAt: now,
+      };
+
+      return isSite ? { sitePreferences: currentMap } : { articlePreferences: currentMap };
+    }),
   );
 }

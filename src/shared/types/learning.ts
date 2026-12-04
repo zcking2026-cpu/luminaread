@@ -1,4 +1,9 @@
 import type {
+  GlossaryDomain,
+  TranslationRevisionRecord,
+  UserGlossaryEntry,
+} from './context';
+import type {
   Distractor,
   ExportBundle,
   FollowUpMessage,
@@ -25,7 +30,8 @@ export type {
   PersistedPuzzle,
 };
 
-export type LearningItemKind = 'word_sense' | 'sentence';
+export type LearningItemKind = 'word_sense' | 'sentence' | 'concept';
+export type LegacyLearningItemKind = 'word_sense' | 'sentence';
 
 export interface LearningSource {
   id: string; // normalizePageUrl(rawUrl) or 'source:unknown'
@@ -62,7 +68,44 @@ export interface SentenceLearningPayload {
   userNote?: string;
 }
 
-export type LearningItemPayload = WordSenseLearningPayload | SentenceLearningPayload;
+export interface ConceptLearningPayload {
+  kind: 'concept';
+  conceptName: string;
+  normalizedName: string;
+  domain: GlossaryDomain;
+  definition: string;
+  plainExplanation: string;
+  practicalRole: string;
+  examples: string[];
+  misconceptions: string[];
+  relatedConcepts: string[];
+  surroundingParagraph: string;
+  followUpHistory: FollowUpMessage[];
+  userNote?: string;
+}
+
+export interface UpsertConceptCardInput {
+  id?: string;
+  conceptName: string;
+  domain?: GlossaryDomain;
+  definition: string;
+  plainExplanation: string;
+  practicalRole: string;
+  examples?: string[];
+  misconceptions?: string[];
+  relatedConcepts?: string[];
+  surroundingParagraph?: string;
+  sourceUrl: string;
+  sourceTitle: string;
+  userNote?: string;
+}
+
+export type LearningItemPayload =
+  | WordSenseLearningPayload
+  | SentenceLearningPayload
+  | ConceptLearningPayload;
+
+export type LegacyLearningItemPayload = WordSenseLearningPayload | SentenceLearningPayload;
 
 export interface LearningItem {
   /**
@@ -121,12 +164,25 @@ export interface ExportBundleV2 {
   exportedAt: number;
   words: WordEntry[];
   sentences: SentenceEntry[];
-  learningItems: LearningItem[];
+  /** Strictly closed to 'word_sense' | 'sentence' for 100% V2 importer compatibility (F-012 / INV-8). */
+  learningItems: Array<LearningItem & { kind: LegacyLearningItemKind; payload: LegacyLearningItemPayload }>;
   learningSources: LearningSource[];
   learningEvents: LearningEvent[];
 }
 
-export type AnyExportBundle = ExportBundle | ExportBundleV2;
+export interface ExportBundleV3 {
+  version: 3;
+  exportedAt: number;
+  words: WordEntry[];
+  sentences: SentenceEntry[];
+  learningItems: LearningItem[];
+  learningSources: LearningSource[];
+  learningEvents: LearningEvent[];
+  userGlossary: UserGlossaryEntry[];
+  translationRevisions: TranslationRevisionRecord[];
+}
+
+export type AnyExportBundle = ExportBundle | ExportBundleV2 | ExportBundleV3;
 
 export const UNKNOWN_LEARNING_SOURCE_ID = 'source:unknown';
 
@@ -146,6 +202,10 @@ export function makeSentenceItemId(sentenceId: string): string {
   return `sentence:${sentenceId}`;
 }
 
+export function makeConceptItemId(conceptId: string): string {
+  return `concept:${escapeLearningKeyComponent(conceptId)}`;
+}
+
 export function makeEventId(logId: string): string {
   return `event:${logId}`;
 }
@@ -160,4 +220,8 @@ export function makeWordSenseDedupeKey(
 
 export function makeSentenceDedupeKey(rawSourceUrl: string, sentence: string): string {
   return `sentence\u0000${rawSourceUrl}\u0000${sentence.trim()}`;
+}
+
+export function makeConceptDedupeKey(normalizedName: string, rawSourceUrl: string): string {
+  return `concept\u0000${normalizedName.trim().toLowerCase()}\u0000${rawSourceUrl}`;
 }

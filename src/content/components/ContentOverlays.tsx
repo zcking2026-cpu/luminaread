@@ -5,6 +5,7 @@ import type {
   TranslationRevisionInput,
   TranslationRevisionRecord,
   UnappliedRevisionEntry,
+  UserGlossaryEntry,
 } from '../../shared/types/context';
 import type {
   SelectionKind,
@@ -18,7 +19,12 @@ import type { ActiveEncounter } from '../hooks/useWordEncounter';
 import type { SelectionSnapshot } from '../selection';
 import { ArticleSummaryModal } from './ArticleSummaryModal';
 import { BlockFeedbackModal } from './BlockFeedbackModal';
-import { DialogBubble, type BubbleMode } from './DialogBubble';
+import {
+  DialogBubble,
+  type BubbleMode,
+  type ConceptCardSaveReceipt,
+} from './DialogBubble';
+import { ProactiveAssistHint } from './ProactiveAssistHint';
 import { SelectionTrigger } from './SelectionTrigger';
 import { WordEncounterBubble } from './WordEncounterBubble';
 
@@ -39,6 +45,7 @@ export interface ContentOverlaysProps {
   summaryOpen: boolean;
   feedbackModal: BlockFeedbackModalState | null;
   unappliedRevisions: UnappliedRevisionEntry[];
+  glossaryEntries?: readonly UserGlossaryEntry[];
   getLiveBlockDescriptors: () => BlockOccurrenceDescriptor[];
   syncPageUrlIfChanged: () => boolean;
   isPageStillCurrent: () => boolean;
@@ -75,6 +82,7 @@ export function ContentOverlays({
   summaryOpen,
   feedbackModal,
   unappliedRevisions,
+  glossaryEntries = [],
   getLiveBlockDescriptors,
   syncPageUrlIfChanged,
   isPageStillCurrent,
@@ -102,6 +110,12 @@ export function ContentOverlays({
   const openModelSettings = () => {
     void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash: 'settings' });
   };
+
+  const openGlossaryTab = () => {
+    void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash: 'glossary' });
+  };
+
+  const navigationKey = `${activePageUrl}#${getNavigationGeneration()}`;
 
   return (
     <>
@@ -137,6 +151,12 @@ export function ContentOverlays({
           onSaveSentence={(input) =>
             sendBgMessage<TabSentenceSaveReceipt>({
               type: 'UPSERT_SENTENCE',
+              input,
+            })
+          }
+          onSaveConceptCard={(input) =>
+            sendBgMessage<ConceptCardSaveReceipt>({
+              type: 'UPSERT_CONCEPT_CARD',
               input,
             })
           }
@@ -204,6 +224,13 @@ export function ContentOverlays({
           onSubmitErrorReport={onSubmitErrorReport}
         />
       )}
+
+      <ProactiveAssistHint
+        settings={settings}
+        glossaryEntries={glossaryEntries}
+        navigationKey={navigationKey}
+        onOpenGlossary={openGlossaryTab}
+      />
     </>
   );
 }

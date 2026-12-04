@@ -3,7 +3,18 @@ import {
   TRANSLATION_STYLE_OPTIONS,
   isValidTranslationStyle,
   type PublicSettings,
+  type ScopedTranslationPreference,
 } from '../../../shared/types/settings';
+
+const STYLE_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
+  TRANSLATION_STYLE_OPTIONS.map((opt) => [opt.value, opt.shortLabel]),
+);
+
+const MODE_LABELS: Readonly<Record<string, string>> = {
+  bilingual: '双语对照',
+  chinese: '纯中文阅读',
+  annotated: '注释阅读',
+};
 
 export interface ReadingPreferencesSectionProps {
   autoSaveLookups: boolean;
@@ -18,6 +29,10 @@ export interface ReadingPreferencesSectionProps {
   showFloatingDock: boolean;
   autoRestorePageTranslation: boolean;
   hiddenDockDomains: string[];
+  persistScopedPreferences?: boolean;
+  sitePreferences?: Record<string, ScopedTranslationPreference>;
+  articlePreferences?: Record<string, ScopedTranslationPreference>;
+  proactiveAssistEnabled?: boolean;
   onUpdateFields: (
     patch: Partial<
       Pick<
@@ -29,6 +44,8 @@ export interface ReadingPreferencesSectionProps {
         | 'theme'
         | 'autoRestorePageTranslation'
         | 'mutedDomains'
+        | 'persistScopedPreferences'
+        | 'proactiveAssistEnabled'
       >
     >,
   ) => void;
@@ -37,6 +54,8 @@ export interface ReadingPreferencesSectionProps {
   onPreferredTranslationModeChange?: (next: PublicSettings['preferredTranslationMode']) => void;
   onShowFloatingDockChange: (next: boolean) => void;
   onRestoreHiddenDockDomain: (domain: string) => void;
+  onPersistScopedPreferencesChange?: (next: boolean) => void;
+  onClearScopedPreference?: (scope: 'site' | 'article', scopeKey: string) => void;
   onSave: () => void | Promise<void>;
 }
 
@@ -53,15 +72,34 @@ export function ReadingPreferencesSection({
   showFloatingDock,
   autoRestorePageTranslation,
   hiddenDockDomains,
+  persistScopedPreferences = true,
+  sitePreferences,
+  articlePreferences,
+  proactiveAssistEnabled = false,
   onUpdateFields,
   onHighlightKeyPointsChange,
   onTranslationStyleChange,
   onPreferredTranslationModeChange,
   onShowFloatingDockChange,
   onRestoreHiddenDockDomain,
+  onPersistScopedPreferencesChange,
+  onClearScopedPreference,
   onSave,
 }: ReadingPreferencesSectionProps) {
   const [newDomain, setNewDomain] = useState('');
+
+  const savedScopedEntries = [
+    ...Object.entries(sitePreferences ?? {}).map(([scopeKey, pref]) => ({
+      scope: 'site' as const,
+      scopeKey,
+      pref,
+    })),
+    ...Object.entries(articlePreferences ?? {}).map(([scopeKey, pref]) => ({
+      scope: 'article' as const,
+      scopeKey,
+      pref,
+    })),
+  ].sort((a, b) => (b.pref.updatedAt ?? 0) - (a.pref.updatedAt ?? 0));
 
   const handleAddMutedDomain = () => {
     const clean = newDomain
@@ -113,6 +151,31 @@ export function ReadingPreferencesSection({
             onChange={(e) => onHighlightKeyPointsChange(e.target.checked)}
           />
           <span>译文重点信息标记（柔和标出关键结论、核心概念与必做步骤，0-token 实时开关）</span>
+        </label>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={persistScopedPreferences}
+            onChange={(e) => {
+              const next = e.target.checked;
+              if (onPersistScopedPreferencesChange) {
+                onPersistScopedPreferencesChange(next);
+              } else {
+                onUpdateFields({ persistScopedPreferences: next });
+              }
+            }}
+          />
+          <span>记住站点级与文章级翻译偏好（关闭后将立即清除已保存的站点与文章偏好）</span>
+        </label>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={proactiveAssistEnabled}
+            onChange={(e) => onUpdateFields({ proactiveAssistEnabled: e.target.checked })}
+          />
+          <span>启用克制型本地主动辅助（仅基于本地术语库与生词本，绝不触发自动 API 请求）</span>
         </label>
 
         <div className="study-grid">
@@ -185,6 +248,59 @@ export function ReadingPreferencesSection({
               <option value="dark">沉静暖墨深色</option>
             </select>
           </label>
+        </div>
+
+        <div className="study-divider" />
+
+        <div className="study-field">
+          <span className="study-label">已保存的站点级与文章级偏好 ({savedScopedEntries.length})</span>
+          {savedScopedEntries.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {savedScopedEntries.map(({ scope, scopeKey, pref }) => {
+                const descParts: string[] = [];
+                if (pref.translationStyle) {
+                  descParts.push(`风格：${STYLE_LABELS[pref.translationStyle] ?? pref.translationStyle}`);
+                }
+                if (pref.preferredTranslationMode) {
+                  descParts.push(
+                    `模式：${MODE_LABELS[pref.preferredTranslationMode] ?? pref.preferredTranslationMode}`,
+                  );
+                }
+                const scopeLabel = scope === 'site' ? '站点' : '文章';
+                return (
+                  <div
+                    key={`${scope}:${scopeKey}`}
+                    className="study-row study-row--between"
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 10,
+                      background: 'var(--surface-soft)',
+                    }}
+                  >
+                    <div className="study-row" style={{ gap: 8 }}>
+                      <span className="study-pill study-pill--accent">{scopeLabel}</span>
+                      <span style={{ fontSize: 12.5, wordBreak: 'break-all' }}>{scopeKey}</span>
+                      {descParts.length > 0 && (
+                        <span className="study-muted" style={{ fontSize: 12 }}>
+                          {descParts.join(' · ')}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="study-btn"
+                      aria-label={`清除${scopeLabel}偏好 ${scopeKey}`}
+                      onClick={() => onClearScopedPreference?.(scope, scopeKey)}
+                    >
+                      清除
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="study-muted">暂无已保存的站点级或文章级偏好。</span>
+          )}
         </div>
 
         <div className="study-divider" />

@@ -6,20 +6,33 @@ import {
   initializeFsrsFromLegacy,
   scheduleFsrsReview,
 } from '../shared/srs/fsrs';
+import type {
+  GlossaryDomain,
+  TranslationRevisionRecord,
+  UserGlossaryEntry,
+} from '../shared/types/context';
 import {
+  makeConceptDedupeKey,
+  makeConceptItemId,
   makeEventId,
   makeSentenceDedupeKey,
   makeSentenceItemId,
   makeWordSenseDedupeKey,
   makeWordSenseItemId,
   UNKNOWN_LEARNING_SOURCE_ID,
+  type ConceptLearningPayload,
   type ExportBundleV2,
+  type ExportBundleV3,
+  type FsrsCardState,
   type ImitationRecord,
   type LearningEvent,
   type LearningItem,
   type LearningItemKind,
   type LearningSource,
+  type LegacyLearningItemKind,
+  type LegacyLearningItemPayload,
   type SentenceLearningPayload,
+  type UpsertConceptCardInput,
   type WordSenseLearningPayload,
 } from '../shared/types/learning';
 import type { UpsertSentenceInput, UpsertWordSenseInput } from '../shared/types/messages';
@@ -38,6 +51,90 @@ function makeId(prefix: string): string {
     return `${prefix}_${crypto.randomUUID()}`;
   }
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function compareStringsLex(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function cleanStringList(items?: readonly string[]): string[] {
+  if (!items || items.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function updateFsrsForManualMasteryEdit(
+  existingFsrs: FsrsCardState | undefined,
+  params: {
+    masteryLevel: number;
+    reviewCount: number;
+    lastReviewedAt?: number;
+    nextEligibleAt: number | null;
+    createdAt: number;
+    now: number;
+  },
+): FsrsCardState {
+  const base = initializeFsrsFromLegacy(params);
+  if (!existingFsrs) {
+    return base;
+  }
+  const preservedDifficulty =
+    typeof existingFsrs.difficulty === 'number' &&
+    Number.isFinite(existingFsrs.difficulty) &&
+    existingFsrs.difficulty >= 1 &&
+    existingFsrs.difficulty <= 10
+      ? existingFsrs.difficulty
+      : base.difficulty;
+  const preservedLapses =
+    typeof existingFsrs.lapses === 'number' &&
+    Number.isFinite(existingFsrs.lapses) &&
+    existingFsrs.lapses >= 0
+      ? Math.floor(existingFsrs.lapses)
+      : base.lapses;
+  return {
+    ...base,
+    difficulty: preservedDifficulty,
+    lapses: preservedLapses,
+  };
+}
+
+interface LearningItemIndexedStoreLike {
+  indexNames: DOMStringList;
+  getAll(): Promise<LearningItem[]>;
+  index(name: 'by-wordId' | 'by-dedupeKey' | 'by-kind'): {
+    getAll(query: string): Promise<LearningItem[]>;
+  };
+}
+
+async function getWordItemsByWordIdInStore(
+  itemStore: LearningItemIndexedStoreLike,
+  wordId: string,
+): Promise<LearningItem[]> {
+  if (itemStore.indexNames.contains('by-wordId')) {
+    const indexed = await itemStore.index('by-wordId').getAll(wordId);
+    return indexed.filter((item) => item.kind === 'word_sense' && item.wordId === wordId);
+  }
+  const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
+  return allWordItems.filter((item) => item.wordId === wordId);
+}
+
+async function getItemsByDedupeKeyInStore(
+  itemStore: LearningItemIndexedStoreLike,
+  dedupeKey: string,
+): Promise<LearningItem[]> {
+  if (itemStore.indexNames.contains('by-dedupeKey')) {
+    return itemStore.index('by-dedupeKey').getAll(dedupeKey);
+  }
+  const all = await itemStore.getAll();
+  return all.filter((item) => item.dedupeKey === dedupeKey);
 }
 
 function getLegacyUnescapedWordSenseItemId(wordId: string, senseId: string): string | null {
@@ -268,22 +365,32 @@ async function upsertSourceInStore(
   sourceStore: {
     get(key: string): Promise<LearningSource | undefined>;
     put(value: LearningSource): Promise<string>;
+    delete?: (key: string) => Promise<void>;
   },
   rawUrl: string,
   title: string,
   deltaCount: number,
   now: number,
+  deleteIfZero = false,
 ): Promise<string> {
   const sourceId = resolveLearningSourceId(rawUrl);
   const existing = await sourceStore.get(sourceId);
   if (existing) {
+    const nextCount = Math.max(0, existing.itemCount + deltaCount);
+    if (deleteIfZero && nextCount === 0 && typeof sourceStore.delete === 'function') {
+      await sourceStore.delete(sourceId);
+      return sourceId;
+    }
     const next: LearningSource = {
       ...existing,
       title: title || existing.title,
-      itemCount: Math.max(0, existing.itemCount + deltaCount),
+      itemCount: nextCount,
       updatedAt: Math.max(existing.updatedAt, now),
     };
     await sourceStore.put(next);
+    return sourceId;
+  }
+  if (deleteIfZero && deltaCount <= 0) {
     return sourceId;
   }
   const created: LearningSource = {
@@ -296,6 +403,21 @@ async function upsertSourceInStore(
   };
   await sourceStore.put(created);
   return sourceId;
+}
+
+export async function listItemsByWordId(wordId: string): Promise<LearningItem[]> {
+  const trimmed = wordId.trim();
+  if (!trimmed) return [];
+  const db = await getDb();
+  const tx = db.transaction('learningItems', 'readonly');
+  const items = await getWordItemsByWordIdInStore(tx.objectStore('learningItems'), trimmed);
+  await tx.done;
+  return items.sort((a, b) => {
+    const aOrder = a.senseOrder ?? Number.MAX_SAFE_INTEGER;
+    const bOrder = b.senseOrder ?? Number.MAX_SAFE_INTEGER;
+    if (aOrder !== bOrder) return aOrder - bOrder;
+    return a.createdAt - b.createdAt;
+  });
 }
 
 export async function listLearningItems(filter?: {
@@ -619,8 +741,7 @@ export async function removeWordSenseItem(wordId: string, senseId: string): Prom
     return;
   }
   const now = Date.now();
-  const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
-  const wordSiblings = allWordItems.filter((item) => item.wordId === wordId);
+  const wordSiblings = await getWordItemsByWordIdInStore(itemStore, wordId);
   const prevWordCreatedAt = wordSiblings.reduce(
     (min, s) => Math.min(min, s.wordCreatedAt ?? s.createdAt),
     found.item.wordCreatedAt ?? found.item.createdAt,
@@ -655,8 +776,7 @@ export async function deleteWordItems(wordId: string): Promise<void> {
   const tx = db.transaction(['learningItems', 'learningSources'], 'readwrite');
   const itemStore = tx.objectStore('learningItems');
   const sourceStore = tx.objectStore('learningSources');
-  const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
-  const matching = allWordItems.filter((item) => item.wordId === wordId);
+  const matching = await getWordItemsByWordIdInStore(itemStore, wordId);
   const now = Date.now();
   for (const item of matching) {
     await itemStore.delete(item.id);
@@ -669,8 +789,7 @@ export async function setWordItemsMuted(wordId: string, muted: boolean): Promise
   const db = await getDb();
   const tx = db.transaction('learningItems', 'readwrite');
   const itemStore = tx.objectStore('learningItems');
-  const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
-  const matching = allWordItems.filter((item) => item.wordId === wordId);
+  const matching = await getWordItemsByWordIdInStore(itemStore, wordId);
   if (matching.length > 0) {
     const now = Date.now();
     const wordCreatedAt = matching.reduce(
@@ -714,7 +833,7 @@ export async function setWordSenseItemState(
   if (patch.masteryLevel !== undefined) {
     item.masteryLevel = Math.max(0, Math.min(MASTERY_MAX, patch.masteryLevel));
     item.dueAt = item.masteryLevel >= MASTERY_MAX ? null : now;
-    item.fsrs = initializeFsrsFromLegacy({
+    item.fsrs = updateFsrsForManualMasteryEdit(item.fsrs, {
       masteryLevel: item.masteryLevel,
       reviewCount: item.reviewCount,
       lastReviewedAt: item.lastReviewedAt,
@@ -752,9 +871,9 @@ export async function appendWordSenseFollowUp(
   item.updatedAt = now;
   item.wordUpdatedAt = Math.max(item.wordUpdatedAt ?? item.updatedAt, now);
   await itemStore.put(item);
-  const allWordItems = await itemStore.index('by-kind').getAll('word_sense');
+  const wordItems = await getWordItemsByWordIdInStore(itemStore, wordId);
   await tx.done;
-  return projectWordEntries(allWordItems.filter((it) => it.wordId === wordId))[0];
+  return projectWordEntries(wordItems)[0];
 }
 
 export async function upsertSentenceItem(
@@ -767,8 +886,8 @@ export async function upsertSentenceItem(
   const tx = db.transaction(['learningItems', 'learningSources'], 'readwrite');
   const itemStore = tx.objectStore('learningItems');
   const sourceStore = tx.objectStore('learningSources');
-  const existingSentences = await itemStore.index('by-kind').getAll('sentence');
-  const existing = existingSentences.find((item) => item.dedupeKey === dedupeKey);
+  const dedupeMatches = await getItemsByDedupeKeyInStore(itemStore, dedupeKey);
+  const existing = dedupeMatches.find((item) => item.kind === 'sentence');
 
   if (existing) {
     const prevPayload = existing.payload as SentenceLearningPayload;
@@ -881,7 +1000,7 @@ export async function setSentenceItemState(
   if (patch.masteryLevel !== undefined) {
     item.masteryLevel = Math.max(0, Math.min(MASTERY_MAX, patch.masteryLevel));
     item.dueAt = item.masteryLevel >= MASTERY_MAX ? null : now;
-    item.fsrs = initializeFsrsFromLegacy({
+    item.fsrs = updateFsrsForManualMasteryEdit(item.fsrs, {
       masteryLevel: item.masteryLevel,
       reviewCount: item.reviewCount,
       lastReviewedAt: item.lastReviewedAt,
@@ -1102,14 +1221,215 @@ export async function recordLearningReviewAtomic(params: {
   }
 }
 
-export async function exportLearningBundleV2(now: number = Date.now()): Promise<ExportBundleV2> {
+export async function listConceptCards(): Promise<LearningItem[]> {
   const db = await getDb();
-  const [learningItems, learningSources, learningEvents] = await Promise.all([
-    db.getAll('learningItems'),
-    db.getAll('learningSources'),
-    db.getAll('learningEvents'),
-  ]);
+  const items = await db.getAllFromIndex('learningItems', 'by-kind', 'concept');
+  return items.sort((a, b) => b.updatedAt - a.updatedAt);
+}
 
+export async function upsertConceptCard(
+  input: UpsertConceptCardInput,
+  now: number = Date.now(),
+): Promise<{ item: LearningItem; deduplicated: boolean }> {
+  const conceptName = input.conceptName.trim().replace(/\s+/g, ' ');
+  const normalizedName = conceptName.toLowerCase();
+  if (!normalizedName) {
+    throw new AppError('INVALID_PAYLOAD', '概念名称不能为空。');
+  }
+
+  const definition = input.definition.trim();
+  const plainExplanation = input.plainExplanation.trim();
+  const practicalRole = input.practicalRole.trim();
+  if (!definition || !plainExplanation || !practicalRole) {
+    throw new AppError('INVALID_PAYLOAD', '概念卡核心定义、通俗解释与实际作用不能为空。');
+  }
+
+  const rawSourceUrl = input.sourceUrl.trim();
+  const sourceTitle = input.sourceTitle.trim();
+  const dedupeKey = makeConceptDedupeKey(normalizedName, rawSourceUrl);
+  const requestedId = input.id?.trim() ? input.id.trim() : undefined;
+
+  const db = await getDb();
+  const tx = db.transaction(['learningItems', 'learningSources'], 'readwrite');
+  const itemStore = tx.objectStore('learningItems');
+  const sourceStore = tx.objectStore('learningSources');
+
+  let existingById: LearningItem | undefined;
+  if (requestedId) {
+    const direct = await itemStore.get(requestedId);
+    if (direct?.kind === 'concept') {
+      existingById = direct;
+    } else if (!requestedId.startsWith('concept:')) {
+      const derived = await itemStore.get(makeConceptItemId(requestedId));
+      if (derived?.kind === 'concept') {
+        existingById = derived;
+      }
+    }
+  }
+
+  const dedupeMatches = await getItemsByDedupeKeyInStore(itemStore, dedupeKey);
+  const existingByDedupe = dedupeMatches.find((item) => item.kind === 'concept');
+  const matched = existingById ?? existingByDedupe;
+
+  if (matched) {
+    const prevPayload = matched.payload as ConceptLearningPayload;
+    const nextSourceId = resolveLearningSourceId(rawSourceUrl);
+    if (nextSourceId !== matched.sourceId) {
+      await upsertSourceInStore(
+        sourceStore,
+        matched.rawSourceUrl,
+        matched.sourceTitle,
+        -1,
+        now,
+        true,
+      );
+      await upsertSourceInStore(sourceStore, rawSourceUrl, sourceTitle, 1, now);
+    } else {
+      await upsertSourceInStore(sourceStore, rawSourceUrl, sourceTitle, 0, now);
+    }
+
+    const nextUserNote =
+      input.userNote !== undefined
+        ? input.userNote.trim() || undefined
+        : prevPayload.userNote;
+    const nextPayload: ConceptLearningPayload = {
+      kind: 'concept',
+      conceptName,
+      normalizedName,
+      domain: input.domain ?? prevPayload.domain,
+      definition,
+      plainExplanation,
+      practicalRole,
+      examples:
+        input.examples !== undefined ? cleanStringList(input.examples) : [...prevPayload.examples],
+      misconceptions:
+        input.misconceptions !== undefined
+          ? cleanStringList(input.misconceptions)
+          : [...prevPayload.misconceptions],
+      relatedConcepts:
+        input.relatedConcepts !== undefined
+          ? cleanStringList(input.relatedConcepts)
+          : [...prevPayload.relatedConcepts],
+      surroundingParagraph:
+        input.surroundingParagraph !== undefined
+          ? input.surroundingParagraph.trim()
+          : prevPayload.surroundingParagraph,
+      followUpHistory: prevPayload.followUpHistory.map((m) => ({ ...m })),
+      ...(nextUserNote !== undefined ? { userNote: nextUserNote } : {}),
+    };
+
+    const updated: LearningItem = {
+      ...matched,
+      sourceId: nextSourceId,
+      rawSourceUrl,
+      sourceTitle: sourceTitle || matched.sourceTitle,
+      dedupeKey,
+      payload: nextPayload,
+      updatedAt: now,
+    };
+    await itemStore.put(updated);
+    await tx.done;
+    return { item: updated, deduplicated: true };
+  }
+
+  const resolvedItemId =
+    requestedId && requestedId.startsWith('concept:') && requestedId.length > 'concept:'.length
+      ? requestedId
+      : makeConceptItemId(requestedId ?? makeId('concept'));
+  const sourceId = await upsertSourceInStore(sourceStore, rawSourceUrl, sourceTitle, 1, now);
+  const fsrs = createInitialFsrsCard(now);
+  const domain: GlossaryDomain = input.domain ?? 'general';
+  const trimmedNote = input.userNote?.trim();
+
+  const created: LearningItem = {
+    id: resolvedItemId,
+    kind: 'concept',
+    sourceId,
+    rawSourceUrl,
+    sourceTitle,
+    dedupeKey,
+    payload: {
+      kind: 'concept',
+      conceptName,
+      normalizedName,
+      domain,
+      definition,
+      plainExplanation,
+      practicalRole,
+      examples: cleanStringList(input.examples),
+      misconceptions: cleanStringList(input.misconceptions),
+      relatedConcepts: cleanStringList(input.relatedConcepts),
+      surroundingParagraph: (input.surroundingParagraph ?? '').trim(),
+      followUpHistory: [],
+      ...(trimmedNote ? { userNote: trimmedNote } : {}),
+    },
+    fsrs,
+    masteryLevel: 0,
+    dueAt: now,
+    muted: false,
+    reviewCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await itemStore.put(created);
+  await tx.done;
+  return { item: created, deduplicated: false };
+}
+
+export async function deleteConceptCard(id: string): Promise<boolean> {
+  const trimmed = id.trim();
+  if (!trimmed) return false;
+
+  const db = await getDb();
+  const tx = db.transaction(['learningItems', 'learningSources'], 'readwrite');
+  const itemStore = tx.objectStore('learningItems');
+  const sourceStore = tx.objectStore('learningSources');
+
+  let existing = await itemStore.get(trimmed);
+  if ((!existing || existing.kind !== 'concept') && !trimmed.startsWith('concept:')) {
+    const derived = await itemStore.get(makeConceptItemId(trimmed));
+    if (derived?.kind === 'concept') {
+      existing = derived;
+    }
+  }
+  if (!existing || existing.kind !== 'concept') {
+    await tx.done;
+    return false;
+  }
+
+  await itemStore.delete(existing.id);
+  await upsertSourceInStore(
+    sourceStore,
+    existing.rawSourceUrl,
+    existing.sourceTitle,
+    -1,
+    Date.now(),
+    true,
+  );
+  await tx.done;
+  return true;
+}
+
+type LegacyLearningItem = LearningItem & {
+  kind: LegacyLearningItemKind;
+  payload: LegacyLearningItemPayload;
+};
+
+function isLegacyLearningItem(item: LearningItem): item is LegacyLearningItem {
+  return (
+    (item.kind === 'word_sense' && item.payload.kind === 'word_sense') ||
+    (item.kind === 'sentence' && item.payload.kind === 'sentence')
+  );
+}
+
+function normalizeLearningRecordsForExport(
+  learningItems: readonly LearningItem[],
+  learningEvents: readonly LearningEvent[],
+): {
+  normalizedItems: LearningItem[];
+  normalizedEvents: LearningEvent[];
+} {
   const normalizedItemsById = new Map<string, LearningItem>();
 
   for (const rawItem of learningItems) {
@@ -1147,8 +1467,97 @@ export async function exportLearningBundleV2(now: number = Date.now()): Promise<
     return evt;
   });
 
-  const words = projectWordEntries(normalizedItems);
-  const sentences = normalizedItems
+  return { normalizedItems, normalizedEvents };
+}
+
+function buildExportSourcesForItems(
+  retainedItems: readonly LearningItem[],
+  rawSources: readonly LearningSource[],
+): LearningSource[] {
+  const countsBySourceId = new Map<string, number>();
+  const derivedBySourceId = new Map<
+    string,
+    { title: string; createdAt: number; updatedAt: number }
+  >();
+
+  for (const item of retainedItems) {
+    const sid = item.sourceId || UNKNOWN_LEARNING_SOURCE_ID;
+    countsBySourceId.set(sid, (countsBySourceId.get(sid) ?? 0) + 1);
+    const prev = derivedBySourceId.get(sid);
+    if (prev) {
+      if (!prev.title && item.sourceTitle) prev.title = item.sourceTitle;
+      prev.createdAt = Math.min(prev.createdAt, item.createdAt);
+      prev.updatedAt = Math.max(prev.updatedAt, item.updatedAt);
+    } else {
+      derivedBySourceId.set(sid, {
+        title: item.sourceTitle,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+      });
+    }
+  }
+
+  const sourceById = new Map(rawSources.map((src) => [src.id, src]));
+  const result: LearningSource[] = [];
+  for (const [sourceId, itemCount] of countsBySourceId.entries()) {
+    if (itemCount <= 0) continue;
+    const stored = sourceById.get(sourceId);
+    const derived = derivedBySourceId.get(sourceId);
+    if (stored) {
+      result.push({
+        ...stored,
+        itemCount,
+      });
+    } else if (derived) {
+      result.push({
+        id: sourceId,
+        normalizedUrl: sourceId === UNKNOWN_LEARNING_SOURCE_ID ? '' : sourceId,
+        title: derived.title || (sourceId === UNKNOWN_LEARNING_SOURCE_ID ? '未记录来源' : sourceId),
+        itemCount,
+        createdAt: derived.createdAt,
+        updatedAt: derived.updatedAt,
+      });
+    }
+  }
+
+  return result.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function exportLearningBundleV2(now: number = Date.now()): Promise<ExportBundleV2> {
+  const db = await getDb();
+  const tx = db.transaction(['learningItems', 'learningSources', 'learningEvents'], 'readonly');
+  const [learningItems, learningSources, learningEvents] = await Promise.all([
+    tx.objectStore('learningItems').getAll(),
+    tx.objectStore('learningSources').getAll(),
+    tx.objectStore('learningEvents').getAll(),
+  ]);
+  await tx.done;
+
+  const { normalizedItems, normalizedEvents } = normalizeLearningRecordsForExport(
+    learningItems,
+    learningEvents,
+  );
+
+  // F-012 / INV-8: ExportBundleV2 MUST remain strictly closed to 'word_sense' | 'sentence'
+  const v2Items: LegacyLearningItem[] = [];
+  const excludedNonV2ItemIds = new Set<string>();
+  for (const item of normalizedItems) {
+    if (isLegacyLearningItem(item)) {
+      v2Items.push(item);
+    } else {
+      excludedNonV2ItemIds.add(item.id);
+    }
+  }
+
+  const v2Events = normalizedEvents.filter((evt) => {
+    if (evt.targetType !== 'word' && evt.targetType !== 'sentence') return false;
+    if (evt.itemId === null) return true;
+    return !excludedNonV2ItemIds.has(evt.itemId) && !evt.itemId.startsWith('concept:');
+  });
+
+  const v2Sources = buildExportSourcesForItems(v2Items, learningSources);
+  const words = projectWordEntries(v2Items);
+  const sentences = v2Items
     .filter((i) => i.kind === 'sentence')
     .map(projectSentenceEntry)
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -1158,8 +1567,79 @@ export async function exportLearningBundleV2(now: number = Date.now()): Promise<
     exportedAt: now,
     words,
     sentences,
-    learningItems: normalizedItems.sort((a, b) => b.updatedAt - a.updatedAt),
-    learningSources: learningSources.filter((s) => s.itemCount > 0).sort((a, b) => b.updatedAt - a.updatedAt),
-    learningEvents: normalizedEvents.sort((a, b) => b.reviewedAt - a.reviewedAt),
+    learningItems: v2Items.sort((a, b) => b.updatedAt - a.updatedAt),
+    learningSources: v2Sources,
+    learningEvents: v2Events.sort((a, b) => b.reviewedAt - a.reviewedAt),
   };
+}
+
+export async function exportLearningBundleV3(now: number = Date.now()): Promise<ExportBundleV3> {
+  const db = await getDb();
+  const tx = db.transaction(
+    ['learningItems', 'learningSources', 'learningEvents', 'userGlossary', 'translationRevisions'],
+    'readonly',
+  );
+  const [learningItems, learningSources, learningEvents, userGlossary, translationRevisions] =
+    await Promise.all([
+      tx.objectStore('learningItems').getAll(),
+      tx.objectStore('learningSources').getAll(),
+      tx.objectStore('learningEvents').getAll(),
+      tx.objectStore('userGlossary').getAll(),
+      tx.objectStore('translationRevisions').getAll(),
+    ]);
+  await tx.done;
+
+  const { normalizedItems, normalizedEvents } = normalizeLearningRecordsForExport(
+    learningItems,
+    learningEvents,
+  );
+  const v3Sources = buildExportSourcesForItems(normalizedItems, learningSources);
+  const words = projectWordEntries(normalizedItems);
+  const sentences = normalizedItems
+    .filter((i) => i.kind === 'sentence')
+    .map(projectSentenceEntry)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const sortedGlossary: UserGlossaryEntry[] = [...userGlossary].sort((a, b) => {
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return compareStringsLex(a.id, b.id);
+  });
+  const sortedRevisions: TranslationRevisionRecord[] = [...translationRevisions].sort((a, b) => {
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+    return compareStringsLex(a.id, b.id);
+  });
+
+  return {
+    version: 3,
+    exportedAt: now,
+    words,
+    sentences,
+    learningItems: normalizedItems.sort((a, b) => b.updatedAt - a.updatedAt),
+    learningSources: v3Sources,
+    learningEvents: normalizedEvents.sort((a, b) => b.reviewedAt - a.reviewedAt),
+    userGlossary: sortedGlossary,
+    translationRevisions: sortedRevisions,
+  };
+}
+
+export const exportNotebookBundleV2 = exportLearningBundleV2;
+export const exportNotebookBundleV3 = exportLearningBundleV3;
+
+export async function exportNotebookBundle(
+  formatVersion?: 2,
+  now?: number,
+): Promise<ExportBundleV2>;
+export async function exportNotebookBundle(
+  formatVersion: 3,
+  now?: number,
+): Promise<ExportBundleV3>;
+export async function exportNotebookBundle(
+  formatVersion?: 2 | 3,
+  now?: number,
+): Promise<ExportBundleV2 | ExportBundleV3>;
+export async function exportNotebookBundle(
+  formatVersion: 2 | 3 = 2,
+  now: number = Date.now(),
+): Promise<ExportBundleV2 | ExportBundleV3> {
+  return formatVersion === 3 ? exportLearningBundleV3(now) : exportLearningBundleV2(now);
 }

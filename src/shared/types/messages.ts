@@ -10,7 +10,11 @@ import type {
   UserGlossaryEntryInput,
 } from './context';
 export type { ArticleExcerptManifestItem };
-import type { ImitationRecord } from './learning';
+import type {
+  ImitationRecord,
+  LearningItemKind,
+  UpsertConceptCardInput,
+} from './learning';
 import type {
   FollowUpMessage,
   ReviewLog,
@@ -24,6 +28,7 @@ import type {
 import type {
   ApiKeyAction,
   ContentPublicSettings,
+  PreferenceScope,
   PreferredPageTranslationMode,
   ProviderConfig,
   PublicProviderPatch,
@@ -159,6 +164,10 @@ export interface ImportNotebookResult {
   wordsMerged: number;
   sentencesAdded: number;
   sanitizedUrlsCount: number;
+  conceptsAdded?: number;
+  glossaryMerged?: number;
+  revisionsMerged?: number;
+  detectedVersion?: 1 | 2 | 3;
 }
 
 export type RuntimeRequest =
@@ -193,9 +202,11 @@ export type RuntimeRequest =
     }
   | { type: 'UNDO_TAB_SAVE'; undoToken: string }
   | { type: 'IMPORT_NOTEBOOK_BUNDLE'; rawJson: string }
-  | { type: 'EXPORT_NOTEBOOK_BUNDLE' }
-  | { type: 'LIST_LEARNING_ITEMS'; kind?: 'word_sense' | 'sentence' }
-  | { type: 'GET_DUE_LEARNING_ITEMS'; kind?: 'word_sense' | 'sentence' }
+  | { type: 'EXPORT_NOTEBOOK_BUNDLE'; formatVersion?: 2 | 3 }
+  | { type: 'UPSERT_CONCEPT_CARD'; input: UpsertConceptCardInput }
+  | { type: 'DELETE_CONCEPT_CARD'; id: string }
+  | { type: 'LIST_LEARNING_ITEMS'; kind?: LearningItemKind }
+  | { type: 'GET_DUE_LEARNING_ITEMS'; kind?: LearningItemKind }
   | {
       type: 'RECORD_WORD_ENCOUNTER';
       wordId: string;
@@ -280,6 +291,14 @@ export type RuntimeRequest =
   | { type: 'SET_TRANSLATION_STYLE'; style: TranslationStyle }
   | { type: 'SET_HIGHLIGHT_KEY_POINTS'; enabled: boolean }
   | { type: 'SET_PREFERRED_TRANSLATION_MODE'; mode: PreferredPageTranslationMode }
+  | {
+      type: 'SET_SCOPED_PREFERENCE';
+      scope: PreferenceScope;
+      scopeKey?: string;
+      translationStyle?: TranslationStyle;
+      preferredTranslationMode?: PreferredPageTranslationMode;
+      clear?: boolean;
+    }
   | { type: 'SET_SITE_AUTO_ATTACH'; allSites?: boolean; origin?: string; enabled?: boolean }
   | { type: 'GET_PERMISSION_STATE'; targetTabId?: number }
   | { type: 'LIST_GLOSSARY_ENTRIES'; scope?: GlossaryScope; domain?: GlossaryDomain; pageUrl?: string }

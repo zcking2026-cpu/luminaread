@@ -1,3 +1,4 @@
+import { resolveModelCapabilities } from '../../llm/capabilities';
 import { createLlmClient } from '../../llm/client';
 import { LlmError } from '../../llm/types';
 import type { RuntimeRequest, RuntimeResponse } from '../../shared/types/messages';
@@ -166,6 +167,14 @@ export async function handleDiagnosticsMessage(
     }
 
     case 'LIST_MODELS': {
+      const capabilities = resolveModelCapabilities(provider);
+      if (!capabilities.supportsListModels) {
+        return {
+          ok: false,
+          error: '当前模型协议不支持远程拉取模型列表，请手动填写模型名称。',
+          code: 'UNSUPPORTED_CAPABILITY',
+        };
+      }
       return runDiagnosticWithTaskSlot(scope.ctx, provider, async (client, signal) => {
         const models = await client.listModels(signal);
         return { ok: true, data: models };

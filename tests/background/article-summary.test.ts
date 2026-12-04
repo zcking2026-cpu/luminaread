@@ -6,7 +6,6 @@ import { resetDnrStateForTest } from '../../src/background/dnr';
 import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
 import {
   buildArticleSummaryMessages,
-  buildBilingualBatchMessages,
   buildQuickTranslateMessages,
   buildSectionedBatchMessages,
 } from '../../src/llm/prompts';
@@ -318,15 +317,6 @@ describe('SUMMARIZE_ARTICLE background stream, prompts, and Phase 2 professional
     expect(proSectioned[0].content).toContain('[Terms]');
     expect(proSectioned[1].content).toContain('模式：【专业领域版】');
 
-    const proBilingual = buildBilingualBatchMessages(
-      ['They mitigate the former flaw.'],
-      'Security Spec',
-      'professional',
-      '[Terms] zero-trust => 零信任',
-    );
-    expect(proBilingual[0].content).toContain('专业领域版');
-    expect(proBilingual[0].content).toContain('[Terms]');
-
     const proQuick = buildQuickTranslateMessages({
       text: 'zero-trust architecture',
       paragraph: '[Terms] zero-trust => 零信任',
@@ -336,8 +326,8 @@ describe('SUMMARIZE_ARTICLE background stream, prompts, and Phase 2 professional
     expect(proQuick[0].content).toContain('专业领域版');
     expect(proQuick[0].content).toContain('[Terms]');
 
-    // Coreference enumeration & strict ambiguity-preservation anti-hallucination across batch builders
-    for (const sys of [proSectioned[0].content, proBilingual[0].content]) {
+    // Coreference enumeration & strict ambiguity-preservation anti-hallucination in sectioned batch builder
+    for (const sys of [proSectioned[0].content]) {
       for (const token of [
         'this',
         'that',

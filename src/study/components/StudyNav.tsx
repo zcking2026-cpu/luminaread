@@ -1,4 +1,6 @@
-export type StudyTabId = 'puzzle' | 'notebook' | 'settings';
+import type { StudyTabHash } from '../../shared/types/messages';
+
+export type StudyTabId = StudyTabHash;
 
 export interface StudyNavProps {
   activeTab: StudyTabId;
@@ -43,6 +45,24 @@ export function StudyNav({
           onClick={() => onSelect('notebook')}
         >
           学习记录档案
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'glossary'}
+          className={`study-tab ${activeTab === 'glossary' ? 'study-tab--active' : ''}`}
+          onClick={() => onSelect('glossary')}
+        >
+          术语库
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'reports'}
+          className={`study-tab ${activeTab === 'reports' ? 'study-tab--active' : ''}`}
+          onClick={() => onSelect('reports')}
+        >
+          纠错记录
         </button>
         <button
           type="button"

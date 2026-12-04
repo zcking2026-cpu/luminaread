@@ -14,12 +14,10 @@ import {
   parseImitationFeedbackMeta,
   parseBatchTranslations,
   parseBatchTranslationsDetailed,
-  parseSectionedTranslationStream,
   finalizeSectionedTranslationStream,
   finalizeSectionedTranslationDetailed,
   createSectionedTranslationParser,
   shouldEmitPartialProgress,
-  stripStreamingOuterWrappers,
   stripQuickTranslateWrappers,
   parseSentencePuzzle,
   type DetailedBatchParseResult,
@@ -140,33 +138,28 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(SECTION_MARKER_REGEX).toBeInstanceOf(RegExp);
 
     const chunk1 = '<<<P1>>>\n第一段正在';
-    expect(parseSectionedTranslationStream(chunk1, 2)).toEqual({
-      completed: {},
-      partial: { index: 0, text: '第一段正在' },
-    });
+    const step1 = createSectionedTranslationParser(2).push(chunk1);
+    expect(step1.completed).toEqual({});
+    expect(step1.partial).toEqual({ index: 0, text: '第一段正在' });
 
     // Trailing partial marker fragments must never flash in partial.text
     for (const frag of ['<', '<<', '<<<', '<<<P', '<<<P2', '<<<P2>', '<<<P2>>']) {
-      const res = parseSectionedTranslationStream(`<<<P1>>>\n第一段完成\n${frag}`, 2);
-      expect(res).toEqual({
-        completed: {},
-        partial: { index: 0, text: '第一段完成' },
-      });
+      const res = createSectionedTranslationParser(2).push(`<<<P1>>>\n第一段完成\n${frag}`);
+      expect(res.completed).toEqual({});
+      expect(res.partial).toEqual({ index: 0, text: '第一段完成' });
     }
 
     // Once <<<P2>>> arrives, P1 becomes completed and P2 becomes partial
     const chunk2 = '<<<P1>>>\n第一段完成\n<<<P2>>>\n第二段正在流式';
-    expect(parseSectionedTranslationStream(chunk2, 2)).toEqual({
-      completed: { 0: '第一段完成' },
-      partial: { index: 1, text: '第二段正在流式' },
-    });
+    const step2 = createSectionedTranslationParser(2).push(chunk2);
+    expect(step2.completed).toEqual({ 0: '第一段完成' });
+    expect(step2.partial).toEqual({ index: 1, text: '第二段正在流式' });
 
     // Strips leading markdown fence if model wrapped output
     const fenced = '```text\n<<<P1>>>\n第一段\n<<<P2>>>\n第二段';
-    expect(parseSectionedTranslationStream(fenced, 2)).toEqual({
-      completed: { 0: '第一段' },
-      partial: { index: 1, text: '第二段' },
-    });
+    const stepFenced = createSectionedTranslationParser(2).push(fenced);
+    expect(stepFenced.completed).toEqual({ 0: '第一段' });
+    expect(stepFenced.partial).toEqual({ index: 1, text: '第二段' });
   });
 
   it('finalizes sectioned translation stream, ignores out-of-range markers, and falls back when markers are absent', () => {
@@ -211,12 +204,15 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
       0: '第一行\n- 列表项',
       1: '第二段',
     });
-    expect(parseSectionedTranslationStream('<<<P1>>>\n<untrusted_source>\n流式内容\n</untrusted_s', 1)).toEqual({
-      completed: {},
-      partial: { index: 0, text: '流式内容' },
-    });
-    expect(stripStreamingOuterWrappers('<untrusted_sou')).toBe('');
-    expect(stripStreamingOuterWrappers('<untrusted_source>\n你好世界</untrusted_s')).toBe('你好世界');
+    const partialWrap = createSectionedTranslationParser(1).push(
+      '<<<P1>>>\n<untrusted_source>\n流式内容\n</untrusted_s',
+    );
+    expect(partialWrap.completed).toEqual({});
+    expect(partialWrap.partial).toEqual({ index: 0, text: '流式内容' });
+    expect(stripQuickTranslateWrappers('<untrusted_sou', { streaming: true })).toBe('');
+    expect(
+      stripQuickTranslateWrappers('<untrusted_source>\n你好世界</untrusted_s', { streaming: true }),
+    ).toBe('你好世界');
 
     // Multi-item numbered fallback groups multi-line bullets AND preserves indented/nested ordered sublists (F-003)
     const multiNumbered = '1. 第一段标题\n- 要点 A\n- 要点 B\n2. 第二段总结\n- 要点 C';
@@ -247,11 +243,12 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     });
 
     // F-004: Unclosed echoed <untrusted_title> / <untrusted_context> metadata blocks are suppressed during streaming
-    expect(stripStreamingOuterWrappers('<untrusted_title>标题尚未闭合')).toBe('');
-    expect(stripStreamingOuterWrappers('<untrusted_context>上下文尚未闭合')).toBe('');
+    expect(stripQuickTranslateWrappers('<untrusted_title>标题尚未闭合', { streaming: true })).toBe('');
+    expect(stripQuickTranslateWrappers('<untrusted_context>上下文尚未闭合', { streaming: true })).toBe('');
     expect(
-      stripStreamingOuterWrappers(
+      stripQuickTranslateWrappers(
         '<untrusted_title>标题</untrusted_title>\n<untrusted_context>上下文</untrusted_context>\n<untrusted_source>\n干净译文',
+        { streaming: true },
       ),
     ).toBe('干净译文');
 

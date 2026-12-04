@@ -349,7 +349,7 @@ export function parseBatchTranslationsDetailed(
 ): DetailedBatchParseResult {
   const limit = Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
   if (limit <= 0) return {};
-  const unwrapped = stripOuterWrappers(raw).trim();
+  const unwrapped = stripOuterWrappers(normalizeLineEndings(raw)).trim();
   if (!unwrapped) return {};
 
   const parsedArray = parseTopLevelJsonArray(unwrapped);
@@ -434,7 +434,7 @@ export function parseBatchTranslationsDetailed(
 
 export function parseBatchTranslations(raw: string, expectedCount: number): string[] {
   if (expectedCount <= 0) return [];
-  const unwrapped = stripOuterWrappers(raw).trim();
+  const unwrapped = stripOuterWrappers(normalizeLineEndings(raw)).trim();
   if (!unwrapped) return [];
 
   // Only treat as JSON array when the response itself is a top-level JSON array,
@@ -794,8 +794,8 @@ export function stripQuickTranslateWrappers(
   return streaming ? out.replace(/^\s+/, '') : out.trim();
 }
 
-export function stripStreamingOuterWrappers(raw: string): string {
-  return stripQuickTranslateWrappers(raw, { streaming: true });
+function normalizeLineEndings(raw: string): string {
+  return raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n?/g, '\n');
 }
 
 function isWhitespaceCode(code: number): boolean {
@@ -911,6 +911,7 @@ export class SectionedTranslationStreamParser {
   private closeTagTail = '';
 
   // Line-anchored marker finite automaton (O(1) scanner state + chunked literal deferral)
+  private pendingCr = false;
   private lineState: LineState = LINE_STATE.WS;
   private pendingLineChunks: string[] = [];
   private markerNum = 0;
@@ -950,10 +951,13 @@ export class SectionedTranslationStreamParser {
     const newlyCompleted: Array<{ index: number; text: string }> = [];
     const newlyConflicted: number[] = [];
     if (chunk.length > 0) {
-      if (!this.foundValidMarker) {
-        this.fallbackRawChunks.push(chunk);
+      const normalizedChunk = this.normalizeStreamChunkLineEndings(chunk);
+      if (normalizedChunk.length > 0) {
+        if (!this.foundValidMarker) {
+          this.fallbackRawChunks.push(normalizedChunk);
+        }
+        this.consumeChunk(normalizedChunk, newlyCompleted, newlyConflicted);
       }
-      this.consumeChunk(chunk, newlyCompleted, newlyConflicted);
     }
 
     const partialIndex =
@@ -1049,6 +1053,26 @@ export class SectionedTranslationStreamParser {
     }
 
     return buildSectionMarkerDetailedResult(combined, this.conflictedIndices);
+  }
+
+  private normalizeStreamChunkLineEndings(chunk: string): string {
+    let input = chunk;
+    if (this.pendingCr) {
+      this.pendingCr = false;
+      if (input.charCodeAt(0) === 10) {
+        input = input.slice(1);
+        if (input.length === 0) {
+          return '';
+        }
+      }
+    }
+    if (input.indexOf('\r') === -1) {
+      return input;
+    }
+    if (input.charCodeAt(input.length - 1) === 13) {
+      this.pendingCr = true;
+    }
+    return input.replace(/\r\n?/g, '\n');
   }
 
   private consumeChunk(
@@ -1766,67 +1790,6 @@ export function createSectionedTranslationParser(
   return new SectionedTranslationStreamParser(expectedCount);
 }
 
-export function parseSectionedTranslationStream(
-  raw: string,
-  expectedCount: number,
-): { completed: Record<number, string>; partial?: { index: number; text: string } } {
-  if (expectedCount <= 0) return { completed: {} };
-
-  const cleaned = stripOuterWrappers(raw);
-  const matches = Array.from(cleaned.matchAll(createSectionMarkerRegex()));
-  if (matches.length === 0) {
-    return { completed: {} };
-  }
-
-  const completed: Record<number, string> = {};
-  const seenIndices = new Set<number>();
-
-  for (let i = 0; i < matches.length; i++) {
-    const match = matches[i];
-    const idx = Number(match[1]) - 1;
-    const start = (match.index ?? 0) + match[0].length;
-
-    if (i < matches.length - 1) {
-      const nextIndex = matches[i + 1].index ?? cleaned.length;
-      if (idx >= 0 && idx < expectedCount) {
-        if (!seenIndices.has(idx)) {
-          seenIndices.add(idx);
-          const body = stripSectionWrappers(cleaned.slice(start, nextIndex));
-          if (body) {
-            completed[idx] = body;
-          }
-        }
-      }
-    } else if (idx >= 0 && idx < expectedCount) {
-      if (seenIndices.has(idx)) {
-        return { completed };
-      }
-      seenIndices.add(idx);
-      let tail = cleaned
-        .slice(start)
-        .replace(/^(?:\s*<untrusted_source>\s*(?:\r?\n)?)+/i, '')
-        .trimStart();
-      if (isLeadingPartialTagPrefix(tail, OPENING_WRAPPER_TAGS)) {
-        return { completed };
-      }
-      tail = tail.replace(/(?:^|\r?\n)[ \t]*<{1,3}(?:P\d*>*)?$/, '').trimEnd();
-      const partialMatch = findTrailingClosingTagMatch(tail, tail.length, true);
-      if (partialMatch && !partialMatch.isComplete) {
-        tail = tail.slice(0, tail.length - partialMatch.len);
-      }
-      const strippedEnd = resolveStrippedEnd(tail, tail.length, false);
-      if (strippedEnd < tail.length) {
-        tail = tail.slice(0, strippedEnd);
-      }
-      if (tail) {
-        return { completed, partial: { index: idx, text: tail } };
-      }
-    }
-  }
-
-  return { completed };
-}
-
 function scanSectionMarkers(
   cleaned: string,
   limit: number,
@@ -1884,7 +1847,7 @@ export function finalizeSectionedTranslationStream(
   const limit = Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
   if (limit <= 0) return {};
 
-  const cleaned = stripOuterWrappers(raw).trim();
+  const cleaned = stripOuterWrappers(normalizeLineEndings(raw)).trim();
   const { foundValidMarker, sections } = scanSectionMarkers(cleaned, limit);
   if (foundValidMarker) {
     return sections;
@@ -1908,7 +1871,7 @@ export function finalizeSectionedTranslationDetailed(
   const limit = Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
   if (limit <= 0) return {};
 
-  const cleaned = stripOuterWrappers(raw).trim();
+  const cleaned = stripOuterWrappers(normalizeLineEndings(raw)).trim();
   const { foundValidMarker, sections, conflictedIndices } = scanSectionMarkers(cleaned, limit);
   if (foundValidMarker) {
     return buildSectionMarkerDetailedResult(sections, conflictedIndices);

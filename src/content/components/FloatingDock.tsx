@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PageTranslationMode, StudyTabHash } from '../../shared/types/messages';
 import {
   TRANSLATION_STYLE_OPTIONS,
+  type PreferenceScope,
   type PreferredPageTranslationMode,
   type TranslationStyle,
 } from '../../shared/types/settings';
@@ -14,6 +15,8 @@ export interface FloatingDockProps {
   preferredMode: PreferredPageTranslationMode;
   translationStyle?: TranslationStyle;
   highlightKeyPoints?: boolean;
+  persistScopedPreferences?: boolean;
+  effectivePreferenceScope?: PreferenceScope;
   topRatio: number;
   hasCachedTranslations: boolean;
   isCacheOnlyRestored: boolean;
@@ -28,6 +31,7 @@ export interface FloatingDockProps {
   onSelectMode: (mode: PageTranslationMode) => void;
   onSelectTranslationStyle?: (style: TranslationStyle) => void;
   onToggleHighlightKeyPoints?: (enabled: boolean) => void;
+  onSelectPreferenceScope?: (scope: PreferenceScope) => void;
   onContinueLive: () => void;
   onRetranslate: () => void;
   onOpenArticleSummary?: () => void;
@@ -103,6 +107,8 @@ export function FloatingDock({
   preferredMode: _preferredMode,
   translationStyle = 'standard',
   highlightKeyPoints = true,
+  persistScopedPreferences = true,
+  effectivePreferenceScope = 'global',
   topRatio,
   hasCachedTranslations,
   isCacheOnlyRestored,
@@ -117,6 +123,7 @@ export function FloatingDock({
   onSelectMode,
   onSelectTranslationStyle,
   onToggleHighlightKeyPoints,
+  onSelectPreferenceScope,
   onContinueLive,
   onRetranslate,
   onOpenArticleSummary,
@@ -357,6 +364,15 @@ export function FloatingDock({
     onToggleHighlightKeyPoints?.(!highlightKeyPoints);
   };
 
+  const handleSelectPreferenceScope = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    scope: PreferenceScope,
+  ) => {
+    e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
+    onSelectPreferenceScope?.(scope);
+  };
+
   const handleContinueClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
     if (!isAllowedEvent(e, requireTrustedEvents)) return;
@@ -534,6 +550,36 @@ export function FloatingDock({
                 {highlightKeyPoints ? '已开启' : '已关闭'}
               </button>
             </div>
+
+            {persistScopedPreferences !== false && onSelectPreferenceScope && (
+              <div className="lr-dock-pref-row">
+                <span className="lr-dock-pref-label">偏好范围</span>
+                <div className="lr-dock-mini-seg" role="group" aria-label="偏好作用域切换">
+                  {(
+                    [
+                      { value: 'global', label: '全局', title: '恢复并跟随全局默认翻译偏好' },
+                      { value: 'site', label: '本站', title: '将当前风格与模式固定到本站点' },
+                      { value: 'article', label: '本页', title: '将当前风格与模式固定到当前页面' },
+                    ] as const
+                  ).map((item) => {
+                    const active = effectivePreferenceScope === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        className={`lr-dock-mini-btn ${active ? 'lr-dock-mini-btn--active' : ''}`}
+                        title={item.title}
+                        aria-pressed={active}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={(e) => handleSelectPreferenceScope(e, item.value)}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {isCacheOnlyRestored && uncachedRestoredCount > 0 && (
               <button

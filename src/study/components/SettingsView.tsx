@@ -88,11 +88,17 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         showFloatingDock={sync.settings.showFloatingDock}
         autoRestorePageTranslation={sync.settings.autoRestorePageTranslation}
         hiddenDockDomains={sync.settings.hiddenDockDomains}
+        persistScopedPreferences={sync.settings.persistScopedPreferences ?? true}
+        sitePreferences={sync.settings.sitePreferences}
+        articlePreferences={sync.settings.articlePreferences}
+        proactiveAssistEnabled={sync.settings.proactiveAssistEnabled ?? false}
         onUpdateFields={sync.updateSettingsFields}
         onHighlightKeyPointsChange={sync.setHighlightKeyPointsLocal}
         onTranslationStyleChange={sync.setTranslationStyleLocal}
         onShowFloatingDockChange={sync.setShowFloatingDockLocal}
         onRestoreHiddenDockDomain={sync.handleRestoreHiddenDockDomain}
+        onPersistScopedPreferencesChange={sync.handlePersistScopedPreferencesChange}
+        onClearScopedPreference={sync.handleClearScopedPreference}
         onSave={sync.handleSave}
       />
 

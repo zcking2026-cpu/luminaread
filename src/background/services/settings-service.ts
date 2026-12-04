@@ -4,12 +4,15 @@ import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 import {
   loadAdminSettings,
   loadPublicSettings,
+  normalizeArticlePreferenceKey,
+  normalizeSitePreferenceKey,
   projectContentSettings,
   savePublicSettings,
   setDockDomainHidden,
   setFloatingDockTopRatio,
   setHighlightKeyPoints,
   setPreferredTranslationMode,
+  setScopedPreference,
   setShowFloatingDock,
   setTranslationStyle,
 } from '../../storage/settings-store';
@@ -35,7 +38,8 @@ export type SettingsRuntimeRequest = Extract<
       | 'SET_FLOATING_DOCK_TOP_RATIO'
       | 'SET_TRANSLATION_STYLE'
       | 'SET_HIGHLIGHT_KEY_POINTS'
-      | 'SET_PREFERRED_TRANSLATION_MODE';
+      | 'SET_PREFERRED_TRANSLATION_MODE'
+      | 'SET_SCOPED_PREFERENCE';
   }
 >;
 
@@ -163,5 +167,77 @@ export async function handleSettingsMessage(
 
     case 'SET_PREFERRED_TRANSLATION_MODE':
       return updateBroadcastedSetting(scope, () => setPreferredTranslationMode(message.mode));
+
+    case 'SET_SCOPED_PREFERENCE': {
+      let resolvedScopeKey: string | undefined;
+      if (ctx.kind === 'content') {
+        const stale = await requireContentDocCurrent(ctx);
+        if (stale) {
+          return stale;
+        }
+        if (message.scope === 'site') {
+          const senderHost = normalizeSitePreferenceKey(ctx.origin);
+          if (!senderHost) {
+            return FORBIDDEN_RESPONSE;
+          }
+          if (message.scopeKey !== undefined) {
+            const requestedHost = normalizeSitePreferenceKey(message.scopeKey);
+            if (!requestedHost || requestedHost !== senderHost) {
+              return FORBIDDEN_RESPONSE;
+            }
+          }
+          resolvedScopeKey = senderHost;
+        } else if (message.scope === 'article') {
+          const senderPageUrl = normalizeArticlePreferenceKey(ctx.tabUrl);
+          if (!senderPageUrl) {
+            return FORBIDDEN_RESPONSE;
+          }
+          if (message.scopeKey !== undefined) {
+            const requestedPageUrl = normalizeArticlePreferenceKey(message.scopeKey);
+            if (!requestedPageUrl || requestedPageUrl !== senderPageUrl) {
+              return FORBIDDEN_RESPONSE;
+            }
+          }
+          resolvedScopeKey = senderPageUrl;
+        }
+      } else if (message.scope === 'site') {
+        const normalized = normalizeSitePreferenceKey(message.scopeKey ?? '');
+        if (!normalized) {
+          return {
+            ok: false,
+            error: '站点偏好缺少有效的站点域名标识。',
+            code: 'INVALID_PAYLOAD',
+          };
+        }
+        resolvedScopeKey = normalized;
+      } else if (message.scope === 'article') {
+        const normalized = normalizeArticlePreferenceKey(message.scopeKey ?? '');
+        if (!normalized) {
+          return {
+            ok: false,
+            error: '文章偏好缺少有效的页面地址标识。',
+            code: 'INVALID_PAYLOAD',
+          };
+        }
+        resolvedScopeKey = normalized;
+      }
+
+      const updated = await setScopedPreference({
+        scope: message.scope,
+        ...(resolvedScopeKey !== undefined ? { scopeKey: resolvedScopeKey } : {}),
+        ...(message.translationStyle !== undefined
+          ? { translationStyle: message.translationStyle }
+          : {}),
+        ...(message.preferredTranslationMode !== undefined
+          ? { preferredTranslationMode: message.preferredTranslationMode }
+          : {}),
+        ...(message.clear !== undefined ? { clear: message.clear } : {}),
+      });
+      await broadcastPublicSettingsToTabs(updated);
+      return {
+        ok: true,
+        data: ctx.kind === 'content' ? projectContentSettings(updated, ctx.tabUrl) : updated,
+      };
+    }
   }
 }

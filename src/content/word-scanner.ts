@@ -80,7 +80,12 @@ function isPureWhitespaceGap(content: string, start: number, end: number): boole
   return true;
 }
 
+export interface WordScannerOptions {
+  requireTrustedEvents?: boolean;
+}
+
 export class WordScanner {
+  private readonly requireTrustedEvents: boolean;
   private marks: HTMLElement[] = [];
   private markOriginalText = new WeakMap<HTMLElement, string>();
   private clickHandler: ((payload: WordMarkClickPayload) => void) | null = null;
@@ -95,6 +100,10 @@ export class WordScanner {
   private observer: MutationObserver | null = null;
   private scanRoot: HTMLElement | null = null;
   private isMutatingSelf = false;
+
+  constructor(options?: WordScannerOptions) {
+    this.requireTrustedEvents = options?.requireTrustedEvents ?? false;
+  }
 
   onMarkClick(cb: (payload: WordMarkClickPayload) => void): void {
     this.clickHandler = cb;
@@ -502,6 +511,9 @@ export class WordScanner {
     span.title = 'LuminaRead · 点击冷静回想这个词';
 
     const trigger = (ev: Event) => {
+      if (this.requireTrustedEvents && ev.isTrusted !== true) {
+        return;
+      }
       ev.stopPropagation();
       const containerText =
         span.closest('p, li, blockquote, div, article')?.textContent ?? fallbackContent;
@@ -517,6 +529,9 @@ export class WordScanner {
 
     span.addEventListener('click', trigger);
     span.addEventListener('keydown', (ev) => {
+      if (this.requireTrustedEvents && ev.isTrusted !== true) {
+        return;
+      }
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         trigger(ev);

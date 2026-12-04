@@ -1509,7 +1509,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
         ...s,
         sourceUrl: 'javascript:void(document.cookie)',
       })),
-      learningItems: bundleV2.learningItems.map((li): LearningItem => ({
+      learningItems: bundleV2.learningItems.map((li): ExportBundleV2['learningItems'][number] => ({
         ...li,
         rawSourceUrl: 'javascript:alert(2)',
       })),
@@ -1973,9 +1973,9 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
       }),
     ];
 
-    const v2CanonicalLearningItems: LearningItem[] = [
+    const v2CanonicalLearningItems: ExportBundleV2['learningItems'] = [
       ...v2RemoteWords.flatMap((w) =>
-        w.senses.map((s, idx): LearningItem => ({
+        w.senses.map((s, idx): ExportBundleV2['learningItems'][number] => ({
           id: makeWordSenseItemId(w.id, s.senseId),
           kind: 'word_sense',
           wordId: w.id,
@@ -2015,7 +2015,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
           updatedAt: s.updatedAt,
         })),
       ),
-      ...v2RemoteSentences.map((sent): LearningItem => ({
+      ...v2RemoteSentences.map((sent): ExportBundleV2['learningItems'][number] => ({
         id: makeSentenceItemId(sent.id),
         kind: 'sentence',
         sentenceId: sent.id,
@@ -2801,7 +2801,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     });
 
     // Incoming v2 backup contains ('a', 'b:c') with canonical id 'word_sense:a:b%3Ac'
-    const incomingSenseItem: LearningItem = {
+    const incomingSenseItem: ExportBundleV2['learningItems'][number] = {
       id: collidingKey,
       kind: 'word_sense',
       wordId: 'a',
@@ -3468,7 +3468,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
       dueAt: t0 + 80_000,
     };
 
-    const canonicalWordItem: LearningItem = {
+    const canonicalWordItem: ExportBundleV2['learningItems'][number] = {
       id: makeWordSenseItemId('w-canon-1', 's-canon-2'),
       kind: 'word_sense',
       wordId: 'w-canon-1',
@@ -3512,7 +3512,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     };
 
     const canonicalPuzzle = makeSamplePuzzle('sent-canon-1');
-    const canonicalSentItem: LearningItem = {
+    const canonicalSentItem: ExportBundleV2['learningItems'][number] = {
       id: makeSentenceItemId('sent-canon-1'),
       kind: 'sentence',
       sentenceId: 'sent-canon-1',
@@ -4173,7 +4173,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     expect(localAnchor.word.id).not.toBe(v3WordId);
 
     const collidingIncomingWordId = localBeacon.word.id;
-    const candleItem: LearningItem = {
+    const candleItem: ExportBundleV2['learningItems'][number] = {
       id: makeWordSenseItemId(collidingIncomingWordId, 's-candle-1'),
       kind: 'word_sense',
       wordId: collidingIncomingWordId,

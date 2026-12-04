@@ -1,5 +1,11 @@
 import { initializeFsrsFromLegacy } from '../shared/srs/fsrs';
+import type {
+  TranslationRevisionRecord,
+  UserGlossaryEntry,
+} from '../shared/types/context';
 import {
+  makeConceptDedupeKey,
+  makeConceptItemId,
   makeSentenceDedupeKey,
   makeSentenceItemId,
   makeWordSenseDedupeKey,
@@ -7,6 +13,7 @@ import {
   UNKNOWN_LEARNING_SOURCE_ID,
   type AnyExportBundle,
   type CachedSentencePuzzles,
+  type ConceptLearningPayload,
   type FsrsCardState,
   type ImitationRecord,
   type LearningEvent,
@@ -16,14 +23,18 @@ import {
   type WordSenseLearningPayload,
 } from '../shared/types/learning';
 import type { ImportNotebookResult } from '../shared/types/messages';
+import type { FollowUpMessage } from '../shared/types/models';
 import type { PuzzleType } from '../shared/types/puzzle';
+import { normalizeGlossaryTerm } from '../shared/utils/glossary';
+import { buildRevisionId } from '../shared/utils/revision-anchor';
 import { normalizeLemma } from '../shared/utils/text';
+import { normalizePageUrl } from '../shared/utils/url';
 import {
   validateExportBundleJson,
   validateExportBundleObject,
 } from '../shared/validation/runtime-schemas';
 import { sanitizeHttpUrl } from '../shared/validation/url-security';
-import { getDb } from './db';
+import { getDb, type CacheMetaRecord } from './db';
 import { resolveLearningSourceId } from './learning-repo';
 
 function makeImportId(prefix: string): string {
@@ -36,6 +47,81 @@ function makeImportId(prefix: string): string {
 const PUZZLE_TYPE_KEYS: readonly PuzzleType[] = ['structure', 'nuance', 'pivot'];
 const MAX_MERGED_IMITATIONS_PER_SENTENCE = 50;
 const MAX_DETACHED_TARGET_ID_CHARS = 2048;
+const CACHE_META_KEY = 'singleton';
+
+function defaultCacheMetaForImport(): CacheMetaRecord {
+  return {
+    id: CACHE_META_KEY,
+    nextEpoch: 0,
+    globalClearVersion: 0,
+    clearedEpochsByUrl: {},
+    evictedClearedEpochWatermark: 0,
+    clearedEpochsByUrlAndStyle: {},
+    evictedClearedStyleEpochWatermark: 0,
+    glossaryRevision: 0,
+  };
+}
+
+function mergeFollowUpMessagesForImport(
+  existing: FollowUpMessage[],
+  incoming: FollowUpMessage[],
+): FollowUpMessage[] {
+  if (incoming.length === 0) return existing.map((m) => ({ ...m }));
+  const seen = new Set(existing.map((m) => `${m.role}\u0000${m.createdAt}\u0000${m.content}`));
+  const merged = existing.map((m) => ({ ...m }));
+  for (const msg of incoming) {
+    const key = `${msg.role}\u0000${msg.createdAt}\u0000${msg.content}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push({ ...msg });
+    }
+  }
+  return merged;
+}
+
+function normalizeGlossaryScopeKeyForImport(
+  scope: UserGlossaryEntry['scope'],
+  rawScopeKey: string,
+): string | null {
+  if (scope === 'global') return '';
+  const safe = sanitizeHttpUrl(rawScopeKey);
+  if (!safe) return null;
+  if (scope === 'site') {
+    try {
+      const parsed = new URL(safe);
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
+        return null;
+      }
+      return parsed.origin.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  const normalized = normalizePageUrl(safe);
+  return normalized || null;
+}
+
+function glossaryEntriesEqual(a: UserGlossaryEntry, b: UserGlossaryEntry): boolean {
+  if (
+    a.sourceTerm !== b.sourceTerm ||
+    a.normalizedSourceTerm !== b.normalizedSourceTerm ||
+    a.targetTranslation !== b.targetTranslation ||
+    a.domain !== b.domain ||
+    a.scope !== b.scope ||
+    a.scopeKey !== b.scopeKey ||
+    a.source !== b.source ||
+    a.confirmed !== b.confirmed ||
+    (a.notes ?? '') !== (b.notes ?? '') ||
+    a.updatedAt !== b.updatedAt
+  ) {
+    return false;
+  }
+  if (a.alternatives.length !== b.alternatives.length) return false;
+  for (let i = 0; i < a.alternatives.length; i += 1) {
+    if (a.alternatives[i] !== b.alternatives[i]) return false;
+  }
+  return true;
+}
 
 function fnv1a32Hex(input: string, seed: number): string {
   let hash = seed >>> 0;
@@ -379,6 +465,41 @@ interface RestoreSentenceInput {
   updatedAt: number;
 }
 
+interface RestoreConceptInput {
+  incomingItemId: string;
+  rawSourceUrl: string;
+  sourceTitle: string;
+  payload: ConceptLearningPayload;
+  fsrs: FsrsCardState;
+  masteryLevel: number;
+  dueAt: number | null;
+  muted: boolean;
+  reviewCount: number;
+  lastReviewedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+function cloneConceptPayload(p: ConceptLearningPayload): ConceptLearningPayload {
+  const conceptName = p.conceptName.trim().replace(/\s+/g, ' ');
+  const normalizedName = (p.normalizedName || conceptName).trim().replace(/\s+/g, ' ').toLowerCase();
+  return {
+    kind: 'concept',
+    conceptName,
+    normalizedName,
+    domain: p.domain,
+    definition: p.definition,
+    plainExplanation: p.plainExplanation,
+    practicalRole: p.practicalRole,
+    examples: [...p.examples],
+    misconceptions: [...p.misconceptions],
+    relatedConcepts: [...p.relatedConcepts],
+    surroundingParagraph: p.surroundingParagraph,
+    followUpHistory: p.followUpHistory.map((m) => ({ ...m })),
+    ...(p.userNote !== undefined ? { userNote: p.userNote } : {}),
+  };
+}
+
 function cloneWordSensePayload(p: WordSenseLearningPayload): WordSenseLearningPayload {
   return {
     kind: 'word_sense',
@@ -423,12 +544,14 @@ function cloneSentencePayload(
 function buildRestoreInputs(bundle: AnyExportBundle): {
   wordGroups: RestoreWordGroupInput[];
   sentences: RestoreSentenceInput[];
+  concepts: RestoreConceptInput[];
 } {
-  // For v2 bundles, canonical learningItems is always the sole source of truth,
+  // For v2 and v3 bundles, canonical learningItems is always the sole source of truth,
   // including when empty (never fall back to compatibility words/sentences projections).
-  if (bundle.version === 2) {
+  if (bundle.version === 2 || bundle.version === 3) {
     const wordGroupsMap = new Map<string, LearningItem[]>();
     const sentenceItems: LearningItem[] = [];
+    const conceptItems: LearningItem[] = [];
 
     for (const item of bundle.learningItems) {
       if (item.kind === 'word_sense') {
@@ -441,6 +564,8 @@ function buildRestoreInputs(bundle: AnyExportBundle): {
         }
       } else if (item.kind === 'sentence') {
         sentenceItems.push(item);
+      } else if (item.kind === 'concept' && bundle.version === 3) {
+        conceptItems.push(item);
       }
     }
 
@@ -536,7 +661,25 @@ function buildRestoreInputs(bundle: AnyExportBundle): {
       };
     });
 
-    return { wordGroups, sentences };
+    const concepts: RestoreConceptInput[] = conceptItems.map((it) => {
+      const payload = cloneConceptPayload(it.payload as ConceptLearningPayload);
+      return {
+        incomingItemId: it.id,
+        rawSourceUrl: sanitizeHttpUrl(it.rawSourceUrl) ?? '',
+        sourceTitle: it.sourceTitle,
+        payload,
+        fsrs: { ...it.fsrs },
+        masteryLevel: it.masteryLevel,
+        dueAt: it.dueAt,
+        muted: it.muted,
+        reviewCount: it.reviewCount,
+        ...(it.lastReviewedAt !== undefined ? { lastReviewedAt: it.lastReviewedAt } : {}),
+        createdAt: it.createdAt,
+        updatedAt: it.updatedAt,
+      };
+    });
+
+    return { wordGroups, sentences, concepts };
   }
 
   const wordGroups: RestoreWordGroupInput[] = [];
@@ -646,7 +789,7 @@ function buildRestoreInputs(bundle: AnyExportBundle): {
     };
   });
 
-  return { wordGroups, sentences };
+  return { wordGroups, sentences, concepts: [] };
 }
 
 async function importValidatedBundleAtomic(
@@ -654,14 +797,30 @@ async function importValidatedBundleAtomic(
   sanitizedUrlsCount: number,
 ): Promise<ImportNotebookResult> {
   const db = await getDb();
-  const tx = db.transaction(['learningItems', 'learningSources', 'learningEvents'], 'readwrite');
+  const tx = db.transaction(
+    [
+      'learningItems',
+      'learningSources',
+      'learningEvents',
+      'userGlossary',
+      'translationRevisions',
+      'cacheMeta',
+    ],
+    'readwrite',
+  );
   const itemStore = tx.objectStore('learningItems');
   const sourceStore = tx.objectStore('learningSources');
   const eventStore = tx.objectStore('learningEvents');
+  const glossaryStore = tx.objectStore('userGlossary');
+  const revisionStore = tx.objectStore('translationRevisions');
+  const metaStore = tx.objectStore('cacheMeta');
 
   let wordsAdded = 0;
   let wordsMerged = 0;
   let sentencesAdded = 0;
+  let conceptsAdded = 0;
+  let glossaryMerged = 0;
+  let revisionsMerged = 0;
 
   try {
     const { existingItems, existingEvents } = await normalizeLegacyV4StoreKeys(
@@ -672,6 +831,7 @@ async function importValidatedBundleAtomic(
     const existingWordIds = new Set<string>();
     const existingSentenceByDedupe = new Map<string, LearningItem>();
     const existingSentenceIds = new Set<string>();
+    const existingConceptByDedupe = new Map<string, LearningItem>();
     const liveLocalItemIds = new Set<string>();
     const liveLocalWordIds = new Set<string>();
     const liveLocalSentenceIds = new Set<string>();
@@ -703,6 +863,8 @@ async function importValidatedBundleAtomic(
       } else if (item.kind === 'sentence') {
         existingSentenceByDedupe.set(item.dedupeKey, item);
         if (item.sentenceId) existingSentenceIds.add(item.sentenceId);
+      } else if (item.kind === 'concept') {
+        existingConceptByDedupe.set(item.dedupeKey, item);
       }
     }
 
@@ -747,7 +909,11 @@ async function importValidatedBundleAtomic(
       }
     }
 
-    const { wordGroups, sentences: restoreSentences } = buildRestoreInputs(bundle);
+    const {
+      wordGroups,
+      sentences: restoreSentences,
+      concepts: restoreConcepts,
+    } = buildRestoreInputs(bundle);
 
     const incomingItemIdToResolved = new Map<
       string,
@@ -1021,6 +1187,77 @@ async function importValidatedBundleAtomic(
       sentencesAdded += 1;
     }
 
+    for (const concept of restoreConcepts) {
+      const dedupeKey = makeConceptDedupeKey(
+        concept.payload.normalizedName,
+        concept.rawSourceUrl,
+      );
+      const existingMatch = existingConceptByDedupe.get(dedupeKey);
+      if (existingMatch) {
+        if (concept.updatedAt > existingMatch.updatedAt) {
+          const prevPayload = existingMatch.payload as ConceptLearningPayload;
+          const mergedFollowUp = mergeFollowUpMessagesForImport(
+            prevPayload.followUpHistory,
+            concept.payload.followUpHistory,
+          );
+          const updatedConcept: LearningItem = {
+            ...existingMatch,
+            sourceTitle: concept.sourceTitle || existingMatch.sourceTitle,
+            payload: {
+              ...cloneConceptPayload(concept.payload),
+              followUpHistory: mergedFollowUp,
+            },
+            fsrs: { ...concept.fsrs },
+            masteryLevel: concept.masteryLevel,
+            dueAt: concept.dueAt,
+            muted: concept.muted,
+            reviewCount: Math.max(existingMatch.reviewCount, concept.reviewCount),
+            ...(concept.lastReviewedAt !== undefined
+              ? { lastReviewedAt: concept.lastReviewedAt }
+              : existingMatch.lastReviewedAt !== undefined
+                ? { lastReviewedAt: existingMatch.lastReviewedAt }
+                : {}),
+            createdAt: Math.min(existingMatch.createdAt, concept.createdAt),
+            updatedAt: concept.updatedAt,
+          };
+          await itemStore.put(updatedConcept);
+          existingConceptByDedupe.set(dedupeKey, updatedConcept);
+        }
+        continue;
+      }
+
+      let targetItemId =
+        concept.incomingItemId.startsWith('concept:') &&
+        concept.incomingItemId.length > 'concept:'.length
+          ? concept.incomingItemId
+          : makeConceptItemId(makeImportId('concept'));
+      while (liveLocalItemIds.has(targetItemId)) {
+        targetItemId = makeConceptItemId(makeImportId('concept'));
+      }
+      const sourceId = resolveLearningSourceId(concept.rawSourceUrl);
+      const item: LearningItem = {
+        id: targetItemId,
+        kind: 'concept',
+        sourceId,
+        rawSourceUrl: concept.rawSourceUrl,
+        sourceTitle: concept.sourceTitle,
+        dedupeKey,
+        payload: cloneConceptPayload(concept.payload),
+        fsrs: { ...concept.fsrs },
+        masteryLevel: concept.masteryLevel,
+        dueAt: concept.dueAt,
+        muted: concept.muted,
+        reviewCount: concept.reviewCount,
+        ...(concept.lastReviewedAt !== undefined ? { lastReviewedAt: concept.lastReviewedAt } : {}),
+        createdAt: concept.createdAt,
+        updatedAt: concept.updatedAt,
+      };
+      await itemStore.put(item);
+      trackLiveItem(item);
+      existingConceptByDedupe.set(dedupeKey, item);
+      conceptsAdded += 1;
+    }
+
     // Merge existing, item-derived, and v2 learningSources metadata deterministically,
     // recomputing exact itemCount from final stored learningItems inside this transaction.
     const finalItems = await itemStore.getAll();
@@ -1049,7 +1286,7 @@ async function importValidatedBundleAtomic(
     const existingSources = await sourceStore.getAll();
     const existingSourceMap = new Map(existingSources.map((src) => [src.id, src]));
     const incomingSourceMap = new Map<string, LearningSource>();
-    if (bundle.version === 2) {
+    if (bundle.version === 2 || bundle.version === 3) {
       for (const src of bundle.learningSources) {
         if (src.id !== UNKNOWN_LEARNING_SOURCE_ID && !src.normalizedUrl) {
           continue;
@@ -1109,9 +1346,9 @@ async function importValidatedBundleAtomic(
       await sourceStore.put(mergedSource);
     }
 
-    // Restore non-conflicting v2 learningEvents atomically, remapping linked item references
+    // Restore non-conflicting v2/v3 learningEvents atomically, remapping linked item references
     // and isolating detached historical events whose stale IDs collide with live local items
-    if (bundle.version === 2 && bundle.learningEvents.length > 0) {
+    if ((bundle.version === 2 || bundle.version === 3) && bundle.learningEvents.length > 0) {
       const detachedTargetBySource = new Map<string, string>();
       const usedDetachedTargets = new Set<string>();
       for (const evt of bundle.learningEvents) {
@@ -1198,6 +1435,167 @@ async function importValidatedBundleAtomic(
       }
     }
 
+    // Restore/merge v3 userGlossary atomically (honoring confirmed user entries & newer updatedAt)
+    if (bundle.version === 3 && bundle.userGlossary.length > 0) {
+      const existingGlossary = await glossaryStore.getAll();
+      const existingById = new Map<string, UserGlossaryEntry>();
+      const existingBySemKey = new Map<string, UserGlossaryEntry>();
+      for (const entry of existingGlossary) {
+        existingById.set(entry.id, entry);
+        existingBySemKey.set(
+          `${entry.scope}\u0000${entry.scopeKey}\u0000${entry.normalizedSourceTerm}`,
+          entry,
+        );
+      }
+
+      let glossaryChanged = false;
+      for (const incoming of bundle.userGlossary) {
+        const scopeKey = normalizeGlossaryScopeKeyForImport(incoming.scope, incoming.scopeKey);
+        if (scopeKey === null) {
+          continue;
+        }
+        const sourceTerm = incoming.sourceTerm.trim().replace(/\s+/g, ' ');
+        const normalizedSourceTerm = normalizeGlossaryTerm(
+          incoming.normalizedSourceTerm || sourceTerm,
+        );
+        if (!sourceTerm || !normalizedSourceTerm) {
+          continue;
+        }
+        const semKey = `${incoming.scope}\u0000${scopeKey}\u0000${normalizedSourceTerm}`;
+        const normalizedIncoming: UserGlossaryEntry = {
+          id: incoming.id,
+          sourceTerm,
+          normalizedSourceTerm,
+          targetTranslation: incoming.targetTranslation.trim(),
+          alternatives: incoming.alternatives.map((a) => a.trim()).filter(Boolean),
+          domain: incoming.domain,
+          scope: incoming.scope,
+          scopeKey,
+          source: incoming.source,
+          confirmed: incoming.confirmed,
+          ...(incoming.notes !== undefined && incoming.notes.trim()
+            ? { notes: incoming.notes.trim() }
+            : {}),
+          createdAt: incoming.createdAt,
+          updatedAt: incoming.updatedAt,
+        };
+
+        const existing = existingBySemKey.get(semKey);
+        if (!existing) {
+          let targetId = normalizedIncoming.id;
+          while (existingById.has(targetId)) {
+            targetId = makeImportId('gloss');
+          }
+          const toPut: UserGlossaryEntry = {
+            ...normalizedIncoming,
+            id: targetId,
+          };
+          await glossaryStore.put(toPut);
+          existingById.set(toPut.id, toPut);
+          existingBySemKey.set(semKey, toPut);
+          glossaryMerged += 1;
+          glossaryChanged = true;
+          continue;
+        }
+
+        if (glossaryEntriesEqual(existing, { ...normalizedIncoming, id: existing.id })) {
+          continue;
+        }
+        // Honor confirmed local user entry over unconfirmed incoming entry
+        if (existing.confirmed && !normalizedIncoming.confirmed) {
+          continue;
+        }
+        const shouldReplace =
+          (!existing.confirmed && normalizedIncoming.confirmed) ||
+          normalizedIncoming.updatedAt > existing.updatedAt;
+        if (!shouldReplace) {
+          continue;
+        }
+
+        const mergedEntry: UserGlossaryEntry = {
+          ...normalizedIncoming,
+          id: existing.id,
+          createdAt: Math.min(existing.createdAt, normalizedIncoming.createdAt),
+        };
+        await glossaryStore.put(mergedEntry);
+        existingById.set(mergedEntry.id, mergedEntry);
+        existingBySemKey.set(semKey, mergedEntry);
+        glossaryMerged += 1;
+        glossaryChanged = true;
+      }
+
+      if (glossaryChanged) {
+        const existingMeta = await metaStore.get(CACHE_META_KEY);
+        const prevRev =
+          typeof existingMeta?.glossaryRevision === 'number' &&
+          Number.isFinite(existingMeta.glossaryRevision)
+            ? existingMeta.glossaryRevision
+            : 0;
+        await metaStore.put({
+          ...(existingMeta ?? defaultCacheMetaForImport()),
+          glossaryRevision: prevRev + 1,
+        });
+      }
+    }
+
+    // Restore/merge v3 translationRevisions atomically by id / canonical occurrence key, keeping newer updatedAt
+    if (bundle.version === 3 && bundle.translationRevisions.length > 0) {
+      const existingRevisions = await revisionStore.getAll();
+      const existingById = new Map<string, TranslationRevisionRecord>();
+      const existingByCanonical = new Map<string, TranslationRevisionRecord>();
+      for (const rev of existingRevisions) {
+        existingById.set(rev.id, rev);
+        const normUrl = normalizePageUrl(rev.pageUrl);
+        if (normUrl) {
+          existingByCanonical.set(buildRevisionId(normUrl, rev.style, rev.occurrenceKey), rev);
+        }
+      }
+
+      for (const incoming of bundle.translationRevisions) {
+        const safeUrl = sanitizeHttpUrl(incoming.pageUrl);
+        const normalizedPageUrl = safeUrl ? normalizePageUrl(safeUrl) : '';
+        if (!normalizedPageUrl) {
+          continue;
+        }
+        const canonicalId = buildRevisionId(
+          normalizedPageUrl,
+          incoming.style,
+          incoming.occurrenceKey,
+        );
+        const existing = existingById.get(incoming.id) ?? existingByCanonical.get(canonicalId);
+
+        if (!existing) {
+          let targetId = incoming.id;
+          if (existingById.has(targetId)) {
+            targetId = canonicalId;
+          }
+          const toPut: TranslationRevisionRecord = {
+            ...incoming,
+            id: targetId,
+            pageUrl: normalizedPageUrl,
+          };
+          await revisionStore.put(toPut);
+          existingById.set(toPut.id, toPut);
+          existingByCanonical.set(canonicalId, toPut);
+          revisionsMerged += 1;
+          continue;
+        }
+
+        if (incoming.updatedAt > existing.updatedAt) {
+          const updatedRev: TranslationRevisionRecord = {
+            ...incoming,
+            id: existing.id,
+            pageUrl: normalizedPageUrl,
+            createdAt: Math.min(existing.createdAt, incoming.createdAt),
+          };
+          await revisionStore.put(updatedRev);
+          existingById.set(updatedRev.id, updatedRev);
+          existingByCanonical.set(canonicalId, updatedRev);
+          revisionsMerged += 1;
+        }
+      }
+    }
+
     await tx.done;
   } catch (err) {
     try {
@@ -1207,6 +1605,19 @@ async function importValidatedBundleAtomic(
     }
     await tx.done.catch(() => {});
     throw err;
+  }
+
+  if (bundle.version === 3) {
+    return {
+      wordsAdded,
+      wordsMerged,
+      sentencesAdded,
+      sanitizedUrlsCount,
+      conceptsAdded,
+      glossaryMerged,
+      revisionsMerged,
+      detectedVersion: 3,
+    };
   }
 
   return {
@@ -1224,6 +1635,8 @@ export async function importBundleFromJson(rawJson: string): Promise<ImportNoteb
   }
   return importValidatedBundleAtomic(res.value.bundle, res.value.sanitizedUrlsCount);
 }
+
+export const importNotebookBundle = importBundleFromJson;
 
 export async function importBundle(
   bundle: AnyExportBundle,

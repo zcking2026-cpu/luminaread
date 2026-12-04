@@ -38,6 +38,18 @@ export interface ContentAppProps extends TranslatorCallbackProps {
   registerMarkClickHandler: (cb: (payload: WordMarkClickPayload) => void) => void;
 }
 
+const SELECTION_TRIGGER_KEYS = new Set([
+  'Shift',
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+]);
+
 function mapSelectionKindToBubbleMode(kind: SelectionKind): BubbleMode {
   return kind === 'sentence' || kind === 'paragraph' ? 'sentence' : 'word';
 }
@@ -100,6 +112,7 @@ export function ContentApp(props: ContentAppProps) {
     setPreferredTranslationModeSetting: settingsSync.setPreferredTranslationModeSetting,
     commitTranslationStyleRpc: settingsSync.commitTranslationStyleRpc,
     setHighlightKeyPointsSetting: settingsSync.setHighlightKeyPointsSetting,
+    setScopedPreferenceSetting: settingsSync.setScopedPreferenceSetting,
   });
 
   const handleBeforeOpenEncounter = useCallback(() => {
@@ -210,23 +223,43 @@ export function ContentApp(props: ContentAppProps) {
   );
 
   useEffect(() => {
-    const onMouseUp = (e: MouseEvent) => {
-      const target = e.target as Node | null;
+    let touchTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const refreshTrigger = (target: Node | null) => {
       if (target instanceof Element && target.closest('#luminaread-root')) return;
       if (!settingsSync.settings.showSelectionTrigger) {
         setSelectionTrigger(null);
         return;
       }
       const snap = captureSelectionSnapshot(document);
-      if (snap && snap.text.length >= 2) {
-        setSelectionTrigger(snap);
-      } else {
-        setSelectionTrigger(null);
+      setSelectionTrigger(snap && snap.text.length >= 2 ? snap : null);
+    };
+
+    const onMouseUp = (e: MouseEvent) => refreshTrigger(e.target as Node | null);
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (SELECTION_TRIGGER_KEYS.has(e.key)) {
+        refreshTrigger(e.target as Node | null);
       }
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      const target = e.target as Node | null;
+      if (target instanceof Element && target.closest('#luminaread-root')) return;
+      if (touchTimer) clearTimeout(touchTimer);
+      touchTimer = setTimeout(() => {
+        touchTimer = null;
+        refreshTrigger(target);
+      }, 60);
     };
 
     document.addEventListener('mouseup', onMouseUp);
-    return () => document.removeEventListener('mouseup', onMouseUp);
+    document.addEventListener('keyup', onKeyUp);
+    document.addEventListener('touchend', onTouchEnd);
+    return () => {
+      if (touchTimer) clearTimeout(touchTimer);
+      document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('keyup', onKeyUp);
+      document.removeEventListener('touchend', onTouchEnd);
+    };
   }, [settingsSync.settings.showSelectionTrigger]);
 
   useContentCommands({
@@ -280,6 +313,8 @@ export function ContentApp(props: ContentAppProps) {
           preferredMode={settings.preferredTranslationMode}
           translationStyle={settings.translationStyle}
           highlightKeyPoints={settings.highlightKeyPoints}
+          persistScopedPreferences={settings.persistScopedPreferences}
+          effectivePreferenceScope={settings.effectivePreferenceScope}
           topRatio={settings.floatingDockTopRatio}
           hasCachedTranslations={translation.hasCachedTranslations}
           isCacheOnlyRestored={translation.isCacheOnlyRestored}
@@ -293,6 +328,7 @@ export function ContentApp(props: ContentAppProps) {
           onSelectMode={translation.applyTranslationMode}
           onSelectTranslationStyle={(style) => void translation.handleSelectTranslationStyle(style)}
           onToggleHighlightKeyPoints={translation.handleToggleHighlightKeyPoints}
+          onSelectPreferenceScope={(scope) => void translation.handleSelectPreferenceScope(scope)}
           onContinueLive={translation.handleContinueLive}
           onRetranslate={() => void translation.handleRetranslate()}
           onOpenArticleSummary={() => setSummaryOpen(true)}
@@ -315,6 +351,7 @@ export function ContentApp(props: ContentAppProps) {
         summaryOpen={summaryOpen}
         feedbackModal={translation.feedbackModal}
         unappliedRevisions={translation.unappliedRevisions}
+        glossaryEntries={translation.glossaryEntries}
         getLiveBlockDescriptors={translation.getLiveBlockDescriptors}
         syncPageUrlIfChanged={nav.syncPageUrlIfChanged}
         isPageStillCurrent={nav.isPageStillCurrent}

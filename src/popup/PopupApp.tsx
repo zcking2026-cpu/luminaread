@@ -11,6 +11,7 @@ import {
   TRANSLATION_STYLE_OPTIONS,
   isValidTranslationStyle,
   type AdminSettingsView,
+  type PreferredPageTranslationMode,
   type PublicSettings,
   type TranslationStyle,
 } from '../shared/types/settings';
@@ -31,6 +32,22 @@ interface Stats {
   senseCount: number;
   sentenceCount: number;
   dueSentenceCount: number;
+  dueWordCount?: number;
+  conceptCount?: number;
+}
+
+function getUsageSourceLabel(source: PageUsageSummary['usageSource']): string | null {
+  switch (source) {
+    case 'api':
+      return '实测';
+    case 'estimated':
+      return '估算';
+    case 'mixed':
+      return '混合';
+    case 'none':
+    default:
+      return null;
+  }
 }
 
 function isRestrictedUrl(url?: string): boolean {
@@ -80,6 +97,22 @@ function mergeAdminSettings(
       typeof incoming.highlightKeyPoints === 'boolean'
         ? incoming.highlightKeyPoints
         : prev.highlightKeyPoints,
+    persistScopedPreferences:
+      typeof incoming.persistScopedPreferences === 'boolean'
+        ? incoming.persistScopedPreferences
+        : prev.persistScopedPreferences,
+    sitePreferences:
+      incoming.sitePreferences && typeof incoming.sitePreferences === 'object'
+        ? incoming.sitePreferences
+        : prev.sitePreferences,
+    articlePreferences:
+      incoming.articlePreferences && typeof incoming.articlePreferences === 'object'
+        ? incoming.articlePreferences
+        : prev.articlePreferences,
+    proactiveAssistEnabled:
+      typeof incoming.proactiveAssistEnabled === 'boolean'
+        ? incoming.proactiveAssistEnabled
+        : prev.proactiveAssistEnabled,
     siteAutoAttach: incoming.siteAutoAttach
       ? {
           allSites:
@@ -111,7 +144,10 @@ export function PopupApp() {
     senseCount: 0,
     sentenceCount: 0,
     dueSentenceCount: 0,
+    dueWordCount: 0,
+    conceptCount: 0,
   });
+  const [retranslating, setRetranslating] = useState(false);
   const [activeTabId, setActiveTabId] = useState<number | null>(null);
   const [restricted, setRestricted] = useState(false);
   const [, setContentMounted] = useState(false);
@@ -293,6 +329,12 @@ export function PopupApp() {
 
   const isDomainMuted = domain ? settings.mutedDomains.includes(domain) : false;
   const isDockDomainHidden = domain ? settings.hiddenDockDomains.includes(domain) : false;
+  const currentSitePreference = domain ? settings.sitePreferences?.[domain] : undefined;
+  const hasSitePreference = Boolean(
+    currentSitePreference &&
+      (currentSitePreference.translationStyle !== undefined ||
+        currentSitePreference.preferredTranslationMode !== undefined),
+  );
 
   const activeTabOriginPattern =
     permissionState?.activeTabOrigin ?? normalizeOriginPattern(pageUrl);
@@ -584,6 +626,115 @@ export function PopupApp() {
     }
   };
 
+  const handleRetranslatePage = async () => {
+    if (!activeTabId || restricted || !pageUrl || retranslating) return;
+    setActionNotice(null);
+    setRetranslating(true);
+    try {
+      await sendBgMessage({
+        type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+        pageUrl,
+        expectedPageUrl: pageUrl,
+        translationStyle: settings.translationStyle,
+        ...(settings.activeProviderFingerprint
+          ? { expectedProviderFingerprint: settings.activeProviderFingerprint }
+          : {}),
+        expectedProfileGeneration: settings.profileGeneration,
+        targetTabId: activeTabId,
+      });
+    } catch {
+      setActionNotice('清除本页缓存失败，请重试。');
+      setRetranslating(false);
+      return;
+    }
+
+    const targetMode: PreferredPageTranslationMode =
+      translationMode === 'off' ? settings.preferredTranslationMode : translationMode;
+
+    try {
+      if (!contentMountedRef.current) {
+        const mounted = await ensureContentMounted(activeTabId);
+        if (!mounted) {
+          setActionNotice('已清除本页缓存，但无法连接当前页面脚本，请刷新页面后重试。');
+          return;
+        }
+      }
+
+      const activateFresh = async () => {
+        if (translationMode !== 'off') {
+          await chrome.tabs.sendMessage(activeTabId, {
+            type: 'SET_TRANSLATION_MODE',
+            mode: 'off',
+          });
+        }
+        return (await chrome.tabs.sendMessage(activeTabId, {
+          type: 'SET_TRANSLATION_MODE',
+          mode: targetMode,
+        })) as { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      };
+
+      let res: { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      try {
+        res = await activateFresh();
+      } catch {
+        contentMountedRef.current = false;
+        setContentMounted(false);
+        const remounted = await ensureContentMounted(activeTabId);
+        if (!remounted) {
+          setActionNotice('已清除本页缓存，但无法连接当前页面翻译脚本，请刷新页面后重试。');
+          return;
+        }
+        res = (await chrome.tabs.sendMessage(activeTabId, {
+          type: 'SET_TRANSLATION_MODE',
+          mode: targetMode,
+        })) as { ok?: boolean; mode?: PageTranslationMode } | undefined;
+      }
+
+      setTranslationMode(res?.mode ?? targetMode);
+      setIsCacheOnlyRestored(false);
+      setUncachedRestoredCount(0);
+      setActionNotice('已清除本页缓存并重新开始翻译。');
+    } catch {
+      contentMountedRef.current = false;
+      setContentMounted(false);
+      setActionNotice('已清除本页缓存，但重新启动翻译失败，请刷新页面后重试。');
+    } finally {
+      setRetranslating(false);
+    }
+  };
+
+  const handleToggleSitePreference = async () => {
+    if (!domain || restricted || settings.persistScopedPreferences === false) return;
+    setActionNotice(null);
+    const reqVersion = settingsVersionRef.current;
+    try {
+      if (hasSitePreference) {
+        const next = await sendBgMessage<PublicSettings>({
+          type: 'SET_SCOPED_PREFERENCE',
+          scope: 'site',
+          scopeKey: domain,
+          clear: true,
+        });
+        applyGuardedSettingsResponse(next, reqVersion);
+        setActionNotice(`已清除 ${domain} 的本站偏好，恢复跟随全局设置。`);
+      } else {
+        const effectivePreferredMode: PreferredPageTranslationMode =
+          translationMode === 'off' ? settings.preferredTranslationMode : translationMode;
+        const next = await sendBgMessage<PublicSettings>({
+          type: 'SET_SCOPED_PREFERENCE',
+          scope: 'site',
+          scopeKey: domain,
+          translationStyle: settings.translationStyle,
+          preferredTranslationMode: effectivePreferredMode,
+        });
+        applyGuardedSettingsResponse(next, reqVersion);
+        setActionNotice(`已将当前风格与模式固定为 ${domain} 的本站偏好。`);
+      }
+    } catch {
+      setActionNotice('保存本站偏好失败，请重试。');
+    }
+  };
+
   const handleToggleFloatingDock = async () => {
     const reqVersion = settingsVersionRef.current;
     try {
@@ -610,29 +761,39 @@ export function PopupApp() {
 
   const handleToggleDomainMute = async () => {
     if (!domain) return;
+    setActionNotice(null);
     const reqVersion = settingsVersionRef.current;
     const nextMuted = isDomainMuted
       ? settings.mutedDomains.filter((d) => d !== domain)
       : [...settings.mutedDomains, domain];
-    const next = await sendBgMessage<AdminSettingsView>({
-      type: 'SAVE_SETTINGS',
-      patch: { mutedDomains: nextMuted },
-    });
-    applyGuardedSettingsResponse(next, reqVersion);
-    if (activeTabId && !restricted && contentMountedRef.current) {
-      await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
+    try {
+      const next = await sendBgMessage<AdminSettingsView>({
+        type: 'SAVE_SETTINGS',
+        patch: { mutedDomains: nextMuted },
+      });
+      applyGuardedSettingsResponse(next, reqVersion);
+      if (activeTabId && !restricted && contentMountedRef.current) {
+        await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
+      }
+    } catch {
+      setActionNotice('更新本站点旧词重遇静音状态失败，请重试。');
     }
   };
 
   const handleToggleGlobalDnd = async () => {
+    setActionNotice(null);
     const reqVersion = settingsVersionRef.current;
-    const next = await sendBgMessage<AdminSettingsView>({
-      type: 'SAVE_SETTINGS',
-      patch: { globalDoNotDisturb: !settings.globalDoNotDisturb },
-    });
-    applyGuardedSettingsResponse(next, reqVersion);
-    if (activeTabId && !restricted && contentMountedRef.current) {
-      await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
+    try {
+      const next = await sendBgMessage<AdminSettingsView>({
+        type: 'SAVE_SETTINGS',
+        patch: { globalDoNotDisturb: !settings.globalDoNotDisturb },
+      });
+      applyGuardedSettingsResponse(next, reqVersion);
+      if (activeTabId && !restricted && contentMountedRef.current) {
+        await chrome.tabs.sendMessage(activeTabId, { type: 'REFRESH_WORD_SCAN' }).catch(() => {});
+      }
+    } catch {
+      setActionNotice('更新全局安静勿扰状态失败，请重试。');
     }
   };
 
@@ -640,8 +801,12 @@ export function PopupApp() {
     shortcuts.find((s) => s.name === 'open-dialog-bubble')?.shortcut ?? 'Alt+Q';
   const toggleBilingualShortcut =
     shortcuts.find((s) => s.name === 'toggle-bilingual')?.shortcut ?? 'Alt+T';
+  const activeProvider = settings.fastTranslationProvider ?? settings.primaryProvider;
   const modelPillLabel =
-    settings.activeModelLabel || settings.primaryProvider.model || '未配置模型';
+    settings.activeModelLabel || activeProvider.model || settings.primaryProvider.model || '未配置模型';
+  const usageSourceLabel = getUsageSourceLabel(pageUsage.usageSource);
+  const dueWordCount = typeof stats.dueWordCount === 'number' ? stats.dueWordCount : 0;
+  const conceptCount = typeof stats.conceptCount === 'number' ? stats.conceptCount : 0;
 
   return (
     <div className="popup-shell" data-theme={settings.theme}>
@@ -650,7 +815,7 @@ export function PopupApp() {
           <span className="popup-dot" />
           <span>LuminaRead</span>
         </div>
-        <span className="popup-model-pill" title={settings.primaryProvider.baseUrl}>
+        <span className="popup-model-pill" title={activeProvider.baseUrl}>
           {modelPillLabel}
         </span>
       </header>
@@ -763,7 +928,17 @@ export function PopupApp() {
 
           <div className="popup-usage-card" aria-label="本页用量">
             <div className="popup-usage-head">
-              <span>本页用量</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span>本页用量</span>
+                {usageSourceLabel && (
+                  <span
+                    className="popup-model-pill"
+                    style={{ padding: '0 6px', fontSize: 10.5 }}
+                  >
+                    {usageSourceLabel}
+                  </span>
+                )}
+              </span>
               <span className="popup-usage-cost">
                 {formatPricingCostLabel(pageUsage.estimatedCostUsd, pageUsage.pricingStatus)}
               </span>
@@ -772,7 +947,36 @@ export function PopupApp() {
               <span>{formatTokenCount(pageUsage.totalTokens)} tok</span>
               <span>缓存命中 {pageUsage.cacheHitCount} 段</span>
             </div>
+            {pageUsage.unknownOutcomeCount > 0 && (
+              <div className="popup-inline-notice" style={{ marginTop: 4 }}>
+                含 {pageUsage.unknownOutcomeCount} 次中断估算
+              </div>
+            )}
           </div>
+
+          <button
+            type="button"
+            className="popup-toggle"
+            disabled={!pageUrl || retranslating}
+            onClick={() => void handleRetranslatePage()}
+          >
+            <span>{retranslating ? '正在清缓存并重译…' : '清本页缓存并重译'}</span>
+            <span className="popup-toggle-meta">刷新译文</span>
+          </button>
+
+          {domain && settings.persistScopedPreferences !== false && (
+            <button
+              type="button"
+              className={`popup-toggle ${hasSitePreference ? 'popup-toggle--on' : ''}`}
+              aria-pressed={hasSitePreference}
+              onClick={() => void handleToggleSitePreference()}
+            >
+              <span>本站偏好</span>
+              <span className="popup-toggle-meta">
+                {hasSitePreference ? '已固定 · 点此恢复全局' : '固定当前风格/模式'}
+              </span>
+            </button>
+          )}
 
           {activeTabOriginPattern && (
             <button
@@ -853,6 +1057,13 @@ export function PopupApp() {
           <span className="popup-stat-label">可解谜句子</span>
         </div>
       </section>
+
+      <div className="popup-usage-metrics" aria-label="待复习概况">
+        <span>
+          待复习：{stats.dueSentenceCount} 句 · {dueWordCount} 词
+        </span>
+        {conceptCount > 0 && <span>概念卡 {conceptCount} 张</span>}
+      </div>
 
       <button
         type="button"

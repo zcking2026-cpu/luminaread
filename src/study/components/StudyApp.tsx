@@ -7,10 +7,12 @@ import {
   type AdminSettingsView,
   type PublicSettings,
 } from '../../shared/types/settings';
+import { ErrorReportView } from './ErrorReportView';
 import { NotebookView } from './NotebookView';
 import { PuzzleStudio } from './PuzzleStudio';
 import { SettingsView } from './SettingsView';
 import { StudyNav, type StudyTabId } from './StudyNav';
+import { UserGlossaryView } from './UserGlossaryView';
 import { useSentenceReviewQueue } from './useSentenceReviewQueue';
 import { useWordReviewQueue } from './WordReviewPanel';
 
@@ -20,7 +22,13 @@ export interface StudyAppProps {
 
 function readTabFromHash(): StudyTabId {
   const hash = window.location.hash.replace(/^#/, '');
-  if (hash === 'notebook' || hash === 'settings' || hash === 'puzzle') {
+  if (
+    hash === 'notebook' ||
+    hash === 'glossary' ||
+    hash === 'reports' ||
+    hash === 'settings' ||
+    hash === 'puzzle'
+  ) {
     return hash;
   }
   return 'puzzle';
@@ -154,6 +162,10 @@ export function StudyApp({ openStream = openBgStream }: StudyAppProps = {}) {
             onDataChanged={() => void refreshDueCount()}
           />
         )}
+
+        {activeTab === 'glossary' && <UserGlossaryView />}
+
+        {activeTab === 'reports' && <ErrorReportView />}
 
         {activeTab === 'settings' && (
           <SettingsView

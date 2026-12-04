@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { OpenStreamFn } from '../../shared/messaging';
+import type { UpsertConceptCardInput } from '../../shared/types/learning';
 import type {
   ArticleExcerptManifestItem,
   FollowUpMeta,
@@ -54,6 +55,12 @@ function getSelectionKindLabel(kind: SelectionKind): string {
   return SELECTION_KIND_META.find((item) => item.kind === kind)?.shortLabel ?? '词';
 }
 
+export interface ConceptCardSaveReceipt {
+  id: string;
+  conceptName: string;
+  deduplicated?: boolean;
+}
+
 export interface DialogBubbleProps {
   snapshot: SelectionSnapshot;
   initialMode: BubbleMode;
@@ -70,6 +77,7 @@ export interface DialogBubbleProps {
   onUsageUpdated?: (info: { usagePersisted?: boolean }) => void;
   onSaveWordSense: (input: UpsertWordSenseInput) => Promise<TabWordSaveReceipt>;
   onSaveSentence: (input: UpsertSentenceInput) => Promise<TabSentenceSaveReceipt>;
+  onSaveConceptCard?: (input: UpsertConceptCardInput) => Promise<ConceptCardSaveReceipt | unknown>;
   onUndoTabSave: (undoToken: string) => Promise<void>;
 }
 
@@ -86,6 +94,181 @@ interface SavedSentenceState {
   deduplicated: boolean;
   undoToken?: string;
   followUpWriteToken?: string;
+}
+
+interface ConceptCardDraft {
+  conceptName: string;
+  definition: string;
+  plainExplanation: string;
+  practicalRole: string;
+  examplesText: string;
+  misconceptionsText: string;
+  relatedConceptsText: string;
+}
+
+const MAX_CONCEPT_NAME_LEN = 160;
+const MAX_CONCEPT_FIELD_LEN = 800;
+const MAX_CONCEPT_LIST_ITEM_LEN = 400;
+const MAX_CONCEPT_RELATED_LEN = 120;
+const MAX_CONCEPT_PARAGRAPH_LEN = 1200;
+
+function extractLabeledField(prose: string, labels: readonly string[]): string {
+  const lines = prose
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[\s\-*•\d.)、]+/, '').trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    for (const label of labels) {
+      const prefixRegex = new RegExp(`^${label}\\s*[：:]\\s*(.+)$`, 'i');
+      const match = line.match(prefixRegex);
+      if (match && match[1].trim()) {
+        return match[1].trim();
+      }
+    }
+  }
+  return '';
+}
+
+function splitListText(raw: string, maxItems: number, maxItemLen: number): string[] {
+  const parts = raw
+    .split(/[\r\n;；]+/)
+    .map((item) => item.replace(/^[\s\-*•\d.)、]+/, '').trim())
+    .filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const clipped = part.slice(0, maxItemLen).trim();
+    if (!clipped) continue;
+    const key = clipped.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clipped);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function splitRelatedListText(raw: string): string[] {
+  const parts = raw
+    .split(/[\r\n,，、;；]+/)
+    .map((item) => item.replace(/^[\s\-*•]+/, '').trim())
+    .filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const clipped = part.slice(0, MAX_CONCEPT_RELATED_LEN).trim();
+    if (!clipped) continue;
+    const key = clipped.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clipped);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function buildConceptCardDraft(params: {
+  snapshot: SelectionSnapshot;
+  prose: string;
+  structuredWord: ParsedWordPayload | null;
+  followUps: readonly FollowUpTurn[];
+}): ConceptCardDraft {
+  const { snapshot, prose, structuredWord, followUps } = params;
+  const cleanProse = prose.trim();
+  const conceptName = (structuredWord?.displayWord || snapshot.text || '未命名概念')
+    .trim()
+    .slice(0, MAX_CONCEPT_NAME_LEN);
+
+  const proseSentences = cleanProse
+    .split(/(?<=[。！？.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const parsedDef = extractLabeledField(cleanProse, ['核心定义', '定义', '概念定义', 'Definition']);
+  const parsedPlain = extractLabeledField(cleanProse, [
+    '通俗解释',
+    '大白话',
+    '直观理解',
+    '通俗理解',
+    'Plain explanation',
+  ]);
+  const parsedRole = extractLabeledField(cleanProse, [
+    '实际作用',
+    '工程作用',
+    '作用',
+    '核心作用',
+    '意义',
+    'Practical role',
+  ]);
+  const parsedExamples = extractLabeledField(cleanProse, ['示例', '例子', '案例', 'Examples?']);
+  const parsedMisconceptions = extractLabeledField(cleanProse, [
+    '常见误区',
+    '误区',
+    '易混点',
+    'Misconceptions?',
+  ]);
+  const parsedRelated = extractLabeledField(cleanProse, [
+    '相关概念',
+    '关联概念',
+    '延伸概念',
+    'Related concepts?',
+  ]);
+
+  const definition = (
+    parsedDef ||
+    structuredWord?.contextMeaning?.trim() ||
+    proseSentences[0] ||
+    cleanProse ||
+    conceptName
+  ).slice(0, MAX_CONCEPT_FIELD_LEN);
+
+  const plainExplanation = (
+    parsedPlain ||
+    cleanProse ||
+    structuredWord?.nuanceNote?.trim() ||
+    definition
+  ).slice(0, MAX_CONCEPT_FIELD_LEN);
+
+  const practicalRole = (
+    parsedRole ||
+    structuredWord?.nuanceNote?.trim() ||
+    proseSentences[1] ||
+    snapshot.sentence.trim() ||
+    '在当前阅读语境中承载核心概念作用。'
+  ).slice(0, MAX_CONCEPT_FIELD_LEN);
+
+  const examplesList = parsedExamples
+    ? splitListText(parsedExamples, 8, MAX_CONCEPT_LIST_ITEM_LEN)
+    : snapshot.sentence.trim()
+      ? [snapshot.sentence.trim().slice(0, MAX_CONCEPT_LIST_ITEM_LEN)]
+      : [];
+
+  const misconceptionsList = parsedMisconceptions
+    ? splitListText(parsedMisconceptions, 8, MAX_CONCEPT_LIST_ITEM_LEN)
+    : (structuredWord?.distractors ?? [])
+        .map((d) =>
+          d.distinctionNote ? `${d.meaning}：${d.distinctionNote}` : d.meaning,
+        )
+        .filter(Boolean)
+        .slice(0, 8);
+
+  const followUpTerms = followUps.flatMap((turn) => turn.meta?.relatedTerms ?? []);
+  const relatedRaw = [
+    ...(parsedRelated ? splitRelatedListText(parsedRelated) : []),
+    ...(structuredWord?.otherSenses ?? []),
+    ...followUpTerms,
+  ];
+  const relatedList = splitRelatedListText(relatedRaw.join('\n'));
+
+  return {
+    conceptName,
+    definition,
+    plainExplanation,
+    practicalRole,
+    examplesText: examplesList.join('\n'),
+    misconceptionsText: misconceptionsList.join('\n'),
+    relatedConceptsText: relatedList.join('，'),
+  };
 }
 
 interface FollowUpTurn {
@@ -232,6 +415,7 @@ export function DialogBubble({
   onUsageUpdated,
   onSaveWordSense,
   onSaveSentence,
+  onSaveConceptCard,
   onUndoTabSave,
 }: DialogBubbleProps) {
   const autoDetectedKind = useMemo<SelectionKind | undefined>(
@@ -256,6 +440,10 @@ export function DialogBubble({
   const [savedWordRef, setSavedWordRef] = useState<SavedWordState | null>(null);
   const [savedSentenceRef, setSavedSentenceRef] = useState<SavedSentenceState | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [conceptSaved, setConceptSaved] = useState(false);
+  const [savingConcept, setSavingConcept] = useState(false);
+  const [conceptEditorOpen, setConceptEditorOpen] = useState(false);
+  const [conceptDraft, setConceptDraft] = useState<ConceptCardDraft | null>(null);
   const [copied, setCopied] = useState(false);
 
   const [followUps, setFollowUps] = useState<FollowUpTurn[]>([]);
@@ -376,6 +564,10 @@ export function DialogBubble({
     setSavedWordRef(null);
     setSavedSentenceRef(null);
     setSaveFeedback(null);
+    setConceptSaved(false);
+    setSavingConcept(false);
+    setConceptEditorOpen(false);
+    setConceptDraft(null);
     setCopied(false);
 
     if (targetMode === 'free' || !snapshot.text.trim()) {
@@ -652,6 +844,92 @@ export function DialogBubble({
     }
   };
 
+  const handleSaveConceptCard = async () => {
+    if (!onSaveConceptCard || savingConcept) return;
+    const baseDraft =
+      conceptDraft ??
+      buildConceptCardDraft({
+        snapshot,
+        prose,
+        structuredWord,
+        followUps,
+      });
+    const conceptName =
+      baseDraft.conceptName.trim().slice(0, MAX_CONCEPT_NAME_LEN) ||
+      snapshot.text.trim().slice(0, MAX_CONCEPT_NAME_LEN) ||
+      '未命名概念';
+    const definition =
+      baseDraft.definition.trim().slice(0, MAX_CONCEPT_FIELD_LEN) || conceptName;
+    const plainExplanation =
+      baseDraft.plainExplanation.trim().slice(0, MAX_CONCEPT_FIELD_LEN) || definition;
+    const practicalRole =
+      baseDraft.practicalRole.trim().slice(0, MAX_CONCEPT_FIELD_LEN) ||
+      '在当前阅读语境中承载核心概念作用。';
+    const examples = splitListText(baseDraft.examplesText, 8, MAX_CONCEPT_LIST_ITEM_LEN);
+    const misconceptions = splitListText(
+      baseDraft.misconceptionsText,
+      8,
+      MAX_CONCEPT_LIST_ITEM_LEN,
+    );
+    const relatedConcepts = splitRelatedListText(baseDraft.relatedConceptsText);
+    const surroundingParagraph = snapshot.paragraph.trim().slice(0, MAX_CONCEPT_PARAGRAPH_LEN);
+
+    const payload: UpsertConceptCardInput = {
+      conceptName,
+      definition,
+      plainExplanation,
+      practicalRole,
+      ...(examples.length > 0 ? { examples } : {}),
+      ...(misconceptions.length > 0 ? { misconceptions } : {}),
+      ...(relatedConcepts.length > 0 ? { relatedConcepts } : {}),
+      ...(surroundingParagraph ? { surroundingParagraph } : {}),
+      sourceUrl: snapshot.sourceUrl.slice(0, 2048),
+      sourceTitle: boundedSourceTitle,
+    };
+
+    setSavingConcept(true);
+    try {
+      await onSaveConceptCard(payload);
+      setConceptDraft(baseDraft);
+      setConceptSaved(true);
+      setConceptEditorOpen(false);
+      setSaveFeedback('已存入概念卡');
+    } catch (err) {
+      setSaveFeedback(formatSaveFailureFeedback(err));
+    } finally {
+      setSavingConcept(false);
+    }
+  };
+
+  const handleToggleConceptEditor = () => {
+    if (!conceptEditorOpen && !conceptDraft) {
+      setConceptDraft(
+        buildConceptCardDraft({
+          snapshot,
+          prose,
+          structuredWord,
+          followUps,
+        }),
+      );
+    }
+    setConceptEditorOpen((prev) => !prev);
+  };
+
+  const updateConceptDraftField = (field: keyof ConceptCardDraft, value: string) => {
+    setConceptSaved(false);
+    setConceptDraft((prev) => {
+      const base =
+        prev ??
+        buildConceptCardDraft({
+          snapshot,
+          prose,
+          structuredWord,
+          followUps,
+        });
+      return { ...base, [field]: value };
+    });
+  };
+
   const handleCopyTranslation = async () => {
     if (!prose || !navigator.clipboard?.writeText) return;
     try {
@@ -834,6 +1112,23 @@ export function DialogBubble({
   const canUndo = Boolean(activeSaved?.undoToken);
   const isNonUndoableSaved = isSaved && !canUndo;
   const canSave = mode !== 'translate' && Boolean(structuredWord || structuredSentence);
+  const canSaveConceptCard =
+    selectionKind === 'concept' &&
+    mode === 'word' &&
+    !streaming &&
+    !error &&
+    prose.trim().length > 0 &&
+    Boolean(onSaveConceptCard);
+  const activeConceptDraft =
+    conceptEditorOpen
+      ? (conceptDraft ??
+        buildConceptCardDraft({
+          snapshot,
+          prose,
+          structuredWord,
+          followUps,
+        }))
+      : null;
 
   return (
     <div
@@ -1052,6 +1347,86 @@ export function DialogBubble({
         {prose && mode !== 'translate' && !structuredWord && !structuredSentence && (
           <div className="lr-card-section">
             <div className="lr-prose">{prose}</div>
+          </div>
+        )}
+
+        {canSaveConceptCard && (
+          <div className="lr-concept-save-bar">
+            <div className="lr-concept-save-row">
+              <button
+                type="button"
+                className={`lr-chip-btn ${conceptSaved ? 'lr-chip-btn--active' : ''}`}
+                disabled={savingConcept}
+                onClick={() => void handleSaveConceptCard()}
+              >
+                {savingConcept ? '保存中…' : conceptSaved ? '已存入概念卡 ✓' : '存为概念卡'}
+              </button>
+              <button
+                type="button"
+                className="lr-link-btn"
+                onClick={handleToggleConceptEditor}
+              >
+                {conceptEditorOpen ? '收起 6 要素' : '微调 6 要素'}
+              </button>
+            </div>
+            {conceptEditorOpen && activeConceptDraft && (
+              <div className="lr-concept-editor">
+                <label className="lr-feedback-field">
+                  <span className="lr-section-title">核心定义</span>
+                  <textarea
+                    className="lr-textarea"
+                    rows={2}
+                    value={activeConceptDraft.definition}
+                    onChange={(e) => updateConceptDraftField('definition', e.target.value)}
+                  />
+                </label>
+                <label className="lr-feedback-field">
+                  <span className="lr-section-title">通俗解释</span>
+                  <textarea
+                    className="lr-textarea"
+                    rows={2}
+                    value={activeConceptDraft.plainExplanation}
+                    onChange={(e) => updateConceptDraftField('plainExplanation', e.target.value)}
+                  />
+                </label>
+                <label className="lr-feedback-field">
+                  <span className="lr-section-title">实际作用</span>
+                  <textarea
+                    className="lr-textarea"
+                    rows={2}
+                    value={activeConceptDraft.practicalRole}
+                    onChange={(e) => updateConceptDraftField('practicalRole', e.target.value)}
+                  />
+                </label>
+                <label className="lr-feedback-field">
+                  <span className="lr-section-title">例子（每行一条）</span>
+                  <textarea
+                    className="lr-textarea"
+                    rows={2}
+                    value={activeConceptDraft.examplesText}
+                    onChange={(e) => updateConceptDraftField('examplesText', e.target.value)}
+                  />
+                </label>
+                <label className="lr-feedback-field">
+                  <span className="lr-section-title">常见误区（每行一条）</span>
+                  <textarea
+                    className="lr-textarea"
+                    rows={2}
+                    value={activeConceptDraft.misconceptionsText}
+                    onChange={(e) => updateConceptDraftField('misconceptionsText', e.target.value)}
+                  />
+                </label>
+                <label className="lr-feedback-field">
+                  <span className="lr-section-title">相关概念（逗号分隔）</span>
+                  <input
+                    type="text"
+                    className="lr-input"
+                    value={activeConceptDraft.relatedConceptsText}
+                    onChange={(e) => updateConceptDraftField('relatedConceptsText', e.target.value)}
+                  />
+                </label>
+              </div>
+            )}
           </div>
         )}
 

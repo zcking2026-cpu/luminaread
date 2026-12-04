@@ -1,10 +1,10 @@
-import type { AnyExportBundle, ExportBundleV2 } from '../types/learning';
+import type { AnyExportBundle, ExportBundleV2, ExportBundleV3 } from '../types/learning';
 import type { ExportBundle, SentenceEntry, WordEntry } from '../types/models';
 import { validateExportBundleJson } from '../validation/runtime-schemas';
 import { sanitizeHttpUrl } from '../validation/url-security';
 import { MASTERY_LABELS } from './mastery';
 
-export type { AnyExportBundle, ExportBundle, ExportBundleV2 };
+export type { AnyExportBundle, ExportBundle, ExportBundleV2, ExportBundleV3 };
 
 function encodeMarkdownLinkDestination(url: string): string {
   return url

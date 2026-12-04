@@ -42,6 +42,9 @@ export const DEFAULT_CONTENT_PUBLIC_SETTINGS: ContentPublicSettings = {
   autoRestorePageTranslation: DEFAULT_PUBLIC_SETTINGS.autoRestorePageTranslation,
   isCurrentDomainMuted: false,
   isDockHiddenOnCurrentDomain: false,
+  persistScopedPreferences: DEFAULT_PUBLIC_SETTINGS.persistScopedPreferences ?? true,
+  proactiveAssistEnabled: DEFAULT_PUBLIC_SETTINGS.proactiveAssistEnabled ?? false,
+  effectivePreferenceScope: 'global',
 };
 
 const QUEUEABLE_COMMANDS = new Set<ContentCommand['type']>([
@@ -398,7 +401,7 @@ export async function bootstrapContentRuntime(): Promise<void> {
     }),
   });
 
-  scanner = new WordScanner();
+  scanner = new WordScanner({ requireTrustedEvents: true });
 
   const activeTranslator = translator;
   const activeScanner = scanner;

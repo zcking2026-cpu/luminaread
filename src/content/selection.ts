@@ -50,11 +50,48 @@ const BLOCK_TAGS = new Set([
   'H6',
 ]);
 
+const FORM_CONTROL_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'OPTION']);
+
+function isHiddenOrFormElement(el: Element): boolean {
+  const tag = el.tagName.toUpperCase();
+  if (FORM_CONTROL_TAGS.has(tag)) {
+    return true;
+  }
+  if (el.hasAttribute('hidden')) {
+    return true;
+  }
+  if (el.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true') {
+    return true;
+  }
+  if (el instanceof HTMLElement) {
+    const inlineDisplay = el.style.display.trim().toLowerCase();
+    if (inlineDisplay === 'none') {
+      return true;
+    }
+    const inlineVisibility = el.style.visibility.trim().toLowerCase();
+    if (inlineVisibility === 'hidden' || inlineVisibility === 'collapse') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isExcludedElement(el: Element | null): boolean {
   if (!el) return false;
   if (el.closest('#luminaread-root, .lr-bilingual-block')) return true;
-  if (el.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
+  if (
+    el.closest(
+      'input, textarea, select, button, option, [contenteditable]:not([contenteditable="false"])',
+    )
+  ) {
     return true;
+  }
+  let cur: Element | null = el;
+  while (cur) {
+    if (isHiddenOrFormElement(cur)) {
+      return true;
+    }
+    cur = cur.parentElement;
   }
   return false;
 }
@@ -63,7 +100,11 @@ function collectCleanBlockText(root: Node): string {
   let out = '';
   for (const child of Array.from(root.childNodes)) {
     if (child instanceof Element) {
-      if (child.classList.contains('lr-bilingual-block') || child.id === 'luminaread-root') {
+      if (
+        child.classList.contains('lr-bilingual-block') ||
+        child.id === 'luminaread-root' ||
+        isHiddenOrFormElement(child)
+      ) {
         continue;
       }
       if (child.tagName.toUpperCase() === 'BR') {

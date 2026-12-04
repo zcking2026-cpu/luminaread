@@ -55,8 +55,13 @@ import {
   loadPublicSettings,
   makePublicProviderFingerprint,
   resolveRuntimeProviderConfig,
+  resolveScopedReadingPreference,
   runSerializedProfileOp,
 } from '../../storage/settings-store';
+import {
+  resolveTranslationTaskKind,
+  routeModelForTask,
+} from '../model-router';
 import {
   commitBatchCache,
   prepareBatchTranslation,
@@ -108,6 +113,25 @@ export type TranslationRuntimeRequest = Extract<
 
 function isTruncatedFinish(reason: LlmFinishReason): boolean {
   return reason !== 'stop';
+}
+
+function buildCacheAnchorProvider(
+  pub: PublicSettings,
+  executionProvider: ProviderConfig,
+): ProviderConfig {
+  const anchor = pub.fastTranslationProvider ?? pub.primaryProvider;
+  if (makeProviderFingerprint(anchor) === makeProviderFingerprint(executionProvider)) {
+    return executionProvider;
+  }
+  return {
+    id: anchor.id,
+    name: anchor.name,
+    type: anchor.type,
+    baseUrl: anchor.baseUrl,
+    apiKey: '',
+    model: anchor.model,
+    stripOriginHeader: anchor.stripOriginHeader,
+  };
 }
 
 const PROFILE_MISMATCH_ERROR = {
@@ -319,6 +343,7 @@ async function runSingleRoundBatchRecovery(params: {
   pageUrl: string;
   pageTitle: string;
   requestedStyle: TranslationStyle;
+  pubSettings: Pick<PublicSettings, 'primaryProvider' | 'fastTranslationProvider'>;
   activeSlot: 'primary' | 'fast';
   activeProvider: ProviderConfig;
   budgetConfig: PublicSettings['budgetConfig'];
@@ -358,7 +383,16 @@ async function runSingleRoundBatchRecovery(params: {
     : missingRecoveryIndices;
   const recoveryStyle: TranslationStyle = hasConciseFallback ? 'standard' : params.requestedStyle;
   const isConciseFallback = hasConciseFallback && params.requestedStyle === 'concise';
-  const recoveryProvider = await resolveRecoveryProvider(params.activeSlot, params.activeProvider);
+  const recoveryTaskKind = resolveTranslationTaskKind({
+    style: recoveryStyle,
+    isRecovery: true,
+    isConciseFallback,
+  });
+  const recoveryRoute = routeModelForTask(params.pubSettings, recoveryTaskKind);
+  const recoveryProvider =
+    recoveryRoute.slot === 'primary' && params.activeSlot !== 'primary'
+      ? await resolveRecoveryProvider(params.activeSlot, params.activeProvider)
+      : params.activeProvider;
   const knownGoodTranslations = buildKnownGoodTranslations(
     params.seedableCachedMap,
     params.missingIndices,
@@ -444,7 +478,11 @@ async function handleTranslateBatchRpc(
   }
 
   const pub = await loadPublicSettings();
-  const slotName = pub.fastTranslationProvider ? 'fast' : 'primary';
+  const translationStyle =
+    message.translationStyle ?? resolveScopedReadingPreference(pub, pageUrl).translationStyle;
+  const taskKind = resolveTranslationTaskKind({ style: translationStyle });
+  const route = routeModelForTask(pub, taskKind);
+  const slotName = route.slot;
   const resolved = await resolveRuntimeProviderConfig(slotName);
   if (!resolved.ok) {
     return { ok: false, error: resolved.error, code: resolved.code };
@@ -457,13 +495,13 @@ async function handleTranslateBatchRpc(
     };
   }
   const provider = resolved.provider;
-  const translationStyle = message.translationStyle ?? pub.translationStyle;
+  const cacheProvider = buildCacheAnchorProvider(pub, provider);
   const bypassCache = Boolean(message.bypassCache);
   const prepared = (await prepareBatchTranslation({
     texts: message.texts,
     pageUrl,
     pageTitle: message.pageTitle,
-    provider,
+    provider: cacheProvider,
     translationStyle,
     bypassCache,
     expectedPageUrl: message.expectedPageUrl,
@@ -486,7 +524,7 @@ async function handleTranslateBatchRpc(
       await commitBatchCache({
         pageUrl,
         pageTitle: message.pageTitle,
-        provider,
+        provider: cacheProvider,
         translationStyle: prepared.translationStyle,
         hitKeys: prepared.hitKeys,
         newEntries: [],
@@ -755,6 +793,7 @@ async function handleTranslateBatchRpc(
       pageUrl,
       pageTitle: message.pageTitle,
       requestedStyle: prepared.translationStyle,
+      pubSettings: pub,
       activeSlot: slotName,
       activeProvider: provider,
       budgetConfig: pub.budgetConfig,
@@ -807,7 +846,7 @@ async function handleTranslateBatchRpc(
       await commitBatchCache({
         pageUrl,
         pageTitle: message.pageTitle,
-        provider,
+        provider: cacheProvider,
         translationStyle: prepared.translationStyle,
         hitKeys: prepared.hitKeys,
         newEntries: newlyTranslated,
@@ -847,7 +886,9 @@ export async function handleTranslationMessage(
       }
       const pub = await loadPublicSettings();
       const provider = pub.fastTranslationProvider ?? pub.primaryProvider;
-      const translationStyle = message.translationStyle ?? pub.translationStyle;
+      const translationStyle =
+        message.translationStyle ??
+        resolveScopedReadingPreference(pub, resolvedUrl.pageUrl).translationStyle;
       const state = resolvedUrl.pageUrl
         ? await getPageTranslationState(resolvedUrl.pageUrl, { ...provider, translationStyle })
         : null;
@@ -973,12 +1014,13 @@ export async function handleTranslateBatchStream(
   session: StreamSessionContext,
 ): Promise<void> {
   const { ctx, sender, signal } = session;
-  const requestedStyle: TranslationStyle = req.translationStyle ?? pub.translationStyle;
   const strictPageBinding = req.expectedPageUrl !== undefined;
   const pageUrl =
     ctx.kind === 'content'
       ? contentBoundBatchUrl
       : resolveAuthoritativePageUrl(req.pageUrl, sender, strictPageBinding);
+  const requestedStyle: TranslationStyle =
+    req.translationStyle ?? resolveScopedReadingPreference(pub, pageUrl).translationStyle;
 
   session.setUsageMeta({
     kind: 'TRANSLATE_BATCH',
@@ -1104,18 +1146,25 @@ export async function handleTranslateBatchStream(
 
   // Branch B: Live / forced retranslate
   const batchStartedAtMs = Date.now();
-  const slotName = pub.fastTranslationProvider ? 'fast' : 'primary';
+  const taskKind = resolveTranslationTaskKind({ style: requestedStyle });
+  const route = routeModelForTask(pub, taskKind);
+  const slotName = route.slot;
   const translationProvider: ProviderConfig | null = await session.resolveLiveProvider(slotName);
   if (!translationProvider) return;
+  const cacheProvider = buildCacheAnchorProvider(pub, translationProvider);
   session.setUsageMeta({ provider: translationProvider });
 
+  const hasScopedIntent =
+    req.expectedPageUrl !== undefined ||
+    req.expectedProviderFingerprint !== undefined ||
+    req.expectedProfileGeneration !== undefined;
   const prepared = await prepareBatchTranslation({
     texts: req.texts,
     legacyTexts: req.legacyTexts,
     pageUrl,
     pageTitle: req.pageTitle,
-    provider: translationProvider,
-    translationStyle: req.translationStyle,
+    provider: cacheProvider,
+    translationStyle: req.translationStyle ?? (hasScopedIntent ? undefined : requestedStyle),
     bypassCache: Boolean(req.bypassCache),
     expectedPageUrl: req.expectedPageUrl,
     expectedProviderFingerprint: req.expectedProviderFingerprint,
@@ -1191,7 +1240,7 @@ export async function handleTranslateBatchStream(
       await commitBatchCache({
         pageUrl,
         pageTitle: req.pageTitle,
-        provider: translationProvider,
+        provider: cacheProvider,
         translationStyle,
         hitKeys,
         newEntries: [],
@@ -1298,129 +1347,144 @@ export async function handleTranslateBatchStream(
   let fullRaw = '';
   let usage: TokenUsage;
   try {
-    const streamRes = await translationClient.streamChatWithUsage(messages, {
-      signal,
-      temperature: 0.2,
-      maxTokens: admitted.maxOutputTokens,
-      onUsage: (u) => {
-        capturedRawUsage = u;
-      },
-      onFinish: (reason) => {
-        finishReason = reason;
-      },
-      onProviderTerminalConfirmed: () => {
-        providerConfirmedTerminal = true;
-      },
-      onDelta: (chunk) => {
-        sawDelta = true;
-        const parsed = sectionParser.pushIncremental(chunk);
+    const streamRes = route.shouldStream
+      ? await translationClient.streamChatWithUsage(messages, {
+          signal,
+          temperature: 0.2,
+          maxTokens: admitted.maxOutputTokens,
+          onUsage: (u) => {
+            capturedRawUsage = u;
+          },
+          onFinish: (reason) => {
+            finishReason = reason;
+          },
+          onProviderTerminalConfirmed: () => {
+            providerConfirmedTerminal = true;
+          },
+          onDelta: (chunk) => {
+            sawDelta = true;
+            const parsed = sectionParser.pushIncremental(chunk);
 
-        for (const conflictLocalIdx of parsed.newlyConflicted) {
-          conflictedLocalSet.add(conflictLocalIdx);
-          const prevEmitted = lastEmittedDoneState.get(conflictLocalIdx);
-          const conflictedText = parsed.completed[conflictLocalIdx] ?? prevEmitted?.text ?? '';
-          if (conflictedText || prevEmitted) {
-            const origIdx = missingIndices[conflictLocalIdx];
-            lastEmittedDoneState.set(conflictLocalIdx, {
-              text: conflictedText,
-              provisional: true,
-              tier: 'provisional',
-              status: 'potential_ambiguity',
-              effectiveStyle: translationStyle,
-              conciseFallback: false,
-            });
-            session.safePost({
-              type: 'BATCH_PROGRESS',
-              index: origIdx,
-              text: conflictedText,
-              done: true,
-              markupFormat: 'v1-hl',
-              provisional: true,
-              acceptanceTier: 'provisional',
-              qualityStatus: 'potential_ambiguity',
-              effectiveStyle: translationStyle,
-            });
-          }
-        }
-
-        for (const item of parsed.newlyCompleted) {
-          const localIdx = item.index;
-          if (lastEmittedDoneState.has(localIdx)) continue;
-          const origIdx = missingIndices[localIdx];
-          const isConflicted =
-            conflictedLocalSet.has(localIdx) || sectionParser.getConflictedIndices().has(localIdx);
-          const expectedTerms = missingConfirmedTermsByLocal[localIdx];
-          const evalRes = evaluateSectionAcceptance({
-            sourceText: missingTexts[localIdx] ?? '',
-            translationText: item.text,
-            expectedCount: missingTexts.length,
-            style: translationStyle,
-            alignmentSource: 'section_marker',
-            lateDuplicateConflict: isConflicted,
-            ...(expectedTerms && expectedTerms.length > 0 ? { confirmedTerms: expectedTerms } : {}),
-          });
-          if (evalRes.accepted && !isConflicted) {
-            lastEmittedDoneState.set(localIdx, {
-              text: item.text,
-              provisional: false,
-              tier: 'accepted',
-              status: evalRes.status,
-              effectiveStyle: translationStyle,
-              conciseFallback: false,
-            });
-            session.safePost({
-              type: 'BATCH_PROGRESS',
-              index: origIdx,
-              text: item.text,
-              done: true,
-              markupFormat: 'v1-hl',
-              provisional: false,
-              acceptanceTier: 'accepted',
-              qualityStatus: evalRes.status,
-              effectiveStyle: translationStyle,
-            });
-          } else if (item.text.trim().length > 0) {
-            lastEmittedDoneState.set(localIdx, {
-              text: item.text,
-              provisional: true,
-              tier: 'provisional',
-              status: evalRes.status,
-              effectiveStyle: translationStyle,
-              conciseFallback: false,
-            });
-            session.safePost({
-              type: 'BATCH_PROGRESS',
-              index: origIdx,
-              text: item.text,
-              done: true,
-              markupFormat: 'v1-hl',
-              provisional: true,
-              acceptanceTier: 'provisional',
-              qualityStatus: evalRes.status,
-              effectiveStyle: translationStyle,
-            });
-          }
-        }
-
-        if (parsed.partialIndex !== null && !lastEmittedDoneState.has(parsed.partialIndex)) {
-          const prevLen = lastPartialLenByLocal.get(parsed.partialIndex);
-          if (shouldEmitPartialProgress(parsed.partialLength, prevLen)) {
-            const partialText = parsed.readPartialText();
-            if (partialText) {
-              lastPartialLenByLocal.set(parsed.partialIndex, partialText.length);
-              session.safePost({
-                type: 'BATCH_PROGRESS',
-                index: missingIndices[parsed.partialIndex],
-                text: partialText,
-                done: false,
-                markupFormat: 'v1-hl',
-                provisional: true,
-              });
+            for (const conflictLocalIdx of parsed.newlyConflicted) {
+              conflictedLocalSet.add(conflictLocalIdx);
+              const prevEmitted = lastEmittedDoneState.get(conflictLocalIdx);
+              const conflictedText = parsed.completed[conflictLocalIdx] ?? prevEmitted?.text ?? '';
+              if (conflictedText || prevEmitted) {
+                const origIdx = missingIndices[conflictLocalIdx];
+                lastEmittedDoneState.set(conflictLocalIdx, {
+                  text: conflictedText,
+                  provisional: true,
+                  tier: 'provisional',
+                  status: 'potential_ambiguity',
+                  effectiveStyle: translationStyle,
+                  conciseFallback: false,
+                });
+                session.safePost({
+                  type: 'BATCH_PROGRESS',
+                  index: origIdx,
+                  text: conflictedText,
+                  done: true,
+                  markupFormat: 'v1-hl',
+                  provisional: true,
+                  acceptanceTier: 'provisional',
+                  qualityStatus: 'potential_ambiguity',
+                  effectiveStyle: translationStyle,
+                });
+              }
             }
-          }
-        }
-      },
-    });
+
+            for (const item of parsed.newlyCompleted) {
+              const localIdx = item.index;
+              if (lastEmittedDoneState.has(localIdx)) continue;
+              const origIdx = missingIndices[localIdx];
+              const isConflicted =
+                conflictedLocalSet.has(localIdx) || sectionParser.getConflictedIndices().has(localIdx);
+              const expectedTerms = missingConfirmedTermsByLocal[localIdx];
+              const evalRes = evaluateSectionAcceptance({
+                sourceText: missingTexts[localIdx] ?? '',
+                translationText: item.text,
+                expectedCount: missingTexts.length,
+                style: translationStyle,
+                alignmentSource: 'section_marker',
+                lateDuplicateConflict: isConflicted,
+                ...(expectedTerms && expectedTerms.length > 0 ? { confirmedTerms: expectedTerms } : {}),
+              });
+              if (evalRes.accepted && !isConflicted) {
+                lastEmittedDoneState.set(localIdx, {
+                  text: item.text,
+                  provisional: false,
+                  tier: 'accepted',
+                  status: evalRes.status,
+                  effectiveStyle: translationStyle,
+                  conciseFallback: false,
+                });
+                session.safePost({
+                  type: 'BATCH_PROGRESS',
+                  index: origIdx,
+                  text: item.text,
+                  done: true,
+                  markupFormat: 'v1-hl',
+                  provisional: false,
+                  acceptanceTier: 'accepted',
+                  qualityStatus: evalRes.status,
+                  effectiveStyle: translationStyle,
+                });
+              } else if (item.text.trim().length > 0) {
+                lastEmittedDoneState.set(localIdx, {
+                  text: item.text,
+                  provisional: true,
+                  tier: 'provisional',
+                  status: evalRes.status,
+                  effectiveStyle: translationStyle,
+                  conciseFallback: false,
+                });
+                session.safePost({
+                  type: 'BATCH_PROGRESS',
+                  index: origIdx,
+                  text: item.text,
+                  done: true,
+                  markupFormat: 'v1-hl',
+                  provisional: true,
+                  acceptanceTier: 'provisional',
+                  qualityStatus: evalRes.status,
+                  effectiveStyle: translationStyle,
+                });
+              }
+            }
+
+            if (parsed.partialIndex !== null && !lastEmittedDoneState.has(parsed.partialIndex)) {
+              const prevLen = lastPartialLenByLocal.get(parsed.partialIndex);
+              if (shouldEmitPartialProgress(parsed.partialLength, prevLen)) {
+                const partialText = parsed.readPartialText();
+                if (partialText) {
+                  lastPartialLenByLocal.set(parsed.partialIndex, partialText.length);
+                  session.safePost({
+                    type: 'BATCH_PROGRESS',
+                    index: missingIndices[parsed.partialIndex],
+                    text: partialText,
+                    done: false,
+                    markupFormat: 'v1-hl',
+                    provisional: true,
+                  });
+                }
+              }
+            }
+          },
+        })
+      : await translationClient.chatWithUsage(messages, {
+          signal,
+          temperature: 0.2,
+          maxTokens: admitted.maxOutputTokens,
+          onUsage: (u) => {
+            capturedRawUsage = u;
+          },
+          onFinish: (reason) => {
+            finishReason = reason;
+          },
+          onProviderTerminalConfirmed: () => {
+            providerConfirmedTerminal = true;
+          },
+        });
     fullRaw = streamRes.text;
     usage = streamRes.usage;
   } catch (streamErr) {
@@ -1454,7 +1518,7 @@ export async function handleTranslateBatchStream(
             await commitBatchCache({
               pageUrl,
               pageTitle: req.pageTitle,
-              provider: translationProvider,
+              provider: cacheProvider,
               translationStyle,
               hitKeys,
               newEntries: rescuedEntries,
@@ -1515,6 +1579,7 @@ export async function handleTranslateBatchStream(
     pageUrl,
     pageTitle: req.pageTitle,
     requestedStyle: translationStyle,
+    pubSettings: pub,
     activeSlot: slotName,
     activeProvider: translationProvider,
     budgetConfig: pub.budgetConfig,
@@ -1618,7 +1683,7 @@ export async function handleTranslateBatchStream(
     await commitBatchCache({
       pageUrl,
       pageTitle: req.pageTitle,
-      provider: translationProvider,
+      provider: cacheProvider,
       translationStyle,
       hitKeys,
       newEntries: newlyTranslated,
@@ -1653,16 +1718,18 @@ export async function handleQuickTranslateStream(
   pub: PublicSettings,
   session: StreamSessionContext,
 ): Promise<void> {
-  const translationStyle: TranslationStyle = req.translationStyle ?? pub.translationStyle;
   const pageUrl = session.resolveStreamPageUrl(req.sourceUrl);
+  const translationStyle: TranslationStyle =
+    req.translationStyle ?? resolveScopedReadingPreference(pub, pageUrl).translationStyle;
   session.setUsageMeta({
     kind: 'QUICK_TRANSLATE',
     pageUrl,
     pageTitle: req.sourceTitle,
   });
 
-  const slotName = pub.fastTranslationProvider ? 'fast' : 'primary';
-  const translationProvider = await session.resolveLiveProvider(slotName);
+  const taskKind = resolveTranslationTaskKind({ style: translationStyle });
+  const route = routeModelForTask(pub, taskKind);
+  const translationProvider = await session.resolveLiveProvider(route.slot);
   if (!translationProvider) return;
   session.setUsageMeta({ provider: translationProvider });
 
@@ -1692,25 +1759,41 @@ export async function handleQuickTranslateStream(
   let lastEmittedQuick = '';
   let capturedRawUsage: RawUsage | null = null;
   let finishReason: LlmFinishReason = 'unknown';
-  const { usage } = await translationClient.streamChatWithUsage(messages, {
-    signal: session.signal,
-    temperature: 0.2,
-    maxTokens: admitted.maxOutputTokens,
-    onUsage: (u) => {
-      capturedRawUsage = u;
-    },
-    onFinish: (reason) => {
-      finishReason = reason;
-    },
-    onDelta: (delta) => {
-      full += delta;
-      const nextProse = stripQuickTranslateWrappers(full, { streaming: true });
-      if (nextProse && nextProse !== lastEmittedQuick) {
-        lastEmittedQuick = nextProse;
-        session.safePost({ type: 'DELTA', prose: nextProse });
-      }
-    },
-  });
+  const quickRes = route.shouldStream
+    ? await translationClient.streamChatWithUsage(messages, {
+        signal: session.signal,
+        temperature: 0.2,
+        maxTokens: admitted.maxOutputTokens,
+        onUsage: (u) => {
+          capturedRawUsage = u;
+        },
+        onFinish: (reason) => {
+          finishReason = reason;
+        },
+        onDelta: (delta) => {
+          full += delta;
+          const nextProse = stripQuickTranslateWrappers(full, { streaming: true });
+          if (nextProse && nextProse !== lastEmittedQuick) {
+            lastEmittedQuick = nextProse;
+            session.safePost({ type: 'DELTA', prose: nextProse });
+          }
+        },
+      })
+    : await translationClient.chatWithUsage(messages, {
+        signal: session.signal,
+        temperature: 0.2,
+        maxTokens: admitted.maxOutputTokens,
+        onUsage: (u) => {
+          capturedRawUsage = u;
+        },
+        onFinish: (reason) => {
+          finishReason = reason;
+        },
+      });
+  if (!route.shouldStream) {
+    full = quickRes.text;
+  }
+  const { usage } = quickRes;
 
   const cleanedProse = stripQuickTranslateWrappers(full, { streaming: false });
   const persisted = await persistUsage({

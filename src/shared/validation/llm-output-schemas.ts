@@ -530,35 +530,6 @@ export function validateSentencePuzzleOutput(
   };
 }
 
-export function validateBatchTranslationsArray(
-  raw: unknown,
-  expectedCount: number,
-): string[] | null {
-  if (!Array.isArray(raw)) {
-    return null;
-  }
-
-  const limit = Number.isFinite(expectedCount) ? Math.max(0, Math.floor(expectedCount)) : 0;
-  if (limit === 0) {
-    return [];
-  }
-
-  const items: string[] = [];
-  const scanLimit = Math.min(raw.length, Math.max(limit * 8, MAX_SCAN_ARRAY_ITEMS));
-
-  for (let i = 0; i < scanLimit && items.length < limit; i += 1) {
-    const el = raw[i];
-    if (typeof el !== 'string') continue;
-    items.push(sanitizeString(el, MAX_BATCH_TRANSLATION_ITEM_CHARS));
-  }
-
-  if (items.length === 0 || items.every((item) => item.length === 0)) {
-    return null;
-  }
-
-  return items;
-}
-
 export function validatePositionalBatchTranslations(
   raw: unknown,
   expectedCount: number,

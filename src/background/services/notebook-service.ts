@@ -11,10 +11,14 @@ import { validateExportBundleJson } from '../../shared/validation/runtime-schema
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 import { importBundleFromJson } from '../../storage/notebook-import-repo';
 import {
+  deleteConceptCard,
   exportLearningBundleV2,
+  exportLearningBundleV3,
   getDueLearningItems,
+  listConceptCards,
   listLearningItems,
   saveSentenceImitation,
+  upsertConceptCard,
 } from '../../storage/learning-repo';
 import {
   recordSentenceReviewAtomic,
@@ -75,6 +79,8 @@ export type NotebookRuntimeRequest = Extract<
       | 'UNDO_TAB_SAVE'
       | 'IMPORT_NOTEBOOK_BUNDLE'
       | 'EXPORT_NOTEBOOK_BUNDLE'
+      | 'UPSERT_CONCEPT_CARD'
+      | 'DELETE_CONCEPT_CARD'
       | 'LIST_LEARNING_ITEMS'
       | 'GET_DUE_LEARNING_ITEMS'
       | 'RECORD_WORD_ENCOUNTER'
@@ -119,10 +125,12 @@ export async function handleNotebookMessage(
 
     case 'GET_STATS': {
       if (!isTrusted) return FORBIDDEN_RESPONSE;
-      const [words, sentences, dueSentences] = await Promise.all([
+      const [words, dueWords, sentences, dueSentences, concepts] = await Promise.all([
         listWords(),
+        getDueWords(),
         listSentences(),
         getDueSentences(),
+        listConceptCards(),
       ]);
       const senseCount = words.reduce((acc, w) => acc + w.senses.length, 0);
       return {
@@ -132,6 +140,8 @@ export async function handleNotebookMessage(
           senseCount,
           sentenceCount: sentences.length,
           dueSentenceCount: dueSentences.length,
+          dueWordCount: dueWords.length,
+          conceptCount: concepts.length,
         },
       };
     }
@@ -327,8 +337,49 @@ export async function handleNotebookMessage(
 
     case 'EXPORT_NOTEBOOK_BUNDLE': {
       if (!isTrusted) return FORBIDDEN_RESPONSE;
-      const bundle = await exportLearningBundleV2();
+      const bundle =
+        message.formatVersion === 3
+          ? await exportLearningBundleV3()
+          : await exportLearningBundleV2();
       return { ok: true, data: bundle };
+    }
+
+    case 'UPSERT_CONCEPT_CARD': {
+      const stale = await requireContentDocCurrent(ctx);
+      if (stale) return stale;
+      const safeSourceUrl =
+        sanitizeHttpUrl(resolveNotebookSourceUrl(message.input.sourceUrl, sender)) ?? '';
+      if (ctx.kind === 'content') {
+        // Content tabs cannot overwrite arbitrary cards by ID and receive only a minimal scoped receipt.
+        const { id: _ignoredId, ...contentInput } = message.input;
+        const res = await upsertConceptCard({
+          ...contentInput,
+          sourceUrl: safeSourceUrl,
+        });
+        const conceptName =
+          res.item.payload.kind === 'concept'
+            ? res.item.payload.conceptName
+            : message.input.conceptName;
+        return {
+          ok: true,
+          data: {
+            id: res.item.id,
+            conceptName,
+            deduplicated: res.deduplicated,
+          },
+        };
+      }
+      const res = await upsertConceptCard({
+        ...message.input,
+        sourceUrl: safeSourceUrl,
+      });
+      return { ok: true, data: res };
+    }
+
+    case 'DELETE_CONCEPT_CARD': {
+      if (!isTrusted) return FORBIDDEN_RESPONSE;
+      const deleted = await deleteConceptCard(message.id);
+      return { ok: true, data: deleted };
     }
 
     case 'LIST_LEARNING_ITEMS': {

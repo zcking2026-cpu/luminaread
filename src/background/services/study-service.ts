@@ -37,6 +37,7 @@ import { appendSentenceFollowUp, upsertSentence } from '../../storage/sentence-r
 import { loadPublicSettings } from '../../storage/settings-store';
 import { appendWordFollowUp, upsertWordSense } from '../../storage/word-repo';
 import { ensureDnrReady } from '../dnr';
+import { routeModelForTask } from '../model-router';
 import { resolveNotebookSourceUrl, verifyContentPageBinding } from '../trust';
 import { persistUsage } from '../usage-accounting';
 import {
@@ -234,7 +235,8 @@ export async function handleStudyStream(
         pageTitle: req.sourceTitle,
       });
 
-      const primaryProvider = await session.resolveLiveProvider('primary');
+      const route = routeModelForTask(pub, 'complex_understanding');
+      const primaryProvider = await session.resolveLiveProvider(route.slot);
       if (!primaryProvider) return;
       session.setUsageMeta({ provider: primaryProvider });
 
@@ -373,7 +375,8 @@ export async function handleStudyStream(
         pageTitle: req.sourceTitle,
       });
 
-      const primaryProvider = await session.resolveLiveProvider('primary');
+      const route = routeModelForTask(pub, 'complex_understanding');
+      const primaryProvider = await session.resolveLiveProvider(route.slot);
       if (!primaryProvider) return;
       session.setUsageMeta({ provider: primaryProvider });
 
@@ -512,7 +515,8 @@ export async function handleStudyStream(
         pageTitle: req.sourceTitle,
       });
 
-      const primaryProvider = await session.resolveLiveProvider('primary');
+      const route = routeModelForTask(pub, 'complex_understanding');
+      const primaryProvider = await session.resolveLiveProvider(route.slot);
       if (!primaryProvider) return;
       session.setUsageMeta({ provider: primaryProvider });
 
@@ -623,7 +627,8 @@ export async function handleStudyStream(
         pageTitle: req.pageTitle,
       });
 
-      const primaryProvider = await session.resolveLiveProvider('primary');
+      const route = routeModelForTask(pub, 'article_summary');
+      const primaryProvider = await session.resolveLiveProvider(route.slot);
       if (!primaryProvider) return;
       session.setUsageMeta({ provider: primaryProvider });
 
@@ -704,7 +709,8 @@ export async function handleStudyStream(
         pageTitle: '安静书房',
       });
 
-      const primaryProvider = await session.resolveLiveProvider('primary');
+      const route = routeModelForTask(pub, 'complex_understanding');
+      const primaryProvider = await session.resolveLiveProvider(route.slot);
       if (!primaryProvider) return;
       session.setUsageMeta({ provider: primaryProvider });
 
@@ -804,7 +810,8 @@ export async function handleStudyStream(
         pageTitle: '安静书房',
       });
 
-      const primaryProvider = await session.resolveLiveProvider('primary');
+      const route = routeModelForTask(pub, 'complex_understanding');
+      const primaryProvider = await session.resolveLiveProvider(route.slot);
       if (!primaryProvider) return;
       session.setUsageMeta({ provider: primaryProvider });
 

@@ -6,9 +6,24 @@ import {
   normalizeTranslationStyle,
   type BilingualStyle,
   type ContentPublicSettings,
+  type PreferenceScope,
   type PreferredPageTranslationMode,
   type TranslationStyle,
 } from '../../shared/types/settings';
+
+export interface SetScopedPreferenceParams {
+  targetScope: PreferenceScope;
+  domain: string;
+  pageUrl: string;
+  translationStyle: TranslationStyle;
+  preferredTranslationMode: PreferredPageTranslationMode;
+}
+
+const MAX_SCOPED_ARTICLE_KEY_CHARS = 512;
+
+function isValidPreferenceScope(value: unknown): value is PreferenceScope {
+  return value === 'global' || value === 'site' || value === 'article';
+}
 
 export type SettingsSyncSource = 'push' | 'rpc';
 
@@ -160,6 +175,21 @@ export function usePublicSettingsSync({
           typeof rawNext.isDockHiddenOnCurrentDomain === 'boolean'
             ? rawNext.isDockHiddenOnCurrentDomain
             : prev.isDockHiddenOnCurrentDomain,
+        persistScopedPreferences:
+          typeof rawNext.persistScopedPreferences === 'boolean'
+            ? rawNext.persistScopedPreferences
+            : prev.persistScopedPreferences,
+        proactiveAssistEnabled:
+          typeof rawNext.proactiveAssistEnabled === 'boolean'
+            ? rawNext.proactiveAssistEnabled
+            : prev.proactiveAssistEnabled,
+        effectivePreferenceScope: isValidPreferenceScope(rawNext.effectivePreferenceScope)
+          ? rawNext.effectivePreferenceScope
+          : prev.effectivePreferenceScope,
+        providerConfigGeneration:
+          normalizeFiniteFloor(rawNext.providerConfigGeneration) ?? prev.providerConfigGeneration,
+        preferenceGeneration:
+          normalizeFiniteFloor(rawNext.preferenceGeneration) ?? prev.preferenceGeneration,
       };
 
       const providerChanged =
@@ -272,10 +302,22 @@ export function usePublicSettingsSync({
 
   const setPreferredTranslationModeSetting = useCallback(
     (mode: PreferredPageTranslationMode) => {
-      commitOptimisticSettingRpc(
-        { preferredTranslationMode: mode },
-        { type: 'SET_PREFERRED_TRANSLATION_MODE', mode },
-      );
+      const current = settingsRef.current;
+      const activeScope =
+        current.persistScopedPreferences !== false &&
+        (current.effectivePreferenceScope === 'site' ||
+          current.effectivePreferenceScope === 'article')
+          ? current.effectivePreferenceScope
+          : 'global';
+      const request: RuntimeRequest =
+        activeScope === 'global'
+          ? { type: 'SET_PREFERRED_TRANSLATION_MODE', mode }
+          : {
+              type: 'SET_SCOPED_PREFERENCE',
+              scope: activeScope,
+              preferredTranslationMode: mode,
+            };
+      commitOptimisticSettingRpc({ preferredTranslationMode: mode }, request);
     },
     [commitOptimisticSettingRpc],
   );
@@ -325,6 +367,111 @@ export function usePublicSettingsSync({
     [commitOptimisticSettingRpc],
   );
 
+  const setScopedPreferenceSetting = useCallback(
+    async ({
+      targetScope,
+      domain,
+      pageUrl,
+      translationStyle,
+      preferredTranslationMode,
+    }: SetScopedPreferenceParams): Promise<void> => {
+      const prevScope: PreferenceScope = settingsRef.current.effectivePreferenceScope ?? 'global';
+      if (settingsRef.current.persistScopedPreferences === false && targetScope !== 'global') {
+        return;
+      }
+      const reqSyncVersion = settingsSyncVersionRef.current;
+      const siteKey = domain.trim().toLowerCase();
+      const articleKey =
+        pageUrl.trim() && pageUrl.trim().length <= MAX_SCOPED_ARTICLE_KEY_CHARS
+          ? pageUrl.trim()
+          : '';
+
+      const requests: RuntimeRequest[] = [];
+      if (targetScope === 'article') {
+        requests.push({
+          type: 'SET_SCOPED_PREFERENCE',
+          scope: 'article',
+          ...(articleKey ? { scopeKey: articleKey } : {}),
+          translationStyle,
+          preferredTranslationMode,
+        });
+      } else if (targetScope === 'site') {
+        if (prevScope === 'article') {
+          requests.push({
+            type: 'SET_SCOPED_PREFERENCE',
+            scope: 'article',
+            ...(articleKey ? { scopeKey: articleKey } : {}),
+            clear: true,
+          });
+        }
+        requests.push({
+          type: 'SET_SCOPED_PREFERENCE',
+          scope: 'site',
+          ...(siteKey ? { scopeKey: siteKey } : {}),
+          translationStyle,
+          preferredTranslationMode,
+        });
+      } else {
+        if (prevScope === 'article') {
+          requests.push({
+            type: 'SET_SCOPED_PREFERENCE',
+            scope: 'article',
+            ...(articleKey ? { scopeKey: articleKey } : {}),
+            clear: true,
+          });
+          requests.push({
+            type: 'SET_SCOPED_PREFERENCE',
+            scope: 'site',
+            ...(siteKey ? { scopeKey: siteKey } : {}),
+            clear: true,
+          });
+        } else if (prevScope === 'site') {
+          requests.push({
+            type: 'SET_SCOPED_PREFERENCE',
+            scope: 'site',
+            ...(siteKey ? { scopeKey: siteKey } : {}),
+            clear: true,
+          });
+        } else {
+          requests.push({
+            type: 'SET_SCOPED_PREFERENCE',
+            scope: 'global',
+            translationStyle,
+            preferredTranslationMode,
+          });
+        }
+      }
+
+      let latestUpdated: ContentPublicSettings | null = null;
+      try {
+        for (const req of requests) {
+          const updated = await sendBgMessage<ContentPublicSettings>(req);
+          if (updated && typeof updated === 'object') {
+            latestUpdated = updated;
+          }
+        }
+      } catch {
+        return;
+      }
+
+      if (!localMountedRef.current) return;
+      if (latestUpdated && typeof latestUpdated.settingsSyncVersion === 'number') {
+        applyIncomingSettingsSnapshot(latestUpdated, 'rpc', {
+          expectedSyncVersion: reqSyncVersion,
+        });
+      } else if (settingsSyncVersionRef.current === reqSyncVersion) {
+        commitSettings({
+          ...settingsRef.current,
+          ...(latestUpdated ?? {}),
+          effectivePreferenceScope: isValidPreferenceScope(latestUpdated?.effectivePreferenceScope)
+            ? latestUpdated.effectivePreferenceScope
+            : targetScope,
+        });
+      }
+    },
+    [applyIncomingSettingsSnapshot, commitSettings],
+  );
+
   const commitTranslationStyleRpc = useCallback(
     async (
       nextStyle: TranslationStyle,
@@ -332,13 +479,28 @@ export function usePublicSettingsSync({
     ): Promise<TranslationStyle | null> => {
       const reqSyncVersion = settingsSyncVersionRef.current;
       const seq = (localStyleSeqRef.current += 1);
+      const current = settingsRef.current;
+      const activeScope =
+        current.persistScopedPreferences !== false &&
+        (current.effectivePreferenceScope === 'site' ||
+          current.effectivePreferenceScope === 'article')
+          ? current.effectivePreferenceScope
+          : 'global';
 
       let committed: ContentPublicSettings;
       try {
-        committed = await sendBgMessage<ContentPublicSettings>({
-          type: 'SET_TRANSLATION_STYLE',
-          style: nextStyle,
-        });
+        committed = await sendBgMessage<ContentPublicSettings>(
+          activeScope === 'global'
+            ? {
+                type: 'SET_TRANSLATION_STYLE',
+                style: nextStyle,
+              }
+            : {
+                type: 'SET_SCOPED_PREFERENCE',
+                scope: activeScope,
+                translationStyle: nextStyle,
+              },
+        );
       } catch {
         // Never start an uncommitted live session when settings persistence fails (F-003)
         return null;
@@ -416,6 +578,7 @@ export function usePublicSettingsSync({
     setHighlightKeyPointsSetting,
     hideDockOnSite,
     setFloatingDockTopRatio,
+    setScopedPreferenceSetting,
     commitTranslationStyleRpc,
   };
 }

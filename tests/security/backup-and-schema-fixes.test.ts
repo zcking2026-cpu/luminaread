@@ -5,7 +5,6 @@ import {
   makeWordSenseDedupeKey,
   makeWordSenseItemId,
   type ExportBundleV2,
-  type LearningItem,
 } from '../../src/shared/types/learning';
 import type { FollowUpMessage, SentenceEntry, WordEntry } from '../../src/shared/types/models';
 import type { SentencePuzzle } from '../../src/shared/types/puzzle';
@@ -999,7 +998,7 @@ describe('Strict v2 backup reconstruction, cachedPuzzles/imitations validation, 
     });
     const fsrs = createInitialFsrsCard(now);
 
-    const wordItem: LearningItem = {
+    const wordItem: ExportBundleV2['learningItems'][number] = {
       id: makeWordSenseItemId(word.id, sense.senseId),
       kind: 'word_sense',
       wordId: word.id,
@@ -1035,7 +1034,7 @@ describe('Strict v2 backup reconstruction, cachedPuzzles/imitations validation, 
       updatedAt: sense.updatedAt,
     };
 
-    const sentenceItem: LearningItem = {
+    const sentenceItem: ExportBundleV2['learningItems'][number] = {
       id: makeSentenceItemId(sentence.id),
       kind: 'sentence',
       sentenceId: sentence.id,

@@ -5,6 +5,9 @@ import { makeProviderFingerprint } from '../../../shared/utils/url';
 export interface PriceDraft {
   input: string;
   output: string;
+  cachedInput?: string;
+  cacheCreation?: string;
+  reasoning?: string;
 }
 
 export function buildPriceDraft(
@@ -17,9 +20,40 @@ export function buildPriceDraft(
     return {
       input: String(override.inputPerMillionUsd),
       output: String(override.outputPerMillionUsd),
+      cachedInput:
+        override.cachedInputPerMillionUsd !== undefined
+          ? String(override.cachedInputPerMillionUsd)
+          : '',
+      cacheCreation:
+        override.cacheCreationPerMillionUsd !== undefined
+          ? String(override.cacheCreationPerMillionUsd)
+          : '',
+      reasoning:
+        override.reasoningPerMillionUsd !== undefined
+          ? String(override.reasoningPerMillionUsd)
+          : '',
     };
   }
-  return { input: '', output: '' };
+  return { input: '', output: '', cachedInput: '', cacheCreation: '', reasoning: '' };
+}
+
+function parseOptionalTierRate(
+  raw: string | undefined,
+  label: string,
+  fieldLabel: string,
+): { ok: true; value?: number } | { ok: false; error: string } {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return { ok: true };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) {
+    return {
+      ok: false,
+      error: `${label}：${fieldLabel}必须为非负有效数字（USD / 1M tok）。`,
+    };
+  }
+  return { ok: true, value: num };
 }
 
 export function parsePriceDraft(
@@ -45,9 +79,29 @@ export function parsePriceDraft(
       error: `${label}：单价必须为非负有效数字（USD / 1M tok）。`,
     };
   }
+
+  const cachedParsed = parseOptionalTierRate(draft.cachedInput, label, '缓存读取费率');
+  if (!cachedParsed.ok) return cachedParsed;
+  const cacheCreationParsed = parseOptionalTierRate(draft.cacheCreation, label, '缓存写入费率');
+  if (!cacheCreationParsed.ok) return cacheCreationParsed;
+  const reasoningParsed = parseOptionalTierRate(draft.reasoning, label, '推理输出费率');
+  if (!reasoningParsed.ok) return reasoningParsed;
+
   return {
     ok: true,
-    price: { inputPerMillionUsd: inNum, outputPerMillionUsd: outNum },
+    price: {
+      inputPerMillionUsd: inNum,
+      outputPerMillionUsd: outNum,
+      ...(cachedParsed.value !== undefined
+        ? { cachedInputPerMillionUsd: cachedParsed.value }
+        : {}),
+      ...(cacheCreationParsed.value !== undefined
+        ? { cacheCreationPerMillionUsd: cacheCreationParsed.value }
+        : {}),
+      ...(reasoningParsed.value !== undefined
+        ? { reasoningPerMillionUsd: reasoningParsed.value }
+        : {}),
+    },
   };
 }
 
@@ -141,6 +195,63 @@ export function ProviderPricingEditor({
           ）：{detailedRateParts.join(' · ')}（USD / 1M tok）
         </div>
       )}
+      <details>
+        <summary className="study-muted" style={{ cursor: 'pointer', fontSize: 12.5 }}>
+          高级细分费率（缓存读/写 &amp; 推理输出）
+        </summary>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
+          <div className="study-grid">
+            <label className="study-field">
+              <span className="study-label">缓存读取费率 (USD / 1M tok)</span>
+              <input
+                type="text"
+                inputMode="decimal"
+                className="study-input"
+                value={draft.cachedInput ?? ''}
+                placeholder={
+                  baseline.cachedInputPerMillionUsd !== undefined
+                    ? `默认 ${baseline.cachedInputPerMillionUsd}`
+                    : '留空沿用输入单价'
+                }
+                onChange={(e) => onChange({ ...draft, cachedInput: e.target.value })}
+              />
+            </label>
+            <label className="study-field">
+              <span className="study-label">缓存写入费率 (USD / 1M tok)</span>
+              <input
+                type="text"
+                inputMode="decimal"
+                className="study-input"
+                value={draft.cacheCreation ?? ''}
+                placeholder={
+                  baseline.cacheCreationPerMillionUsd !== undefined
+                    ? `默认 ${baseline.cacheCreationPerMillionUsd}`
+                    : '留空沿用输入单价'
+                }
+                onChange={(e) => onChange({ ...draft, cacheCreation: e.target.value })}
+              />
+            </label>
+            <label className="study-field">
+              <span className="study-label">推理输出费率 (USD / 1M tok)</span>
+              <input
+                type="text"
+                inputMode="decimal"
+                className="study-input"
+                value={draft.reasoning ?? ''}
+                placeholder={
+                  baseline.reasoningPerMillionUsd !== undefined
+                    ? `默认 ${baseline.reasoningPerMillionUsd}`
+                    : '留空沿用输出单价'
+                }
+                onChange={(e) => onChange({ ...draft, reasoning: e.target.value })}
+              />
+            </label>
+          </div>
+          <span className="study-muted" style={{ fontSize: 12 }}>
+            选填项：需同时配置上方基础单价才会生效；清空上方输入与输出单价将删除整条自定义覆盖。
+          </span>
+        </div>
+      </details>
     </div>
   );
 }

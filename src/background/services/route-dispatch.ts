@@ -25,6 +25,7 @@ export async function dispatchRuntimeRequest(
     case 'SET_TRANSLATION_STYLE':
     case 'SET_HIGHLIGHT_KEY_POINTS':
     case 'SET_PREFERRED_TRANSLATION_MODE':
+    case 'SET_SCOPED_PREFERENCE':
       return await handleSettingsMessage(message, scope);
 
     case 'SET_SITE_AUTO_ATTACH':
@@ -62,6 +63,8 @@ export async function dispatchRuntimeRequest(
     case 'UNDO_TAB_SAVE':
     case 'IMPORT_NOTEBOOK_BUNDLE':
     case 'EXPORT_NOTEBOOK_BUNDLE':
+    case 'UPSERT_CONCEPT_CARD':
+    case 'DELETE_CONCEPT_CARD':
     case 'LIST_LEARNING_ITEMS':
     case 'GET_DUE_LEARNING_ITEMS':
     case 'RECORD_WORD_ENCOUNTER':

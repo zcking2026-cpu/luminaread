@@ -75,8 +75,20 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
     extractOriginSafe(DEFAULT_PUBLIC_SETTINGS.primaryProvider.baseUrl),
   );
   const [savedFastOrigin, setSavedFastOrigin] = useState<string>('');
-  const [primaryPriceDraft, setPrimaryPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
-  const [fastPriceDraft, setFastPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
+  const [primaryPriceDraft, setPrimaryPriceDraft] = useState<PriceDraft>({
+    input: '',
+    output: '',
+    cachedInput: '',
+    cacheCreation: '',
+    reasoning: '',
+  });
+  const [fastPriceDraft, setFastPriceDraft] = useState<PriceDraft>({
+    input: '',
+    output: '',
+    cachedInput: '',
+    cacheCreation: '',
+    reasoning: '',
+  });
   const [statusMessage, setStatusMessage] = useState<SettingsNotice | null>(null);
   const [budgetStatus, setBudgetStatus] = useState<BudgetStatusSnapshot | null>(null);
   const [savingBudget, setSavingBudget] = useState(false);
@@ -260,9 +272,25 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
         (rawOld === undefined || rawNew.floatingDockTopRatio !== rawOld.floatingDockTopRatio);
       const preferredTranslationModeChanged =
         (rawNew.preferredTranslationMode === 'bilingual' ||
-          rawNew.preferredTranslationMode === 'chinese') &&
+          rawNew.preferredTranslationMode === 'chinese' ||
+          rawNew.preferredTranslationMode === 'annotated') &&
         (rawOld === undefined ||
           rawNew.preferredTranslationMode !== rawOld.preferredTranslationMode);
+      const sitePreferencesChanged =
+        rawNew.sitePreferences !== undefined &&
+        typeof rawNew.sitePreferences === 'object' &&
+        rawNew.sitePreferences !== null &&
+        !Array.isArray(rawNew.sitePreferences) &&
+        (rawOld === undefined ||
+          JSON.stringify(rawOld.sitePreferences ?? {}) !== JSON.stringify(rawNew.sitePreferences));
+      const articlePreferencesChanged =
+        rawNew.articlePreferences !== undefined &&
+        typeof rawNew.articlePreferences === 'object' &&
+        rawNew.articlePreferences !== null &&
+        !Array.isArray(rawNew.articlePreferences) &&
+        (rawOld === undefined ||
+          JSON.stringify(rawOld.articlePreferences ?? {}) !==
+            JSON.stringify(rawNew.articlePreferences));
       const incomingSiteAutoAttach =
         rawNew.siteAutoAttach &&
         typeof rawNew.siteAutoAttach === 'object' &&
@@ -390,6 +418,12 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
           siteAutoAttachChanged && incomingSiteAutoAttach
             ? incomingSiteAutoAttach
             : prev.siteAutoAttach,
+        ...(sitePreferencesChanged
+          ? { sitePreferences: rawNew.sitePreferences as PublicSettings['sitePreferences'] }
+          : {}),
+        ...(articlePreferencesChanged
+          ? { articlePreferences: rawNew.articlePreferences as PublicSettings['articlePreferences'] }
+          : {}),
       }));
     };
 
@@ -557,10 +591,66 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
         | 'theme'
         | 'autoRestorePageTranslation'
         | 'mutedDomains'
+        | 'persistScopedPreferences'
+        | 'proactiveAssistEnabled'
       >
     >,
   ) => {
     setSettings((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handlePersistScopedPreferencesChange = (next: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      persistScopedPreferences: next,
+      ...(next ? {} : { sitePreferences: {}, articlePreferences: {} }),
+    }));
+    void sendBgMessage<AdminSettingsView>({
+      type: 'SAVE_SETTINGS',
+      patch: { persistScopedPreferences: next },
+    })
+      .then((updated) => {
+        if (!updated || typeof updated !== 'object') return;
+        setSettings((prev) => ({
+          ...prev,
+          persistScopedPreferences: updated.persistScopedPreferences ?? next,
+          sitePreferences: next ? (updated.sitePreferences ?? prev.sitePreferences) : {},
+          articlePreferences: next ? (updated.articlePreferences ?? prev.articlePreferences) : {},
+        }));
+      })
+      .catch(() => {});
+  };
+
+  const handleClearScopedPreference = (scope: 'site' | 'article', scopeKey: string) => {
+    setSettings((prev) => {
+      if (scope === 'site') {
+        const nextSite = { ...(prev.sitePreferences ?? {}) };
+        delete nextSite[scopeKey];
+        return { ...prev, sitePreferences: nextSite };
+      }
+      const nextArticle = { ...(prev.articlePreferences ?? {}) };
+      delete nextArticle[scopeKey];
+      return { ...prev, articlePreferences: nextArticle };
+    });
+    void sendBgMessage<PublicSettings>({
+      type: 'SET_SCOPED_PREFERENCE',
+      scope,
+      scopeKey,
+      clear: true,
+    })
+      .then((updated) => {
+        if (!updated || typeof updated !== 'object') return;
+        setSettings((prev) => ({
+          ...prev,
+          ...(updated.sitePreferences !== undefined
+            ? { sitePreferences: updated.sitePreferences }
+            : {}),
+          ...(updated.articlePreferences !== undefined
+            ? { articlePreferences: updated.articlePreferences }
+            : {}),
+        }));
+      })
+      .catch(() => {});
   };
 
   const handleRestoreHiddenDockDomain = (domain: string) => {
@@ -605,9 +695,17 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
     const applyParsedPrice = (fp: string, parsedPrice: ModelPrice | null) => {
       if (parsedPrice) {
         nextCustomModelPricing[fp] = {
-          ...(settings.customModelPricing[fp] ?? {}),
           inputPerMillionUsd: parsedPrice.inputPerMillionUsd,
           outputPerMillionUsd: parsedPrice.outputPerMillionUsd,
+          ...(parsedPrice.cachedInputPerMillionUsd !== undefined
+            ? { cachedInputPerMillionUsd: parsedPrice.cachedInputPerMillionUsd }
+            : {}),
+          ...(parsedPrice.cacheCreationPerMillionUsd !== undefined
+            ? { cacheCreationPerMillionUsd: parsedPrice.cacheCreationPerMillionUsd }
+            : {}),
+          ...(parsedPrice.reasoningPerMillionUsd !== undefined
+            ? { reasoningPerMillionUsd: parsedPrice.reasoningPerMillionUsd }
+            : {}),
         };
       } else {
         delete nextCustomModelPricing[fp];
@@ -651,6 +749,8 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
       theme: settings.theme,
       bilingualStyle: settings.bilingualStyle,
       autoRestorePageTranslation: settings.autoRestorePageTranslation,
+      persistScopedPreferences: settings.persistScopedPreferences ?? true,
+      proactiveAssistEnabled: settings.proactiveAssistEnabled ?? false,
       customModelPricing: nextCustomModelPricing,
     };
     const dirtyPatch: Partial<Pick<PublicSettings, DirtyField>> = {};
@@ -926,6 +1026,8 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
     setTranslationStyleLocal,
     setHighlightKeyPointsLocal,
     updateSettingsFields,
+    handlePersistScopedPreferencesChange,
+    handleClearScopedPreference,
     handleRestoreHiddenDockDomain,
     cacheCount: ops.cacheCount,
     clearingCache: ops.clearingCache,
