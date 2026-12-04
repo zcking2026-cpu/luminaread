@@ -107,6 +107,328 @@ function buildNamedSlotShadowHtml() {
 </html>`;
 }
 
+function buildControlsUxCheckHtml() {
+  return `<!doctype html>
+<html>
+  <head>
+    <title>LuminaRead Block Controls UX Verification</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 14px;
+        line-height: 1.45;
+        margin: 16px 20px;
+        background: #0f172a;
+        color: #e2e8f0;
+      }
+      main {
+        max-width: 600px;
+      }
+      #controls-table {
+        border-collapse: collapse;
+        margin: 0 0 16px 0;
+        background: #1e293b;
+        color: #f8fafc;
+        border: 1px solid #334155;
+      }
+      #controls-table th,
+      #controls-table td {
+        border: 1px solid #334155;
+        padding: 5px 8px;
+        text-align: left;
+        vertical-align: top;
+      }
+      #controls-table td#light-glossary-cell {
+        padding: 12px 16px;
+      }
+      #controls-table button.flat-inline {
+        background: transparent;
+        border: 0;
+        border-bottom: 1px dotted #94a3b8;
+        padding: 0;
+        color: inherit;
+        font: inherit;
+      }
+      #controls-table th {
+        background: #0f172a;
+        font-size: 14px;
+        line-height: 20px;
+      }
+      #table-short-header {
+        width: 48px;
+      }
+      .ux-anchor-btn {
+        display: inline-block;
+        font-size: 12px;
+        padding: 2px 8px;
+        margin: 2px 0;
+      }
+      .ux-spacer {
+        height: 28px;
+      }
+      #light-healthy-para,
+      #light-error-para,
+      #light-provisional-para {
+        margin: 4px 0 8px 0;
+      }
+      #shadow-ux-host {
+        display: block;
+        margin: 4px 0 8px 0;
+        padding: 10px;
+        border: 1px solid #334155;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <table id="controls-table">
+        <thead>
+          <tr>
+            <th id="table-short-header">Asset</th>
+            <th id="table-desc-header">Summary</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td id="light-glossary-cell"><strong><button type="button" style="background:transparent;border:0;border-bottom:1px dotted #94a3b8;padding:0">Training Data</button></strong></td>
+            <td id="light-desc-cell">Curated datasets guide foundation model behavior across training runs.</td>
+          </tr>
+          <tr>
+            <td>—</td>
+            <td id="light-rem-padded-action"><button id="light-rem-padded-btn" type="button" style="background:transparent;border:0;padding:0.5rem 1rem">Model Weights</button></td>
+          </tr>
+          <tr>
+            <td id="delayed-ext-css-cell"><button type="button" class="flat-inline">Gradient Clipping</button></td>
+            <td id="delayed-ext-desc-cell">Gradient clipping stabilizes neural network training.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <button id="light-tab-start" type="button" class="ux-anchor-btn">Start Light</button>
+      <p id="light-healthy-para">Modern inference clusters balance latency and throughput across distributed serving nodes.</p>
+      <div class="ux-spacer" aria-hidden="true"></div>
+      <button id="light-tab-after" type="button" class="ux-anchor-btn">After Light</button>
+
+      <p id="light-error-para">Failure sentinel paragraph verifying that failed sections keep inline controls visible at rest.</p>
+      <p id="light-provisional-para">Provisional sentinel paragraph verifying that ambiguous sections keep inline controls visible at rest.</p>
+
+      <button id="shadow-tab-start" type="button" class="ux-anchor-btn">Start Shadow</button>
+      <div id="shadow-ux-host"></div>
+      <button id="shadow-tab-after" type="button" class="ux-anchor-btn">After Shadow</button>
+    </main>
+    <script>
+      (function () {
+        const host = document.getElementById('shadow-ux-host');
+        const sr = host.attachShadow({ mode: 'open' });
+        const p = document.createElement('p');
+        p.id = 'shadow-healthy-para';
+        p.style.margin = '0 0 8px 0';
+        p.textContent = 'Shadow articles preserve quiet hover controls while keeping host typography intact.';
+        const spacer = document.createElement('div');
+        spacer.setAttribute('aria-hidden', 'true');
+        spacer.style.height = '28px';
+        const cell = document.createElement('div');
+        cell.id = 'shadow-glossary-cell';
+        cell.setAttribute('role', 'gridcell');
+        cell.style.padding = '12px 16px';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('style', 'background:transparent;border:0;padding:0');
+        btn.textContent = 'Feature Stores';
+        cell.appendChild(btn);
+        const errorPara = document.createElement('p');
+        errorPara.id = 'shadow-error-para';
+        errorPara.style.margin = '8px 0 4px 0';
+        errorPara.textContent =
+          'Shadow failure sentinel paragraph verifying that failed shadow sections keep inline controls visible at rest.';
+        const provisionalPara = document.createElement('p');
+        provisionalPara.id = 'shadow-provisional-para';
+        provisionalPara.style.margin = '4px 0 0 0';
+        provisionalPara.textContent =
+          'Shadow provisional sentinel paragraph verifying that ambiguous shadow sections keep inline controls visible at rest.';
+        sr.appendChild(p);
+        sr.appendChild(spacer);
+        sr.appendChild(cell);
+        sr.appendChild(errorPara);
+        sr.appendChild(provisionalPara);
+      })();
+    </script>
+  </body>
+</html>`;
+}
+
+function parsePromptSections(userContent) {
+  const sourceMatch = userContent.match(/<untrusted_source>([\s\S]*?)<\/untrusted_source>/i);
+  const scope = sourceMatch ? sourceMatch[1] : userContent;
+  const markerRegex = /^[ \t]*<<<P(\d+)>>>[ \t]*(?:\r?\n)?/gm;
+  const matches = Array.from(scope.matchAll(markerRegex));
+  const sections = [];
+  const seen = new Set();
+  for (let i = 0; i < matches.length; i += 1) {
+    const m = matches[i];
+    const num = Number(m[1]);
+    if (!Number.isInteger(num) || num < 1 || seen.has(num)) continue;
+    seen.add(num);
+    const start = (m.index ?? 0) + m[0].length;
+    const end = i + 1 < matches.length ? (matches[i + 1].index ?? scope.length) : scope.length;
+    sections.push({ num, body: scope.slice(start, end).trim() });
+  }
+  sections.sort((a, b) => a.num - b.num);
+  return sections;
+}
+
+function buildControlsUxMockContent(parsedBody) {
+  const messages = Array.isArray(parsedBody?.messages) ? parsedBody.messages : [];
+  let userContent = '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user' && typeof messages[i].content === 'string') {
+      userContent = messages[i].content;
+      break;
+    }
+  }
+
+  const sections = parsePromptSections(userContent);
+  if (sections.length === 0) {
+    return '';
+  }
+
+  const out = [];
+  for (const { num, body } of sections) {
+    if (
+      body.includes('Failure sentinel paragraph') ||
+      body.includes('Shadow failure sentinel paragraph')
+    ) {
+      continue;
+    }
+    if (
+      body.includes('Provisional sentinel paragraph') ||
+      body.includes('Shadow provisional sentinel paragraph')
+    ) {
+      out.push(`<<<P${num}>>>\n临时诊断段落译文初版。\n<<<P${num}>>>\n临时诊断段落译文重复冲突版。`);
+      continue;
+    }
+    if (body === 'Asset') {
+      out.push(`<<<P${num}>>>\n资产`);
+      continue;
+    }
+    if (body === 'Summary') {
+      out.push(`<<<P${num}>>>\n摘要`);
+      continue;
+    }
+    if (body.includes('Training Data')) {
+      out.push(`<<<P${num}>>>\n训练数据`);
+      continue;
+    }
+    if (body.includes('Gradient Clipping')) {
+      out.push(`<<<P${num}>>>\n梯度裁剪`);
+      continue;
+    }
+    if (body.includes('stabilizes neural network training')) {
+      out.push(`<<<P${num}>>>\n梯度裁剪可稳定神经网络训练过程。`);
+      continue;
+    }
+    if (body.includes('Feature Stores')) {
+      out.push(`<<<P${num}>>>\n特征存储`);
+      continue;
+    }
+    if (body.includes('Curated datasets')) {
+      out.push(`<<<P${num}>>>\n精选数据集在训练过程中引导基础模型行为。`);
+      continue;
+    }
+    if (body.includes('Modern inference clusters')) {
+      out.push(`<<<P${num}>>>\n现代推理集群在分布式服务节点间平衡延迟与吞吐量。`);
+      continue;
+    }
+    if (body.includes('Shadow articles')) {
+      out.push(`<<<P${num}>>>\n影子文章在保持悬停控件克制的同时维持宿主排版稳定。`);
+      continue;
+    }
+    out.push(`<<<P${num}>>>\n控件交互验证译文第${num}段。`);
+  }
+  return out.join('\n');
+}
+
+function buildDualScrollModeSwitchHtml() {
+  const makeParagraphs = (prefix, count, sectionOffset, sectionWord) =>
+    Array.from({ length: count }, (_, idx) => {
+      const words = [
+        sectionWord,
+        PERF_WORD_POOL[(sectionOffset + idx * 3) % PERF_WORD_POOL.length],
+      ];
+      const base = (sectionOffset * 13 + idx * 7) % PERF_WORD_POOL.length;
+      for (let w = 0; w < 28; w += 1) {
+        words.push(PERF_WORD_POOL[(base + w) % PERF_WORD_POOL.length]);
+      }
+      const text =
+        words[0][0].toUpperCase() + words[0].slice(1) + ' ' + words.slice(1).join(' ') + '.';
+      return `        <p id="${prefix}-${idx}">${text}</p>`;
+    }).join('\n');
+
+  return `<!doctype html>
+<html>
+  <head>
+    <title>LuminaRead Dual-Surface Scroll Compensation Verification</title>
+    <style>
+      html,
+      body,
+      #inner-scroll-pane,
+      #offscreen-scroll-pane {
+        overflow-anchor: none;
+      }
+      body {
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 15px;
+        line-height: 1.55;
+        margin: 20px auto;
+        max-width: 680px;
+        color: #0f172a;
+        background: #ffffff;
+      }
+      main p {
+        margin: 18px 0;
+      }
+      #inner-scroll-pane {
+        height: 260px;
+        overflow-y: auto;
+        box-sizing: border-box;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        padding: 0 16px;
+        margin: 20px 0;
+        background: #f8fafc;
+      }
+      #offscreen-scroll-pane {
+        height: 240px;
+        overflow-y: auto;
+        box-sizing: border-box;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        padding: 0 16px;
+        margin-top: 1400px;
+        margin-bottom: 240px;
+        background: #f1f5f9;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section id="window-top-section">
+${makeParagraphs('win-top', 16, 1, 'overview')}
+      </section>
+      <div id="inner-scroll-pane">
+${makeParagraphs('pane-p', 24, 5, 'panel')}
+      </div>
+      <section id="window-bottom-section">
+${makeParagraphs('win-bot', 16, 9, 'summary')}
+      </section>
+      <div id="offscreen-scroll-pane">
+${makeParagraphs('offscreen-p', 18, 13, 'archive')}
+      </div>
+    </main>
+  </body>
+</html>`;
+}
+
 function buildPerfBenchmarkHtml() {
   return `<!doctype html>
 <html>
@@ -700,7 +1022,7 @@ function discoverBrowsers(browserMode) {
 function startLocalServers() {
   const llmRequests = [];
   const state = {
-    llmMode: 'normal', // 'normal' | 'xss'
+    llmMode: 'normal', // 'normal' | 'xss' | 'controls_ux'
   };
 
   const llmServer = http.createServer((req, res) => {
@@ -745,7 +1067,9 @@ function startLocalServers() {
         const content =
           state.llmMode === 'xss'
             ? `<<<P1>>>\n${XSS_PAYLOAD_TEXT}\n<<<P2>>>\n${XSS_PAYLOAD_TEXT}（第二段防注入验证）`
-            : buildDynamicMockSectionedContent(parsedBody);
+            : state.llmMode === 'controls_ux'
+              ? buildControlsUxMockContent(parsedBody)
+              : buildDynamicMockSectionedContent(parsedBody);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
         res.write(
           `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 18, completion_tokens: 12, total_tokens: 30 } })}\n\n`,
@@ -756,9 +1080,13 @@ function startLocalServers() {
       }
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      const nonStreamContent =
+        state.llmMode === 'controls_ux'
+          ? buildControlsUxMockContent(parsedBody)
+          : '<<<P0>>>\n你好世界。';
       res.end(
         JSON.stringify({
-          choices: [{ message: { content: '<<<P0>>>\n你好世界。' } }],
+          choices: [{ message: { content: nonStreamContent }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
         }),
       );
@@ -767,6 +1095,21 @@ function startLocalServers() {
 
   const pageServer = http.createServer((req, res) => {
     const pathname = (req.url || '/').split('?')[0];
+
+    if (pathname === '/delayed-button-chrome.css') {
+      setTimeout(() => {
+        if (res.writableEnded || res.destroyed) return;
+        res.writeHead(200, {
+          'Content-Type': 'text/css; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(
+          '#delayed-ext-css-cell button { background-color: rgb(37, 99, 235) !important; padding: 6px 12px !important; border: 1px solid rgb(29, 78, 216) !important; }\n',
+        );
+      }, 250);
+      return;
+    }
+
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
 
     if (pathname === '/malicious') {
@@ -786,6 +1129,16 @@ function startLocalServers() {
 
     if (pathname === '/named-slot-shadow') {
       res.end(buildNamedSlotShadowHtml());
+      return;
+    }
+
+    if (pathname === '/controls-ux-check') {
+      res.end(buildControlsUxCheckHtml());
+      return;
+    }
+
+    if (pathname === '/dual-scroll-mode-switch') {
+      res.end(buildDualScrollModeSwitchHtml());
       return;
     }
 
@@ -1590,6 +1943,2350 @@ async function runNamedSlotShadowCheck({ cdp, swSession, servers }) {
       uncaughtExceptions: page.exceptions.length,
     };
   } finally {
+    page.unsubscribe();
+    await cdp.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+  }
+}
+
+async function dispatchCdpKey(
+  cdp,
+  sessionId,
+  { key, code, windowsVirtualKeyCode, modifiers = 0 },
+) {
+  await cdp.send(
+    'Input.dispatchKeyEvent',
+    {
+      type: 'rawKeyDown',
+      key,
+      code,
+      windowsVirtualKeyCode,
+      nativeVirtualKeyCode: windowsVirtualKeyCode,
+      modifiers,
+    },
+    sessionId,
+  );
+  await cdp.send(
+    'Input.dispatchKeyEvent',
+    {
+      type: 'keyUp',
+      key,
+      code,
+      windowsVirtualKeyCode,
+      nativeVirtualKeyCode: windowsVirtualKeyCode,
+      modifiers,
+    },
+    sessionId,
+  );
+}
+
+async function dispatchCdpMouseMove(cdp, sessionId, x, y) {
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mouseMoved',
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      button: 'none',
+      buttons: 0,
+      pointerType: 'mouse',
+    },
+    sessionId,
+  );
+}
+
+async function dispatchCdpMouseClick(cdp, sessionId, x, y) {
+  const rx = Math.round(x * 10) / 10;
+  const ry = Math.round(y * 10) / 10;
+  await dispatchCdpMouseMove(cdp, sessionId, rx, ry);
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mousePressed',
+      x: rx,
+      y: ry,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+      pointerType: 'mouse',
+    },
+    sessionId,
+  );
+  await cdp.send(
+    'Input.dispatchMouseEvent',
+    {
+      type: 'mouseReleased',
+      x: rx,
+      y: ry,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+      pointerType: 'mouse',
+    },
+    sessionId,
+  );
+}
+
+async function runBlockControlsInteractionCheck({ cdp, swSession, servers }) {
+  const controlsUrl = `http://127.0.0.1:${servers.pagePort}/controls-ux-check`;
+  servers.setLlmMode('controls_ux');
+  servers.llmRequests.length = 0;
+
+  const page = await openTrackedTarget(cdp, controlsUrl, { activate: true });
+  try {
+    await cdp.send('Page.bringToFront', {}, page.sessionId);
+    await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+    await sleep(120);
+
+    const preBaseline = await evalInSession(
+      cdp,
+      page.sessionId,
+      `(() => {
+        const th = document.getElementById('table-short-header');
+        const host = document.getElementById('shadow-ux-host');
+        const sr = host?.shadowRoot ?? null;
+        const thRect = th ? th.getBoundingClientRect() : null;
+        const thCs = th ? window.getComputedStyle(th) : null;
+        return {
+          thHeightPx: thRect ? Number(thRect.height.toFixed(2)) : 0,
+          thLineHeightPx: thCs ? Number((parseFloat(thCs.lineHeight) || 20).toFixed(2)) : 20,
+          hasShadowRoot: Boolean(sr),
+          shadowInitialStyleTags: sr ? sr.querySelectorAll('style, link[rel="stylesheet"]').length : -1,
+          shadowInitialStyleSheets: sr && sr.styleSheets ? sr.styleSheets.length : -1,
+        };
+      })()`,
+    );
+    assert(
+      preBaseline.hasShadowRoot &&
+        preBaseline.shadowInitialStyleTags === 0 &&
+        preBaseline.shadowInitialStyleSheets === 0,
+      `Expected styleless open ShadowRoot initially on /controls-ux-check: ${JSON.stringify(preBaseline)}`,
+    );
+
+    const setup = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => {
+        const tabs = await chrome.tabs.query({ url: ${JSON.stringify(controlsUrl + '*')} });
+        const tab = tabs.find((t) => t.url === ${JSON.stringify(controlsUrl)}) || tabs[0];
+        if (!tab || typeof tab.id !== 'number') return null;
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, frameIds: [0] },
+          files: ['content.js'],
+        });
+        const ping = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: 'PING_CONTENT_READY', expectedUrl: ${JSON.stringify(controlsUrl)} },
+          { frameId: 0 },
+        );
+        const modeRes = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: 'SET_TRANSLATION_MODE', mode: 'chinese', expectedUrl: ${JSON.stringify(controlsUrl)} },
+          { frameId: 0 },
+        );
+        return { tabId: tab.id, ping, modeRes };
+      })()`,
+    );
+    assert(
+      setup && setup.ping?.ok === true && setup.ping?.ready === true && setup.modeRes?.ok === true,
+      `/controls-ux-check setup failed: ${JSON.stringify(setup)}`,
+    );
+
+    const settledSnap = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const findBlock = (el) => {
+              if (!el) return null;
+              return (
+                el.querySelector(':scope > .lr-bilingual-block') ||
+                (el.nextElementSibling?.classList.contains('lr-bilingual-block')
+                  ? el.nextElementSibling
+                  : null)
+              );
+            };
+            const bodyText = (block) => {
+              if (!block) return '';
+              let out = '';
+              for (const node of Array.from(block.childNodes)) {
+                if (node.nodeType === Node.TEXT_NODE) {
+                  out += node.textContent || '';
+                } else if (
+                  node instanceof HTMLElement &&
+                  !node.classList.contains('lr-block-controls') &&
+                  !node.classList.contains('lr-block-actions')
+                ) {
+                  out += node.textContent || '';
+                }
+              }
+              return out.trim();
+            };
+            const inspect = (el) => {
+              const block = findBlock(el);
+              const controls = block ? block.querySelector(':scope > .lr-block-controls') : null;
+              return {
+                found: Boolean(block),
+                hasControls: Boolean(controls),
+                loading: block?.dataset.lrLoading ?? null,
+                streaming: block?.dataset.lrStreaming ?? null,
+                error: block?.dataset.lrError ?? null,
+                provisional: block?.dataset.lrProvisional ?? null,
+                qualityStatus: block?.dataset.lrQualityStatus ?? null,
+                mode: block?.dataset.lrMode ?? null,
+                text: bodyText(block),
+              };
+            };
+            const sr = document.getElementById('shadow-ux-host')?.shadowRoot ?? null;
+            const allBlocks = [
+              ...Array.from(document.querySelectorAll('.lr-bilingual-block')),
+              ...(sr ? Array.from(sr.querySelectorAll('.lr-bilingual-block')) : []),
+            ];
+            const activeCount = allBlocks.filter(
+              (b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true',
+            ).length;
+            return {
+              activeCount,
+              totalBlocks: allBlocks.length,
+              tableHeader: inspect(document.getElementById('table-short-header')),
+              lightGlossary: inspect(document.getElementById('light-glossary-cell')),
+              delayedExtGlossary: inspect(document.getElementById('delayed-ext-css-cell')),
+              lightHealthy: inspect(document.getElementById('light-healthy-para')),
+              lightError: inspect(document.getElementById('light-error-para')),
+              lightProvisional: inspect(document.getElementById('light-provisional-para')),
+              shadowHealthy: inspect(sr ? sr.getElementById('shadow-healthy-para') : null),
+              shadowGlossary: inspect(sr ? sr.getElementById('shadow-glossary-cell') : null),
+              shadowError: inspect(sr ? sr.getElementById('shadow-error-para') : null),
+              shadowProvisional: inspect(sr ? sr.getElementById('shadow-provisional-para') : null),
+            };
+          })()`,
+        );
+        const healthyReady = (s, expected) =>
+          s.found &&
+          s.hasControls &&
+          s.loading === 'false' &&
+          s.streaming === 'false' &&
+          s.error === 'false' &&
+          s.mode === 'chinese' &&
+          s.text.includes(expected);
+        const errorReady = (s) =>
+          s.found &&
+          s.hasControls &&
+          s.loading === 'false' &&
+          s.streaming === 'false' &&
+          s.error === 'true';
+        const provisionalReady = (s) =>
+          s.found &&
+          s.hasControls &&
+          s.loading === 'false' &&
+          s.streaming === 'false' &&
+          s.error === 'false' &&
+          (s.provisional === 'true' || s.qualityStatus === 'potential_ambiguity');
+        return snap.activeCount === 0 &&
+          healthyReady(snap.tableHeader, '资产') &&
+          healthyReady(snap.lightGlossary, '训练数据') &&
+          healthyReady(snap.delayedExtGlossary, '梯度裁剪') &&
+          healthyReady(snap.lightHealthy, '现代推理集群') &&
+          healthyReady(snap.shadowHealthy, '影子文章') &&
+          healthyReady(snap.shadowGlossary, '特征存储') &&
+          errorReady(snap.lightError) &&
+          provisionalReady(snap.lightProvisional) &&
+          errorReady(snap.shadowError) &&
+          provisionalReady(snap.shadowProvisional)
+          ? snap
+          : null;
+      },
+      {
+        timeoutMs: 12_000,
+        intervalMs: 120,
+        description: '/controls-ux-check Pure Chinese translation across Light DOM, Shadow DOM, error, and provisional blocks',
+      },
+    );
+
+    // Park pointer at (0, 0) and confirm resting computed styles, table header single-line height,
+    // glossary translation in Light DOM & styleless Shadow DOM, and inline error/provisional exceptions.
+    await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+    await sleep(180);
+
+    const restingSnap = await evalInSession(
+      cdp,
+      page.sessionId,
+      `(() => {
+        const findBlock = (el) => {
+          if (!el) return null;
+          return (
+            el.querySelector(':scope > .lr-bilingual-block') ||
+            (el.nextElementSibling?.classList.contains('lr-bilingual-block')
+              ? el.nextElementSibling
+              : null)
+          );
+        };
+        const inspectControls = (el) => {
+          const block = findBlock(el);
+          const controls = block ? block.querySelector(':scope > .lr-block-controls') : null;
+          const cs = controls ? window.getComputedStyle(controls) : null;
+          const blockRect = block ? block.getBoundingClientRect() : null;
+          return {
+            found: Boolean(controls),
+            position: cs?.position ?? null,
+            opacity: cs?.opacity ?? null,
+            visibility: cs?.visibility ?? null,
+            pointerEvents: cs?.pointerEvents ?? null,
+            blockHeightPx: blockRect ? Number(blockRect.height.toFixed(2)) : 0,
+            error: block?.dataset.lrError ?? null,
+            provisional: block?.dataset.lrProvisional ?? null,
+            qualityStatus: block?.dataset.lrQualityStatus ?? null,
+          };
+        };
+        const sr = document.getElementById('shadow-ux-host')?.shadowRoot ?? null;
+        const th = document.getElementById('table-short-header');
+        const thRect = th ? th.getBoundingClientRect() : null;
+        const remActionCell = document.getElementById('light-rem-padded-action');
+        const remActionBtn = document.getElementById('light-rem-padded-btn');
+        const remActionBtnCs = remActionBtn ? window.getComputedStyle(remActionBtn) : null;
+        return {
+          thHeightPx: thRect ? Number(thRect.height.toFixed(2)) : 0,
+          tableHeader: inspectControls(th),
+          lightGlossary: inspectControls(document.getElementById('light-glossary-cell')),
+          lightHealthy: inspectControls(document.getElementById('light-healthy-para')),
+          lightError: inspectControls(document.getElementById('light-error-para')),
+          lightProvisional: inspectControls(document.getElementById('light-provisional-para')),
+          shadowHealthy: inspectControls(sr ? sr.getElementById('shadow-healthy-para') : null),
+          shadowGlossary: inspectControls(sr ? sr.getElementById('shadow-glossary-cell') : null),
+          shadowError: inspectControls(sr ? sr.getElementById('shadow-error-para') : null),
+          shadowProvisional: inspectControls(
+            sr ? sr.getElementById('shadow-provisional-para') : null,
+          ),
+          remPaddedAction: {
+            cellFound: Boolean(remActionCell),
+            btnFound: Boolean(remActionBtn),
+            paddingTop: remActionBtnCs?.paddingTop ?? null,
+            paddingBottom: remActionBtnCs?.paddingBottom ?? null,
+            paddingLeft: remActionBtnCs?.paddingLeft ?? null,
+            paddingRight: remActionBtnCs?.paddingRight ?? null,
+            backgroundColor: remActionBtnCs?.backgroundColor ?? null,
+            borderTopWidth: remActionBtnCs?.borderTopWidth ?? null,
+            nestedBlockCount: remActionCell
+              ? remActionCell.querySelectorAll('.lr-bilingual-block').length
+              : -1,
+            nextSiblingIsBlock: Boolean(
+              remActionCell?.nextElementSibling?.classList.contains('lr-bilingual-block'),
+            ),
+            lrHiddenNestedIsUndefined: Boolean(
+              remActionCell && typeof remActionCell.dataset.lrHiddenNested === 'undefined',
+            ),
+            lrHiddenNested: remActionCell?.dataset.lrHiddenNested ?? null,
+            btnOffsetWidth: remActionBtn ? remActionBtn.offsetWidth : 0,
+            btnOffsetHeight: remActionBtn ? remActionBtn.offsetHeight : 0,
+          },
+        };
+      })()`,
+    );
+
+    const assertControlsHiddenAtRest = (snap, label) => {
+      assert(
+        snap &&
+          snap.found &&
+          snap.position === 'absolute' &&
+          snap.opacity === '0' &&
+          snap.visibility === 'hidden' &&
+          snap.pointerEvents === 'none',
+        `Expected ${label} .lr-block-controls hidden/absolute at rest, got ${JSON.stringify(snap)}`,
+      );
+    };
+
+    assertControlsHiddenAtRest(restingSnap.tableHeader, 'Light DOM table header');
+    assertControlsHiddenAtRest(restingSnap.lightGlossary, 'Light DOM glossary cell');
+    assertControlsHiddenAtRest(restingSnap.lightHealthy, 'Light DOM healthy paragraph');
+    assertControlsHiddenAtRest(restingSnap.shadowHealthy, 'Shadow DOM healthy paragraph');
+    assertControlsHiddenAtRest(restingSnap.shadowGlossary, 'Shadow DOM glossary cell');
+
+    const maxSingleLineHeightPx = Number((preBaseline.thLineHeightPx * 1.5).toFixed(2));
+    assert(
+      restingSnap.tableHeader.blockHeightPx > 0 &&
+        restingSnap.tableHeader.blockHeightPx <= maxSingleLineHeightPx &&
+        restingSnap.thHeightPx <= preBaseline.thHeightPx + 4,
+      `Short table header <th>资产</th> wrapped unexpectedly: before=${JSON.stringify(preBaseline)}, after=${JSON.stringify({ thHeightPx: restingSnap.thHeightPx, blockHeightPx: restingSnap.tableHeader.blockHeightPx, maxSingleLineHeightPx })}`,
+    );
+
+    const remAction = restingSnap.remPaddedAction;
+    const isTransparentColor = (value) => {
+      const normalized = String(value || '').trim().toLowerCase();
+      if (normalized === 'transparent' || normalized === 'rgba(0, 0, 0, 0)') {
+        return true;
+      }
+      const rgbaMatch = normalized.match(
+        /^rgba\(\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?\s*,\s*([0-9.]+)\s*\)$/,
+      );
+      if (rgbaMatch) {
+        return Number.parseFloat(rgbaMatch[1]) === 0;
+      }
+      const modernMatch = normalized.match(/^rgb\([^/]+\/\s*([0-9.]+)%?\s*\)$/);
+      if (modernMatch) {
+        return Number.parseFloat(modernMatch[1]) === 0;
+      }
+      return false;
+    };
+    const remPaddingTopPx = Number.parseFloat(remAction?.paddingTop ?? 'NaN');
+    const remPaddingBottomPx = Number.parseFloat(remAction?.paddingBottom ?? 'NaN');
+    const remPaddingLeftPx = Number.parseFloat(remAction?.paddingLeft ?? 'NaN');
+    const remPaddingRightPx = Number.parseFloat(remAction?.paddingRight ?? 'NaN');
+    const remBorderTopWidthPx = Number.parseFloat(remAction?.borderTopWidth ?? 'NaN');
+    assert(
+      remAction &&
+        remAction.cellFound &&
+        remAction.btnFound &&
+        remPaddingTopPx >= 4 &&
+        remPaddingBottomPx >= 4 &&
+        remPaddingLeftPx >= 6 &&
+        remPaddingRightPx >= 6 &&
+        isTransparentColor(remAction.backgroundColor) &&
+        remBorderTopWidthPx === 0,
+      `Expected #light-rem-padded-btn to resolve relative rem padding >= 4px vertical / >= 6px horizontal with transparent background and 0 border, got ${JSON.stringify(remAction)}`,
+    );
+    assert(
+      remAction.nestedBlockCount === 0 &&
+        remAction.nextSiblingIsBlock === false &&
+        remAction.lrHiddenNestedIsUndefined === true &&
+        remAction.lrHiddenNested === null &&
+        remAction.btnOffsetWidth > 0 &&
+        remAction.btnOffsetHeight > 0,
+      `Expected #light-rem-padded-action NOT to be translated and #light-rem-padded-btn to remain visible, got ${JSON.stringify(remAction)}`,
+    );
+
+    const assertControlsInlineVisibleAtRest = (snap, label) => {
+      assert(
+        snap &&
+          snap.found &&
+          snap.position === 'static' &&
+          Number.parseFloat(snap.opacity || '0') > 0.5 &&
+          snap.visibility === 'visible' &&
+          snap.pointerEvents === 'auto',
+        `Expected ${label} .lr-block-controls static/visible at rest, got ${JSON.stringify(snap)}`,
+      );
+    };
+
+    assert(
+      restingSnap.lightError.error === 'true',
+      `Expected real Light DOM error block data-lr-error="true", got ${JSON.stringify(restingSnap.lightError)}`,
+    );
+    assertControlsInlineVisibleAtRest(restingSnap.lightError, 'Light DOM error block');
+
+    assert(
+      restingSnap.lightProvisional.provisional === 'true' ||
+        restingSnap.lightProvisional.qualityStatus === 'potential_ambiguity',
+      `Expected real Light DOM provisional/ambiguous block, got ${JSON.stringify(restingSnap.lightProvisional)}`,
+    );
+    assertControlsInlineVisibleAtRest(
+      restingSnap.lightProvisional,
+      'Light DOM provisional/ambiguous block',
+    );
+
+    assert(
+      restingSnap.shadowError.error === 'true',
+      `Expected real Shadow DOM error block data-lr-error="true", got ${JSON.stringify(restingSnap.shadowError)}`,
+    );
+    assertControlsInlineVisibleAtRest(restingSnap.shadowError, 'Shadow DOM error block');
+
+    assert(
+      restingSnap.shadowProvisional.provisional === 'true' ||
+        restingSnap.shadowProvisional.qualityStatus === 'potential_ambiguity',
+      `Expected real Shadow DOM provisional/ambiguous block, got ${JSON.stringify(restingSnap.shadowProvisional)}`,
+    );
+    assertControlsInlineVisibleAtRest(
+      restingSnap.shadowProvisional,
+      'Shadow DOM provisional/ambiguous block',
+    );
+
+    const readTargetState = async ({ isShadow, sourceId }) =>
+      await evalInSession(
+        cdp,
+        page.sessionId,
+        `(() => {
+          const isShadow = ${JSON.stringify(isShadow)};
+          const sourceId = ${JSON.stringify(sourceId)};
+          const root = isShadow
+            ? document.getElementById('shadow-ux-host')?.shadowRoot ?? null
+            : document;
+          const sourceEl = root ? root.getElementById(sourceId) : null;
+          const block = sourceEl
+            ? sourceEl.querySelector(':scope > .lr-bilingual-block') ||
+              (sourceEl.nextElementSibling?.classList.contains('lr-bilingual-block')
+                ? sourceEl.nextElementSibling
+                : null)
+            : null;
+          const controls = block ? block.querySelector(':scope > .lr-block-controls') : null;
+          const peekBtn = controls ? controls.querySelector('.lr-peek-source-btn') : null;
+          const cs = controls ? window.getComputedStyle(controls) : null;
+          const srcCs = sourceEl ? window.getComputedStyle(sourceEl) : null;
+          const delaysMs = (cs?.transitionDelay || '0s')
+            .split(',')
+            .map((part) => {
+              const t = part.trim();
+              if (t.endsWith('ms')) return Number.parseFloat(t) || 0;
+              return (Number.parseFloat(t) || 0) * 1000;
+            });
+          let active = document.activeElement;
+          let crossedShadow = false;
+          while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+            active = active.shadowRoot.activeElement;
+            crossedShadow = true;
+          }
+          const toRect = (el) => {
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return {
+              left: Number(r.left.toFixed(2)),
+              top: Number(r.top.toFixed(2)),
+              right: Number(r.right.toFixed(2)),
+              bottom: Number(r.bottom.toFixed(2)),
+              width: Number(r.width.toFixed(2)),
+              height: Number(r.height.toFixed(2)),
+            };
+          };
+          return {
+            found: Boolean(block && controls && peekBtn),
+            position: cs?.position ?? null,
+            opacity: cs?.opacity ?? null,
+            visibility: cs?.visibility ?? null,
+            pointerEvents: cs?.pointerEvents ?? null,
+            transitionDelay: cs?.transitionDelay ?? null,
+            maxTransitionDelayMs: Math.max(...delaysMs, 0),
+            blockPeeking: block?.dataset.lrPeekingSource ?? null,
+            sourcePeeking: sourceEl?.dataset.lrPeekingSource ?? null,
+            sourceDisplay: srcCs?.display ?? null,
+            peekAriaPressed: peekBtn?.getAttribute('aria-pressed') ?? null,
+            blockFocusWithin: block ? block.matches(':focus-within') : false,
+            controlsFocusWithin: controls ? controls.matches(':focus-within') : false,
+            blockPairActive: block ? block.classList.contains('lr-pair-active') : false,
+            activeId: active?.id || null,
+            activeClassName: typeof active?.className === 'string' ? active.className : '',
+            activeInControls: Boolean(controls && active && controls.contains(active)),
+            activeIsPeekBtn: Boolean(peekBtn && active === peekBtn),
+            activeIsControlBtn: Boolean(
+              controls &&
+                active &&
+                controls.contains(active) &&
+                active.matches('.lr-peek-source-btn, .lr-block-action-btn'),
+            ),
+            crossedShadow,
+            blockRect: toRect(block),
+            controlsRect: toRect(controls),
+            peekBtnRect: toRect(peekBtn),
+          };
+        })()`,
+      );
+
+    const verifyScopeInteraction = async ({
+      label,
+      isShadow,
+      sourceId,
+      startAnchorId,
+      afterAnchorId,
+    }) => {
+      // Ensure clean resting baseline with pointer at (0, 0) and focus on start anchor
+      await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+      const focusedStart = await evalInSession(
+        cdp,
+        page.sessionId,
+        `(() => {
+          const btn = document.getElementById(${JSON.stringify(startAnchorId)});
+          if (!btn) return null;
+          btn.focus();
+          return document.activeElement?.id ?? null;
+        })()`,
+      );
+      assert(
+        focusedStart === startAnchorId,
+        `${label}: failed to focus start anchor #${startAnchorId} (active=${JSON.stringify(focusedStart)})`,
+      );
+
+      await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.opacity === '0' &&
+            s.visibility === 'hidden' &&
+            s.pointerEvents === 'none' &&
+            !s.blockFocusWithin &&
+            !s.blockPairActive
+            ? s
+            : null;
+        },
+        { timeoutMs: 1_500, intervalMs: 30, description: `${label} controls resting before Tab` },
+      );
+
+      // 1. Keyboard Tab from rest (F-001): dispatch native CDP Tab until activeElement reaches control button
+      let tabSteps = 0;
+      let immediateAfterTab = null;
+      for (let i = 1; i <= 6; i += 1) {
+        await dispatchCdpKey(cdp, page.sessionId, {
+          key: 'Tab',
+          code: 'Tab',
+          windowsVirtualKeyCode: 9,
+        });
+        const snap = await readTargetState({ isShadow, sourceId });
+        if (snap.activeIsControlBtn) {
+          tabSteps = i;
+          immediateAfterTab = snap;
+          break;
+        }
+      }
+      assert(
+        immediateAfterTab && immediateAfterTab.activeIsControlBtn,
+        `${label}: native CDP Tab did not reach .lr-peek-source-btn/.lr-block-action-btn from rest`,
+      );
+      if (isShadow) {
+        assert(
+          immediateAfterTab.crossedShadow === true,
+          `${label}: expected activeElement traversal to cross open shadowRoot`,
+        );
+      }
+      // Immediate 0ms-delay assertion (without waiting 160ms!)
+      assert(
+        immediateAfterTab.visibility === 'visible' &&
+          immediateAfterTab.pointerEvents === 'auto' &&
+          immediateAfterTab.maxTransitionDelayMs === 0,
+        `${label}: focus did not reveal .lr-block-controls immediately with 0ms delay: ${JSON.stringify(immediateAfterTab)}`,
+      );
+
+      // Ensure focused button is .lr-peek-source-btn (always first in controls) and opacity reaches '1'
+      assert(
+        immediateAfterTab.activeIsPeekBtn,
+        `${label}: expected first focused control button to be .lr-peek-source-btn, got ${immediateAfterTab.activeClassName}`,
+      );
+      const tabSettled = await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.opacity === '1' && s.visibility === 'visible' && s.pointerEvents === 'auto'
+            ? s
+            : null;
+        },
+        {
+          timeoutMs: 800,
+          intervalMs: 20,
+          description: `${label} focus-within opacity === '1' reveal`,
+        },
+      );
+
+      // Activate peek via native trusted Enter key
+      await dispatchCdpKey(cdp, page.sessionId, {
+        key: 'Enter',
+        code: 'Enter',
+        windowsVirtualKeyCode: 13,
+      });
+      const afterEnterPeek = await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.blockPeeking === 'true' &&
+            s.sourcePeeking === 'true' &&
+            s.peekAriaPressed === 'true' &&
+            s.sourceDisplay !== 'none'
+            ? s
+            : null;
+        },
+        { timeoutMs: 1_000, intervalMs: 25, description: `${label} trusted Enter peek activation` },
+      );
+
+      // Tab away to blur the block completely and confirm peek keeps controls revealed at rest
+      let tabAwaySteps = 0;
+      for (let i = 1; i <= 24; i += 1) {
+        await dispatchCdpKey(cdp, page.sessionId, {
+          key: 'Tab',
+          code: 'Tab',
+          windowsVirtualKeyCode: 9,
+        });
+        const snap = await readTargetState({ isShadow, sourceId });
+        if (snap.activeId === afterAnchorId && !snap.blockFocusWithin && !snap.controlsFocusWithin) {
+          tabAwaySteps = i;
+          break;
+        }
+      }
+      assert(
+        tabAwaySteps > 0,
+        `${label}: failed to Tab away from block to #${afterAnchorId}`,
+      );
+      await sleep(200);
+      const peekAfterBlur = await readTargetState({ isShadow, sourceId });
+      assert(
+        peekAfterBlur.blockPeeking === 'true' &&
+          !peekAfterBlur.blockFocusWithin &&
+          !peekAfterBlur.controlsFocusWithin &&
+          peekAfterBlur.opacity === '1' &&
+          peekAfterBlur.visibility === 'visible' &&
+          peekAfterBlur.pointerEvents === 'auto',
+        `${label}: .lr-block-controls did not stay revealed while peeking after blur: ${JSON.stringify(peekAfterBlur)}`,
+      );
+
+      // Click .lr-peek-source-btn via native CDP mouse click to restore peek, then blur & park mouse at (0, 0)
+      assert(
+        peekAfterBlur.peekBtnRect && peekAfterBlur.peekBtnRect.width > 0,
+        `${label}: missing peekBtnRect to restore keyboard peek`,
+      );
+      await dispatchCdpMouseClick(
+        cdp,
+        page.sessionId,
+        peekAfterBlur.peekBtnRect.left + peekAfterBlur.peekBtnRect.width / 2,
+        peekAfterBlur.peekBtnRect.top + peekAfterBlur.peekBtnRect.height / 2,
+      );
+      await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.blockPeeking === null &&
+            s.peekAriaPressed === 'false' &&
+            s.sourceDisplay === 'none'
+            ? s
+            : null;
+        },
+        { timeoutMs: 1_000, intervalMs: 25, description: `${label} restore after keyboard peek` },
+      );
+
+      await dispatchCdpMouseClick(cdp, page.sessionId, 2, 2);
+      await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+      await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.opacity === '0' &&
+            s.visibility === 'hidden' &&
+            s.pointerEvents === 'none' &&
+            !s.blockFocusWithin &&
+            !s.blockPairActive
+            ? s
+            : null;
+        },
+        { timeoutMs: 1_500, intervalMs: 30, description: `${label} return to rest before hover check` },
+      );
+
+      // 2. Pointer hover & seam crossing (F-005)
+      const beforeHover = await readTargetState({ isShadow, sourceId });
+      assert(
+        beforeHover.blockRect &&
+          beforeHover.peekBtnRect &&
+          beforeHover.blockRect.height > 0 &&
+          beforeHover.peekBtnRect.width > 0,
+        `${label}: missing geometry before hover: ${JSON.stringify(beforeHover)}`,
+      );
+      const hoverX = beforeHover.peekBtnRect.left + beforeHover.peekBtnRect.width / 2;
+      const hoverY = beforeHover.blockRect.top + beforeHover.blockRect.height / 2;
+      assert(
+        hoverX > beforeHover.blockRect.left && hoverX < beforeHover.blockRect.right,
+        `${label}: hoverX=${hoverX} outside block horizontal bounds ${JSON.stringify(beforeHover.blockRect)}`,
+      );
+
+      await dispatchCdpMouseMove(cdp, page.sessionId, hoverX, hoverY);
+      await sleep(240);
+      const hoveredSnap = await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.opacity === '1' && s.visibility === 'visible' && s.pointerEvents === 'auto'
+            ? s
+            : null;
+        },
+        {
+          timeoutMs: 1_200,
+          intervalMs: 30,
+          description: `${label} hover-intent reveal past 160ms`,
+        },
+      );
+
+      const bRect = hoveredSnap.blockRect;
+      const cRect = hoveredSnap.controlsRect;
+      const pRect = hoveredSnap.peekBtnRect;
+      assert(
+        bRect && cRect && pRect && cRect.top >= bRect.bottom,
+        `${label}: expected .lr-block-controls below block with seam gap, got block=${JSON.stringify(bRect)}, controls=${JSON.stringify(cRect)}`,
+      );
+      const seamX = pRect.left + pRect.width / 2;
+      const seamMidY = (bRect.bottom + cRect.top) / 2;
+      const peekCenterY = pRect.top + pRect.height / 2;
+
+      // Move stepwise across the seam (pausing >120ms at seam midpoint so a broken bridge would fade out)
+      await dispatchCdpMouseMove(cdp, page.sessionId, seamX, bRect.bottom - 1);
+      await sleep(25);
+      await dispatchCdpMouseMove(cdp, page.sessionId, seamX, seamMidY);
+      await sleep(160);
+      const seamMidSnap = await readTargetState({ isShadow, sourceId });
+      assert(
+        seamMidSnap.opacity === '1' &&
+          seamMidSnap.visibility === 'visible' &&
+          seamMidSnap.pointerEvents === 'auto',
+        `${label}: .lr-block-controls collapsed while crossing seam midpoint (${seamX}, ${seamMidY}): ${JSON.stringify(seamMidSnap)}`,
+      );
+
+      await dispatchCdpMouseMove(cdp, page.sessionId, seamX, cRect.top + 1);
+      await sleep(25);
+      await dispatchCdpMouseMove(cdp, page.sessionId, seamX, peekCenterY);
+      await sleep(40);
+      const onPeekBtnSnap = await readTargetState({ isShadow, sourceId });
+      assert(
+        onPeekBtnSnap.opacity === '1' &&
+          onPeekBtnSnap.visibility === 'visible' &&
+          onPeekBtnSnap.pointerEvents === 'auto',
+        `${label}: .lr-block-controls not revealed over .lr-peek-source-btn: ${JSON.stringify(onPeekBtnSnap)}`,
+      );
+
+      // Click .lr-peek-source-btn via native CDP mouse press/release to toggle peek ON
+      await dispatchCdpMouseClick(cdp, page.sessionId, seamX, peekCenterY);
+      const afterMousePeek = await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.blockPeeking === 'true' && s.peekAriaPressed === 'true' ? s : null;
+        },
+        { timeoutMs: 1_000, intervalMs: 25, description: `${label} mouse click peek activation` },
+      );
+
+      // Re-read shifted peek button rect (un-hidden source shifts block down) and click to close peek
+      assert(
+        afterMousePeek.peekBtnRect && afterMousePeek.peekBtnRect.width > 0,
+        `${label}: missing shifted peekBtnRect after mouse peek`,
+      );
+      await dispatchCdpMouseClick(
+        cdp,
+        page.sessionId,
+        afterMousePeek.peekBtnRect.left + afterMousePeek.peekBtnRect.width / 2,
+        afterMousePeek.peekBtnRect.top + afterMousePeek.peekBtnRect.height / 2,
+      );
+      await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.blockPeeking === null && s.peekAriaPressed === 'false' ? s : null;
+        },
+        { timeoutMs: 1_000, intervalMs: 25, description: `${label} mouse click peek close` },
+      );
+
+      // Blur and park mouse at (0, 0), wait past hide transition, verify controls return to hidden
+      await dispatchCdpMouseClick(cdp, page.sessionId, 2, 2);
+      await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+      await sleep(200);
+      const afterHide = await waitForCondition(
+        async () => {
+          const s = await readTargetState({ isShadow, sourceId });
+          return s.opacity === '0' &&
+            s.visibility === 'hidden' &&
+            s.pointerEvents === 'none'
+            ? s
+            : null;
+        },
+        { timeoutMs: 1_200, intervalMs: 30, description: `${label} return to hidden after parking mouse` },
+      );
+
+      return {
+        keyboardTab: {
+          tabSteps,
+          crossedShadow: immediateAfterTab.crossedShadow,
+          immediateVisibility: immediateAfterTab.visibility,
+          immediatePointerEvents: immediateAfterTab.pointerEvents,
+          immediateMaxTransitionDelayMs: immediateAfterTab.maxTransitionDelayMs,
+          settledOpacity: tabSettled.opacity,
+          enterActivatedPeek: afterEnterPeek.blockPeeking === 'true',
+          stayedRevealedAfterBlur:
+            peekAfterBlur.opacity === '1' &&
+            peekAfterBlur.visibility === 'visible' &&
+            peekAfterBlur.pointerEvents === 'auto',
+        },
+        pointerHoverAndSeam: {
+          seamGapPx: Number((cRect.top - bRect.bottom).toFixed(2)),
+          seamMidpointRevealed:
+            seamMidSnap.opacity === '1' &&
+            seamMidSnap.visibility === 'visible' &&
+            seamMidSnap.pointerEvents === 'auto',
+          clickToggledPeek: afterMousePeek.blockPeeking === 'true',
+          returnedHiddenAfterLeave:
+            afterHide.opacity === '0' &&
+            afterHide.visibility === 'hidden' &&
+            afterHide.pointerEvents === 'none',
+        },
+      };
+    };
+
+    const lightDomInteraction = await verifyScopeInteraction({
+      label: 'Light DOM',
+      isShadow: false,
+      sourceId: 'light-healthy-para',
+      startAnchorId: 'light-tab-start',
+      afterAnchorId: 'light-tab-after',
+    });
+
+    const shadowDomInteraction = await verifyScopeInteraction({
+      label: 'Open Shadow DOM',
+      isShadow: true,
+      sourceId: 'shadow-healthy-para',
+      startAnchorId: 'shadow-tab-start',
+      afterAnchorId: 'shadow-tab-after',
+    });
+
+    const verifyNestedCellHover = async ({ label, isShadow, cellId }) => {
+      await dispatchCdpMouseClick(cdp, page.sessionId, 2, 2);
+      await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+      await evalInSession(
+        cdp,
+        page.sessionId,
+        `(() => {
+          const isShadow = ${JSON.stringify(isShadow)};
+          const cellId = ${JSON.stringify(cellId)};
+          const root = isShadow
+            ? document.getElementById('shadow-ux-host')?.shadowRoot ?? null
+            : document;
+          const cell = root ? root.getElementById(cellId) : null;
+          if (cell) {
+            cell.scrollIntoView({ block: 'center', inline: 'nearest' });
+          }
+          return Boolean(cell);
+        })()`,
+      );
+      await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+      await sleep(60);
+
+      const readNestedCellState = async (probePoint = null) =>
+        await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const isShadow = ${JSON.stringify(isShadow)};
+            const cellId = ${JSON.stringify(cellId)};
+            const probePoint = ${JSON.stringify(probePoint)};
+            const root = isShadow
+              ? document.getElementById('shadow-ux-host')?.shadowRoot ?? null
+              : document;
+            const cell = root ? root.getElementById(cellId) : null;
+            const block = cell ? cell.querySelector(':scope > .lr-bilingual-block') : null;
+            const controls = block ? block.querySelector(':scope > .lr-block-controls') : null;
+            const cs = controls ? window.getComputedStyle(controls) : null;
+            const cellCs = cell ? window.getComputedStyle(cell) : null;
+            const toRect = (el) => {
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return {
+                left: Number(r.left.toFixed(2)),
+                top: Number(r.top.toFixed(2)),
+                right: Number(r.right.toFixed(2)),
+                bottom: Number(r.bottom.toFixed(2)),
+                width: Number(r.width.toFixed(2)),
+                height: Number(r.height.toFixed(2)),
+              };
+            };
+            const cellRect = toRect(cell);
+            const blockRect = toRect(block);
+            const targetPoint =
+              probePoint ||
+              (cellRect
+                ? {
+                    x: Math.round((cellRect.left + 4) * 10) / 10,
+                    y: Math.round((cellRect.top + 4) * 10) / 10,
+                  }
+                : null);
+            const pointInsideCell = Boolean(
+              cellRect &&
+                targetPoint &&
+                targetPoint.x > cellRect.left &&
+                targetPoint.x < cellRect.right &&
+                targetPoint.y > cellRect.top &&
+                targetPoint.y < cellRect.bottom,
+            );
+            const pointOutsideBlock = Boolean(
+              blockRect &&
+                targetPoint &&
+                (targetPoint.x < blockRect.left ||
+                  targetPoint.x > blockRect.right ||
+                  targetPoint.y < blockRect.top ||
+                  targetPoint.y > blockRect.bottom),
+            );
+            const pointInsideViewport = Boolean(
+              targetPoint &&
+                targetPoint.x >= 0 &&
+                targetPoint.x < window.innerWidth &&
+                targetPoint.y >= 0 &&
+                targetPoint.y < window.innerHeight,
+            );
+            let hitElementMatchesCell = false;
+            let hitElementInsideBlock = false;
+            if (targetPoint && root && typeof root.elementFromPoint === 'function') {
+              const hit = root.elementFromPoint(targetPoint.x, targetPoint.y);
+              hitElementMatchesCell = Boolean(cell && hit === cell);
+              hitElementInsideBlock = Boolean(block && hit && block.contains(hit));
+            }
+            return {
+              found: Boolean(cell && block && controls),
+              hiddenNestedAttr: cell?.dataset.lrHiddenNested ?? null,
+              cellPaddingTop: cellCs?.paddingTop ?? null,
+              cellPaddingLeft: cellCs?.paddingLeft ?? null,
+              cellRect,
+              blockRect,
+              targetPoint,
+              pointInsideCell,
+              pointOutsideBlock,
+              pointInsideViewport,
+              hitElementMatchesCell,
+              hitElementInsideBlock,
+              cellHovered: cell ? cell.matches(':hover') : false,
+              blockHovered: block ? block.matches(':hover') : false,
+              blockPairActive: block ? block.classList.contains('lr-pair-active') : false,
+              opacity: cs?.opacity ?? null,
+              visibility: cs?.visibility ?? null,
+              pointerEvents: cs?.pointerEvents ?? null,
+            };
+          })()`,
+        );
+
+      const beforeHover = await waitForCondition(
+        async () => {
+          const s = await readNestedCellState();
+          return s.found &&
+            s.opacity === '0' &&
+            s.visibility === 'hidden' &&
+            s.pointerEvents === 'none' &&
+            !s.cellHovered &&
+            !s.blockHovered
+            ? s
+            : null;
+        },
+        {
+          timeoutMs: 1_500,
+          intervalMs: 30,
+          description: `${label} nested cell controls resting before hover`,
+        },
+      );
+      assert(
+        beforeHover.hiddenNestedAttr === 'true' &&
+          beforeHover.pointInsideCell &&
+          beforeHover.pointOutsideBlock &&
+          beforeHover.pointInsideViewport &&
+          beforeHover.hitElementMatchesCell &&
+          !beforeHover.hitElementInsideBlock,
+        `${label}: expected deterministic cell-padding point inside cellRect and strictly outside blockRect, got ${JSON.stringify(beforeHover)}`,
+      );
+
+      await dispatchCdpMouseMove(
+        cdp,
+        page.sessionId,
+        beforeHover.targetPoint.x,
+        beforeHover.targetPoint.y,
+      );
+      await sleep(240);
+      const afterHover = await waitForCondition(
+        async () => {
+          const s = await readNestedCellState(beforeHover.targetPoint);
+          return s.opacity === '1' &&
+            s.visibility === 'visible' &&
+            s.pointerEvents === 'auto'
+            ? s
+            : null;
+        },
+        {
+          timeoutMs: 1_200,
+          intervalMs: 30,
+          description: `${label} nested cell padding hover-intent reveal past 160ms`,
+        },
+      );
+      assert(
+        afterHover.cellHovered === true &&
+          afterHover.blockHovered === false &&
+          afterHover.hitElementMatchesCell === true &&
+          afterHover.hitElementInsideBlock === false &&
+          afterHover.pointInsideCell &&
+          afterHover.pointOutsideBlock,
+        `${label}: expected cell-level hover strictly outside nested .lr-bilingual-block, got ${JSON.stringify(afterHover)}`,
+      );
+
+      await dispatchCdpMouseMove(cdp, page.sessionId, 0, 0);
+      await sleep(200);
+      const afterLeave = await waitForCondition(
+        async () => {
+          const s = await readNestedCellState(beforeHover.targetPoint);
+          return s.opacity === '0' &&
+            s.visibility === 'hidden' &&
+            s.pointerEvents === 'none' &&
+            !s.cellHovered &&
+            !s.blockHovered
+            ? s
+            : null;
+        },
+        {
+          timeoutMs: 1_200,
+          intervalMs: 30,
+          description: `${label} nested cell controls hide after parking mouse at (0, 0)`,
+        },
+      );
+
+      return {
+        cellId,
+        hiddenNestedAttr: beforeHover.hiddenNestedAttr,
+        cellPaddingTop: beforeHover.cellPaddingTop,
+        cellPaddingLeft: beforeHover.cellPaddingLeft,
+        hoverPoint: beforeHover.targetPoint,
+        cellRect: beforeHover.cellRect,
+        blockRect: beforeHover.blockRect,
+        pointInsideCell: afterHover.pointInsideCell,
+        pointOutsideBlock: afterHover.pointOutsideBlock,
+        hitElementMatchesCell: beforeHover.hitElementMatchesCell,
+        cellHovered: afterHover.cellHovered,
+        blockHovered: afterHover.blockHovered,
+        revealedOnCellPaddingHover:
+          afterHover.opacity === '1' &&
+          afterHover.visibility === 'visible' &&
+          afterHover.pointerEvents === 'auto',
+        returnedHiddenAfterLeave:
+          afterLeave.opacity === '0' &&
+          afterLeave.visibility === 'hidden' &&
+          afterLeave.pointerEvents === 'none',
+      };
+    };
+
+    const lightNestedCellHover = await verifyNestedCellHover({
+      label: 'Light DOM',
+      isShadow: false,
+      cellId: 'light-glossary-cell',
+    });
+
+    const shadowNestedCellHover = await verifyNestedCellHover({
+      label: 'Open Shadow DOM',
+      isShadow: true,
+      cellId: 'shadow-glossary-cell',
+    });
+
+    // F-005 browser regression: CSS logical padding (`padding-inline: 1rem`) on a tracked
+    // glossary button inside a styleless open Shadow DOM must resolve in the real browser and
+    // trigger automatic MutationObserver teardown of `#shadow-glossary-cell`.
+    const logicalPadBefore = await evalInSession(
+      cdp,
+      page.sessionId,
+      `(() => {
+        const sr = document.getElementById('shadow-ux-host')?.shadowRoot ?? null;
+        const cell = sr ? sr.getElementById('shadow-glossary-cell') : null;
+        const btn = cell ? cell.querySelector('button') : null;
+        const shadowAuthorStyleTags = sr
+          ? Array.from(sr.querySelectorAll('style, link[rel="stylesheet"]')).filter(
+              (el) => !el.hasAttribute('data-lr-shadow-style'),
+            ).length
+          : -1;
+        const before = {
+          cellFound: Boolean(cell),
+          btnFound: Boolean(btn),
+          nestedBlockCount: cell ? cell.querySelectorAll('.lr-bilingual-block').length : -1,
+          lrHiddenNested: cell?.dataset.lrHiddenNested ?? null,
+          shadowAuthorStyleTags,
+        };
+        if (btn) {
+          btn.style.setProperty('padding-inline', '1rem');
+        }
+        return {
+          ...before,
+          inlinePaddingInline:
+            btn?.style.getPropertyValue('padding-inline') ||
+            btn?.style.getPropertyValue('padding-inline-start') ||
+            '',
+          inlinePaddingLeft: btn?.style.paddingLeft ?? '',
+          inlinePaddingRight: btn?.style.paddingRight ?? '',
+        };
+      })()`,
+    );
+    assert(
+      logicalPadBefore &&
+        logicalPadBefore.cellFound &&
+        logicalPadBefore.btnFound &&
+        logicalPadBefore.nestedBlockCount === 1 &&
+        logicalPadBefore.lrHiddenNested === 'true' &&
+        logicalPadBefore.shadowAuthorStyleTags === 0 &&
+        logicalPadBefore.inlinePaddingInline.includes('1rem'),
+      `Expected #shadow-glossary-cell translated in styleless ShadowRoot before logical padding mutation, got ${JSON.stringify(logicalPadBefore)}`,
+    );
+
+    const logicalPadAfter = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const sr = document.getElementById('shadow-ux-host')?.shadowRoot ?? null;
+            const cell = sr ? sr.getElementById('shadow-glossary-cell') : null;
+            const btn = cell ? cell.querySelector('button') : null;
+            const cs = btn ? window.getComputedStyle(btn) : null;
+            return {
+              cellFound: Boolean(cell),
+              btnFound: Boolean(btn),
+              nestedBlockCount: cell ? cell.querySelectorAll('.lr-bilingual-block').length : -1,
+              nextSiblingIsBlock: Boolean(
+                cell?.nextElementSibling?.classList.contains('lr-bilingual-block'),
+              ),
+              lrHiddenNestedIsUndefined: Boolean(
+                cell && typeof cell.dataset.lrHiddenNested === 'undefined',
+              ),
+              lrHiddenNested: cell?.dataset.lrHiddenNested ?? null,
+              btnOffsetWidth: btn ? btn.offsetWidth : 0,
+              btnOffsetHeight: btn ? btn.offsetHeight : 0,
+              computedPaddingLeft: cs?.paddingLeft ?? null,
+              computedPaddingRight: cs?.paddingRight ?? null,
+              inlinePaddingInline:
+                btn?.style.getPropertyValue('padding-inline') ||
+                btn?.style.getPropertyValue('padding-inline-start') ||
+                '',
+              inlinePaddingLeft: btn?.style.paddingLeft ?? '',
+              inlinePaddingRight: btn?.style.paddingRight ?? '',
+            };
+          })()`,
+        );
+        return snap.cellFound &&
+          snap.btnFound &&
+          snap.nestedBlockCount === 0 &&
+          snap.nextSiblingIsBlock === false &&
+          snap.lrHiddenNestedIsUndefined === true &&
+          snap.btnOffsetWidth > 0 &&
+          snap.btnOffsetHeight > 0
+          ? snap
+          : null;
+      },
+      {
+        timeoutMs: 6_000,
+        intervalMs: 60,
+        description:
+          'F-005 logical padding-inline: 1rem automatic MutationObserver teardown on #shadow-glossary-cell',
+      },
+    );
+    assert(
+      logicalPadAfter.computedPaddingLeft === '16px' &&
+        logicalPadAfter.computedPaddingRight === '16px' &&
+        logicalPadAfter.nestedBlockCount === 0 &&
+        logicalPadAfter.nextSiblingIsBlock === false &&
+        logicalPadAfter.lrHiddenNestedIsUndefined === true &&
+        logicalPadAfter.btnOffsetWidth > 0 &&
+        logicalPadAfter.btnOffsetHeight > 0,
+      `Expected #shadow-glossary-cell torn down with resolved paddingLeft/paddingRight === 16px and restored visible button, got ${JSON.stringify(logicalPadAfter)}`,
+    );
+
+    const logicalPaddingTeardown = {
+      cellId: 'shadow-glossary-cell',
+      shadowAuthorStyleTags: logicalPadBefore.shadowAuthorStyleTags,
+      wasTranslatedBefore:
+        logicalPadBefore.nestedBlockCount === 1 && logicalPadBefore.lrHiddenNested === 'true',
+      appliedDeclaration: 'padding-inline: 1rem',
+      inlinePaddingInline: logicalPadAfter.inlinePaddingInline,
+      inlinePaddingLeft: logicalPadAfter.inlinePaddingLeft,
+      inlinePaddingRight: logicalPadAfter.inlinePaddingRight,
+      computedPaddingLeft: logicalPadAfter.computedPaddingLeft,
+      computedPaddingRight: logicalPadAfter.computedPaddingRight,
+      nestedBlockCount: logicalPadAfter.nestedBlockCount,
+      nextSiblingIsBlock: logicalPadAfter.nextSiblingIsBlock,
+      lrHiddenNestedUndefined: logicalPadAfter.lrHiddenNestedIsUndefined,
+      buttonVisible:
+        logicalPadAfter.btnOffsetWidth > 0 && logicalPadAfter.btnOffsetHeight > 0,
+      buttonOffsetWidth: logicalPadAfter.btnOffsetWidth,
+      buttonOffsetHeight: logicalPadAfter.btnOffsetHeight,
+    };
+
+    // F-008 browser regression: appending a <style> into document.head without any document.body
+    // mutation must trigger LuminaRead's document.head observer and tear down #light-glossary-cell.
+    const headStyleBefore = await evalInSession(
+      cdp,
+      page.sessionId,
+      `(() => {
+        const cell = document.getElementById('light-glossary-cell');
+        const btn = cell ? cell.querySelector('button') : null;
+        return {
+          cellFound: Boolean(cell),
+          btnFound: Boolean(btn),
+          nestedBlockCount: cell ? cell.querySelectorAll('.lr-bilingual-block').length : -1,
+          lrHiddenNested: cell?.dataset.lrHiddenNested ?? null,
+        };
+      })()`,
+    );
+    assert(
+      headStyleBefore &&
+        headStyleBefore.cellFound &&
+        headStyleBefore.btnFound &&
+        headStyleBefore.nestedBlockCount === 1 &&
+        headStyleBefore.lrHiddenNested === 'true',
+      `Expected #light-glossary-cell translated before document.head <style> insertion, got ${JSON.stringify(headStyleBefore)}`,
+    );
+
+    let headStyleAfter = null;
+    let removedHeadStyle = false;
+    try {
+      const insertedHeadStyle = await evalInSession(
+        cdp,
+        page.sessionId,
+        `(() => {
+          const existing = document.getElementById('dynamic-head-chrome-style');
+          if (existing) existing.remove();
+          const style = document.createElement('style');
+          style.id = 'dynamic-head-chrome-style';
+          style.textContent =
+            '#light-glossary-cell button { background-color: rgb(37, 99, 235) !important; padding: 6px 12px !important; }';
+          document.head.appendChild(style);
+          return style.parentNode === document.head;
+        })()`,
+      );
+      assert(
+        insertedHeadStyle === true,
+        'Failed to append #dynamic-head-chrome-style into document.head',
+      );
+
+      headStyleAfter = await waitForCondition(
+        async () => {
+          const snap = await evalInSession(
+            cdp,
+            page.sessionId,
+            `(() => {
+              const styleEl = document.getElementById('dynamic-head-chrome-style');
+              const cell = document.getElementById('light-glossary-cell');
+              const btn = cell ? cell.querySelector('button') : null;
+              const cs = btn ? window.getComputedStyle(btn) : null;
+              return {
+                stylePresentInHead: Boolean(styleEl && styleEl.parentNode === document.head),
+                cellFound: Boolean(cell),
+                btnFound: Boolean(btn),
+                nestedBlockCount: cell ? cell.querySelectorAll('.lr-bilingual-block').length : -1,
+                nextSiblingIsBlock: Boolean(
+                  cell?.nextElementSibling?.classList.contains('lr-bilingual-block'),
+                ),
+                lrHiddenNestedIsUndefined: Boolean(
+                  cell && typeof cell.dataset.lrHiddenNested === 'undefined',
+                ),
+                lrHiddenNested: cell?.dataset.lrHiddenNested ?? null,
+                btnOffsetWidth: btn ? btn.offsetWidth : 0,
+                btnOffsetHeight: btn ? btn.offsetHeight : 0,
+                computedBackgroundColor: cs?.backgroundColor ?? null,
+                computedPaddingTop: cs?.paddingTop ?? null,
+                computedPaddingBottom: cs?.paddingBottom ?? null,
+                computedPaddingLeft: cs?.paddingLeft ?? null,
+                computedPaddingRight: cs?.paddingRight ?? null,
+              };
+            })()`,
+          );
+          return snap.stylePresentInHead &&
+            snap.cellFound &&
+            snap.btnFound &&
+            snap.nestedBlockCount === 0 &&
+            snap.nextSiblingIsBlock === false &&
+            snap.lrHiddenNestedIsUndefined === true &&
+            snap.btnOffsetWidth > 0 &&
+            snap.btnOffsetHeight > 0
+            ? snap
+            : null;
+        },
+        {
+          timeoutMs: 6_000,
+          intervalMs: 60,
+          description:
+            'F-008 document.head <style> insertion automatic teardown on #light-glossary-cell',
+        },
+      );
+      assert(
+        headStyleAfter.computedBackgroundColor === 'rgb(37, 99, 235)' &&
+          headStyleAfter.computedPaddingTop === '6px' &&
+          headStyleAfter.computedPaddingBottom === '6px' &&
+          headStyleAfter.computedPaddingLeft === '12px' &&
+          headStyleAfter.computedPaddingRight === '12px' &&
+          headStyleAfter.nestedBlockCount === 0 &&
+          headStyleAfter.nextSiblingIsBlock === false &&
+          headStyleAfter.lrHiddenNestedIsUndefined === true &&
+          headStyleAfter.btnOffsetWidth > 0 &&
+          headStyleAfter.btnOffsetHeight > 0,
+        `Expected #light-glossary-cell torn down after document.head <style> insertion with visible restored button, got ${JSON.stringify(headStyleAfter)}`,
+      );
+    } finally {
+      removedHeadStyle = await evalInSession(
+        cdp,
+        page.sessionId,
+        `(() => {
+          const styleEl = document.getElementById('dynamic-head-chrome-style');
+          if (styleEl) styleEl.remove();
+          return document.getElementById('dynamic-head-chrome-style') === null;
+        })()`,
+      ).catch(() => false);
+    }
+    assert(
+      removedHeadStyle === true,
+      'Expected #dynamic-head-chrome-style removed cleanly before final teardown',
+    );
+
+    const headStyleTeardown = {
+      cellId: 'light-glossary-cell',
+      styleId: 'dynamic-head-chrome-style',
+      wasTranslatedBefore:
+        headStyleBefore.nestedBlockCount === 1 && headStyleBefore.lrHiddenNested === 'true',
+      bodyMutated: false,
+      computedBackgroundColor: headStyleAfter.computedBackgroundColor,
+      computedPaddingTop: headStyleAfter.computedPaddingTop,
+      computedPaddingBottom: headStyleAfter.computedPaddingBottom,
+      computedPaddingLeft: headStyleAfter.computedPaddingLeft,
+      computedPaddingRight: headStyleAfter.computedPaddingRight,
+      nestedBlockCount: headStyleAfter.nestedBlockCount,
+      nextSiblingIsBlock: headStyleAfter.nextSiblingIsBlock,
+      lrHiddenNestedUndefined: headStyleAfter.lrHiddenNestedIsUndefined,
+      buttonVisible:
+        headStyleAfter.btnOffsetWidth > 0 && headStyleAfter.btnOffsetHeight > 0,
+      buttonOffsetWidth: headStyleAfter.btnOffsetWidth,
+      buttonOffsetHeight: headStyleAfter.btnOffsetHeight,
+      cleanedUpBeforeTeardown: removedHeadStyle,
+    };
+
+    // F-001 browser regression: appending a delayed external <link rel="stylesheet"> into
+    // document.head on a quiet page must keep #delayed-ext-css-cell mounted after the initial
+    // MutationObserver callback (before the 250ms HTTP CSS arrives) and automatically tear it
+    // down once the stylesheet finishes loading with zero further DOM mutations.
+    await sleep(80);
+    const delayedExtBefore = await evalInSession(
+      cdp,
+      page.sessionId,
+      `(() => {
+        const cell = document.getElementById('delayed-ext-css-cell');
+        const btn = cell ? cell.querySelector('button') : null;
+        return {
+          cellFound: Boolean(cell),
+          btnFound: Boolean(btn),
+          nestedBlockCount: cell ? cell.querySelectorAll('.lr-bilingual-block').length : -1,
+          lrHiddenNested: cell?.dataset.lrHiddenNested ?? null,
+        };
+      })()`,
+    );
+    assert(
+      delayedExtBefore &&
+        delayedExtBefore.cellFound &&
+        delayedExtBefore.btnFound &&
+        delayedExtBefore.nestedBlockCount === 1 &&
+        delayedExtBefore.lrHiddenNested === 'true',
+      `Expected #delayed-ext-css-cell translated before delayed external <link> insertion, got ${JSON.stringify(delayedExtBefore)}`,
+    );
+
+    let delayedExtPreLoad = null;
+    let delayedExtAfter = null;
+    let removedDelayedExtLink = false;
+    try {
+      delayedExtPreLoad = await evalInSession(
+        cdp,
+        page.sessionId,
+        `(async () => {
+          const existing = document.getElementById('delayed-ext-chrome-link');
+          if (existing) existing.remove();
+          const state = {
+            loaded: false,
+            errored: false,
+            insertedAt: performance.now(),
+            loadedAt: null,
+          };
+          window.__lrDelayedExtCssState = state;
+          const link = document.createElement('link');
+          link.id = 'delayed-ext-chrome-link';
+          link.rel = 'stylesheet';
+          link.href = '/delayed-button-chrome.css';
+          link.addEventListener('load', () => {
+            state.loaded = true;
+            state.loadedAt = performance.now();
+          });
+          link.addEventListener('error', () => {
+            state.errored = true;
+          });
+          document.head.appendChild(link);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          const cell = document.getElementById('delayed-ext-css-cell');
+          const btn = cell ? cell.querySelector('button') : null;
+          const cs = btn ? window.getComputedStyle(btn) : null;
+          return {
+            linkInHead: link.parentNode === document.head,
+            loadedAtCheck: state.loaded,
+            erroredAtCheck: state.errored,
+            sheetReadyAtCheck: Boolean(link.sheet),
+            elapsedMs: Number((performance.now() - state.insertedAt).toFixed(2)),
+            nestedBlockCount: cell ? cell.querySelectorAll('.lr-bilingual-block').length : -1,
+            lrHiddenNested: cell?.dataset.lrHiddenNested ?? null,
+            computedBackgroundColor: cs?.backgroundColor ?? null,
+          };
+        })()`,
+      );
+      assert(
+        delayedExtPreLoad &&
+          delayedExtPreLoad.linkInHead === true &&
+          delayedExtPreLoad.loadedAtCheck === false &&
+          delayedExtPreLoad.erroredAtCheck === false &&
+          delayedExtPreLoad.nestedBlockCount === 1 &&
+          delayedExtPreLoad.lrHiddenNested === 'true',
+        `Expected #delayed-ext-css-cell translation to remain mounted ~50ms after appending delayed <link> (before 250ms CSS loads), got ${JSON.stringify(delayedExtPreLoad)}`,
+      );
+
+      delayedExtAfter = await waitForCondition(
+        async () => {
+          const snap = await evalInSession(
+            cdp,
+            page.sessionId,
+            `(() => {
+              const state = window.__lrDelayedExtCssState || null;
+              const linkEl = document.getElementById('delayed-ext-chrome-link');
+              const cell = document.getElementById('delayed-ext-css-cell');
+              const btn = cell ? cell.querySelector('button') : null;
+              const cs = btn ? window.getComputedStyle(btn) : null;
+              return {
+                linkPresentInHead: Boolean(linkEl && linkEl.parentNode === document.head),
+                linkLoaded: Boolean(state?.loaded),
+                linkErrored: Boolean(state?.errored),
+                loadDurationMs:
+                  state && typeof state.loadedAt === 'number'
+                    ? Number((state.loadedAt - state.insertedAt).toFixed(2))
+                    : null,
+                cellFound: Boolean(cell),
+                btnFound: Boolean(btn),
+                nestedBlockCount: cell ? cell.querySelectorAll('.lr-bilingual-block').length : -1,
+                nextSiblingIsBlock: Boolean(
+                  cell?.nextElementSibling?.classList.contains('lr-bilingual-block'),
+                ),
+                lrHiddenNestedIsUndefined: Boolean(
+                  cell && typeof cell.dataset.lrHiddenNested === 'undefined',
+                ),
+                lrHiddenNested: cell?.dataset.lrHiddenNested ?? null,
+                btnOffsetWidth: btn ? btn.offsetWidth : 0,
+                btnOffsetHeight: btn ? btn.offsetHeight : 0,
+                computedBackgroundColor: cs?.backgroundColor ?? null,
+                computedPaddingTop: cs?.paddingTop ?? null,
+                computedPaddingBottom: cs?.paddingBottom ?? null,
+                computedPaddingLeft: cs?.paddingLeft ?? null,
+                computedPaddingRight: cs?.paddingRight ?? null,
+                computedBorderTopWidth: cs?.borderTopWidth ?? null,
+                computedBorderTopStyle: cs?.borderTopStyle ?? null,
+                computedBorderTopColor: cs?.borderTopColor ?? null,
+              };
+            })()`,
+          );
+          if (snap.linkErrored) {
+            throw new Error(
+              `Delayed stylesheet /delayed-button-chrome.css failed to load: ${JSON.stringify(snap)}`,
+            );
+          }
+          return snap.linkPresentInHead &&
+            snap.linkLoaded &&
+            snap.cellFound &&
+            snap.btnFound &&
+            snap.nestedBlockCount === 0 &&
+            snap.nextSiblingIsBlock === false &&
+            snap.lrHiddenNestedIsUndefined === true &&
+            snap.btnOffsetWidth > 0 &&
+            snap.btnOffsetHeight > 0
+            ? snap
+            : null;
+        },
+        {
+          timeoutMs: 6_000,
+          intervalMs: 60,
+          description:
+            'F-001 delayed external <link rel="stylesheet"> load automatic teardown on #delayed-ext-css-cell',
+        },
+      );
+      assert(
+        delayedExtAfter.linkLoaded === true &&
+          delayedExtAfter.linkErrored === false &&
+          delayedExtAfter.computedBackgroundColor === 'rgb(37, 99, 235)' &&
+          delayedExtAfter.computedPaddingTop === '6px' &&
+          delayedExtAfter.computedPaddingBottom === '6px' &&
+          delayedExtAfter.computedPaddingLeft === '12px' &&
+          delayedExtAfter.computedPaddingRight === '12px' &&
+          delayedExtAfter.computedBorderTopWidth === '1px' &&
+          delayedExtAfter.computedBorderTopStyle === 'solid' &&
+          delayedExtAfter.nestedBlockCount === 0 &&
+          delayedExtAfter.nextSiblingIsBlock === false &&
+          delayedExtAfter.lrHiddenNestedIsUndefined === true &&
+          delayedExtAfter.btnOffsetWidth > 0 &&
+          delayedExtAfter.btnOffsetHeight > 0,
+        `Expected #delayed-ext-css-cell torn down automatically after delayed external stylesheet loaded with visible restored button, got ${JSON.stringify(delayedExtAfter)}`,
+      );
+    } finally {
+      removedDelayedExtLink = await evalInSession(
+        cdp,
+        page.sessionId,
+        `(() => {
+          const linkEl = document.getElementById('delayed-ext-chrome-link');
+          if (linkEl) linkEl.remove();
+          delete window.__lrDelayedExtCssState;
+          return document.getElementById('delayed-ext-chrome-link') === null;
+        })()`,
+      ).catch(() => false);
+    }
+    assert(
+      removedDelayedExtLink === true,
+      'Expected #delayed-ext-chrome-link removed cleanly before final teardown',
+    );
+
+    const delayedExternalStylesheetTeardown = {
+      cellId: 'delayed-ext-css-cell',
+      linkId: 'delayed-ext-chrome-link',
+      stylesheetPath: '/delayed-button-chrome.css',
+      wasTranslatedBefore:
+        delayedExtBefore.nestedBlockCount === 1 && delayedExtBefore.lrHiddenNested === 'true',
+      remainedMountedBeforeLoad:
+        delayedExtPreLoad.loadedAtCheck === false &&
+        delayedExtPreLoad.nestedBlockCount === 1 &&
+        delayedExtPreLoad.lrHiddenNested === 'true',
+      preLoadElapsedMs: delayedExtPreLoad.elapsedMs,
+      stylesheetLoaded: delayedExtAfter.linkLoaded,
+      loadDurationMs: delayedExtAfter.loadDurationMs,
+      bodyMutated: false,
+      computedBackgroundColor: delayedExtAfter.computedBackgroundColor,
+      computedPaddingTop: delayedExtAfter.computedPaddingTop,
+      computedPaddingBottom: delayedExtAfter.computedPaddingBottom,
+      computedPaddingLeft: delayedExtAfter.computedPaddingLeft,
+      computedPaddingRight: delayedExtAfter.computedPaddingRight,
+      computedBorderTopWidth: delayedExtAfter.computedBorderTopWidth,
+      computedBorderTopStyle: delayedExtAfter.computedBorderTopStyle,
+      computedBorderTopColor: delayedExtAfter.computedBorderTopColor,
+      nestedBlockCount: delayedExtAfter.nestedBlockCount,
+      nextSiblingIsBlock: delayedExtAfter.nextSiblingIsBlock,
+      lrHiddenNestedUndefined: delayedExtAfter.lrHiddenNestedIsUndefined,
+      buttonVisible:
+        delayedExtAfter.btnOffsetWidth > 0 && delayedExtAfter.btnOffsetHeight > 0,
+      buttonOffsetWidth: delayedExtAfter.btnOffsetWidth,
+      buttonOffsetHeight: delayedExtAfter.btnOffsetHeight,
+      cleanedUpBeforeTeardown: removedDelayedExtLink,
+    };
+
+    // Teardown and verify zero residue
+    await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${setup.tabId},
+        { type: 'TEARDOWN_CONTENT_INSTANCE', reason: 'disabled' },
+        { frameId: 0 },
+      ))()`,
+    );
+
+    const teardownSnap = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const sr = document.getElementById('shadow-ux-host')?.shadowRoot ?? null;
+            return {
+              roots: document.querySelectorAll('#luminaread-root').length,
+              lightBlocks: document.querySelectorAll('.lr-bilingual-block').length,
+              shadowBlocks: sr ? sr.querySelectorAll('.lr-bilingual-block').length : 0,
+              shadowStyles: sr ? sr.querySelectorAll('style[data-lr-shadow-style]').length : 0,
+            };
+          })()`,
+        );
+        return snap.roots === 0 &&
+          snap.lightBlocks === 0 &&
+          snap.shadowBlocks === 0 &&
+          snap.shadowStyles === 0
+          ? snap
+          : null;
+      },
+      { timeoutMs: 6_000, intervalMs: 100, description: '/controls-ux-check teardown zero residue' },
+    );
+
+    assert(
+      page.exceptions.length === 0,
+      `Uncaught exceptions on /controls-ux-check: ${JSON.stringify(page.exceptions)}`,
+    );
+
+    return {
+      shadowInitiallyStyleless:
+        preBaseline.shadowInitialStyleTags === 0 && preBaseline.shadowInitialStyleSheets === 0,
+      tableShortHeader: {
+        translatedText: settledSnap.tableHeader.text,
+        beforeThHeightPx: preBaseline.thHeightPx,
+        afterThHeightPx: restingSnap.thHeightPx,
+        blockHeightPx: restingSnap.tableHeader.blockHeightPx,
+        maxSingleLineHeightPx,
+      },
+      glossaryCellsTranslated: {
+        lightDomText: settledSnap.lightGlossary.text,
+        stylelessShadowDomText: settledSnap.shadowGlossary.text,
+      },
+      remPaddedActionExcluded: {
+        excluded: true,
+        paddingTop: remAction.paddingTop,
+        paddingBottom: remAction.paddingBottom,
+        paddingLeft: remAction.paddingLeft,
+        paddingRight: remAction.paddingRight,
+        backgroundColor: remAction.backgroundColor,
+        borderTopWidth: remAction.borderTopWidth,
+        nestedBlockCount: remAction.nestedBlockCount,
+        nextSiblingIsBlock: remAction.nextSiblingIsBlock,
+        lrHiddenNestedUndefined: remAction.lrHiddenNestedIsUndefined,
+        buttonVisible: remAction.btnOffsetWidth > 0 && remAction.btnOffsetHeight > 0,
+        buttonOffsetWidth: remAction.btnOffsetWidth,
+        buttonOffsetHeight: remAction.btnOffsetHeight,
+      },
+      inlineExceptionsAtRest: {
+        errorBlock: {
+          errorAttr: restingSnap.lightError.error,
+          position: restingSnap.lightError.position,
+          opacity: restingSnap.lightError.opacity,
+          visibility: restingSnap.lightError.visibility,
+          pointerEvents: restingSnap.lightError.pointerEvents,
+        },
+        provisionalBlock: {
+          provisionalAttr: restingSnap.lightProvisional.provisional,
+          qualityStatus: restingSnap.lightProvisional.qualityStatus,
+          position: restingSnap.lightProvisional.position,
+          opacity: restingSnap.lightProvisional.opacity,
+          visibility: restingSnap.lightProvisional.visibility,
+          pointerEvents: restingSnap.lightProvisional.pointerEvents,
+        },
+        shadowErrorBlock: {
+          errorAttr: restingSnap.shadowError.error,
+          position: restingSnap.shadowError.position,
+          opacity: restingSnap.shadowError.opacity,
+          visibility: restingSnap.shadowError.visibility,
+          pointerEvents: restingSnap.shadowError.pointerEvents,
+        },
+        shadowProvisionalBlock: {
+          provisionalAttr: restingSnap.shadowProvisional.provisional,
+          qualityStatus: restingSnap.shadowProvisional.qualityStatus,
+          position: restingSnap.shadowProvisional.position,
+          opacity: restingSnap.shadowProvisional.opacity,
+          visibility: restingSnap.shadowProvisional.visibility,
+          pointerEvents: restingSnap.shadowProvisional.pointerEvents,
+        },
+      },
+      nestedCellHover: {
+        lightDom: lightNestedCellHover,
+        openShadowDom: shadowNestedCellHover,
+      },
+      logicalPaddingTeardown,
+      headStyleTeardown,
+      delayedExternalStylesheetTeardown,
+      lightDom: lightDomInteraction,
+      openShadowDom: shadowDomInteraction,
+      teardown: teardownSnap,
+      uncaughtExceptions: page.exceptions.length,
+    };
+  } finally {
+    servers.setLlmMode('normal');
+    page.unsubscribe();
+    await cdp.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+  }
+}
+
+async function runDualSurfaceScrollCompensationCheck({ cdp, swSession, servers }) {
+  const dualScrollUrl = `http://127.0.0.1:${servers.pagePort}/dual-scroll-mode-switch`;
+  servers.setLlmMode('normal');
+  servers.llmRequests.length = 0;
+
+  const page = await openTrackedTarget(cdp, dualScrollUrl, { activate: true });
+  try {
+    await cdp.send('Page.bringToFront', {}, page.sessionId);
+    await sleep(120);
+
+    const setup = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => {
+        const tabs = await chrome.tabs.query({ url: ${JSON.stringify(dualScrollUrl + '*')} });
+        const tab = tabs.find((t) => t.url === ${JSON.stringify(dualScrollUrl)}) || tabs[0];
+        if (!tab || typeof tab.id !== 'number') return null;
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, frameIds: [0] },
+          files: ['content.js'],
+        });
+        const ping = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: 'PING_CONTENT_READY', expectedUrl: ${JSON.stringify(dualScrollUrl)} },
+          { frameId: 0 },
+        );
+        const modeRes = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: 'SET_TRANSLATION_MODE', mode: 'bilingual', expectedUrl: ${JSON.stringify(dualScrollUrl)} },
+          { frameId: 0 },
+        );
+        return { tabId: tab.id, ping, modeRes };
+      })()`,
+    );
+    assert(
+      setup && setup.ping?.ok === true && setup.ping?.ready === true && setup.modeRes?.ok === true,
+      `/dual-scroll-mode-switch setup failed: ${JSON.stringify(setup)}`,
+    );
+
+    const translateAllInSection = async (paragraphSelector, paneSelector, label) => {
+      for (let step = 0; step < 30; step += 1) {
+        const status = await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const paras = Array.from(document.querySelectorAll(${JSON.stringify(paragraphSelector)}));
+            const pane = ${JSON.stringify(paneSelector)}
+              ? document.querySelector(${JSON.stringify(paneSelector)})
+              : null;
+            const isFinalized = (p) => {
+              const next = p.nextElementSibling;
+              return Boolean(
+                next &&
+                  next.classList.contains('lr-bilingual-block') &&
+                  next.dataset.lrLoading === 'false' &&
+                  next.dataset.lrStreaming === 'false' &&
+                  next.dataset.lrError === 'false' &&
+                  next.dataset.lrProvisional !== 'true' &&
+                  next.dataset.lrMode === 'bilingual',
+              );
+            };
+            const firstPending = paras.find((p) => !isFinalized(p)) || null;
+            if (!firstPending) {
+              return { done: true, total: paras.length, targetId: null };
+            }
+            if (pane) {
+              pane.scrollIntoView({ block: 'center', behavior: 'instant' });
+              const paneRect = pane.getBoundingClientRect();
+              const pRect = firstPending.getBoundingClientRect();
+              pane.scrollTop = Math.max(0, pane.scrollTop + (pRect.top - paneRect.top) - 24);
+            } else {
+              const pRect = firstPending.getBoundingClientRect();
+              window.scrollTo({
+                top: Math.max(0, window.scrollY + pRect.top - 80),
+                behavior: 'instant',
+              });
+            }
+            return { done: false, total: paras.length, targetId: firstPending.id };
+          })()`,
+        );
+        if (status.done) {
+          return status.total;
+        }
+        await waitForCondition(
+          async () => {
+            const snap = await evalInSession(
+              cdp,
+              page.sessionId,
+              `(() => {
+                const p = document.getElementById(${JSON.stringify(status.targetId)});
+                const next = p?.nextElementSibling ?? null;
+                const allBlocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+                const active = allBlocks.filter(
+                  (b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true',
+                ).length;
+                const errors = allBlocks.filter((b) => b.dataset.lrError === 'true').length;
+                const targetReady = Boolean(
+                  next &&
+                    next.classList.contains('lr-bilingual-block') &&
+                    next.dataset.lrLoading === 'false' &&
+                    next.dataset.lrStreaming === 'false' &&
+                    next.dataset.lrError === 'false' &&
+                    next.dataset.lrProvisional !== 'true' &&
+                    next.dataset.lrMode === 'bilingual',
+                );
+                return { targetReady, active, errors, totalBlocks: allBlocks.length };
+              })()`,
+            );
+            if (snap.errors > 0) {
+              throw new Error(
+                `Unexpected translation error on /dual-scroll-mode-switch (${label}): ${JSON.stringify(snap)}`,
+              );
+            }
+            return snap.targetReady && snap.active === 0 ? snap : null;
+          },
+          {
+            timeoutMs: 12_000,
+            intervalMs: 80,
+            description: `/dual-scroll-mode-switch ${label} paragraph #${status.targetId} bilingual render`,
+          },
+        );
+      }
+      throw new Error(`Exceeded max scroll steps translating ${label} on /dual-scroll-mode-switch`);
+    };
+
+    const windowTopCount = await translateAllInSection(
+      '#window-top-section p',
+      null,
+      'window top section',
+    );
+    const innerPaneCount = await translateAllInSection(
+      '#inner-scroll-pane p',
+      '#inner-scroll-pane',
+      'inner scroll pane',
+    );
+    const windowBottomCount = await translateAllInSection(
+      '#window-bottom-section p',
+      null,
+      'window bottom section',
+    );
+    const offscreenPaneCount = await translateAllInSection(
+      '#offscreen-scroll-pane p',
+      '#offscreen-scroll-pane',
+      'offscreen scroll pane',
+    );
+    const totalParagraphCount =
+      windowTopCount + innerPaneCount + windowBottomCount + offscreenPaneCount;
+    assert(
+      windowTopCount + windowBottomCount >= 25 &&
+        innerPaneCount >= 20 &&
+        offscreenPaneCount >= 15 &&
+        totalParagraphCount === 74,
+      `Unexpected paragraph counts on /dual-scroll-mode-switch: ${JSON.stringify({ windowTopCount, innerPaneCount, windowBottomCount, offscreenPaneCount })}`,
+    );
+
+    const allBilingualCheck = await evalInSession(
+      cdp,
+      page.sessionId,
+      `(() => {
+        const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+        return {
+          total: blocks.length,
+          loading: blocks.filter((b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true').length,
+          errors: blocks.filter((b) => b.dataset.lrError === 'true').length,
+          provisional: blocks.filter((b) => b.dataset.lrProvisional === 'true').length,
+          bilingualMode: blocks.filter((b) => b.dataset.lrMode === 'bilingual').length,
+        };
+      })()`,
+    );
+    assert(
+      allBilingualCheck.total === totalParagraphCount &&
+        allBilingualCheck.loading === 0 &&
+        allBilingualCheck.errors === 0 &&
+        allBilingualCheck.provisional === 0 &&
+        allBilingualCheck.bilingualMode === totalParagraphCount,
+      `Expected all ${totalParagraphCount} paragraphs finalized in bilingual mode before dual-surface scroll check, got ${JSON.stringify(allBilingualCheck)}`,
+    );
+
+    // Position window (with #win-top-15 at top=10px and #inner-scroll-pane in view),
+    // inner scroll pane (with #pane-p-8 at relTop=10px), and offscreen pane (scrollTop=250).
+    const positioned = await evalInSession(
+      cdp,
+      page.sessionId,
+      `(() => {
+        const winTarget = document.getElementById('win-top-15');
+        const pane = document.getElementById('inner-scroll-pane');
+        const paneTarget = document.getElementById('pane-p-8');
+        const offscreen = document.getElementById('offscreen-scroll-pane');
+        if (!winTarget || !pane || !paneTarget || !offscreen) return null;
+
+        const winTargetDocTop = winTarget.getBoundingClientRect().top + window.scrollY;
+        window.scrollTo({ top: Math.max(0, Math.round(winTargetDocTop - 10)), behavior: 'instant' });
+
+        const paneRectBefore = pane.getBoundingClientRect();
+        const paneTargetRectBefore = paneTarget.getBoundingClientRect();
+        pane.scrollTop = Math.max(
+          0,
+          Math.round(pane.scrollTop + (paneTargetRectBefore.top - paneRectBefore.top) - 10),
+        );
+
+        offscreen.scrollTop = 250;
+
+        const paneRect = pane.getBoundingClientRect();
+        const offscreenRect = offscreen.getBoundingClientRect();
+        return {
+          innerHeight: window.innerHeight,
+          windowScrollY: Number(window.scrollY.toFixed(2)),
+          paneScrollTop: Number(pane.scrollTop.toFixed(2)),
+          paneRect: {
+            top: Number(paneRect.top.toFixed(2)),
+            bottom: Number(paneRect.bottom.toFixed(2)),
+            height: Number(paneRect.height.toFixed(2)),
+          },
+          offscreenScrollTop: Number(offscreen.scrollTop.toFixed(2)),
+          offscreenMaxScrollTop: Number((offscreen.scrollHeight - offscreen.clientHeight).toFixed(2)),
+          offscreenRect: {
+            top: Number(offscreenRect.top.toFixed(2)),
+            bottom: Number(offscreenRect.bottom.toFixed(2)),
+          },
+        };
+      })()`,
+    );
+    await evalInSession(
+      cdp,
+      page.sessionId,
+      `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`,
+    );
+    assert(
+      positioned &&
+        positioned.windowScrollY > 300 &&
+        positioned.paneRect.top >= 0 &&
+        positioned.paneRect.bottom <= positioned.innerHeight &&
+        positioned.paneScrollTop > 300 &&
+        positioned.offscreenRect.top > positioned.innerHeight + 50 &&
+        Math.abs(positioned.offscreenScrollTop - 250) <= 1 &&
+        positioned.offscreenMaxScrollTop >= 600,
+      `Dual-surface initial scroll positioning failed preconditions: ${JSON.stringify(positioned)}`,
+    );
+
+    const measureDualSurfaceState = async (fixedIds = null) =>
+      await evalInSession(
+        cdp,
+        page.sessionId,
+        `(() => {
+          const fixed = ${JSON.stringify(fixedIds)};
+          const pane = document.getElementById('inner-scroll-pane');
+          const offscreen = document.getElementById('offscreen-scroll-pane');
+          const paneRect = pane ? pane.getBoundingClientRect() : null;
+          const offscreenRect = offscreen ? offscreen.getBoundingClientRect() : null;
+
+          const readPairMetrics = (p) => {
+            if (!p) return null;
+            const block = p.nextElementSibling?.classList.contains('lr-bilingual-block')
+              ? p.nextElementSibling
+              : null;
+            if (!block) return null;
+            const pRect = p.getBoundingClientRect();
+            const bRect = block.getBoundingClientRect();
+            const sourceVisible = pRect.height > 0 && window.getComputedStyle(p).display !== 'none';
+            const blockVisible = bRect.height > 0 && window.getComputedStyle(block).display !== 'none';
+            const visibleTop = sourceVisible ? pRect.top : blockVisible ? bRect.top : null;
+            const visibleBottom = blockVisible ? bRect.bottom : sourceVisible ? pRect.bottom : null;
+            return {
+              id: p.id,
+              mode: block.dataset.lrMode ?? null,
+              sourceHidden: p.dataset.lrHiddenSource === 'true',
+              sourceVisible,
+              blockVisible,
+              sourceTop: Number(pRect.top.toFixed(2)),
+              blockTop: Number(bRect.top.toFixed(2)),
+              visibleTop: visibleTop === null ? null : Number(visibleTop.toFixed(2)),
+              visibleBottom: visibleBottom === null ? null : Number(visibleBottom.toFixed(2)),
+            };
+          };
+
+          const pickTopVisible = (selector, viewTop, viewBottom) => {
+            const paras = Array.from(document.querySelectorAll(selector));
+            let bestInView = null;
+            let bestSpanning = null;
+            for (const p of paras) {
+              const m = readPairMetrics(p);
+              if (!m || m.visibleTop === null || m.visibleBottom === null) continue;
+              if (!(m.visibleBottom > viewTop + 1 && m.visibleTop < viewBottom)) continue;
+              if (m.visibleTop >= viewTop - 8) {
+                if (!bestInView || m.visibleTop < bestInView.visibleTop) {
+                  bestInView = m;
+                }
+              } else if (!bestSpanning || m.visibleTop > bestSpanning.visibleTop) {
+                bestSpanning = m;
+              }
+            }
+            return bestInView ?? bestSpanning;
+          };
+
+          const winAnchor = fixed?.windowAnchorId
+            ? readPairMetrics(document.getElementById(fixed.windowAnchorId))
+            : pickTopVisible('#window-top-section p, #window-bottom-section p', 0, window.innerHeight);
+
+          const paneAnchor = fixed?.paneAnchorId
+            ? readPairMetrics(document.getElementById(fixed.paneAnchorId))
+            : paneRect
+              ? pickTopVisible('#inner-scroll-pane p', paneRect.top, paneRect.bottom)
+              : null;
+
+          return {
+            innerHeight: window.innerHeight,
+            windowScrollY: Number(window.scrollY.toFixed(2)),
+            paneScrollTop: pane ? Number(pane.scrollTop.toFixed(2)) : -1,
+            paneRectTop: paneRect ? Number(paneRect.top.toFixed(2)) : null,
+            paneRectBottom: paneRect ? Number(paneRect.bottom.toFixed(2)) : null,
+            offscreenScrollTop: offscreen ? Number(offscreen.scrollTop.toFixed(2)) : -1,
+            offscreenRectTop: offscreenRect ? Number(offscreenRect.top.toFixed(2)) : null,
+            offscreenMaxScrollTop: offscreen
+              ? Number((offscreen.scrollHeight - offscreen.clientHeight).toFixed(2))
+              : -1,
+            windowAnchor: winAnchor,
+            paneAnchor:
+              paneAnchor && paneRect
+                ? {
+                    ...paneAnchor,
+                    relTop:
+                      paneAnchor.visibleTop === null
+                        ? null
+                        : Number((paneAnchor.visibleTop - paneRect.top).toFixed(2)),
+                  }
+                : null,
+          };
+        })()`,
+      );
+
+    // 1. Switch bilingual -> chinese
+    const beforeToChinese = await measureDualSurfaceState();
+    assert(
+      beforeToChinese.windowAnchor &&
+        beforeToChinese.windowAnchor.visibleTop !== null &&
+        beforeToChinese.windowAnchor.sourceVisible === true &&
+        beforeToChinese.paneAnchor &&
+        beforeToChinese.paneAnchor.relTop !== null &&
+        beforeToChinese.paneAnchor.sourceVisible === true &&
+        beforeToChinese.offscreenRectTop > beforeToChinese.innerHeight + 50,
+      `Invalid baseline anchors before bilingual -> chinese switch: ${JSON.stringify(beforeToChinese)}`,
+    );
+
+    const llmRequestsBeforeSwitches = servers.llmRequests.length;
+    const toChineseRes = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${setup.tabId},
+        { type: 'SET_TRANSLATION_MODE', mode: 'chinese', expectedUrl: ${JSON.stringify(dualScrollUrl)} },
+        { frameId: 0 },
+      ))()`,
+    );
+    assert(
+      toChineseRes?.ok === true,
+      `SET_TRANSLATION_MODE(chinese) failed on /dual-scroll-mode-switch: ${JSON.stringify(toChineseRes)}`,
+    );
+
+    await waitForCondition(
+      async () =>
+        (await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+            const hiddenSources = document.querySelectorAll('[data-lr-hidden-source="true"]').length;
+            return (
+              blocks.length === ${totalParagraphCount} &&
+              hiddenSources === ${totalParagraphCount} &&
+              blocks.every((b) => b.dataset.lrMode === 'chinese')
+            );
+          })()`,
+        )) === true,
+      {
+        timeoutMs: 6_000,
+        intervalMs: 50,
+        description: '/dual-scroll-mode-switch bilingual -> chinese mode settle',
+      },
+    );
+    await evalInSession(
+      cdp,
+      page.sessionId,
+      `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`,
+    );
+
+    const afterToChinese = await measureDualSurfaceState({
+      windowAnchorId: beforeToChinese.windowAnchor.id,
+      paneAnchorId: beforeToChinese.paneAnchor.id,
+    });
+    assert(
+      afterToChinese.windowAnchor &&
+        afterToChinese.windowAnchor.sourceHidden === true &&
+        afterToChinese.windowAnchor.visibleTop !== null &&
+        afterToChinese.paneAnchor &&
+        afterToChinese.paneAnchor.sourceHidden === true &&
+        afterToChinese.paneAnchor.relTop !== null,
+      `Invalid post-switch anchors after bilingual -> chinese: ${JSON.stringify(afterToChinese)}`,
+    );
+
+    const toChineseMetrics = {
+      windowAnchorId: beforeToChinese.windowAnchor.id,
+      windowBeforeTop: beforeToChinese.windowAnchor.visibleTop,
+      windowAfterTop: afterToChinese.windowAnchor.visibleTop,
+      windowDriftPx: Number(
+        Math.abs(
+          afterToChinese.windowAnchor.visibleTop - beforeToChinese.windowAnchor.visibleTop,
+        ).toFixed(2),
+      ),
+      windowScrollYBefore: beforeToChinese.windowScrollY,
+      windowScrollYAfter: afterToChinese.windowScrollY,
+      windowScrollDeltaPx: Number(
+        (beforeToChinese.windowScrollY - afterToChinese.windowScrollY).toFixed(2),
+      ),
+      paneAnchorId: beforeToChinese.paneAnchor.id,
+      paneBeforeRelTop: beforeToChinese.paneAnchor.relTop,
+      paneAfterRelTop: afterToChinese.paneAnchor.relTop,
+      paneRelDriftPx: Number(
+        Math.abs(afterToChinese.paneAnchor.relTop - beforeToChinese.paneAnchor.relTop).toFixed(2),
+      ),
+      paneScrollTopBefore: beforeToChinese.paneScrollTop,
+      paneScrollTopAfter: afterToChinese.paneScrollTop,
+      paneScrollDeltaPx: Number(
+        (beforeToChinese.paneScrollTop - afterToChinese.paneScrollTop).toFixed(2),
+      ),
+      offscreenBefore: beforeToChinese.offscreenScrollTop,
+      offscreenAfter: afterToChinese.offscreenScrollTop,
+      offscreenDriftPx: Number(
+        Math.abs(afterToChinese.offscreenScrollTop - beforeToChinese.offscreenScrollTop).toFixed(2),
+      ),
+      offscreenRectTopAfter: afterToChinese.offscreenRectTop,
+    };
+
+    assert(
+      toChineseMetrics.windowDriftPx <= 4 && toChineseMetrics.windowScrollDeltaPx > 100,
+      `F-003 bilingual -> chinese window anchor drifted or failed to compensate: ${JSON.stringify(toChineseMetrics)}`,
+    );
+    assert(
+      toChineseMetrics.paneRelDriftPx <= 4 && toChineseMetrics.paneScrollDeltaPx > 100,
+      `F-003 bilingual -> chinese inner scroll pane anchor drifted or failed to compensate: ${JSON.stringify(toChineseMetrics)}`,
+    );
+    assert(
+      toChineseMetrics.offscreenDriftPx <= 1 &&
+        afterToChinese.offscreenRectTop > afterToChinese.innerHeight + 50,
+      `F-003 bilingual -> chinese offscreen scroll pane should remain untouched: ${JSON.stringify(toChineseMetrics)}`,
+    );
+
+    // 2. Switch chinese -> bilingual
+    const beforeToBilingual = await measureDualSurfaceState();
+    assert(
+      beforeToBilingual.windowAnchor &&
+        beforeToBilingual.windowAnchor.sourceHidden === true &&
+        beforeToBilingual.windowAnchor.visibleTop !== null &&
+        beforeToBilingual.paneAnchor &&
+        beforeToBilingual.paneAnchor.sourceHidden === true &&
+        beforeToBilingual.paneAnchor.relTop !== null &&
+        beforeToBilingual.offscreenRectTop > beforeToBilingual.innerHeight + 50,
+      `Invalid baseline anchors before chinese -> bilingual switch: ${JSON.stringify(beforeToBilingual)}`,
+    );
+
+    const toBilingualRes = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${setup.tabId},
+        { type: 'SET_TRANSLATION_MODE', mode: 'bilingual', expectedUrl: ${JSON.stringify(dualScrollUrl)} },
+        { frameId: 0 },
+      ))()`,
+    );
+    assert(
+      toBilingualRes?.ok === true,
+      `SET_TRANSLATION_MODE(bilingual) failed on /dual-scroll-mode-switch: ${JSON.stringify(toBilingualRes)}`,
+    );
+
+    await waitForCondition(
+      async () =>
+        (await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+            const hiddenSources = document.querySelectorAll('[data-lr-hidden-source]').length;
+            return (
+              blocks.length === ${totalParagraphCount} &&
+              hiddenSources === 0 &&
+              blocks.every((b) => b.dataset.lrMode === 'bilingual')
+            );
+          })()`,
+        )) === true,
+      {
+        timeoutMs: 6_000,
+        intervalMs: 50,
+        description: '/dual-scroll-mode-switch chinese -> bilingual mode settle',
+      },
+    );
+    await evalInSession(
+      cdp,
+      page.sessionId,
+      `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`,
+    );
+
+    const afterToBilingual = await measureDualSurfaceState({
+      windowAnchorId: beforeToBilingual.windowAnchor.id,
+      paneAnchorId: beforeToBilingual.paneAnchor.id,
+    });
+    assert(
+      afterToBilingual.windowAnchor &&
+        afterToBilingual.windowAnchor.sourceVisible === true &&
+        afterToBilingual.windowAnchor.visibleTop !== null &&
+        afterToBilingual.paneAnchor &&
+        afterToBilingual.paneAnchor.sourceVisible === true &&
+        afterToBilingual.paneAnchor.relTop !== null,
+      `Invalid post-switch anchors after chinese -> bilingual: ${JSON.stringify(afterToBilingual)}`,
+    );
+
+    const toBilingualMetrics = {
+      windowAnchorId: beforeToBilingual.windowAnchor.id,
+      windowBeforeTop: beforeToBilingual.windowAnchor.visibleTop,
+      windowAfterTop: afterToBilingual.windowAnchor.visibleTop,
+      windowDriftPx: Number(
+        Math.abs(
+          afterToBilingual.windowAnchor.visibleTop - beforeToBilingual.windowAnchor.visibleTop,
+        ).toFixed(2),
+      ),
+      windowScrollYBefore: beforeToBilingual.windowScrollY,
+      windowScrollYAfter: afterToBilingual.windowScrollY,
+      windowScrollDeltaPx: Number(
+        (afterToBilingual.windowScrollY - beforeToBilingual.windowScrollY).toFixed(2),
+      ),
+      paneAnchorId: beforeToBilingual.paneAnchor.id,
+      paneBeforeRelTop: beforeToBilingual.paneAnchor.relTop,
+      paneAfterRelTop: afterToBilingual.paneAnchor.relTop,
+      paneRelDriftPx: Number(
+        Math.abs(afterToBilingual.paneAnchor.relTop - beforeToBilingual.paneAnchor.relTop).toFixed(
+          2,
+        ),
+      ),
+      paneScrollTopBefore: beforeToBilingual.paneScrollTop,
+      paneScrollTopAfter: afterToBilingual.paneScrollTop,
+      paneScrollDeltaPx: Number(
+        (afterToBilingual.paneScrollTop - beforeToBilingual.paneScrollTop).toFixed(2),
+      ),
+      offscreenBefore: beforeToBilingual.offscreenScrollTop,
+      offscreenAfter: afterToBilingual.offscreenScrollTop,
+      offscreenDriftPx: Number(
+        Math.abs(
+          afterToBilingual.offscreenScrollTop - beforeToBilingual.offscreenScrollTop,
+        ).toFixed(2),
+      ),
+      offscreenRectTopAfter: afterToBilingual.offscreenRectTop,
+    };
+
+    const extraLlmRequestsDuringModeSwitches =
+      servers.llmRequests.length - llmRequestsBeforeSwitches;
+    assert(
+      extraLlmRequestsDuringModeSwitches === 0,
+      `Expected 0 LLM requests during in-place bilingual <-> chinese mode switches, got ${extraLlmRequestsDuringModeSwitches}`,
+    );
+    assert(
+      toBilingualMetrics.windowDriftPx <= 4 && toBilingualMetrics.windowScrollDeltaPx > 100,
+      `F-003 chinese -> bilingual window anchor drifted or failed to compensate: ${JSON.stringify(toBilingualMetrics)}`,
+    );
+    assert(
+      toBilingualMetrics.paneRelDriftPx <= 4 && toBilingualMetrics.paneScrollDeltaPx > 100,
+      `F-003 chinese -> bilingual inner scroll pane anchor drifted or failed to compensate: ${JSON.stringify(toBilingualMetrics)}`,
+    );
+    assert(
+      toBilingualMetrics.offscreenDriftPx <= 1 &&
+        afterToBilingual.offscreenRectTop > afterToBilingual.innerHeight + 50,
+      `F-003 chinese -> bilingual offscreen scroll pane should remain untouched: ${JSON.stringify(toBilingualMetrics)}`,
+    );
+
+    // Teardown and verify zero residue
+    await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${setup.tabId},
+        { type: 'TEARDOWN_CONTENT_INSTANCE', reason: 'disabled' },
+        { frameId: 0 },
+      ))()`,
+    );
+
+    const teardownSnap = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          page.sessionId,
+          `({
+            roots: document.querySelectorAll('#luminaread-root').length,
+            blocks: document.querySelectorAll('.lr-bilingual-block').length,
+            hiddenSources: document.querySelectorAll('[data-lr-hidden-source]').length,
+            hiddenNested: document.querySelectorAll('[data-lr-hidden-nested]').length,
+            markerStyles: document.querySelectorAll('#luminaread-page-markers-style').length,
+          })`,
+        );
+        return snap.roots === 0 &&
+          snap.blocks === 0 &&
+          snap.hiddenSources === 0 &&
+          snap.hiddenNested === 0 &&
+          snap.markerStyles === 0
+          ? snap
+          : null;
+      },
+      {
+        timeoutMs: 6_000,
+        intervalMs: 100,
+        description: '/dual-scroll-mode-switch teardown zero residue',
+      },
+    );
+
+    assert(
+      page.exceptions.length === 0,
+      `Uncaught exceptions on /dual-scroll-mode-switch: ${JSON.stringify(page.exceptions)}`,
+    );
+
+    return {
+      paragraphCounts: {
+        windowTop: windowTopCount,
+        innerPane: innerPaneCount,
+        windowBottom: windowBottomCount,
+        offscreenPane: offscreenPaneCount,
+        total: totalParagraphCount,
+      },
+      initialPosition: positioned,
+      bilingualToChinese: toChineseMetrics,
+      chineseToBilingual: toBilingualMetrics,
+      extraLlmRequestsDuringModeSwitches,
+      teardown: teardownSnap,
+      uncaughtExceptions: page.exceptions.length,
+    };
+  } finally {
+    servers.setLlmMode('normal');
     page.unsubscribe();
     await cdp.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
   }
@@ -3775,7 +6472,21 @@ async function runScenario2GrantedRuntime(browser, servers) {
           servers,
         });
 
-        // 10. Real-browser Performance & Scalability Benchmark (/perf-benchmark)
+        // 10. Real-browser Block Controls UX & Interaction verification (/controls-ux-check)
+        const blockControlsInteraction = await runBlockControlsInteractionCheck({
+          cdp,
+          swSession,
+          servers,
+        });
+
+        // 11. Real-browser Simultaneous Window + Inner Scroll Pane Anti-Flicker verification (/dual-scroll-mode-switch)
+        const dualSurfaceScrollCompensation = await runDualSurfaceScrollCompensationCheck({
+          cdp,
+          swSession,
+          servers,
+        });
+
+        // 12. Real-browser Performance & Scalability Benchmark (/perf-benchmark)
         const performanceBenchmark = await runPerformanceBenchmark({
           cdp,
           swSession,
@@ -3835,6 +6546,8 @@ async function runScenario2GrantedRuntime(browser, servers) {
             study: studySurface,
           },
           namedSlotShadow,
+          blockControlsInteraction,
+          dualSurfaceScrollCompensation,
           performanceBenchmark,
         };
       },

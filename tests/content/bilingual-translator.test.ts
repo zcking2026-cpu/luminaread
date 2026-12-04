@@ -10,6 +10,7 @@ import {
   type BatchTranslateOptions,
 } from '../../src/content/bilingual-translator';
 import { createTranslateBatchStreamBridge } from '../../src/content/translate-batch-bridge';
+import { isEligibleReadableElement } from '../../src/content/translator/dom-eligibility';
 import type { StreamEvent } from '../../src/shared/types/messages';
 import {
   MAX_BATCH_ITEM_CHARS,
@@ -4766,6 +4767,2414 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
       } else {
         vi.stubGlobal('chrome', prevChrome);
       }
+    }
+  });
+
+  it('translates table cells with inline glossary buttons (e.g. TryHackMe terms) while continuing to skip UI action, icon-only, multi-button, and sortable header buttons (F-002, F-003)', async () => {
+    document.body.innerHTML = `
+      <style>
+        .flat-inline {
+          background-color: transparent;
+          border: 0;
+          border-bottom: 1px dotted #94a3b8;
+          padding: 0;
+        }
+        .glossary-term {
+          background-color: transparent;
+          border: 0;
+          border-bottom: 1px dotted #94a3b8;
+          padding: 0;
+        }
+        .action-btn {
+          background-color: #2563eb;
+          border: 1px solid #1d4ed8;
+          padding: 4px 10px;
+        }
+      </style>
+      <main>
+        <table>
+          <thead>
+            <tr>
+              <th id="th-asset">Asset</th>
+              <th id="th-sortable" aria-sort="ascending"><button type="button" class="flat-inline">Category</button></th>
+              <th id="th-sortable-prose" aria-sort="ascending">Column Name <button type="button" class="flat-inline">Sort</button></th>
+              <th id="th-dynamic-sort">Column <button type="button" class="flat-inline">Category</button></th>
+              <th id="th-why">Why It Matters</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td id="td-training-data"><strong><button type="button" class="flat-inline">Training Data</button></strong></td>
+              <td id="td-embedding-mixed"><strong><button type="button" class="flat-inline">Embedding</button> Vectors</strong></td>
+              <td id="td-embedding-tooltip"><button type="button" class="flat-inline" data-state="closed" aria-describedby="tip-ev">Embedding Vectors</button></td>
+            </tr>
+            <tr>
+              <td id="td-p-glossary"><p id="p-prompt-inj"><strong><button type="button" class="flat-inline">Prompt Injection</button></strong></p></td>
+              <td id="td-flat-inline"><button type="button" class="flat-inline">Feature Stores</button></td>
+              <td id="td-explicit-glossary"><button type="button" class="glossary-term">Block Cipher</button></td>
+            </tr>
+            <tr>
+              <td id="td-multi-glossary"><button type="button" class="flat-inline">Training Data</button> and <button type="button" class="flat-inline">Embedding Vectors</button></td>
+              <td id="td-glossary-class-loss"><button type="button" class="glossary-term">Block Cipher</button></td>
+              <td id="td-submit-btn"><button type="submit">Apply</button></td>
+            </tr>
+            <tr>
+              <td id="td-icon-svg"><button type="button" class="flat-inline"><svg><title>Copy</title></svg></button></td>
+              <td id="td-crud-pair"><button type="button" class="flat-inline">Edit</button> <button type="button" class="flat-inline">Delete</button></td>
+              <td id="td-mixed-crud">Row <button type="button" class="flat-inline">Edit</button> <button type="button" class="flat-inline">Delete</button></td>
+            </tr>
+            <tr>
+              <td id="td-styled-action"><button type="button" class="action-btn">Deploy Machine</button></td>
+              <td id="td-tooltip-action"><button type="button" class="flat-inline" data-state="closed">Deploy Machine</button></td>
+              <td id="td-menu-action"><button type="button" class="flat-inline" aria-haspopup="menu">Actions</button></td>
+            </tr>
+            <tr>
+              <td id="td-flat-action-verb"><button type="button" class="flat-inline">Deploy Machine</button></td>
+              <td id="td-strong-action"><strong><button type="button" class="flat-inline">Deploy Machine</button></strong></td>
+              <td id="td-long-prose-action">Long surrounding prose text <button type="button" class="action-btn">Delete</button></td>
+            </tr>
+            <tr>
+              <td id="td-aria-diff"><button type="button" class="flat-inline" aria-label="Sort by Weight">Model Weights</button></td>
+              <td id="td-strong-crud"><strong><button type="button" class="flat-inline">Delete</button></strong></td>
+              <td id="td-strong-desc-aria"><strong><button type="button" class="flat-inline" aria-label="Training Data glossary">Training Data</button></strong></td>
+            </tr>
+            <tr>
+              <td id="td-haspopup-true"><button type="button" class="flat-inline" aria-haspopup="true">Model Weights</button></td>
+              <td id="td-haspopup-menu-noun"><button type="button" class="flat-inline" aria-haspopup="menu">Model Weights</button></td>
+              <td id="td-strong-action-aria"><strong><button type="button" class="flat-inline" aria-label="Sort by Weight">Model Weights</button></strong></td>
+            </tr>
+            <tr>
+              <td id="td-tooltip-action-aria"><button type="button" class="flat-inline" data-state="closed" aria-label="Copy Weights">Model Weights</button></td>
+              <td id="td-combobox-noun"><button type="button" class="flat-inline" role="combobox">Model Weights</button></td>
+              <td id="td-glossary-crud-edit"><button type="button" class="glossary-term">Edit term</button></td>
+            </tr>
+            <tr>
+              <td id="td-glossary-crud-delete"><button type="button" class="glossary-term">Delete term</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const observedIds = obs.elements.map((el) => el.id);
+
+    // Inline glossary / prose table cells MUST be discovered and live-eligible
+    const expectedIds = [
+      'th-asset',
+      'th-dynamic-sort',
+      'th-why',
+      'td-training-data',
+      'td-embedding-mixed',
+      'td-embedding-tooltip',
+      'p-prompt-inj',
+      'td-flat-inline',
+      'td-explicit-glossary',
+      'td-glossary-class-loss',
+      'td-strong-desc-aria',
+    ];
+    for (const id of expectedIds) {
+      expect(observedIds).toContain(id);
+      expect(isEligibleReadableElement(document.getElementById(id)!)).toBe(true);
+    }
+
+    // Protected UI action, icon-only, multi-button, sortable, and long-prose-with-chrome buttons MUST be skipped
+    const skippedIds = [
+      'th-sortable',
+      'th-sortable-prose',
+      'td-multi-glossary',
+      'td-submit-btn',
+      'td-icon-svg',
+      'td-crud-pair',
+      'td-mixed-crud',
+      'td-styled-action',
+      'td-tooltip-action',
+      'td-menu-action',
+      'td-flat-action-verb',
+      'td-strong-action',
+      'td-long-prose-action',
+      'td-aria-diff',
+      'td-strong-crud',
+      'td-haspopup-true',
+      'td-haspopup-menu-noun',
+      'td-strong-action-aria',
+      'td-tooltip-action-aria',
+      'td-combobox-noun',
+      'td-glossary-crud-edit',
+      'td-glossary-crud-delete',
+    ];
+    for (const id of skippedIds) {
+      expect(observedIds).not.toContain(id);
+      expect(isEligibleReadableElement(document.getElementById(id)!)).toBe(false);
+    }
+
+    obs.callback(
+      obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        document.getElementById('td-training-data')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Training Data');
+      expect(
+        document.getElementById('td-embedding-mixed')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Embedding Vectors');
+      expect(
+        document.getElementById('td-embedding-tooltip')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Embedding Vectors');
+      expect(
+        document.getElementById('p-prompt-inj')?.nextElementSibling?.textContent,
+      ).toBe('译：Prompt Injection');
+      expect(
+        document.getElementById('td-flat-inline')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Feature Stores');
+      expect(
+        document.getElementById('td-explicit-glossary')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Block Cipher');
+      expect(
+        document.getElementById('td-multi-glossary')?.querySelector('.lr-bilingual-block'),
+      ).toBeNull();
+      expect(
+        document.getElementById('th-dynamic-sort')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Column Category');
+      expect(
+        document.getElementById('td-glossary-class-loss')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Block Cipher');
+      expect(
+        document.getElementById('td-strong-desc-aria')?.querySelector('.lr-bilingual-block')?.textContent,
+      ).toBe('译：Training Data');
+    });
+
+    // Pure Chinese mode hides nested glossary cells cleanly and keeps them eligible across DOM mutations
+    const trainingTd = document.getElementById('td-training-data')!;
+    expect(trainingTd.dataset.lrHiddenNested).toBe('true');
+    expect(isEligibleReadableElement(trainingTd)).toBe(true);
+
+    // F-003 (a): Mutating a translated bold glossary button's Text node (characterData)
+    // from "Training Data" -> "Delete" immediately tears down the block & unhides source
+    const trainingBtn = trainingTd.querySelector('button')!;
+    const trainingTextNode = trainingBtn.firstChild as Text;
+    trainingTextNode.data = 'Delete';
+    await vi.waitFor(
+      () => {
+        expect(trainingTd.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(trainingTd.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    // F-003 (b1): Adding aria-sort="ascending" to a translated <th> immediately tears down & restores
+    const thDynamicSort = document.getElementById('th-dynamic-sort')!;
+    expect(thDynamicSort.dataset.lrHiddenNested).toBe('true');
+    thDynamicSort.setAttribute('aria-sort', 'ascending');
+    await vi.waitFor(
+      () => {
+        expect(thDynamicSort.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(thDynamicSort.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    // F-003 (b2): Adding aria-haspopup="menu" to a translated glossary button tears down & restores
+    const tooltipTd = document.getElementById('td-embedding-tooltip')!;
+    tooltipTd.querySelector('button')!.setAttribute('aria-haspopup', 'menu');
+    await vi.waitFor(
+      () => {
+        expect(tooltipTd.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(tooltipTd.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    // F-003 (b3): Adding role="menuitem" to a translated glossary button tears down & restores
+    const explicitGlossaryTd = document.getElementById('td-explicit-glossary')!;
+    explicitGlossaryTd.querySelector('button')!.setAttribute('role', 'menuitem');
+    await vi.waitFor(
+      () => {
+        expect(explicitGlossaryTd.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(explicitGlossaryTd.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    // F-003 (b4): Adding styled .action-btn class (text unchanged) tears down & restores
+    const flatInlineTd = document.getElementById('td-flat-inline')!;
+    flatInlineTd.querySelector('button')!.classList.replace('flat-inline', 'action-btn');
+    await vi.waitFor(
+      () => {
+        expect(flatInlineTd.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(flatInlineTd.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    // F-003 (b5): Losing .glossary-term class on "Block Cipher" (text unchanged) tears down & restores
+    const classLossTd = document.getElementById('td-glossary-class-loss')!;
+    classLossTd.querySelector('button')!.classList.remove('glossary-term');
+    await vi.waitFor(
+      () => {
+        expect(classLossTd.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(classLossTd.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    // Mutating an inline glossary button into type="submit" immediately revokes eligibility & cleans up
+    const mixedTd = document.getElementById('td-embedding-mixed')!;
+    mixedTd.querySelector('button')!.setAttribute('type', 'submit');
+    await vi.waitFor(
+      () => {
+        expect(mixedTd.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(mixedTd.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    translator.destroy();
+  });
+
+  it('discovers and translates inline-styled flat buttons in an open ShadowRoot with no <style> while skipping inline-styled chrome buttons (F-004)', async () => {
+    document.body.innerHTML = `<div id="shadow-host"></div>`;
+    const host = document.getElementById('shadow-host')!;
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    const grid = document.createElement('div');
+    grid.setAttribute('role', 'grid');
+    const row = document.createElement('div');
+    row.setAttribute('role', 'row');
+
+    const flatCell = document.createElement('div');
+    flatCell.id = 'sr-flat-inline';
+    flatCell.setAttribute('role', 'gridcell');
+    const flatBtn = document.createElement('button');
+    flatBtn.type = 'button';
+    flatBtn.setAttribute('style', 'background: transparent; border: 0; padding: 0');
+    flatBtn.textContent = 'Feature Stores';
+    flatCell.appendChild(flatBtn);
+
+    const chromeCell = document.createElement('div');
+    chromeCell.id = 'sr-chrome-inline';
+    chromeCell.setAttribute('role', 'gridcell');
+    const chromeBtn = document.createElement('button');
+    chromeBtn.type = 'button';
+    chromeBtn.setAttribute('style', 'background: #2563eb; padding: 6px 12px');
+    chromeBtn.textContent = 'Model Weights';
+    chromeCell.appendChild(chromeBtn);
+
+    const unstyledCell = document.createElement('div');
+    unstyledCell.id = 'sr-unstyled';
+    unstyledCell.setAttribute('role', 'gridcell');
+    const unstyledBtn = document.createElement('button');
+    unstyledBtn.type = 'button';
+    unstyledBtn.textContent = 'Feature Stores';
+    unstyledCell.appendChild(unstyledBtn);
+
+    row.append(flatCell, chromeCell, unstyledCell);
+    grid.appendChild(row);
+    shadow.appendChild(grid);
+
+    expect(shadow.querySelector('style, link[rel="stylesheet"]')).toBeNull();
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const observedIds = obs.elements.map((el) => el.id);
+
+    expect(observedIds).toContain('sr-flat-inline');
+    expect(isEligibleReadableElement(flatCell)).toBe(true);
+    expect(observedIds).not.toContain('sr-chrome-inline');
+    expect(isEligibleReadableElement(chromeCell)).toBe(false);
+    expect(observedIds).not.toContain('sr-unstyled');
+    expect(isEligibleReadableElement(unstyledCell)).toBe(false);
+
+    obs.callback(
+      obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(flatCell.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Feature Stores');
+      expect(flatCell.dataset.lrHiddenNested).toBe('true');
+    });
+    expect(chromeCell.querySelector('.lr-bilingual-block')).toBeNull();
+
+    // Mutating inline style into chrome in the styleless ShadowRoot tears down immediately
+    flatBtn.setAttribute('style', 'background: #2563eb; padding: 6px 12px');
+    await vi.waitFor(
+      () => {
+        expect(flatCell.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(flatCell.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    // Mutating inline chrome into flat inline appearance rediscovers chromeCell
+    chromeBtn.setAttribute('style', 'background: transparent; border: 0; padding: 0');
+    await vi.waitFor(
+      () => {
+        expect(obs.elements).toContain(chromeCell);
+      },
+      { timeout: 1200 },
+    );
+
+    translator.destroy();
+  });
+
+  it('tears down translated glossary cell and restores host source when data-term attribute is removed without changing text or class (F-003)', async () => {
+    document.body.innerHTML = `
+      <style>
+        .flat-inline {
+          background-color: transparent;
+          border: 0;
+          border-bottom: 1px dotted #94a3b8;
+          padding: 0;
+        }
+      </style>
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-data-term"><button type="button" class="flat-inline" data-term="block-cipher">Block Cipher</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const td = document.getElementById('td-data-term')!;
+    const btn = td.querySelector('button')!;
+
+    expect(obs.elements).toContain(td);
+    expect(isEligibleReadableElement(td)).toBe(true);
+
+    obs.callback(
+      [{ target: td, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(td.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Block Cipher');
+      expect(td.dataset.lrHiddenNested).toBe('true');
+    });
+
+    // Removing data-term WITHOUT changing text or class must immediately tear down & restore host source
+    btn.removeAttribute('data-term');
+
+    await vi.waitFor(
+      () => {
+        expect(td.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(td.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+    expect(isEligibleReadableElement(td)).toBe(false);
+
+    translator.destroy();
+  });
+
+  it('skips transparent borderless buttons whose relative rem/em padding exceeds pixel chrome thresholds (F-006)', async () => {
+    document.body.innerHTML = `
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-rem-chrome"><button type="button" style="background: transparent; border: 0; padding: 0.5rem 1rem">Model Weights</button></td>
+              <td id="td-em-chrome"><button type="button" style="background: transparent; border: 0; padding: 0.5em 0.75em">Model Weights</button></td>
+              <td id="td-rem-flat"><button type="button" style="background: transparent; border: 0; padding: 0.1rem 0.2rem">Feature Stores</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const observedIds = obs.elements.map((el) => el.id);
+
+    expect(observedIds).not.toContain('td-rem-chrome');
+    expect(isEligibleReadableElement(document.getElementById('td-rem-chrome')!)).toBe(false);
+    expect(observedIds).not.toContain('td-em-chrome');
+    expect(isEligibleReadableElement(document.getElementById('td-em-chrome')!)).toBe(false);
+    expect(observedIds).toContain('td-rem-flat');
+    expect(isEligibleReadableElement(document.getElementById('td-rem-flat')!)).toBe(true);
+
+    translator.destroy();
+  });
+
+  it('enforces WAI-ARIA role fallback tokens and explicit aria-label action checks even with glossary markers or repeated text (F-004)', async () => {
+    document.body.innerHTML = `
+      <style>
+        .flat-inline, .glossary-term {
+          background-color: transparent;
+          border: 0;
+          border-bottom: 1px dotted #94a3b8;
+          padding: 0;
+        }
+      </style>
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-role-combobox-first"><button type="button" class="flat-inline" role="combobox button">Model Weights</button></td>
+              <td id="td-role-unknown-combobox"><button type="button" class="flat-inline" role="unknown-role combobox">Model Weights</button></td>
+              <td id="td-role-button-first"><button type="button" class="flat-inline" role="button combobox">Model Weights</button></td>
+              <td id="td-glossary-sort-same"><button type="button" class="glossary-term" aria-label="Sort by Weight">Sort by Weight</button></td>
+              <td id="td-glossary-block-same"><button type="button" class="glossary-term" aria-label="Block Cipher">Block Cipher</button></td>
+              <td id="td-glossary-filter-diff"><button type="button" class="glossary-term" aria-label="Filter items">Training Data</button></td>
+              <td id="td-strong-sort-diff"><strong><button type="button" class="flat-inline" aria-label="Sort by Weight">Model Weights</button></strong></td>
+              <td id="td-strong-desc-aria-f004"><strong><button type="button" class="flat-inline" aria-label="Training Data glossary">Training Data</button></strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const observedIds = obs.elements.map((el) => el.id);
+
+    const rejectedIds = [
+      'td-role-combobox-first',
+      'td-role-unknown-combobox',
+      'td-glossary-sort-same',
+      'td-glossary-filter-diff',
+      'td-strong-sort-diff',
+    ];
+    for (const id of rejectedIds) {
+      expect(observedIds).not.toContain(id);
+      expect(isEligibleReadableElement(document.getElementById(id)!)).toBe(false);
+    }
+
+    const acceptedIds = [
+      'td-role-button-first',
+      'td-glossary-block-same',
+      'td-strong-desc-aria-f004',
+    ];
+    for (const id of acceptedIds) {
+      expect(observedIds).toContain(id);
+      expect(isEligibleReadableElement(document.getElementById(id)!)).toBe(true);
+    }
+
+    obs.callback(
+      obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        document.getElementById('td-glossary-block-same')?.querySelector('.lr-bilingual-block')
+          ?.textContent,
+      ).toBe('译：Block Cipher');
+      expect(
+        document.getElementById('td-role-button-first')?.querySelector('.lr-bilingual-block')
+          ?.textContent,
+      ).toBe('译：Model Weights');
+      expect(
+        document.getElementById('td-strong-desc-aria-f004')?.querySelector('.lr-bilingual-block')
+          ?.textContent,
+      ).toBe('译：Training Data');
+    });
+
+    translator.destroy();
+  });
+
+  it('rejects painted background images and respects stylesheet !important overrides over inline transparent declarations (F-005)', async () => {
+    document.body.innerHTML = `
+      <style>
+        .flat-inline {
+          background-color: transparent;
+          border: 0;
+          border-bottom: 1px dotted #94a3b8;
+          padding: 0;
+        }
+        button.forced-chrome {
+          background-color: #2563eb !important;
+        }
+      </style>
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-gradient-mutate"><button type="button" class="flat-inline">Feature Stores</button></td>
+              <td id="td-forced-important"><button type="button" class="forced-chrome" style="background: transparent; border: 0; padding: 0">Model Weights</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const forcedTd = document.getElementById('td-forced-important')!;
+    const forcedBtn = forcedTd.querySelector('button')!;
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    const getComputedStyleSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockImplementation((elt: Element, pseudoElt?: string | null): CSSStyleDeclaration => {
+        const cs = origGetComputedStyle(elt, pseudoElt);
+        if (elt !== forcedBtn) {
+          return cs;
+        }
+        return new Proxy(cs, {
+          get(target, prop) {
+            if (prop === 'backgroundColor') {
+              return 'rgb(37, 99, 235)';
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      });
+
+    try {
+      const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+      const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+      translator.setMode('chinese');
+
+      const obs = observers[observers.length - 1];
+      const observedIds = obs.elements.map((el) => el.id);
+      const gradientTd = document.getElementById('td-gradient-mutate')!;
+      const gradientBtn = gradientTd.querySelector('button')!;
+
+      expect(observedIds).not.toContain('td-forced-important');
+      expect(isEligibleReadableElement(forcedTd)).toBe(false);
+      expect(observedIds).toContain('td-gradient-mutate');
+      expect(isEligibleReadableElement(gradientTd)).toBe(true);
+
+      obs.callback(
+        obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(gradientTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Feature Stores');
+        expect(gradientTd.dataset.lrHiddenNested).toBe('true');
+      });
+
+      gradientBtn.style.backgroundImage = 'linear-gradient(90deg, #2563eb, #1d4ed8)';
+      await vi.waitFor(
+        () => {
+          expect(gradientTd.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(gradientTd.dataset.lrHiddenNested).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+      expect(isEligibleReadableElement(gradientTd)).toBe(false);
+
+      translator.destroy();
+    } finally {
+      getComputedStyleSpy.mockRestore();
+    }
+  });
+
+  it('revalidates tracked button cells across Light DOM and open Shadow DOM on documentElement style/class changes and cleans up observer on destroy (F-006)', async () => {
+    const prevFontSize = document.documentElement.style.fontSize;
+    const prevClassName = document.documentElement.className;
+    const observedRootInits: MutationObserverInit[] = [];
+    const rootObserverInstances: MutationObserver[] = [];
+    const origObserve = MutationObserver.prototype.observe;
+    const observeSpy = vi
+      .spyOn(MutationObserver.prototype, 'observe')
+      .mockImplementation(function (this: MutationObserver, target: Node, options?: MutationObserverInit) {
+        if (target === document.documentElement) {
+          rootObserverInstances.push(this);
+          if (options) observedRootInits.push(options);
+        }
+        return origObserve.call(this, target, options);
+      });
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, 'disconnect');
+
+    try {
+      document.documentElement.style.fontSize = '16px';
+      document.body.innerHTML = `
+        <style>
+          button.root-reactive {
+            background-color: transparent;
+            border: 0;
+            padding: 0;
+          }
+          html.root-chrome-buttons button.root-reactive {
+            background-color: #2563eb;
+            padding: 6px 12px;
+          }
+        </style>
+        <main>
+          <table>
+            <tbody>
+              <tr>
+                <td id="td-rem-root"><button type="button" style="background: transparent; border: 0; padding: 0.2rem 0.3rem">Feature Stores</button></td>
+                <td id="td-class-root"><button type="button" class="root-reactive">Embedding Vectors</button></td>
+              </tr>
+            </tbody>
+          </table>
+          <div id="shadow-host-f006"></div>
+        </main>
+      `;
+
+      const host = document.getElementById('shadow-host-f006')!;
+      const shadow = host.attachShadow({ mode: 'open' });
+      const grid = document.createElement('div');
+      grid.setAttribute('role', 'grid');
+      const row = document.createElement('div');
+      row.setAttribute('role', 'row');
+      const shadowCell = document.createElement('div');
+      shadowCell.id = 'sr-rem-root';
+      shadowCell.setAttribute('role', 'gridcell');
+      const shadowBtn = document.createElement('button');
+      shadowBtn.type = 'button';
+      shadowBtn.setAttribute('style', 'background: transparent; border: 0; padding: 0.2rem 0.3rem');
+      shadowBtn.textContent = 'Prompt Injection';
+      shadowCell.appendChild(shadowBtn);
+      row.appendChild(shadowCell);
+      grid.appendChild(row);
+      shadow.appendChild(grid);
+
+      const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+      const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+      translator.setMode('chinese');
+
+      expect(rootObserverInstances).toHaveLength(1);
+      expect(observedRootInits).toEqual([
+        { attributes: true, subtree: false, attributeFilter: ['style', 'class'] },
+      ]);
+
+      const obs = observers[observers.length - 1];
+      const lightTd = document.getElementById('td-rem-root')!;
+      const classTd = document.getElementById('td-class-root')!;
+      expect(obs.elements).toContain(lightTd);
+      expect(obs.elements).toContain(classTd);
+      expect(obs.elements).toContain(shadowCell);
+
+      obs.callback(
+        obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(lightTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Feature Stores');
+        expect(lightTd.dataset.lrHiddenNested).toBe('true');
+        expect(classTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+          '译：Embedding Vectors',
+        );
+        expect(classTd.dataset.lrHiddenNested).toBe('true');
+        expect(shadowCell.querySelector('.lr-bilingual-block')?.textContent).toBe(
+          '译：Prompt Injection',
+        );
+        expect(shadowCell.dataset.lrHiddenNested).toBe('true');
+      });
+
+      document.documentElement.style.fontSize = '24px';
+      await vi.waitFor(
+        () => {
+          expect(lightTd.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(lightTd.dataset.lrHiddenNested).toBeUndefined();
+          expect(shadowCell.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(shadowCell.dataset.lrHiddenNested).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+      expect(isEligibleReadableElement(lightTd)).toBe(false);
+      expect(isEligibleReadableElement(shadowCell)).toBe(false);
+      expect(classTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：Embedding Vectors',
+      );
+
+      document.documentElement.classList.add('root-chrome-buttons');
+      await vi.waitFor(
+        () => {
+          expect(classTd.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(classTd.dataset.lrHiddenNested).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+
+      translator.destroy();
+      expect(disconnectSpy.mock.instances).toContain(rootObserverInstances[0]);
+    } finally {
+      observeSpy.mockRestore();
+      disconnectSpy.mockRestore();
+      document.documentElement.style.fontSize = prevFontSize;
+      document.documentElement.className = prevClassName;
+    }
+  });
+
+  it('rejects clear UI action phrases on glossary-marked buttons while preserving ambiguous technical glossary terms (F-004)', async () => {
+    document.body.innerHTML = `
+      <style>
+        .glossary-term {
+          background-color: transparent;
+          border: 0;
+          border-bottom: 1px dotted #94a3b8;
+          padding: 0;
+        }
+      </style>
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-f004-filter-items"><button type="button" class="glossary-term" aria-label="Filter items">Filter items</button></td>
+              <td id="td-f004-filter-by"><button type="button" class="glossary-term">Filter by category</button></td>
+              <td id="td-f004-search-results"><button type="button" class="glossary-term">Search results</button></td>
+              <td id="td-f004-show-more"><button type="button" class="glossary-term">Show more</button></td>
+              <td id="td-f004-standalone-filter"><button type="button" class="glossary-term">Filter</button></td>
+              <td id="td-f004-block-cipher"><button type="button" class="glossary-term" aria-label="Block Cipher">Block Cipher</button></td>
+              <td id="td-f004-search-engine"><button type="button" class="glossary-term">Search Engine</button></td>
+              <td id="td-f004-filter-bubble"><button type="button" class="glossary-term">Filter Bubble</button></td>
+              <td id="td-f004-select-stmt"><button type="button" class="glossary-term">Select Statement</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const observedIds = obs.elements.map((el) => el.id);
+
+    const rejectedIds = [
+      'td-f004-filter-items',
+      'td-f004-filter-by',
+      'td-f004-search-results',
+      'td-f004-show-more',
+      'td-f004-standalone-filter',
+    ];
+    for (const id of rejectedIds) {
+      expect(observedIds).not.toContain(id);
+      expect(isEligibleReadableElement(document.getElementById(id)!)).toBe(false);
+    }
+
+    const acceptedIds = [
+      'td-f004-block-cipher',
+      'td-f004-search-engine',
+      'td-f004-filter-bubble',
+      'td-f004-select-stmt',
+    ];
+    for (const id of acceptedIds) {
+      expect(observedIds).toContain(id);
+      expect(isEligibleReadableElement(document.getElementById(id)!)).toBe(true);
+    }
+
+    obs.callback(
+      obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        document.getElementById('td-f004-block-cipher')?.querySelector('.lr-bilingual-block')
+          ?.textContent,
+      ).toBe('译：Block Cipher');
+      expect(
+        document.getElementById('td-f004-search-engine')?.querySelector('.lr-bilingual-block')
+          ?.textContent,
+      ).toBe('译：Search Engine');
+      expect(
+        document.getElementById('td-f004-filter-bubble')?.querySelector('.lr-bilingual-block')
+          ?.textContent,
+      ).toBe('译：Filter Bubble');
+      expect(
+        document.getElementById('td-f004-select-stmt')?.querySelector('.lr-bilingual-block')
+          ?.textContent,
+      ).toBe('译：Select Statement');
+    });
+
+    translator.destroy();
+  });
+
+  it('recognizes CSS logical padding and border declarations in styleless open ShadowRoot before early return (F-005)', async () => {
+    document.body.innerHTML = `<div id="shadow-host-f005"></div>`;
+    const host = document.getElementById('shadow-host-f005')!;
+    const shadow = host.attachShadow({ mode: 'open' });
+
+    const grid = document.createElement('div');
+    grid.setAttribute('role', 'grid');
+    const row = document.createElement('div');
+    row.setAttribute('role', 'row');
+
+    const inlineCell = document.createElement('div');
+    inlineCell.id = 'sr-f005-padding-inline';
+    inlineCell.setAttribute('role', 'gridcell');
+    const inlineBtn = document.createElement('button');
+    inlineBtn.type = 'button';
+    inlineBtn.className = 'glossary-term';
+    inlineBtn.textContent = 'Feature Stores';
+    inlineCell.appendChild(inlineBtn);
+
+    const blockCell = document.createElement('div');
+    blockCell.id = 'sr-f005-padding-block';
+    blockCell.setAttribute('role', 'gridcell');
+    const blockBtn = document.createElement('button');
+    blockBtn.type = 'button';
+    blockBtn.className = 'glossary-term';
+    blockBtn.textContent = 'Model Weights';
+    blockCell.appendChild(blockBtn);
+
+    const underlineCell = document.createElement('div');
+    underlineCell.id = 'sr-f005-border-block-end';
+    underlineCell.setAttribute('role', 'gridcell');
+    const underlineBtn = document.createElement('button');
+    underlineBtn.type = 'button';
+    underlineBtn.className = 'glossary-term';
+    underlineBtn.style.setProperty('border-block-end', '1px dotted #94a3b8');
+    underlineBtn.textContent = 'Prompt Injection';
+    underlineCell.appendChild(underlineBtn);
+
+    const borderInlineCell = document.createElement('div');
+    borderInlineCell.id = 'sr-f005-border-inline';
+    borderInlineCell.setAttribute('role', 'gridcell');
+    const borderInlineBtn = document.createElement('button');
+    borderInlineBtn.type = 'button';
+    borderInlineBtn.className = 'glossary-term';
+    borderInlineBtn.style.setProperty('border-inline', '1px solid #cbd5e1');
+    borderInlineBtn.textContent = 'Token Limit';
+    borderInlineCell.appendChild(borderInlineBtn);
+
+    row.append(inlineCell, blockCell, underlineCell, borderInlineCell);
+    grid.appendChild(row);
+    shadow.appendChild(grid);
+
+    expect(shadow.querySelector('style, link[rel="stylesheet"]')).toBeNull();
+
+    const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+    const translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    const observedIds = obs.elements.map((el) => el.id);
+
+    expect(observedIds).toContain('sr-f005-padding-inline');
+    expect(isEligibleReadableElement(inlineCell)).toBe(true);
+    expect(observedIds).toContain('sr-f005-padding-block');
+    expect(isEligibleReadableElement(blockCell)).toBe(true);
+    expect(observedIds).toContain('sr-f005-border-block-end');
+    expect(isEligibleReadableElement(underlineCell)).toBe(true);
+    expect(observedIds).not.toContain('sr-f005-border-inline');
+    expect(isEligibleReadableElement(borderInlineCell)).toBe(false);
+
+    obs.callback(
+      obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(inlineCell.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Feature Stores');
+      expect(inlineCell.dataset.lrHiddenNested).toBe('true');
+      expect(blockCell.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Model Weights');
+      expect(blockCell.dataset.lrHiddenNested).toBe('true');
+    });
+
+    inlineBtn.style.setProperty('padding-inline', '1rem');
+    expect(isEligibleReadableElement(inlineCell)).toBe(false);
+    await vi.waitFor(
+      () => {
+        expect(inlineCell.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(inlineCell.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    blockBtn.style.setProperty('padding-block', '0.5rem');
+    expect(isEligibleReadableElement(blockCell)).toBe(false);
+    await vi.waitFor(
+      () => {
+        expect(blockCell.querySelector('.lr-bilingual-block')).toBeNull();
+        expect(blockCell.dataset.lrHiddenNested).toBeUndefined();
+      },
+      { timeout: 1200 },
+    );
+
+    translator.destroy();
+  });
+
+  it('tears down Light DOM glossary buttons on document.head stylesheet insertions and <style> text edits using single rootObserver (F-008)', async () => {
+    const baseStyle = document.createElement('style');
+    baseStyle.textContent = `
+      .glossary-term {
+        background-color: transparent;
+        border: 0;
+        border-bottom: 1px dotted #94a3b8;
+        padding: 0;
+      }
+    `;
+    const editableTextStyle = document.createElement('style');
+    editableTextStyle.textContent = '/* placeholder */';
+    const editableCharStyle = document.createElement('style');
+    const charStyleText = document.createTextNode('/* char placeholder */');
+    editableCharStyle.appendChild(charStyleText);
+    const appendedHeadNodes: Node[] = [baseStyle, editableTextStyle, editableCharStyle];
+    document.head.append(baseStyle, editableTextStyle, editableCharStyle);
+
+    let translator: BilingualTranslator | null = null;
+    try {
+      document.body.innerHTML = `
+        <main>
+          <table>
+            <tbody>
+              <tr>
+                <td id="td-head-append"><button type="button" class="glossary-term head-append-btn">Block Cipher</button></td>
+                <td id="td-head-edit-text"><button type="button" class="glossary-term head-edit-text-btn">Feature Stores</button></td>
+                <td id="td-head-edit-char"><button type="button" class="glossary-term head-edit-char-btn">Vector Index</button></td>
+                <td id="td-head-unaffected"><button type="button" class="glossary-term">Model Weights</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </main>
+      `;
+
+      const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译：${t}`));
+      translator = new BilingualTranslator({ translateBatch, style: 'subtle' });
+      translator.setMode('chinese');
+
+      const obs = observers[observers.length - 1];
+      const appendTd = document.getElementById('td-head-append')!;
+      const editTextTd = document.getElementById('td-head-edit-text')!;
+      const editCharTd = document.getElementById('td-head-edit-char')!;
+      const unaffectedTd = document.getElementById('td-head-unaffected')!;
+
+      expect(obs.elements).toContain(appendTd);
+      expect(obs.elements).toContain(editTextTd);
+      expect(obs.elements).toContain(editCharTd);
+      expect(obs.elements).toContain(unaffectedTd);
+
+      obs.callback(
+        obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(appendTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Block Cipher');
+        expect(appendTd.dataset.lrHiddenNested).toBe('true');
+        expect(editTextTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+          '译：Feature Stores',
+        );
+        expect(editTextTd.dataset.lrHiddenNested).toBe('true');
+        expect(editCharTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+          '译：Vector Index',
+        );
+        expect(editCharTd.dataset.lrHiddenNested).toBe('true');
+        expect(unaffectedTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+          '译：Model Weights',
+        );
+      });
+
+      // Non-stylesheet <head> churn must not tear down translated glossary blocks
+      const metaEl = document.createElement('meta');
+      metaEl.setAttribute('name', 'description');
+      metaEl.setAttribute('content', 'test');
+      appendedHeadNodes.push(metaEl);
+      document.head.appendChild(metaEl);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(appendTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Block Cipher');
+      expect(unaffectedTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：Model Weights',
+      );
+
+      // 1) Append a new <style> in document.head painting button.head-append-btn (ZERO document.body mutations)
+      const dynamicStyle = document.createElement('style');
+      dynamicStyle.textContent = `
+        button.head-append-btn {
+          background-color: #2563eb;
+          padding: 6px 12px;
+        }
+      `;
+      appendedHeadNodes.push(dynamicStyle);
+      document.head.appendChild(dynamicStyle);
+
+      await vi.waitFor(
+        () => {
+          expect(appendTd.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(appendTd.dataset.lrHiddenNested).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+      expect(isEligibleReadableElement(appendTd)).toBe(false);
+      expect(unaffectedTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：Model Weights',
+      );
+
+      // 2) Edit existing <style> textContent in document.head painting button.head-edit-text-btn (ZERO document.body mutations)
+      editableTextStyle.textContent = `
+        button.head-edit-text-btn {
+          background-color: #2563eb;
+          padding: 6px 12px;
+        }
+      `;
+
+      await vi.waitFor(
+        () => {
+          expect(editTextTd.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(editTextTd.dataset.lrHiddenNested).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+      expect(isEligibleReadableElement(editTextTd)).toBe(false);
+
+      // 3) Edit existing <style> child Text node via characterData painting button.head-edit-char-btn (ZERO document.body mutations)
+      charStyleText.data = `
+        button.head-edit-char-btn {
+          background-color: #2563eb;
+          padding: 6px 12px;
+        }
+      `;
+
+      await vi.waitFor(
+        () => {
+          expect(editCharTd.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(editCharTd.dataset.lrHiddenNested).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+      expect(isEligibleReadableElement(editCharTd)).toBe(false);
+      expect(unaffectedTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：Model Weights',
+      );
+    } finally {
+      translator?.destroy();
+      for (const node of appendedHeadNodes) {
+        node.parentNode?.removeChild(node);
+      }
+    }
+  });
+
+  it('preserves viewport scroll anchor with instant scrollTo when switching bilingual <-> chinese on window and inner scroll containers', async () => {
+    // 1. Window scroll scenario
+    document.body.innerHTML = `
+      <main>
+        <p id="win-p0">Paragraph zero discusses network boundaries and access policy controls.</p>
+        <p id="win-p1">Paragraph one discusses container hardening and identity isolation.</p>
+        <p id="win-p2">Paragraph two discusses runtime telemetry and service verification.</p>
+      </main>
+    `;
+
+    const p0 = document.getElementById('win-p0')!;
+    const p1 = document.getElementById('win-p1')!;
+    const p2 = document.getElementById('win-p2')!;
+
+    const origScrollYDesc = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    const origScrollTo = window.scrollTo;
+    let currentScrollY = 400;
+    const windowScrollCalls: Array<ScrollToOptions | number> = [];
+
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => currentScrollY,
+    });
+    const scrollToSpy = vi.fn((arg1?: ScrollToOptions | number, arg2?: number) => {
+      if (typeof arg1 === 'object' && arg1 !== null) {
+        windowScrollCalls.push({ ...arg1 });
+        if (typeof arg1.top === 'number') {
+          currentScrollY = arg1.top;
+        }
+      } else if (typeof arg2 === 'number') {
+        windowScrollCalls.push(arg2);
+        currentScrollY = arg2;
+      }
+    });
+    window.scrollTo = scrollToSpy as unknown as typeof window.scrollTo;
+
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts) => texts.map((_, idx) => `中文译文段落-${idx}`),
+      style: 'subtle',
+    });
+
+    try {
+      translator.setMode('bilingual');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        [p0, p1, p2].map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(p2.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+      });
+
+      const b0 = p0.nextElementSibling as HTMLElement;
+      const b1 = p1.nextElementSibling as HTMLElement;
+      const b2 = p2.nextElementSibling as HTMLElement;
+
+      // Dynamic geometry model: each visible source or block is 100px tall in flow
+      const layoutItems: HTMLElement[] = [p0, b0, p1, b1, p2, b2];
+      const computeRect = (target: HTMLElement): DOMRect => {
+        let docTop = 0;
+        for (const item of layoutItems) {
+          const hidden = item.dataset.lrHiddenSource === 'true';
+          const h = hidden ? 0 : 100;
+          if (item === target) {
+            const top = docTop - currentScrollY;
+            return {
+              top,
+              bottom: top + h,
+              left: 0,
+              right: 800,
+              width: hidden ? 0 : 800,
+              height: h,
+              x: 0,
+              y: top,
+              toJSON: () => ({}),
+            } as DOMRect;
+          }
+          docTop += h;
+        }
+        return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      };
+      for (const item of layoutItems) {
+        vi.spyOn(item, 'getBoundingClientRect').mockImplementation(() => computeRect(item));
+      }
+
+      // Reader is scrolled to p2 (docTop = 400 -> top = 0, b2 top = 100)
+      expect(p2.getBoundingClientRect().top).toBe(0);
+      expect(b2.getBoundingClientRect().top).toBe(100);
+
+      translator.setMode('chinese');
+      // After hiding p0, p1, p2: b2 docTop becomes 200 -> scrollY MUST adjust instantly to 200 so b2 lands at y=0!
+      expect(windowScrollCalls.length).toBe(1);
+      expect(windowScrollCalls[0]).toEqual({ top: 200, behavior: 'instant' });
+      expect(b2.getBoundingClientRect().top).toBe(0);
+
+      // Switching back to bilingual restores p2 at y=0 (scrollY -> 400) with instant scroll
+      translator.setMode('bilingual');
+      expect(windowScrollCalls.length).toBe(2);
+      expect(windowScrollCalls[1]).toEqual({ top: 400, behavior: 'instant' });
+      expect(p2.getBoundingClientRect().top).toBe(0);
+
+      // At very top (scrollY = 0), switching mode MUST NOT invoke scrollTo
+      currentScrollY = 0;
+      windowScrollCalls.length = 0;
+      translator.setMode('chinese');
+      expect(windowScrollCalls).toHaveLength(0);
+      translator.destroy();
+
+      // 2. Inner overflow-y: auto scroll container scenario (e.g. split-pane room layout)
+      document.body.innerHTML = `
+        <div id="pane" style="overflow-y: auto; height: 400px;">
+          <main>
+            <p id="cnt-p0">Container paragraph zero describes layered defense controls.</p>
+            <p id="cnt-p1">Container paragraph one describes gateway authorization checks.</p>
+            <p id="cnt-p2">Container paragraph two describes endpoint observability trails.</p>
+          </main>
+        </div>
+      `;
+      const pane = document.getElementById('pane')!;
+      const cp0 = document.getElementById('cnt-p0')!;
+      const cp1 = document.getElementById('cnt-p1')!;
+      const cp2 = document.getElementById('cnt-p2')!;
+
+      Object.defineProperty(pane, 'scrollHeight', { configurable: true, get: () => 1200 });
+      Object.defineProperty(pane, 'clientHeight', { configurable: true, get: () => 400 });
+      let paneScrollTop = 400;
+      Object.defineProperty(pane, 'scrollTop', {
+        configurable: true,
+        get: () => paneScrollTop,
+        set: (v: number) => {
+          paneScrollTop = v;
+        },
+      });
+      const paneScrollCalls: ScrollToOptions[] = [];
+      pane.scrollTo = vi.fn((opts?: ScrollToOptions | number) => {
+        if (typeof opts === 'object' && opts !== null) {
+          paneScrollCalls.push({ ...opts });
+          if (typeof opts.top === 'number') {
+            paneScrollTop = opts.top;
+          }
+        }
+      }) as unknown as typeof pane.scrollTo;
+      vi.spyOn(pane, 'getBoundingClientRect').mockReturnValue({
+        top: 50,
+        bottom: 450,
+        left: 0,
+        right: 800,
+        width: 800,
+        height: 400,
+        x: 0,
+        y: 50,
+        toJSON: () => ({}),
+      } as DOMRect);
+
+      const containerTranslator = new BilingualTranslator({
+        translateBatch: async (texts) => texts.map((_, idx) => `容器中文译文-${idx}`),
+        style: 'subtle',
+      });
+      try {
+        containerTranslator.setMode('bilingual');
+        const cObs = observers[observers.length - 1];
+        cObs.callback(
+          [cp0, cp1, cp2].map(
+            (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+          ),
+          {} as IntersectionObserver,
+        );
+        await vi.waitFor(() => {
+          expect(cp2.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+        });
+        const cb0 = cp0.nextElementSibling as HTMLElement;
+        const cb1 = cp1.nextElementSibling as HTMLElement;
+        const cb2 = cp2.nextElementSibling as HTMLElement;
+        const cItems: HTMLElement[] = [cp0, cb0, cp1, cb1, cp2, cb2];
+        const computeContainerRect = (target: HTMLElement): DOMRect => {
+          let docTop = 0;
+          for (const item of cItems) {
+            const hidden = item.dataset.lrHiddenSource === 'true';
+            const h = hidden ? 0 : 100;
+            if (item === target) {
+              const top = 50 + docTop - paneScrollTop;
+              return {
+                top,
+                bottom: top + h,
+                left: 0,
+                right: 800,
+                width: hidden ? 0 : 800,
+                height: h,
+                x: 0,
+                y: top,
+                toJSON: () => ({}),
+              } as DOMRect;
+            }
+            docTop += h;
+          }
+          return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+        };
+        for (const item of cItems) {
+          vi.spyOn(item, 'getBoundingClientRect').mockImplementation(() => computeContainerRect(item));
+        }
+
+        // cp2 sits at top=50 (top edge of pane)
+        expect(cp2.getBoundingClientRect().top).toBe(50);
+        containerTranslator.setMode('chinese');
+        expect(paneScrollCalls).toHaveLength(1);
+        expect(paneScrollCalls[0]).toEqual({ top: 200, behavior: 'instant' });
+        expect(cb2.getBoundingClientRect().top).toBe(50);
+      } finally {
+        containerTranslator.destroy();
+      }
+    } finally {
+      translator.destroy();
+      window.scrollTo = origScrollTo;
+      if (origScrollYDesc) {
+        Object.defineProperty(window, 'scrollY', origScrollYDesc);
+      }
+    }
+  });
+
+  it('batches all getComputedStyle reads before DOM mode writes during applyModeToAll(chinese) to avoid interleaved layout thrashing', async () => {
+    document.body.innerHTML = `
+      <main>
+        <p id="batch-p0">First paragraph explaining network segmentation controls.</p>
+        <p id="batch-p1">Second paragraph explaining runtime policy enforcement.</p>
+        <ul>
+          <li id="batch-li0">List item explaining audit logging invariants.</li>
+        </ul>
+        <table><tbody><tr><td id="batch-td0">Table cell explaining model artifact provenance.</td></tr></tbody></table>
+      </main>
+    `;
+
+    const p0 = document.getElementById('batch-p0')!;
+    const p1 = document.getElementById('batch-p1')!;
+    const li0 = document.getElementById('batch-li0')!;
+    const td0 = document.getElementById('batch-td0')!;
+
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts) => texts.map((_, idx) => `批量切换译文-${idx}`),
+      style: 'subtle',
+    });
+
+    const origGcs = window.getComputedStyle.bind(window);
+    let interleavedReadAfterWrite = false;
+    try {
+      translator.setMode('bilingual');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        [p0, p1, li0, td0].map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(4);
+      });
+
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        if (el === p0 || el === p1 || el === li0 || el === td0) {
+          const anyWritten =
+            document.querySelector(
+              '[data-lr-hidden-source="true"], [data-lr-hidden-nested="true"], .lr-bilingual-block[data-lr-mode="chinese"]',
+            ) !== null;
+          if (anyWritten) {
+            interleavedReadAfterWrite = true;
+          }
+        }
+        return origGcs(el, pseudo);
+      });
+
+      translator.setMode('chinese');
+      expect(interleavedReadAfterWrite).toBe(false);
+      gcsSpy.mockRestore();
+    } finally {
+      translator.destroy();
+    }
+  });
+
+  it('keeps %-padded glossary table cells stable in Pure Chinese mode without mutating td.style or triggering teardown flicker loops', async () => {
+    const styleEl = document.createElement('style');
+    styleEl.textContent = `
+      body, td, li { font-size: 16px; line-height: 24px; font-weight: 400; }
+      td { border: 1px solid #334155; }
+      button.pct-term { background: transparent; border: 0; padding: 0 8%; font: inherit; }
+    `;
+    document.head.appendChild(styleEl);
+
+    document.body.innerHTML = `
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="pct-td"><button type="button" class="pct-term" data-glossary="true">Training Data</button></td>
+              <td id="plain-td">These datasets are used to train production models safely.</td>
+            </tr>
+          </tbody>
+        </table>
+        <ul>
+          <li id="marker-li">List item with marker typography variables.</li>
+        </ul>
+      </main>
+    `;
+
+    const pctTd = document.getElementById('pct-td')!;
+    const pctBtn = pctTd.querySelector('button')!;
+    const plainTd = document.getElementById('plain-td')!;
+    const markerLi = document.getElementById('marker-li')!;
+
+    const origGcs = window.getComputedStyle.bind(window);
+    const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (el === pctBtn) {
+        const hiddenByChinese = pctTd.dataset.lrHiddenNested === 'true';
+        return {
+          display: hiddenByChinese ? 'none' : 'inline-block',
+          visibility: 'visible',
+          backgroundColor: 'rgba(0, 0, 0, 0)',
+          backgroundImage: 'none',
+          borderTopStyle: 'none',
+          borderTopWidth: '0px',
+          borderRightStyle: 'none',
+          borderRightWidth: '0px',
+          borderLeftStyle: 'none',
+          borderLeftWidth: '0px',
+          borderBottomStyle: 'dotted',
+          borderBottomWidth: '1px',
+          // Mirror real Chromium: visible resolves 8% -> 4.85px, display:none returns unresolved "8%"
+          paddingLeft: hiddenByChinese ? '8%' : '4.85px',
+          paddingRight: hiddenByChinese ? '8%' : '4.85px',
+          paddingTop: '0px',
+          paddingBottom: '0px',
+          fontSize: hiddenByChinese ? '0px' : '16px',
+        } as unknown as CSSStyleDeclaration;
+      }
+      return origGcs(el, pseudo);
+    });
+
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts) => texts.map((t) => `译：${t}`),
+      style: 'subtle',
+    });
+
+    try {
+      translator.setMode('bilingual');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        [pctTd, plainTd, markerLi].map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(pctTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Training Data');
+        expect(plainTd.querySelector('.lr-bilingual-block')).not.toBeNull();
+        expect(markerLi.querySelector('.lr-bilingual-block')).not.toBeNull();
+      });
+
+      let removals = 0;
+      const trackMo = new MutationObserver((list) => {
+        for (const m of list) {
+          for (const n of Array.from(m.removedNodes)) {
+            if (n instanceof Element && n.classList.contains('lr-bilingual-block')) {
+              removals += 1;
+            }
+          }
+        }
+      });
+      trackMo.observe(pctTd, { childList: true });
+
+      translator.setMode('chinese');
+      await new Promise((r) => setTimeout(r, 80));
+
+      // %-padded glossary button cell remains eligible and translated with 0 teardown cycles
+      expect(isEligibleReadableElement(pctTd)).toBe(true);
+      expect(pctTd.dataset.lrHiddenNested).toBe('true');
+      expect(pctTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Training Data');
+      expect(removals).toBe(0);
+      expect(markerLi.style.getPropertyValue('--lr-source-font-size')).toBe('16px');
+
+      trackMo.disconnect();
+    } finally {
+      translator.destroy();
+      gcsSpy.mockRestore();
+      styleEl.remove();
+    }
+  });
+
+  it('suppresses self-triggered MutationObserver revalidation storms on Pure Chinese switch while still honoring genuine host style mutations', async () => {
+    const styleEl = document.createElement('style');
+    styleEl.textContent = `li { font-size: 16px; line-height: 24px; font-weight: 400; }`;
+    document.head.appendChild(styleEl);
+
+    document.body.innerHTML = `
+      <main>
+        <ul>
+          <li id="mo-li-0">First list item describing isolated deployment environments.</li>
+          <li id="mo-li-1">Second list item describing deterministic verification pipelines.</li>
+          <li id="mo-li-2">Third list item describing zero-residue teardown contracts.</li>
+        </ul>
+      </main>
+    `;
+    const lis = [
+      document.getElementById('mo-li-0')!,
+      document.getElementById('mo-li-1')!,
+      document.getElementById('mo-li-2')!,
+    ];
+
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts) => texts.map((_, idx) => `列表中文译文-${idx}`),
+      style: 'subtle',
+    });
+
+    const origGcs = window.getComputedStyle.bind(window);
+    let gcsCallsAfterSwitch = 0;
+    try {
+      translator.setMode('bilingual');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        lis.map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(3);
+      });
+
+      translator.setMode('chinese');
+      // Verify marker typography vars were actually written onto <li>
+      expect(lis[0].style.getPropertyValue('--lr-source-font-size')).toBe('16px');
+      // Start counting getComputedStyle calls ONLY AFTER synchronous setMode('chinese') returns
+      const gcsSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        gcsCallsAfterSwitch += 1;
+        return origGcs(el, pseudo);
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(gcsCallsAfterSwitch).toBe(0);
+      gcsSpy.mockRestore();
+
+      // Genuine host mutation (hiding li-0 via inline style) MUST still tear it down cleanly
+      lis[0].style.display = 'none';
+      await vi.waitFor(() => {
+        expect(lis[0].querySelector('.lr-bilingual-block')).toBeNull();
+        expect(lis[0].dataset.lrHiddenNested).toBeUndefined();
+      });
+      expect(lis[1].querySelector('.lr-bilingual-block')).not.toBeNull();
+    } finally {
+      translator.destroy();
+      styleEl.remove();
+    }
+  });
+
+  it('tears down translated glossary buttons when a head <link rel="stylesheet"> finishes loading via capture-phase load event (F-001)', async () => {
+    const baseStyle = document.createElement('style');
+    baseStyle.textContent = `
+      .glossary-term {
+        background-color: transparent;
+        border: 0;
+        border-bottom: 1px dotted #94a3b8;
+        padding: 0;
+      }
+    `;
+    document.head.appendChild(baseStyle);
+
+    document.body.innerHTML = `
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-link-chrome"><button type="button" class="glossary-term link-styled-btn">Block Cipher</button></td>
+              <td id="td-link-unaffected"><button type="button" class="glossary-term">Model Weights</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const linkTd = document.getElementById('td-link-chrome')!;
+    const linkBtn = linkTd.querySelector('button')!;
+    const unaffectedTd = document.getElementById('td-link-unaffected')!;
+    let stylesheetLoaded = false;
+
+    const origGcs = window.getComputedStyle.bind(window);
+    const gcsSpy = vi
+      .spyOn(window, 'getComputedStyle')
+      .mockImplementation((elt: Element, pseudo?: string | null): CSSStyleDeclaration => {
+        const cs = origGcs(elt, pseudo);
+        if (elt !== linkBtn || !stylesheetLoaded) {
+          return cs;
+        }
+        return new Proxy(cs, {
+          get(target, prop) {
+            if (prop === 'backgroundColor') return 'rgb(37, 99, 235)';
+            if (prop === 'paddingLeft') return '12px';
+            if (prop === 'paddingRight') return '12px';
+            const value = Reflect.get(target, prop, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      });
+
+    let linkEl: HTMLLinkElement | null = null;
+    let preloadEl: HTMLLinkElement | null = null;
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts) => texts.map((t) => `译：${t}`),
+      style: 'subtle',
+    });
+
+    try {
+      translator.setMode('chinese');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        obs.elements.map((target) => ({ target, isIntersecting: true } as IntersectionObserverEntry)),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(linkTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Block Cipher');
+        expect(linkTd.dataset.lrHiddenNested).toBe('true');
+        expect(unaffectedTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+          '译：Model Weights',
+        );
+      });
+
+      // Inserting <link rel="stylesheet"> BEFORE styles load must keep the translation mounted
+      linkEl = document.createElement('link');
+      linkEl.rel = 'stylesheet';
+      linkEl.href = 'https://example.com/buttons.css';
+      document.head.appendChild(linkEl);
+
+      await new Promise((r) => setTimeout(r, 30));
+      expect(linkTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Block Cipher');
+      expect(linkTd.dataset.lrHiddenNested).toBe('true');
+
+      // Non-stylesheet <link rel="preload"> load event must not trigger teardown
+      preloadEl = document.createElement('link');
+      preloadEl.rel = 'preload';
+      preloadEl.href = 'https://example.com/font.woff2';
+      document.head.appendChild(preloadEl);
+      preloadEl.dispatchEvent(new Event('load'));
+      expect(linkTd.querySelector('.lr-bilingual-block')?.textContent).toBe('译：Block Cipher');
+
+      // Stylesheet finishes loading and fires non-bubbling `load` with ZERO further DOM mutations
+      stylesheetLoaded = true;
+      linkEl.dispatchEvent(new Event('load'));
+
+      expect(linkTd.querySelector('.lr-bilingual-block')).toBeNull();
+      expect(linkTd.dataset.lrHiddenNested).toBeUndefined();
+      expect(linkBtn.isConnected).toBe(true);
+      expect(isEligibleReadableElement(linkTd)).toBe(false);
+      expect(unaffectedTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+        '译：Model Weights',
+      );
+    } finally {
+      translator.destroy();
+      gcsSpy.mockRestore();
+      linkEl?.remove();
+      preloadEl?.remove();
+      baseStyle.remove();
+    }
+  });
+
+  it('rejects Update/Rename CRUD verbs on flat and glossary buttons and tears down when a second button is appended to a cell (F-002)', async () => {
+    document.body.innerHTML = `
+      <style>
+        .flat-inline, .glossary-term {
+          background-color: transparent;
+          border: 0;
+          border-bottom: 1px dotted #94a3b8;
+          padding: 0;
+        }
+      </style>
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-flat-update"><button type="button" class="flat-inline">Update record</button></td>
+              <td id="td-flat-rename"><button type="button" class="flat-inline">Rename item</button></td>
+              <td id="td-aria-update"><button type="button" class="flat-inline" aria-label="Update record">Model Weights</button></td>
+              <td id="td-aria-rename"><button type="button" class="flat-inline" aria-label="Rename item">Feature Stores</button></td>
+              <td id="td-glossary-update"><button type="button" class="glossary-term">Update record</button></td>
+              <td id="td-glossary-rename"><button type="button" class="glossary-term" aria-label="Rename item">Block Cipher</button></td>
+              <td id="td-dynamic-second-btn"><button type="button" class="flat-inline">Feature Stores</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts) => texts.map((t) => `译：${t}`),
+      style: 'subtle',
+    });
+
+    try {
+      translator.setMode('chinese');
+      const obs = observers[observers.length - 1];
+      const observedIds = obs.elements.map((el) => el.id);
+
+      const rejectedIds = [
+        'td-flat-update',
+        'td-flat-rename',
+        'td-aria-update',
+        'td-aria-rename',
+        'td-glossary-update',
+        'td-glossary-rename',
+      ];
+      for (const id of rejectedIds) {
+        expect(observedIds).not.toContain(id);
+        expect(isEligibleReadableElement(document.getElementById(id)!)).toBe(false);
+      }
+
+      const dynamicTd = document.getElementById('td-dynamic-second-btn')!;
+      expect(observedIds).toContain('td-dynamic-second-btn');
+      expect(isEligibleReadableElement(dynamicTd)).toBe(true);
+
+      obs.callback(
+        [{ target: dynamicTd, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(dynamicTd.querySelector('.lr-bilingual-block')?.textContent).toBe(
+          '译：Feature Stores',
+        );
+        expect(dynamicTd.dataset.lrHiddenNested).toBe('true');
+      });
+
+      // Appending a second inline glossary button revokes eligibility and tears down the block
+      const secondBtn = document.createElement('button');
+      secondBtn.type = 'button';
+      secondBtn.className = 'flat-inline';
+      secondBtn.textContent = 'Model Weights';
+      dynamicTd.append(' and ', secondBtn);
+
+      await vi.waitFor(
+        () => {
+          expect(dynamicTd.querySelector('.lr-bilingual-block')).toBeNull();
+          expect(dynamicTd.dataset.lrHiddenNested).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+      expect(isEligibleReadableElement(dynamicTd)).toBe(false);
+    } finally {
+      translator.destroy();
+    }
+  });
+
+  it('compensates both scrolled window and visible inner scroll pane while ignoring offscreen scrolled panes (F-003)', async () => {
+    document.body.innerHTML = `
+      <main>
+        <p id="mw-p0">Window paragraph zero explains session boundaries.</p>
+        <p id="mw-p1">Window paragraph one explains isolation layers.</p>
+        <p id="mw-p2">Window paragraph two explains runtime metrics.</p>
+        <div id="visible-pane" style="overflow-y: auto; height: 400px;">
+          <p id="vp-p0">Visible pane paragraph zero describes routing policies.</p>
+          <p id="vp-p1">Visible pane paragraph one describes failover rules.</p>
+          <p id="vp-p2">Visible pane paragraph two describes health checks.</p>
+        </div>
+        <div id="offscreen-pane" style="overflow-y: auto; height: 600px;">
+          <p id="op-p0">Offscreen pane paragraph zero should never be compensated.</p>
+          <p id="op-p1">Offscreen pane paragraph one stays untouched offscreen.</p>
+          <p id="op-p2">Offscreen pane paragraph two remains at original scrollTop.</p>
+        </div>
+      </main>
+    `;
+
+    const winPs = [
+      document.getElementById('mw-p0')!,
+      document.getElementById('mw-p1')!,
+      document.getElementById('mw-p2')!,
+    ];
+    const visPane = document.getElementById('visible-pane')!;
+    const visPs = [
+      document.getElementById('vp-p0')!,
+      document.getElementById('vp-p1')!,
+      document.getElementById('vp-p2')!,
+    ];
+    const offPane = document.getElementById('offscreen-pane')!;
+    const offPs = [
+      document.getElementById('op-p0')!,
+      document.getElementById('op-p1')!,
+      document.getElementById('op-p2')!,
+    ];
+
+    const origInnerHeightDesc = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+    const origScrollYDesc = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    const origScrollTo = window.scrollTo;
+
+    Object.defineProperty(window, 'innerHeight', { configurable: true, get: () => 800 });
+    let windowScrollY = 400;
+    Object.defineProperty(window, 'scrollY', { configurable: true, get: () => windowScrollY });
+
+    const callOrder: string[] = [];
+    const windowScrollCalls: ScrollToOptions[] = [];
+    window.scrollTo = vi.fn((opts?: ScrollToOptions | number, topArg?: number) => {
+      callOrder.push('window');
+      if (typeof opts === 'object' && opts !== null) {
+        windowScrollCalls.push({ ...opts });
+        if (typeof opts.top === 'number') windowScrollY = opts.top;
+      } else if (typeof topArg === 'number') {
+        windowScrollCalls.push({ top: topArg });
+        windowScrollY = topArg;
+      }
+    }) as unknown as typeof window.scrollTo;
+
+    Object.defineProperty(visPane, 'scrollHeight', { configurable: true, get: () => 1200 });
+    Object.defineProperty(visPane, 'clientHeight', { configurable: true, get: () => 400 });
+    let visPaneScrollTop = 200;
+    Object.defineProperty(visPane, 'scrollTop', {
+      configurable: true,
+      get: () => visPaneScrollTop,
+      set: (v: number) => {
+        visPaneScrollTop = v;
+      },
+    });
+    const visPaneCalls: ScrollToOptions[] = [];
+    visPane.scrollTo = vi.fn((opts?: ScrollToOptions | number) => {
+      callOrder.push('visible-pane');
+      if (typeof opts === 'object' && opts !== null) {
+        visPaneCalls.push({ ...opts });
+        if (typeof opts.top === 'number') visPaneScrollTop = opts.top;
+      }
+    }) as unknown as typeof visPane.scrollTo;
+    vi.spyOn(visPane, 'getBoundingClientRect').mockImplementation(() => {
+      const top = 600 - windowScrollY;
+      return {
+        top,
+        bottom: top + 400,
+        left: 0,
+        right: 800,
+        width: 800,
+        height: 400,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+
+    Object.defineProperty(offPane, 'scrollHeight', { configurable: true, get: () => 1200 });
+    Object.defineProperty(offPane, 'clientHeight', { configurable: true, get: () => 600 });
+    let offPaneScrollTop = 300;
+    Object.defineProperty(offPane, 'scrollTop', {
+      configurable: true,
+      get: () => offPaneScrollTop,
+      set: (v: number) => {
+        offPaneScrollTop = v;
+      },
+    });
+    const offPaneCalls: ScrollToOptions[] = [];
+    offPane.scrollTo = vi.fn((opts?: ScrollToOptions | number) => {
+      callOrder.push('offscreen-pane');
+      if (typeof opts === 'object' && opts !== null) {
+        offPaneCalls.push({ ...opts });
+        if (typeof opts.top === 'number') offPaneScrollTop = opts.top;
+      }
+    }) as unknown as typeof offPane.scrollTo;
+    vi.spyOn(offPane, 'getBoundingClientRect').mockReturnValue({
+      top: 2000,
+      bottom: 2600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+      x: 0,
+      y: 2000,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts) => texts.map((_, idx) => `多容器译文-${idx}`),
+      style: 'subtle',
+    });
+
+    try {
+      translator.setMode('bilingual');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        [...winPs, ...visPs, ...offPs].map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(9);
+      });
+
+      const winItems = winPs.flatMap((p) => [p, p.nextElementSibling as HTMLElement]);
+      const visItems = visPs.flatMap((p) => [p, p.nextElementSibling as HTMLElement]);
+      const offItems = offPs.flatMap((p) => [p, p.nextElementSibling as HTMLElement]);
+
+      const mockFlowRects = (
+        items: HTMLElement[],
+        baseTop: () => number,
+        scrollOffset: () => number,
+      ) => {
+        for (const item of items) {
+          vi.spyOn(item, 'getBoundingClientRect').mockImplementation(() => {
+            let flowTop = 0;
+            for (const cur of items) {
+              const hidden = cur.dataset.lrHiddenSource === 'true';
+              const h = hidden ? 0 : 100;
+              if (cur === item) {
+                const top = baseTop() + flowTop - scrollOffset();
+                return {
+                  top,
+                  bottom: top + h,
+                  left: 0,
+                  right: 800,
+                  width: hidden ? 0 : 800,
+                  height: h,
+                  x: 0,
+                  y: top,
+                  toJSON: () => ({}),
+                } as DOMRect;
+              }
+              flowTop += h;
+            }
+            return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+          });
+        }
+      };
+
+      mockFlowRects(winItems, () => 0, () => windowScrollY);
+      mockFlowRects(visItems, () => 600 - windowScrollY, () => visPaneScrollTop);
+      mockFlowRects(offItems, () => 2000, () => offPaneScrollTop);
+
+      // Initially: windowScrollY=400 -> winPs[2] at top=0; visPane top=200, visPaneScrollTop=200 -> visPs[1] at top=200 (0 inside pane)
+      expect(winPs[2].getBoundingClientRect().top).toBe(0);
+      expect(visPs[1].getBoundingClientRect().top - visPane.getBoundingClientRect().top).toBe(0);
+
+      translator.setMode('chinese');
+      expect(callOrder).toEqual(['window', 'visible-pane']);
+      expect(windowScrollCalls).toEqual([{ top: 200, behavior: 'instant' }]);
+      expect(visPaneCalls).toEqual([{ top: 100, behavior: 'instant' }]);
+      expect(offPaneCalls).toHaveLength(0);
+      expect(offPaneScrollTop).toBe(300);
+      expect(winPs[2].nextElementSibling?.getBoundingClientRect().top).toBe(0);
+      expect(
+        visPs[1].nextElementSibling!.getBoundingClientRect().top -
+          visPane.getBoundingClientRect().top,
+      ).toBe(0);
+
+      translator.setMode('bilingual');
+      expect(callOrder).toEqual(['window', 'visible-pane', 'window', 'visible-pane']);
+      expect(windowScrollCalls[1]).toEqual({ top: 400, behavior: 'instant' });
+      expect(visPaneCalls[1]).toEqual({ top: 200, behavior: 'instant' });
+      expect(offPaneCalls).toHaveLength(0);
+      expect(offPaneScrollTop).toBe(300);
+      expect(winPs[2].getBoundingClientRect().top).toBe(0);
+      expect(visPs[1].getBoundingClientRect().top - visPane.getBoundingClientRect().top).toBe(0);
+    } finally {
+      translator.destroy();
+      window.scrollTo = origScrollTo;
+      if (origScrollYDesc) {
+        Object.defineProperty(window, 'scrollY', origScrollYDesc);
+      }
+      if (origInnerHeightDesc) {
+        Object.defineProperty(window, 'innerHeight', origInnerHeightDesc);
+      }
+    }
+  });
+
+  it('uses extension-owned identity for hidden markers and Shadow DOM styles while preserving genuine peek, mode switch, and teardown (F-007)', async () => {
+    const cssPath = resolve(__dirname, '../../src/content/styles/page-markers.css');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = `${readFileSync(cssPath, 'utf8')}
+      .host-css-hidden { display: none; }
+    `;
+    document.head.appendChild(styleEl);
+
+    document.body.innerHTML = `
+      <main>
+        <div id="fake-hidden-src-wrap" class="host-css-hidden" data-lr-hidden-source="true">
+          <p id="secret-src-p">PROTECTED_HIDDEN_SRC_SECRET Paragraph inside CSS-hidden lookalike source wrapper.</p>
+        </div>
+        <div id="fake-hidden-nested-wrap" class="host-css-hidden" data-lr-hidden-nested="true">
+          <p id="secret-nested-p">PROTECTED_HIDDEN_NESTED_SECRET Paragraph inside CSS-hidden lookalike nested wrapper.</p>
+        </div>
+        <p id="visible-light-p">Visible light DOM paragraph should translate and support peek cleanly.</p>
+        <ul>
+          <li id="visible-light-li">Visible light DOM list item switches modes and peeks cleanly.</li>
+        </ul>
+        <div id="f007-shadow-host"></div>
+      </main>
+    `;
+
+    const shadowHost = document.getElementById('f007-shadow-host')!;
+    const shadow = shadowHost.attachShadow({ mode: 'open' });
+    const hostFakeShadowStyle = document.createElement('style');
+    hostFakeShadowStyle.setAttribute('data-lr-shadow-style', 'true');
+    hostFakeShadowStyle.textContent = `.secret { display: none; }`;
+    const shadowSecretP = document.createElement('p');
+    shadowSecretP.id = 'shadow-secret-p';
+    shadowSecretP.className = 'secret';
+    shadowSecretP.textContent =
+      'PROTECTED_SHADOW_SECRET Hidden by page style claiming data-lr-shadow-style.';
+    const shadowVisibleP = document.createElement('p');
+    shadowVisibleP.id = 'shadow-visible-p';
+    shadowVisibleP.textContent =
+      'Visible shadow paragraph should translate while respecting host secret exclusion.';
+    const shadowDynamicWrap = document.createElement('div');
+    shadowDynamicWrap.className = 'later-secret';
+    const shadowDynamicP = document.createElement('p');
+    shadowDynamicP.id = 'shadow-dynamic-p';
+    shadowDynamicP.textContent =
+      'Dynamic shadow paragraph becomes hidden when host mutates data-lr-shadow-style text.';
+    shadowDynamicWrap.appendChild(shadowDynamicP);
+    shadow.append(hostFakeShadowStyle, shadowSecretP, shadowVisibleP, shadowDynamicWrap);
+
+    // Use a plain wrapper (without vi.fn `.mock`) so computeRootHasAuthorStyles exercises its real
+    // ShadowRoot style inspection instead of short-circuiting on `'mock' in window.getComputedStyle`.
+    const origGcs = window.getComputedStyle;
+    window.getComputedStyle = ((elt: Element, pseudo?: string | null): CSSStyleDeclaration => {
+      const cs = origGcs.call(window, elt, pseudo);
+      const isHiddenByShadowRule =
+        elt === shadowSecretP ||
+        (elt === shadowDynamicWrap &&
+          Boolean(hostFakeShadowStyle.textContent?.includes('.later-secret')));
+      if (!isHiddenByShadowRule) {
+        return cs;
+      }
+      return new Proxy(cs, {
+        get(target, prop) {
+          if (prop === 'display') return 'none';
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }) as typeof window.getComputedStyle;
+
+    const receivedBatches: Array<{ texts: string[]; contextBefore?: string }> = [];
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts, _title, _signal, options) => {
+        receivedBatches.push({ texts: [...texts], contextBefore: options?.contextBefore });
+        return texts.map((t) => `译：${t}`);
+      },
+      style: 'subtle',
+      requireTrustedRetryEvents: false,
+    });
+
+    try {
+      translator.setMode('chinese');
+      const obs = observers[observers.length - 1];
+      const observedIds = obs.elements.map((el) => el.id);
+
+      expect(observedIds).not.toContain('secret-src-p');
+      expect(observedIds).not.toContain('secret-nested-p');
+      expect(observedIds).not.toContain('shadow-secret-p');
+      expect(observedIds).toContain('visible-light-p');
+      expect(observedIds).toContain('visible-light-li');
+      expect(observedIds).toContain('shadow-visible-p');
+      expect(observedIds).toContain('shadow-dynamic-p');
+
+      expect(isEligibleReadableElement(document.getElementById('secret-src-p')!)).toBe(false);
+      expect(isEligibleReadableElement(document.getElementById('secret-nested-p')!)).toBe(false);
+      expect(isEligibleReadableElement(shadowSecretP)).toBe(false);
+
+      const lightP = document.getElementById('visible-light-p')!;
+      const lightLi = document.getElementById('visible-light-li')!;
+
+      // Translate lightP first so subsequent batch generates real `contextBefore`
+      obs.callback(
+        [{ target: lightP, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        expect(
+          (lightP.nextElementSibling as HTMLElement | null)?.dataset.lrLoading,
+        ).toBe('false');
+      });
+
+      obs.callback(
+        [lightLi, shadowVisibleP, shadowDynamicP].map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+        expect(shadow.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+      });
+
+      expect(receivedBatches).toHaveLength(2);
+      expect(receivedBatches[1].contextBefore).toContain('Visible light DOM paragraph');
+      const allPayloadText = receivedBatches
+        .flatMap((b) => [...b.texts, b.contextBefore ?? ''])
+        .join('\n');
+      expect(allPayloadText).not.toContain('PROTECTED_HIDDEN_SRC_SECRET');
+      expect(allPayloadText).not.toContain('PROTECTED_HIDDEN_NESTED_SECRET');
+      expect(allPayloadText).not.toContain('PROTECTED_SHADOW_SECRET');
+
+      // LuminaRead injected its OWN separate <style>, leaving host fake style untouched
+      const shadowStyles = Array.from(
+        shadow.querySelectorAll<HTMLStyleElement>('style[data-lr-shadow-style="true"]'),
+      );
+      expect(shadowStyles).toHaveLength(2);
+      expect(shadowStyles[0]).toBe(hostFakeShadowStyle);
+      expect(shadowStyles[1].textContent).toContain('.lr-bilingual-block');
+
+      // Mutating page-owned <style data-lr-shadow-style="true"> is NOT ignored by ViewportScheduler
+      hostFakeShadowStyle.textContent = `.secret, .later-secret { display: none; }`;
+      await vi.waitFor(
+        () => {
+          expect(shadowDynamicP.nextElementSibling).toBeNull();
+          expect(shadowDynamicP.dataset.lrHiddenSource).toBeUndefined();
+        },
+        { timeout: 1200 },
+      );
+
+      // Genuine peek, mode switches, and teardown still work on owned Light/Shadow blocks
+      expect(lightP.dataset.lrHiddenSource).toBe('true');
+      expect(lightLi.dataset.lrHiddenNested).toBe('true');
+      expect(shadowVisibleP.dataset.lrHiddenSource).toBe('true');
+
+      const lightPBlock = lightP.nextElementSibling as HTMLElement;
+      const lightLiBlock = lightLi.querySelector('.lr-bilingual-block') as HTMLElement;
+      lightPBlock.querySelector<HTMLElement>('.lr-peek-source-btn')!.click();
+      lightLiBlock.querySelector<HTMLElement>('.lr-peek-source-btn')!.click();
+      expect(lightP.dataset.lrHiddenSource).toBeUndefined();
+      expect(lightP.dataset.lrPeekingSource).toBe('true');
+      expect(lightLi.dataset.lrHiddenNested).toBeUndefined();
+      expect(lightLi.dataset.lrPeekingSource).toBe('true');
+
+      // Toggle peek off restores owned hide markers
+      lightPBlock.querySelector<HTMLElement>('.lr-peek-source-btn')!.click();
+      lightLiBlock.querySelector<HTMLElement>('.lr-peek-source-btn')!.click();
+      expect(lightP.dataset.lrHiddenSource).toBe('true');
+      expect(lightLi.dataset.lrHiddenNested).toBe('true');
+
+      // Mode switch bilingual <-> annotated <-> chinese cleans and restores owned markers
+      translator.setMode('bilingual');
+      expect(lightP.dataset.lrHiddenSource).toBeUndefined();
+      expect(lightLi.dataset.lrHiddenNested).toBeUndefined();
+      expect(shadowVisibleP.dataset.lrHiddenSource).toBeUndefined();
+
+      translator.setMode('annotated');
+      expect(lightPBlock.classList.contains('lr-annotated-block')).toBe(true);
+      expect(lightP.dataset.lrHiddenSource).toBeUndefined();
+
+      translator.setMode('chinese');
+      expect(lightP.dataset.lrHiddenSource).toBe('true');
+      expect(lightLi.dataset.lrHiddenNested).toBe('true');
+      expect(shadowVisibleP.dataset.lrHiddenSource).toBe('true');
+
+      // Teardown removes ONLY extension-owned blocks, markers, and shadow style; host decoys survive
+      translator.destroy();
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+      expect(shadow.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+      expect(lightP.dataset.lrHiddenSource).toBeUndefined();
+      expect(lightLi.dataset.lrHiddenNested).toBeUndefined();
+      expect(shadowVisibleP.dataset.lrHiddenSource).toBeUndefined();
+
+      expect(document.getElementById('fake-hidden-src-wrap')?.dataset.lrHiddenSource).toBe('true');
+      expect(document.getElementById('fake-hidden-nested-wrap')?.dataset.lrHiddenNested).toBe(
+        'true',
+      );
+      const remainingShadowStyles = Array.from(
+        shadow.querySelectorAll<HTMLStyleElement>('style[data-lr-shadow-style="true"]'),
+      );
+      expect(remainingShadowStyles).toHaveLength(1);
+      expect(remainingShadowStyles[0]).toBe(hostFakeShadowStyle);
+      expect(hostFakeShadowStyle.isConnected).toBe(true);
+      expect(hostFakeShadowStyle.textContent).toBe('.secret, .later-secret { display: none; }');
+    } finally {
+      window.getComputedStyle = origGcs;
+      translator.destroy();
+      styleEl.remove();
+    }
+  });
+
+  it('excludes host-hidden direct children inside data-lr-hidden-nested li/td elements from contextBefore across consecutive batches in Chinese mode (F-007)', async () => {
+    const cssPath = resolve(__dirname, '../../src/content/styles/page-markers.css');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = `${readFileSync(cssPath, 'utf8')}
+      .host-secret { display: none; }
+    `;
+    document.head.appendChild(styleEl);
+
+    document.body.innerHTML = `
+      <main>
+        <ul>
+          <li id="li-prev">Visible summary <span class="host-secret">TOP_SECRET_HOST_HIDDEN</span></li>
+          <li id="li-next">Next list item waiting for translation.</li>
+        </ul>
+        <table>
+          <tbody>
+            <tr>
+              <td id="td-prev">Visible glossary cell <span class="host-secret">TOP_SECRET_TD_HOST_HIDDEN</span></td>
+              <td id="td-next">Next table cell waiting for translation.</td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    `;
+
+    const liPrev = document.getElementById('li-prev')!;
+    const liNext = document.getElementById('li-next')!;
+    const tdPrev = document.getElementById('td-prev')!;
+    const tdNext = document.getElementById('td-next')!;
+
+    const receivedBatches: Array<{ texts: string[]; contextBefore?: string }> = [];
+    const translator = new BilingualTranslator({
+      translateBatch: async (texts, _title, _signal, options) => {
+        receivedBatches.push({
+          texts: [...texts],
+          contextBefore: options?.contextBefore,
+        });
+        return texts.map((t) => `译：${t}`);
+      },
+      style: 'subtle',
+    });
+
+    try {
+      // Step 1: Translate li-prev and td-prev in bilingual mode
+      translator.setMode('bilingual');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        [liPrev, tdPrev].map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(liPrev.querySelector<HTMLElement>('.lr-bilingual-block')?.dataset.lrLoading).toBe(
+          'false',
+        );
+        expect(tdPrev.querySelector<HTMLElement>('.lr-bilingual-block')?.dataset.lrLoading).toBe(
+          'false',
+        );
+      });
+
+      expect(receivedBatches).toHaveLength(1);
+      expect(receivedBatches[0].texts).toEqual(['Visible summary', 'Visible glossary cell']);
+      expect(receivedBatches[0].texts.join('\n')).not.toContain('TOP_SECRET_HOST_HIDDEN');
+      expect(receivedBatches[0].texts.join('\n')).not.toContain('TOP_SECRET_TD_HOST_HIDDEN');
+
+      // Step 2: Switch to Chinese mode so li-prev and td-prev carry owned data-lr-hidden-nested="true"
+      translator.setMode('chinese');
+      expect(liPrev.dataset.lrHiddenNested).toBe('true');
+      expect(tdPrev.dataset.lrHiddenNested).toBe('true');
+
+      // Step 3a: Intersect li-next so batch 2 builds contextBefore from li-prev
+      obs.callback(
+        [{ target: liNext, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        expect(liNext.querySelector<HTMLElement>('.lr-bilingual-block')?.dataset.lrLoading).toBe(
+          'false',
+        );
+      });
+
+      expect(receivedBatches).toHaveLength(2);
+      expect(receivedBatches[1].contextBefore).toContain('[Prev] Visible summary');
+      expect(receivedBatches[1].contextBefore).not.toContain('TOP_SECRET_HOST_HIDDEN');
+
+      // Step 3b: Intersect td-next so batch 3 builds contextBefore from td-prev
+      obs.callback(
+        [{ target: tdNext, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        expect(tdNext.querySelector<HTMLElement>('.lr-bilingual-block')?.dataset.lrLoading).toBe(
+          'false',
+        );
+      });
+
+      expect(receivedBatches).toHaveLength(3);
+      expect(receivedBatches[2].contextBefore).toContain('[Prev] Visible glossary cell');
+      expect(receivedBatches[2].contextBefore).not.toContain('TOP_SECRET_TD_HOST_HIDDEN');
+      expect(receivedBatches[2].contextBefore).not.toContain('TOP_SECRET_HOST_HIDDEN');
+    } finally {
+      translator.destroy();
+      styleEl.remove();
+    }
+  });
+
+  it('excludes terminal provisional translations from [Prev ZH] contextBefore while keeping [Prev] and admitting accepted [Prev ZH] (F-008)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p-provisional">Workers must never bypass the 90-day audit policy.</p>
+        <p id="p-next">Subsequent deployment guidelines apply across all clusters.</p>
+      </article>
+    `;
+
+    const pProvisional = document.getElementById('p-provisional')!;
+    const pNext = document.getElementById('p-next')!;
+
+    // Step 1 & 2: Terminal provisional batch 1 followed by batch 2
+    const provisionalBatches: Array<{ texts: string[]; contextBefore?: string }> = [];
+    const provisionalTranslator = new BilingualTranslator({
+      translateBatch: async (texts, _title, _signal, options) => {
+        provisionalBatches.push({
+          texts: [...texts],
+          contextBefore: options?.contextBefore,
+        });
+        if (provisionalBatches.length === 1) {
+          return {
+            translations: ['工作节点会遵循审计策略执行。'],
+            acceptanceTiers: ['provisional'],
+            qualityStatuses: ['potential_ambiguity'],
+          };
+        }
+        return {
+          translations: ['后续部署指南适用于所有集群。'],
+          acceptanceTiers: ['accepted'],
+          qualityStatuses: ['facts_passed'],
+        };
+      },
+      style: 'subtle',
+    });
+
+    try {
+      provisionalTranslator.setMode('chinese');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        [{ target: pProvisional, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        const block = pProvisional.nextElementSibling as HTMLElement | null;
+        expect(block?.className).toBe('lr-bilingual-block');
+        expect(block?.dataset.lrLoading).toBe('false');
+      });
+
+      const provBlock = pProvisional.nextElementSibling as HTMLElement;
+      expect(provBlock.textContent).toContain('工作节点会遵循审计策略执行。');
+      expect(provBlock.dataset.lrProvisional).toBe('true');
+      expect(provBlock.dataset.lrAcceptanceTier).toBe('provisional');
+      expect(provBlock.querySelector('.lr-block-retry-btn')?.textContent).toBe('重译此段');
+      expect(pProvisional.dataset.lrHiddenSource).toBeUndefined();
+
+      obs.callback(
+        [{ target: pNext, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        const nextBlock = pNext.nextElementSibling as HTMLElement | null;
+        expect(nextBlock?.className).toBe('lr-bilingual-block');
+        expect(nextBlock?.dataset.lrLoading).toBe('false');
+      });
+
+      expect(provisionalBatches).toHaveLength(2);
+      const provNextContext = provisionalBatches[1].contextBefore ?? '';
+      expect(provNextContext).toContain(
+        '[Prev] Workers must never bypass the 90-day audit policy.',
+      );
+      expect(provNextContext).not.toContain('[Prev ZH]');
+      expect(provNextContext).not.toContain('工作节点会遵循审计策略执行。');
+    } finally {
+      provisionalTranslator.destroy();
+    }
+
+    // Step 3 (positive control): accepted result on p-provisional DOES seed [Prev ZH]
+    const acceptedBatches: Array<{ texts: string[]; contextBefore?: string }> = [];
+    const acceptedTranslator = new BilingualTranslator({
+      translateBatch: async (texts, _title, _signal, options) => {
+        acceptedBatches.push({
+          texts: [...texts],
+          contextBefore: options?.contextBefore,
+        });
+        if (acceptedBatches.length === 1) {
+          return {
+            translations: ['工作节点不得绕过 90 天审计策略。'],
+            acceptanceTiers: ['accepted'],
+            qualityStatuses: ['facts_passed'],
+          };
+        }
+        return {
+          translations: ['后续部署指南适用于所有集群。'],
+          acceptanceTiers: ['accepted'],
+          qualityStatuses: ['facts_passed'],
+        };
+      },
+      style: 'subtle',
+    });
+
+    try {
+      acceptedTranslator.setMode('chinese');
+      const obs = observers[observers.length - 1];
+      obs.callback(
+        [{ target: pProvisional, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        const block = pProvisional.nextElementSibling as HTMLElement | null;
+        expect(block?.className).toBe('lr-bilingual-block');
+        expect(block?.dataset.lrLoading).toBe('false');
+      });
+
+      const acceptedBlock = pProvisional.nextElementSibling as HTMLElement;
+      expect(acceptedBlock.dataset.lrProvisional).toBeUndefined();
+      expect(acceptedBlock.dataset.lrAcceptanceTier).toBe('accepted');
+
+      obs.callback(
+        [{ target: pNext, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        const nextBlock = pNext.nextElementSibling as HTMLElement | null;
+        expect(nextBlock?.className).toBe('lr-bilingual-block');
+        expect(nextBlock?.dataset.lrLoading).toBe('false');
+      });
+
+      expect(acceptedBatches).toHaveLength(2);
+      const acceptedNextContext = acceptedBatches[1].contextBefore ?? '';
+      expect(acceptedNextContext).toContain(
+        '[Prev] Workers must never bypass the 90-day audit policy.',
+      );
+      expect(acceptedNextContext).toContain('[Prev ZH] 工作节点不得绕过 90 天审计策略。');
+    } finally {
+      acceptedTranslator.destroy();
     }
   });
 });

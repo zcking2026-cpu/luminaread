@@ -42,7 +42,10 @@ import {
   LLM_STREAM_TIMEOUT_MS,
   MAX_RECOVERY_BUDGET_MS,
 } from '../../shared/validation/limits';
-import { evaluateSectionAcceptance } from '../../shared/validation/translation-quality';
+import {
+  evaluateSectionAcceptance,
+  isSoftDegradableFailedOutcome,
+} from '../../shared/validation/translation-quality';
 import {
   clearAllTranslationCache,
   clearPageTranslationCache,
@@ -1858,8 +1861,11 @@ export async function handleTranslateBatchStream(
   for (let localIdx = 0; localIdx < missingTexts.length; localIdx += 1) {
     const outcome = outcomes[localIdx];
     const origIdx = missingIndices[localIdx];
-    const tier = outcome.result.tier;
-    const status = outcome.result.status;
+    const softDegraded = isSoftDegradableFailedOutcome(outcome.result, outcome.text);
+    const tier: AcceptanceTier = softDegraded ? 'provisional' : outcome.result.tier;
+    const status: TranslationQualityStatus = softDegraded
+      ? 'potential_ambiguity'
+      : outcome.result.status;
     finalAcceptanceTiers[origIdx] = tier;
     finalQualityStatuses[origIdx] = status;
     finalEffectiveStyles[origIdx] = outcome.effectiveStyle;

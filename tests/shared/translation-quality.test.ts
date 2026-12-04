@@ -27,6 +27,7 @@ import {
   evaluateSectionAcceptance,
   extractFactAnchors,
   getAcceptancePermissions,
+  isSoftDegradableFailedOutcome,
 } from '../../src/shared/validation/translation-quality';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1166,6 +1167,889 @@ describe('translation-quality acceptance, permissions, and Tier 1 benchmark', ()
       expect(liveResult.passages[2]?.concise.truncated).toBe(true);
       expect(liveResult.passages[2]?.concise.tier).toBe('failed');
       expect(liveResult.passages[2]?.concise.issues).toContain('TRUNCATED_UNCLOSED:blocking');
+    });
+  });
+
+  describe('8. Decade expressions (1990s / 2000s / 2010s) and Chinese numerals 11..99', () => {
+    const STRIDE_SOURCE =
+      'STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege), has been the backbone of threat modeling since Microsoft introduced it in the late 1990s. It remains highly effective for traditional applications. But when applied to AI systems without adaptation, it has documented gaps:';
+
+    it('accepts idiomatic Chinese decade translations for 1990s / 1990\'s / 2000s / 2010s while rejecting wrong or dropped decades', () => {
+      const validStrideTranslations = [
+        '自微软在20世纪90年代末推出 STRIDE（欺骗、篡改、抵赖、信息泄露、拒绝服务、权限提升）以来，它一直是威胁建模的基石。它对传统应用依然非常有效，但如果不经调整直接应用于 AI 系统，就存在已知的不足：',
+        '自微软于上世纪90年代末引入以来，STRIDE 一直是威胁建模的核心框架。它对传统应用仍然非常有效，但若未经适配直接用于 AI 系统，则存在记录在案的缺口：',
+        'STRIDE 自微软在 90 年代末提出以来一直是威胁建模的支柱，在传统应用中依然高效，但未经调整用于 AI 系统时会暴露出明显盲区：',
+        'STRIDE 自微软于二十世纪九十年代末推出以来一直是威胁建模的骨干，但直接用于 AI 系统而不加调整时存在明显缺口：',
+        'STRIDE 自微软在 1990 年代末推出以来一直是威胁建模的核心方法，但未加适配地套用到 AI 系统上存在缺陷：',
+        'STRIDE 自微软在九零年代末推出以来一直是威胁建模的核心框架，但未经适配用于 AI 系统时存在明显不足：',
+      ];
+
+      for (const translationText of validStrideTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: STRIDE_SOURCE,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      // Apostrophe decade form "1990's" also matches natural Chinese decade forms
+      const apostropheRes = evaluateSectionAcceptance({
+        sourceText: "Microsoft introduced STRIDE in the late 1990's.",
+        translationText: '微软在20世纪90年代末推出了 STRIDE。',
+        alignmentSource: 'section_marker',
+      });
+      expect(apostropheRes.accepted).toBe(true);
+
+      // Wrong decade, wrong century, or omitted decade MUST still be blocked with NUMBER_DROPPED
+      const invalidStrideTranslations = [
+        '自微软在20世纪80年代末推出 STRIDE 以来，它一直是威胁建模的基石。',
+        '自微软在19世纪90年代末推出 STRIDE 以来，它一直是威胁建模的基石。',
+        '自微软推出 STRIDE 以来，它一直是威胁建模的基石，但未经调整应用于 AI 系统存在不足：',
+      ];
+      for (const translationText of invalidStrideTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: STRIDE_SOURCE,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(false);
+        expect(res.tier, translationText).toBe('failed');
+        expect(res.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+      }
+
+      // 2000s / 2010s / 20th century idiomatic Chinese forms
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: 'Cloud computing rose to prominence in the 2000s.',
+          translationText: '云计算在21世纪初开始兴起。',
+          alignmentSource: 'section_marker',
+        }).accepted,
+      ).toBe(true);
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: 'Deep learning accelerated rapidly in the 2010s.',
+          translationText: '深度学习在21世纪10年代迅速发展。',
+          alignmentSource: 'section_marker',
+        }).accepted,
+      ).toBe(true);
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: 'Cryptography evolved dramatically during the 20th century.',
+          translationText: '密码学在二十世纪发生了巨大演进。',
+          alignmentSource: 'section_marker',
+        }).accepted,
+      ).toBe(true);
+      // Boundary check: "二十一世纪" must NOT satisfy "20th century"
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: 'Cryptography evolved dramatically during the 20th century.',
+          translationText: '密码学在二十一世纪发生了巨大演进。',
+          alignmentSource: 'section_marker',
+        }).accepted,
+      ).toBe(false);
+      // Boundary check: "第二十一步" must NOT satisfy "Step 20" / "20th step"
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: 'Verify the 20th step carefully.',
+          translationText: '仔细核对第二十一步。',
+          alignmentSource: 'section_marker',
+        }).accepted,
+      ).toBe(false);
+    });
+
+    it('rejects bare year 1990 for decade anchor 1990s while accepting explicit decade forms (F-001)', () => {
+      const archiveSource = 'The archive opened in the 1990s and moved in 2005.';
+
+      const bareYearRes = evaluateSectionAcceptance({
+        sourceText: archiveSource,
+        translationText: '该档案馆于 1990 年开放，并于 2005 年迁址。',
+        alignmentSource: 'section_marker',
+      });
+      expect(bareYearRes.accepted).toBe(false);
+      expect(bareYearRes.tier).toBe('failed');
+      expect(bareYearRes.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      const validDecadeTranslations = [
+        '该档案馆于 1990 年代开放，并于 2005 年迁址。',
+        '该档案馆于 1990s 开放，并于 2005 年迁址。',
+        "该档案馆于 1990's 开放，并于 2005 年迁址。",
+        '该档案馆于 1990’s 开放，并于 2005 年迁址。',
+      ];
+      for (const translationText of validDecadeTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: archiveSource,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+    });
+
+    it('handles Chinese century linking particles 的/之 on all decade forms and accepts 十年代 for 2010s (F-002)', () => {
+      const rejected1990s = [
+        '自微软于十九世纪的九十年代末推出 STRIDE 以来，它一直是威胁建模的基石，但未经适配直接用于 AI 系统时存在明显不足：',
+        '自微软于十九世纪之 1990 年代推出 STRIDE 以来，它一直是威胁建模的基石，但未经适配直接用于 AI 系统时存在明显不足：',
+        '自微软于十九世纪的一九九零年代推出 STRIDE 以来，它一直是威胁建模的基石，但未经适配直接用于 AI 系统时存在明显不足：',
+      ];
+      for (const translationText of rejected1990s) {
+        const res = evaluateSectionAcceptance({
+          sourceText: STRIDE_SOURCE,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(false);
+        expect(res.tier, translationText).toBe('failed');
+        expect(res.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+      }
+
+      const accepted1990s = evaluateSectionAcceptance({
+        sourceText: STRIDE_SOURCE,
+        translationText:
+          '自微软于二十世纪的九十年代末推出 STRIDE 以来，它一直是威胁建模的基石，但未经适配直接用于 AI 系统时存在明显不足：',
+        alignmentSource: 'section_marker',
+      });
+      expect(accepted1990s.accepted).toBe(true);
+      expect(accepted1990s.issues).toEqual([]);
+
+      const source2010s = 'Deep learning accelerated rapidly in the 2010s.';
+      for (const translationText of [
+        '深度学习在二十一世纪十年代迅速发展。',
+        '深度学习在21世纪十年代迅速发展。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source2010s,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      for (const translationText of [
+        '深度学习在二十世纪十年代迅速发展。',
+        '深度学习在十九世纪十年代迅速发展。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source2010s,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(false);
+        expect(res.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+      }
+    });
+
+    it('enforces 零/〇 Chinese numeral boundaries and excludes magnitude multipliers 百/千/万 (F-003)', () => {
+      const devicesSource = 'Manage 20 devices safely.';
+
+      for (const translationText of [
+        '安全管理二千零二十台设备。',
+        '安全管理二千〇二十台设备。',
+        '安全管理二十万台设备。',
+        '安全管理二十千台设备。',
+        '安全管理二十百台设备。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: devicesSource,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(false);
+        expect(res.tier, translationText).toBe('failed');
+        expect(res.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+      }
+
+      const okRes = evaluateSectionAcceptance({
+        sourceText: devicesSource,
+        translationText: '安全管理二十台设备。',
+        alignmentSource: 'section_marker',
+      });
+      expect(okRes.accepted).toBe(true);
+      expect(okRes.tier).toBe('accepted');
+      expect(okRes.issues).toEqual([]);
+    });
+
+    it('enforces contemporary century semantics for relative qualifiers 上世纪/上个世纪/本世纪/这个世纪 (F-002)', () => {
+      // 1990s (20th century): 上世纪 / 上个世纪 accepted, 本世纪 rejected
+      const source1990s = 'Microsoft introduced it in the late 1990s.';
+      for (const translationText of [
+        '微软在上世纪90年代末推出了它。',
+        '微软在上个世纪九十年代推出了它。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source1990s,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      const wrongCurrFor1990s = evaluateSectionAcceptance({
+        sourceText: source1990s,
+        translationText: '微软在本世纪90年代推出了它。',
+        alignmentSource: 'section_marker',
+      });
+      expect(wrongCurrFor1990s.accepted).toBe(false);
+      expect(wrongCurrFor1990s.tier).toBe('failed');
+      expect(wrongCurrFor1990s.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      // 2010s (21st century): 本世纪 / 这个世纪 accepted, 上世纪 rejected
+      const source2010s = 'Deep learning accelerated rapidly in the 2010s.';
+      for (const translationText of [
+        '深度学习在本世纪10年代迅速发展。',
+        '深度学习在这个世纪10年代迅速发展。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source2010s,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      for (const translationText of [
+        '深度学习在上世纪十年代迅速发展。',
+        '深度学习在上世纪10年代迅速发展。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source2010s,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(false);
+        expect(res.tier, translationText).toBe('failed');
+        expect(res.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+      }
+
+      // 1890s (19th century): 上世纪 (= 20th) rejected
+      const source1890s = 'The archive opened in the 1890s.';
+      const wrongPrevFor1890s = evaluateSectionAcceptance({
+        sourceText: source1890s,
+        translationText: '该档案馆在上世纪90年代开放。',
+        alignmentSource: 'section_marker',
+      });
+      expect(wrongPrevFor1890s.accepted).toBe(false);
+      expect(wrongPrevFor1890s.tier).toBe('failed');
+      expect(wrongPrevFor1890s.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      // 1900s vs 2000s relative century early forms (上世纪初 / 本世纪初)
+      const source1900s = 'Aviation took off in the 1900s.';
+      for (const translationText of [
+        '航空业在上世纪初起飞。',
+        '航空业在上个世纪初期起飞。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source1900s,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.issues, translationText).toEqual([]);
+      }
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: source1900s,
+          translationText: '航空业在本世纪初起飞。',
+          alignmentSource: 'section_marker',
+        }).issues.map((i) => i.code),
+      ).toContain('NUMBER_DROPPED');
+
+      const source2000s = 'Cloud computing rose to prominence in the 2000s.';
+      for (const translationText of [
+        '云计算在本世纪初开始兴起。',
+        '云计算在这个世纪初期开始兴起。',
+      ]) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source2000s,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.issues, translationText).toEqual([]);
+      }
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: source2000s,
+          translationText: '云计算在上世纪初开始兴起。',
+          alignmentSource: 'section_marker',
+        }).issues.map((i) => i.code),
+      ).toContain('NUMBER_DROPPED');
+    });
+
+    it('requires distinct non-overlapping matches when source decades share a two-digit ending (F-009)', () => {
+      const dualDecadeSource = 'The archive opened in the 1890s and was rebuilt in the 1990s.';
+
+      const validDualTranslations = [
+        '该档案馆始建于19世纪90年代，并于20世纪90年代重建。',
+        '该档案馆始建于1890年代，并于上世纪90年代重建。',
+        '该档案馆始建于19世纪90年代，并于90年代重建。',
+        '该档案馆于90年代重建，其始建于19世纪90年代。',
+      ];
+      for (const translationText of validDualTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: dualDecadeSource,
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      // Single unqualified decade cannot satisfy both 1890s and 1990s
+      const singleUnqualified = evaluateSectionAcceptance({
+        sourceText: dualDecadeSource,
+        translationText: '该档案馆始建于九十年代，后来重建。',
+        alignmentSource: 'section_marker',
+      });
+      expect(singleUnqualified.accepted).toBe(false);
+      expect(singleUnqualified.tier).toBe('failed');
+      expect(singleUnqualified.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      // Two 20th-century occurrences leave 1890s unmatched
+      const bothTwentiethCentury = evaluateSectionAcceptance({
+        sourceText: dualDecadeSource,
+        translationText: '该档案馆始建于20世纪90年代，并于上世纪90年代重建。',
+        alignmentSource: 'section_marker',
+      });
+      expect(bothTwentiethCentury.accepted).toBe(false);
+      expect(bothTwentiethCentury.tier).toBe('failed');
+      expect(bothTwentiethCentury.issues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'NUMBER_DROPPED', expected: '1890s' }),
+        ]),
+      );
+
+      // Single decade anchor with unqualified Chinese form remains accepted
+      const singleDecadeRes = evaluateSectionAcceptance({
+        sourceText: 'Microsoft introduced it in the late 1990s.',
+        translationText: '微软在九十年代末推出了它。',
+        alignmentSource: 'section_marker',
+      });
+      expect(singleDecadeRes.accepted).toBe(true);
+      expect(singleDecadeRes.tier).toBe('accepted');
+      expect(singleDecadeRes.issues).toEqual([]);
+    });
+
+    it('accepts non-negating idioms ("nothing more than", "nothing less than", "not merely", "no stranger to", "no secret") without false NEGATION_DROPPED', () => {
+      const cases: Array<{ source: string; translation: string }> = [
+        {
+          source:
+            'What sensitive information can you pull from exposed AI services using nothing more than curl?',
+          translation: '仅用 curl 就能从暴露的 AI 服务中提取哪些敏感信息？',
+        },
+        {
+          source: 'This migration is nothing less than a complete architectural overhaul.',
+          translation: '这次迁移堪称一次彻底的架构革新。',
+        },
+        {
+          source: 'The exploit is nothing other than an unauthenticated file read.',
+          translation: '该漏洞利用本质上就是一次未授权文件读取。',
+        },
+        {
+          source: 'Telemetry is not merely diagnostic; it drives automated containment.',
+          translation: '遥测不仅是诊断工具，还驱动自动化隔离。',
+        },
+        {
+          source: 'Security teams are no stranger to exposed inference endpoints.',
+          translation: '安全团队对暴露的推理端点早已习以为常。',
+        },
+        {
+          source: 'It is no secret that default credentials are scanned immediately.',
+          translation: '众所周知，默认凭据会被立即扫描。',
+        },
+      ];
+
+      for (const { source, translation } of cases) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source,
+          translationText: translation,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, `${source} => ${translation}`).toBe(true);
+        expect(res.tier, `${source} => ${translation}`).toBe('accepted');
+        expect(res.issues, `${source} => ${translation}`).toEqual([]);
+      }
+    });
+
+    it('does not self-scrub genuinely negating Chinese words (无关/免费/无限/未知/无意/无条件) and accepts Chinese prohibition/cessation verbs (阻止/拦截/弃用/停用)', () => {
+      const validCases: Array<{ source: string; translation: string }> = [
+        {
+          source: 'This latency spike has nothing to do with TLS handshake overhead.',
+          translation: '这次延迟飙升与 TLS 握手开销无关。',
+        },
+        {
+          source: 'Community members can download the dataset at no cost.',
+          translation: '社区成员可以免费下载该数据集。',
+        },
+        {
+          source: 'The endpoint enforces no limit on prompt length.',
+          translation: '该端点对提示词长度施加无限额度。',
+        },
+        {
+          source: 'The root cause is not known at this stage.',
+          translation: '现阶段根本原因仍然未知。',
+        },
+        {
+          source: 'The maintainer did not intend to expose internal metrics.',
+          translation: '维护者本就无意暴露内部指标。',
+        },
+        {
+          source: 'The firewall policy forbids outbound traffic on debug ports.',
+          translation: '防火墙策略会拦截调试端口上的出站流量。',
+        },
+        {
+          source: 'Legacy token endpoints are no longer supported in production.',
+          translation: '生产环境已弃用旧版令牌端点。',
+        },
+      ];
+
+      for (const { source, translation } of validCases) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source,
+          translationText: translation,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, `${source} => ${translation}`).toBe(true);
+        expect(res.tier, `${source} => ${translation}`).toBe('accepted');
+        expect(res.issues, `${source} => ${translation}`).toEqual([]);
+      }
+
+      // Genuine dropped negation with unmasked/unsigned MUST still fail!
+      const genuineDrop = evaluateSectionAcceptance({
+        sourceText: 'Services must never accept unsigned tokens.',
+        translationText: '服务应当接收未签名的令牌。',
+        alignmentSource: 'section_marker',
+      });
+      expect(genuineDrop.accepted).toBe(false);
+      expect(genuineDrop.tier).toBe('failed');
+      expect(genuineDrop.issues.map((i) => i.code)).toContain('NEGATION_DROPPED');
+    });
+
+    it('accepts approximate plural quantifiers (10s/100s/1000s), 24/7 idioms, and Chinese hundreds (100..999) without false NUMBER_DROPPED', () => {
+      const validCases: Array<{ source: string; translation: string }> = [
+        {
+          source: 'Attackers scan 100s of exposed inference endpoints every hour.',
+          translation: '攻击者每小时都会扫描数百个暴露的推理端点。',
+        },
+        {
+          source: 'The pipeline processes 1000s of prompts per minute.',
+          translation: '该流水线每分钟处理数千条提示词。',
+        },
+        {
+          source: 'The cluster relies on 24/7 monitoring for anomalous traffic.',
+          translation: '该集群依赖全天候监控来发现异常流量。',
+        },
+        {
+          source: 'Our SOC operates 24/7 across three regions.',
+          translation: '我们的安全运营中心在三个区域提供 7×24 小时值守。',
+        },
+        {
+          source: 'Attackers scan 10s of regions and 100s of exposed inference endpoints every hour.',
+          translation: '攻击者每小时都会扫描数十个区域和数百个暴露的推理端点。',
+        },
+        {
+          source: 'The benchmark tested 200 endpoints and 105 policies.',
+          translation: '该基准测试评估了两百个端点和一百零五项策略。',
+        },
+      ];
+
+      for (const { source, translation } of validCases) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source,
+          translationText: translation,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, `${source} => ${translation}`).toBe(true);
+        expect(res.tier, `${source} => ${translation}`).toBe('accepted');
+        expect(res.issues, `${source} => ${translation}`).toEqual([]);
+      }
+
+      // 10s as duration (not "10s of") MUST still require exact 10, not vague "数十"
+      const droppedDuration10s = evaluateSectionAcceptance({
+        sourceText: 'Wait 10s before retrying the request.',
+        translationText: '重试请求前请等待数十秒。',
+        alignmentSource: 'section_marker',
+      });
+      expect(droppedDuration10s.accepted).toBe(false);
+      expect(droppedDuration10s.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      // Omitting 24/7 completely MUST still flag NUMBER_DROPPED
+      const dropped247 = evaluateSectionAcceptance({
+        sourceText: 'The cluster relies on 24/7 monitoring for anomalous traffic.',
+        translationText: '该集群依赖常规监控来发现异常流量。',
+        alignmentSource: 'section_marker',
+      });
+      expect(dropped247.accepted).toBe(false);
+      expect(dropped247.tier).toBe('failed');
+      expect(dropped247.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+    });
+
+    it('handles sentence-final 24/7 idioms while rejecting numeric decimal continuations like 24/7.5 (F-004)', () => {
+      const sentenceFinalAnchors = extractFactAnchors('Support is available 24/7.');
+      expect(sentenceFinalAnchors.numbers.map((n) => n.raw)).toEqual(['24/7']);
+
+      for (const translationText of ['全天候提供支持。', '支持 24/7.', '提供 7×24 小时支持。']) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Support is available 24/7.',
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      // Decimal continuation in translation (24/7.5) must NOT satisfy 24/7 idiom anchor
+      const decimalInTranslation = evaluateSectionAcceptance({
+        sourceText: 'Support is available 24/7.',
+        translationText: '支持 24/7.5。',
+        alignmentSource: 'section_marker',
+      });
+      expect(decimalInTranslation.accepted).toBe(false);
+      expect(decimalInTranslation.tier).toBe('failed');
+      expect(decimalInTranslation.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      // Numeric continuation in source (24/7.5) must NOT produce a 24/7 idiom anchor
+      const ratioSource = 'Rate ratio is 24/7.5 in the table.';
+      const ratioAnchors = extractFactAnchors(ratioSource);
+      expect(ratioAnchors.numbers.map((n) => n.raw)).not.toContain('24/7');
+      expect(ratioAnchors.numbers.map((n) => n.raw)).toEqual(expect.arrayContaining(['24', '7.5']));
+
+      const ratioIdiomTranslation = evaluateSectionAcceptance({
+        sourceText: ratioSource,
+        translationText: '表中的比率为全天候。',
+        alignmentSource: 'section_marker',
+      });
+      expect(ratioIdiomTranslation.accepted).toBe(false);
+      expect(ratioIdiomTranslation.tier).toBe('failed');
+      expect(ratioIdiomTranslation.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+    });
+
+    it('distinguishes elapsed-duration 10s/100s/1000s from approximate quantifiers and historical decades (F-005)', () => {
+      // 10s duration with "of <duration noun>" requires exact 10, rejecting "数十秒"
+      const fail10sInactivity = evaluateSectionAcceptance({
+        sourceText: 'Retry after 10s of inactivity.',
+        translationText: '闲置数十秒后重试。',
+        alignmentSource: 'section_marker',
+      });
+      expect(fail10sInactivity.accepted).toBe(false);
+      expect(fail10sInactivity.tier).toBe('failed');
+      expect(fail10sInactivity.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      const pass10sInactivity = evaluateSectionAcceptance({
+        sourceText: 'Retry after 10s of inactivity.',
+        translationText: '闲置 10 秒后重试。',
+        alignmentSource: 'section_marker',
+      });
+      expect(pass10sInactivity.accepted).toBe(true);
+      expect(pass10sInactivity.tier).toBe('accepted');
+      expect(pass10sInactivity.issues).toEqual([]);
+
+      // 100s duration requires exact 100, rejecting "数百秒"
+      const fail100sWait = evaluateSectionAcceptance({
+        sourceText: 'Wait 100s before retrying.',
+        translationText: '重试前请等待数百秒。',
+        alignmentSource: 'section_marker',
+      });
+      expect(fail100sWait.accepted).toBe(false);
+      expect(fail100sWait.tier).toBe('failed');
+      expect(fail100sWait.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      const pass100sWait = evaluateSectionAcceptance({
+        sourceText: 'Wait 100s before retrying.',
+        translationText: '重试前请等待 100 秒。',
+        alignmentSource: 'section_marker',
+      });
+      expect(pass100sWait.accepted).toBe(true);
+      expect(pass100sWait.tier).toBe('accepted');
+      expect(pass100sWait.issues).toEqual([]);
+
+      // 1000s duration requires exact 1000, rejecting BOTH "数千秒" (approx quantifier) AND "1000年代" (decade)
+      for (const bad1000sTranslation of ['重试前请等待数千秒。', '重试前请等待1000年代。']) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait 1000s before retrying.',
+          translationText: bad1000sTranslation,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, bad1000sTranslation).toBe(false);
+        expect(res.tier, bad1000sTranslation).toBe('failed');
+        expect(res.issues.map((i) => i.code), bad1000sTranslation).toContain('NUMBER_DROPPED');
+      }
+
+      const pass1000sWait = evaluateSectionAcceptance({
+        sourceText: 'Wait 1000s before retrying.',
+        translationText: '重试前请等待 1000 秒。',
+        alignmentSource: 'section_marker',
+      });
+      expect(pass1000sWait.accepted).toBe(true);
+      expect(pass1000sWait.tier).toBe('accepted');
+      expect(pass1000sWait.issues).toEqual([]);
+
+      // Genuine approximate plural quantifiers and historical decades MUST continue passing
+      const preservedCases: Array<{ source: string; translation: string }> = [
+        {
+          source: 'Attackers scan 10s of regions every hour.',
+          translation: '攻击者每小时都会扫描数十个区域。',
+        },
+        {
+          source: 'Attackers scan 100s of exposed inference endpoints every hour.',
+          translation: '攻击者每小时都会扫描数百个暴露的推理端点。',
+        },
+        {
+          source: 'The pipeline processes 1000s of prompts per minute.',
+          translation: '该流水线每分钟处理数千条提示词。',
+        },
+        {
+          source: 'After 100s of failed attempts, the account locked.',
+          translation: '经过数百次失败尝试后，该账户被锁定。',
+        },
+        {
+          source: 'The tool became popular in the 1990s.',
+          translation: '该工具在20世纪90年代流行起来。',
+        },
+        {
+          source: 'The framework was designed in the 1990s before containers existed.',
+          translation: '该框架设计于容器尚未出现的20世纪90年代。',
+        },
+        {
+          source: 'Trade expanded rapidly in the 1000s.',
+          translation: '贸易在1000年代迅速扩张。',
+        },
+      ];
+      for (const { source, translation } of preservedCases) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source,
+          translationText: translation,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, `${source} => ${translation}`).toBe(true);
+        expect(res.tier, `${source} => ${translation}`).toBe('accepted');
+        expect(res.issues, `${source} => ${translation}`).toEqual([]);
+      }
+    });
+
+    it('rejects approximation markers on exact-seconds anchors and preserves four-digit decade modifiers after generic prepositions (F-005 round 2)', () => {
+      // Exact 100s duration rejects Chinese approximation markers on both Arabic and Chinese numerals
+      const invalid100sTranslations = [
+        '等待100多秒后重试。',
+        '等待 100 余秒后重试。',
+        '等待 100 来秒后重试。',
+        '等待 100 秒左右后重试。',
+        '等待 100 秒钟左右后重试。',
+        '等待 100s 左右后重试。',
+        '等待约 100 秒后重试。',
+        '等待一百多秒后重试。',
+        '等待一百秒左右后重试。',
+        '等待一百秒钟左右后重试。',
+      ];
+      for (const translationText of invalid100sTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait 100s before retrying.',
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(false);
+        expect(res.tier, translationText).toBe('failed');
+        expect(res.issues.map((i) => i.code), translationText).toContain('NUMBER_DROPPED');
+      }
+
+      const valid100sTranslations = [
+        '等待 100 秒后重试。',
+        '等待 100s 后重试。',
+        '等待一百秒后重试。',
+        '等待一百秒钟后重试。',
+      ];
+      for (const translationText of valid100sTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait 100s before retrying.',
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      // Exact 1000s duration rejects approximation markers on Arabic digits and Chinese 千 multiplier
+      const invalid1000sTranslations = [
+        '等待一千多秒后重试。',
+        '等待一千余秒后重试。',
+        '等待一千秒左右后重试。',
+        '等待约一千秒后重试。',
+        '等待1000多秒后重试。',
+        '等待 1000 秒左右后重试。',
+        '等待一千二百秒后重试。',
+      ];
+      for (const translationText of invalid1000sTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait 1000s before retrying.',
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(false);
+        expect(res.tier, translationText).toBe('failed');
+        expect(res.issues.map((i) => i.code), translationText).toContain('NUMBER_DROPPED');
+      }
+
+      const valid1000sTranslations = [
+        '等待 1000 秒后重试。',
+        '等待 1,000 秒后重试。',
+        '等待一千秒后重试。',
+      ];
+      for (const translationText of valid1000sTranslations) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait 1000s before retrying.',
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.tier, translationText).toBe('accepted');
+        expect(res.issues, translationText).toEqual([]);
+      }
+
+      // Strong cue "Wait for 1000s." still enforces exact seconds
+      for (const badWaitFor1000s of ['等待一千多秒。', '等待1000年代。']) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait for 1000s.',
+          translationText: badWaitFor1000s,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, badWaitFor1000s).toBe(false);
+        expect(res.issues.map((i) => i.code), badWaitFor1000s).toContain('NUMBER_DROPPED');
+      }
+      for (const goodWaitFor1000s of ['等待 1000 秒。', '等待一千秒。']) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait for 1000s.',
+          translationText: goodWaitFor1000s,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, goodWaitFor1000s).toBe(true);
+        expect(res.issues, goodWaitFor1000s).toEqual([]);
+      }
+
+      // Generic prepositions ("for", "in") must NOT override 4-digit decade modifiers like "1990s hardware"
+      const validDecadeModifierCases: Array<{ source: string; translation: string }> = [
+        {
+          source: 'Built for 1990s hardware.',
+          translation: '为 20世纪90年代 硬件打造。',
+        },
+        {
+          source: 'Built for 1990s hardware.',
+          translation: '专为 1990年代 硬件构建。',
+        },
+        {
+          source: 'Designed in 1990s architecture.',
+          translation: '采用 20世纪90年代 架构设计。',
+        },
+      ];
+      for (const { source, translation } of validDecadeModifierCases) {
+        const res = evaluateSectionAcceptance({
+          sourceText: source,
+          translationText: translation,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, `${source} => ${translation}`).toBe(true);
+        expect(res.tier, `${source} => ${translation}`).toBe('accepted');
+        expect(res.issues, `${source} => ${translation}`).toEqual([]);
+      }
+
+      const wrongDecadeModifier = evaluateSectionAcceptance({
+        sourceText: 'Built for 1990s hardware.',
+        translationText: '为 20世纪80年代 硬件打造。',
+        alignmentSource: 'section_marker',
+      });
+      expect(wrongDecadeModifier.accepted).toBe(false);
+      expect(wrongDecadeModifier.tier).toBe('failed');
+      expect(wrongDecadeModifier.issues.map((i) => i.code)).toContain('NUMBER_DROPPED');
+
+      // Explicitly approximate source durations ("about 100s", "over 100s") still allow Chinese approximations while rejecting vague "数百"
+      for (const translationText of ['等待约 100 秒后重试。', '等待 100 秒左右后重试。']) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Wait about 100s before retrying.',
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.issues, translationText).toEqual([]);
+      }
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: 'Wait about 100s before retrying.',
+          translationText: '等待数百秒后重试。',
+          alignmentSource: 'section_marker',
+        }).issues.map((i) => i.code),
+      ).toContain('NUMBER_DROPPED');
+
+      for (const translationText of ['需要 100 多秒。', '需要超过 100 秒。']) {
+        const res = evaluateSectionAcceptance({
+          sourceText: 'Takes over 100s.',
+          translationText,
+          alignmentSource: 'section_marker',
+        });
+        expect(res.accepted, translationText).toBe(true);
+        expect(res.issues, translationText).toEqual([]);
+      }
+      expect(
+        evaluateSectionAcceptance({
+          sourceText: 'Takes over 100s.',
+          translationText: '需要数百秒。',
+          alignmentSource: 'section_marker',
+        }).issues.map((i) => i.code),
+      ).toContain('NUMBER_DROPPED');
+    });
+
+    it('isSoftDegradableFailedOutcome only allows non-empty heuristic mismatches and excludes hard unusable failures', () => {
+      const heuristicFail = evaluateSectionAcceptance({
+        sourceText: 'Workers must never bypass the 90-day audit policy.',
+        translationText: '工作节点会遵循审计策略执行。',
+        alignmentSource: 'section_marker',
+      });
+      expect(heuristicFail.tier).toBe('failed');
+      expect(isSoftDegradableFailedOutcome(heuristicFail, '工作节点会遵循审计策略执行。')).toBe(
+        true,
+      );
+      expect(isSoftDegradableFailedOutcome(heuristicFail, '[[hl]]   [[/hl]]')).toBe(false);
+
+      const emptyFail = evaluateSectionAcceptance({
+        sourceText: 'Workers must never bypass the 90-day audit policy.',
+        translationText: '',
+        alignmentSource: 'section_marker',
+      });
+      expect(isSoftDegradableFailedOutcome(emptyFail, '')).toBe(false);
+
+      const truncatedFail = evaluateSectionAcceptance({
+        sourceText: 'Workers must never bypass the 90-day audit policy.',
+        translationText: '工作节点绝不能绕过 90 天',
+        alignmentSource: 'section_marker',
+        isTruncatedUnclosed: true,
+      });
+      expect(isSoftDegradableFailedOutcome(truncatedFail, '工作节点绝不能绕过 90 天')).toBe(false);
+
+      const echoSrc =
+        'Modern cloud infrastructure enforces strict runtime sandboxing for untrusted workloads.';
+      const echoFail = evaluateSectionAcceptance({
+        sourceText: echoSrc,
+        translationText: echoSrc,
+        alignmentSource: 'section_marker',
+      });
+      expect(isSoftDegradableFailedOutcome(echoFail, echoSrc)).toBe(false);
+
+      const acceptedRes = evaluateSectionAcceptance({
+        sourceText: 'The cluster runs smoothly.',
+        translationText: '集群运行平稳。',
+        alignmentSource: 'section_marker',
+      });
+      expect(isSoftDegradableFailedOutcome(acceptedRes, '集群运行平稳。')).toBe(false);
     });
   });
 });

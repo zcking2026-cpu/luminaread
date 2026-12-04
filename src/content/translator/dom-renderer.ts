@@ -8,9 +8,19 @@ import type {
 import { parseSafeInlineMarkup } from '../../shared/utils/inline-markup';
 import {
   EMBEDDED_MEDIA_SELECTOR,
+  getComposedParentElement,
   getNestingPlacement,
   hasEmbeddedMedia,
   hasOperableInlineControl,
+  isOwnedHiddenNested,
+  isOwnedHiddenSource,
+  isOwnedShadowStyle,
+  markOwnedHiddenNested,
+  markOwnedHiddenSource,
+  markOwnedShadowStyle,
+  unmarkOwnedHiddenNested,
+  unmarkOwnedHiddenSource,
+  unmarkOwnedShadowStyle,
 } from './dom-eligibility';
 import type { RenderTranslationState } from './types';
 
@@ -64,10 +74,141 @@ function isValidNonZeroCssValue(value: string | undefined): boolean {
   return !/^0+(?:\.0+)?(?:[a-z%]+)?$/i.test(trimmed);
 }
 
+interface CapturedSourceTypography {
+  fontSize?: string;
+  lineHeight?: string;
+  fontWeight?: string;
+}
+
+interface ScrollAnchorSnapshot {
+  scrollContainer: HTMLElement | null;
+  anchorEl: HTMLElement;
+  targetOffset: number;
+}
+
+function captureSourceTypography(sourceEl: HTMLElement): CapturedSourceTypography {
+  const cs = window.getComputedStyle(sourceEl);
+  const out: CapturedSourceTypography = {};
+  if (isValidNonZeroCssValue(cs.fontSize)) {
+    out.fontSize = cs.fontSize;
+  }
+  if (isValidNonZeroCssValue(cs.lineHeight)) {
+    out.lineHeight = cs.lineHeight;
+  }
+  const fontWeight = cs.fontWeight?.trim();
+  if (fontWeight) {
+    out.fontWeight = fontWeight;
+  }
+  return out;
+}
+
+function resolveEffectiveModeForBlock(
+  sourceEl: HTMLElement,
+  block: HTMLElement,
+  mode: PageTranslationMode,
+): PreferredPageTranslationMode {
+  const isLoading = block.dataset.lrLoading === 'true';
+  const isStreaming = block.dataset.lrStreaming === 'true';
+  const isError = block.dataset.lrError === 'true';
+  const isProvisional =
+    block.dataset.lrProvisional === 'true' ||
+    block.dataset.lrAcceptanceTier === 'provisional';
+  const isBlockedTier =
+    block.dataset.lrAcceptanceTier === 'failed' ||
+    block.dataset.lrAcceptanceTier === 'legacy_flagged';
+  const isNested = block.parentElement === sourceEl;
+  return mode === 'annotated'
+    ? 'annotated'
+    : mode === 'chinese' &&
+        !isLoading &&
+        !isStreaming &&
+        !isError &&
+        !isProvisional &&
+        !isBlockedTier &&
+        !(hasEmbeddedMedia(sourceEl) && !isNested) &&
+        !hasOperableInlineControl(sourceEl)
+      ? 'chinese'
+      : 'bilingual';
+}
+
+function getWindowScrollY(): number {
+  if (typeof window === 'undefined') return 0;
+  if (typeof window.scrollY === 'number' && Number.isFinite(window.scrollY)) {
+    return window.scrollY;
+  }
+  if (typeof document !== 'undefined') {
+    return document.documentElement?.scrollTop || document.body?.scrollTop || 0;
+  }
+  return 0;
+}
+
+function findScrollContainer(
+  el: HTMLElement,
+  cache: Map<Element, HTMLElement | null>,
+): HTMLElement | null {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return null;
+  }
+  const visited: Element[] = [];
+  let cur: Element | null = getComposedParentElement(el);
+  let found: HTMLElement | null = null;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    if (cache.has(cur)) {
+      found = cache.get(cur) ?? null;
+      break;
+    }
+    visited.push(cur);
+    if (cur instanceof HTMLElement) {
+      const oy = window.getComputedStyle(cur).overflowY?.trim().toLowerCase() ?? '';
+      if (
+        (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+        cur.scrollHeight > cur.clientHeight + 1
+      ) {
+        found = cur;
+        break;
+      }
+    }
+    cur = getComposedParentElement(cur);
+  }
+  for (const node of visited) {
+    cache.set(node, found);
+  }
+  return found;
+}
+
+function scrollInstant(container: HTMLElement | null, nextTop: number): void {
+  const clampedTop = Math.max(0, nextTop);
+  if (container) {
+    if (typeof container.scrollTo === 'function') {
+      try {
+        container.scrollTo({ top: clampedTop, behavior: 'instant' as ScrollBehavior });
+        return;
+      } catch {
+        // Fall through to direct scrollTop assignment
+      }
+    }
+    container.scrollTop = clampedTop;
+    return;
+  }
+  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    try {
+      window.scrollTo({ top: clampedTop, behavior: 'instant' as ScrollBehavior });
+    } catch {
+      // Ignore environments (e.g. jsdom) where window.scrollTo is unimplemented
+    }
+  }
+}
+
 function clearTypographyVars(el: HTMLElement): void {
-  el.style.removeProperty('--lr-source-font-size');
-  el.style.removeProperty('--lr-source-line-height');
-  el.style.removeProperty('--lr-source-font-weight');
+  if (el.style.getPropertyValue('--lr-source-font-size')) {
+    el.style.removeProperty('--lr-source-font-size');
+  }
+  if (el.style.getPropertyValue('--lr-source-line-height')) {
+    el.style.removeProperty('--lr-source-line-height');
+  }
+  if (el.style.getPropertyValue('--lr-source-font-weight')) {
+    el.style.removeProperty('--lr-source-font-weight');
+  }
 }
 
 function applySourceTypographyVar(
@@ -87,7 +228,10 @@ function applySourceTypographyVar(
  * Restores nested Chinese-mode attributes and preserved-media markers on a source element.
  */
 export function clearHiddenNested(el: HTMLElement): void {
-  delete el.dataset.lrHiddenNested;
+  if (isOwnedHiddenNested(el)) {
+    unmarkOwnedHiddenNested(el);
+    delete el.dataset.lrHiddenNested;
+  }
   for (const child of Array.from(el.children)) {
     if (child instanceof HTMLElement && child.dataset.lrPreserveMedia === 'true') {
       delete child.dataset.lrPreserveMedia;
@@ -135,6 +279,7 @@ export function renderInlineHighlightedText(
 
 export const SHADOW_BLOCK_CSS = `
 .lr-bilingual-block {
+  position: relative;
   display: block;
   margin: 0.35em 0 0.85em 0;
   padding: 0.25em 0.65em;
@@ -251,33 +396,111 @@ export const SHADOW_BLOCK_CSS = `
   border-radius: 4px;
   transition: background-color 140ms ease, outline-color 140ms ease;
 }
+.lr-bilingual-block:hover,
+[data-lr-hidden-nested="true"]:hover > .lr-bilingual-block,
+.lr-bilingual-block.lr-pair-active,
+.lr-bilingual-block:focus-within,
+.lr-bilingual-block[data-lr-peeking-source="true"] {
+  z-index: 40;
+}
 .lr-block-controls {
+  position: absolute;
+  left: 0;
+  top: 100%;
+  z-index: 40;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-left: 8px;
-  vertical-align: middle;
+  gap: 4px;
+  margin: 2px 0 0 0;
+  padding: 3px 6px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 23, 42, 0.94);
+  color: #f1f5f9;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  font-style: normal;
+  line-height: 1.3;
+  letter-spacing: normal;
   user-select: none;
-  opacity: 0.56;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(-2px);
+  transition: opacity 120ms ease, transform 120ms ease, visibility 0s linear 120ms;
+}
+.lr-block-controls::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -8px;
+  height: 8px;
+}
+.lr-bilingual-block:hover > .lr-block-controls,
+[data-lr-hidden-nested="true"]:hover > .lr-bilingual-block > .lr-block-controls,
+.lr-bilingual-block.lr-pair-active > .lr-block-controls {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.28);
+  transform: translateY(0);
+  transition: opacity 150ms ease 160ms, transform 150ms ease 160ms, visibility 0s linear 160ms;
+}
+.lr-block-controls:focus-within,
+.lr-bilingual-block:focus-within > .lr-block-controls,
+[data-lr-hidden-nested="true"] > .lr-bilingual-block:focus-within > .lr-block-controls,
+.lr-bilingual-block[data-lr-peeking-source="true"] > .lr-block-controls,
+[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-peeking-source="true"] > .lr-block-controls {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.28);
+  transform: translateY(0);
+  transition: opacity 120ms ease 0ms, transform 120ms ease 0ms, visibility 0s linear 0ms;
+}
+.lr-bilingual-block[data-lr-error="true"] > .lr-block-controls,
+.lr-bilingual-block[data-lr-quality-status="failed"] > .lr-block-controls,
+.lr-bilingual-block[data-lr-quality-status="potential_ambiguity"] > .lr-block-controls,
+.lr-bilingual-block[data-lr-provisional="true"] > .lr-block-controls,
+.lr-bilingual-block[data-lr-acceptance-tier="legacy_flagged"] > .lr-block-controls,
+[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-error="true"] > .lr-block-controls,
+[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-quality-status="failed"] > .lr-block-controls,
+[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-quality-status="potential_ambiguity"] > .lr-block-controls,
+[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-provisional="true"] > .lr-block-controls,
+[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-acceptance-tier="legacy_flagged"] > .lr-block-controls {
+  position: static;
+  margin: 0 0 0 6px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  box-shadow: none;
+  vertical-align: middle;
+  opacity: 0.92;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
   transition: opacity 140ms ease;
 }
-.lr-bilingual-block:hover .lr-block-controls,
-.lr-bilingual-block.lr-pair-active .lr-block-controls,
-.lr-block-controls:focus-within,
-.lr-bilingual-block[data-lr-mode="annotated"] .lr-block-controls,
-.lr-bilingual-block[data-lr-quality-status="user_revised"] .lr-block-controls,
-.lr-bilingual-block[data-lr-peeking-source="true"] .lr-block-controls {
-  opacity: 1;
+.lr-bilingual-block[data-lr-error="true"] > .lr-block-controls::before,
+.lr-bilingual-block[data-lr-quality-status="failed"] > .lr-block-controls::before,
+.lr-bilingual-block[data-lr-quality-status="potential_ambiguity"] > .lr-block-controls::before,
+.lr-bilingual-block[data-lr-provisional="true"] > .lr-block-controls::before,
+.lr-bilingual-block[data-lr-acceptance-tier="legacy_flagged"] > .lr-block-controls::before {
+  display: none;
 }
 .lr-quality-dot {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 0.74em;
+  font-size: 11px;
   line-height: 1.3;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.14);
+  background: rgba(148, 163, 184, 0.18);
   color: inherit;
 }
 .lr-quality-dot::before {
@@ -321,13 +544,13 @@ export const SHADOW_BLOCK_CSS = `
 .lr-semantic-unverified-dot {
   display: inline-flex;
   align-items: center;
-  font-size: 0.72em;
+  font-size: 10.5px;
   line-height: 1.3;
   padding: 1px 5px;
   border-radius: 999px;
-  border: 1px dashed rgba(148, 163, 184, 0.55);
+  border: 1px dashed rgba(148, 163, 184, 0.45);
   color: inherit;
-  opacity: 0.82;
+  opacity: 0.78;
 }
 .lr-semantic-unverified-dot::after {
   content: attr(data-lr-label);
@@ -337,14 +560,15 @@ export const SHADOW_BLOCK_CSS = `
   display: inline-flex;
   align-items: center;
   font: inherit;
-  font-size: 0.74em;
+  font-size: 11px;
   line-height: 1.3;
   padding: 1px 6px;
   border-radius: 4px;
-  border: 1px solid rgba(148, 163, 184, 0.42);
-  background: transparent;
+  border: 1px solid rgba(148, 163, 184, 0.36);
+  background: rgba(255, 255, 255, 0.04);
   color: inherit;
   cursor: pointer;
+  visibility: visible;
 }
 .lr-peek-source-btn::after,
 .lr-block-action-btn::after {
@@ -352,12 +576,17 @@ export const SHADOW_BLOCK_CSS = `
 }
 .lr-peek-source-btn:hover,
 .lr-block-action-btn:hover {
-  background: rgba(125, 166, 146, 0.14);
-  border-color: rgba(125, 166, 146, 0.7);
+  background: rgba(125, 166, 146, 0.24);
+  border-color: rgba(125, 166, 146, 0.8);
+}
+.lr-peek-source-btn:focus-visible,
+.lr-block-action-btn:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 1px;
 }
 .lr-peek-source-btn[aria-pressed="true"] {
-  background: rgba(16, 124, 102, 0.16);
-  border-color: rgba(16, 124, 102, 0.75);
+  background: rgba(16, 124, 102, 0.32);
+  border-color: rgba(45, 212, 191, 0.75);
 }
 [data-lr-peeking-source="true"]:not(.lr-bilingual-block) {
   background-color: rgba(234, 179, 8, 0.09);
@@ -390,6 +619,13 @@ export const SHADOW_BLOCK_CSS = `
   padding: 0;
   border: none;
 }
+td[data-lr-hidden-nested="true"]:not(:has(> img, > picture, > video, > audio, > figure, > iframe, > canvas, > [data-lr-preserve-media="true"])) > .lr-bilingual-block[data-lr-mode="chinese"],
+th[data-lr-hidden-nested="true"]:not(:has(> img, > picture, > video, > audio, > figure, > iframe, > canvas, > [data-lr-preserve-media="true"])) > .lr-bilingual-block[data-lr-mode="chinese"],
+[role="gridcell"][data-lr-hidden-nested="true"]:not(:has(> img, > picture, > video, > audio, > figure, > iframe, > canvas, > [data-lr-preserve-media="true"])) > .lr-bilingual-block[data-lr-mode="chinese"],
+[role="rowheader"][data-lr-hidden-nested="true"]:not(:has(> img, > picture, > video, > audio, > figure, > iframe, > canvas, > [data-lr-preserve-media="true"])) > .lr-bilingual-block[data-lr-mode="chinese"],
+[role="columnheader"][data-lr-hidden-nested="true"]:not(:has(> img, > picture, > video, > audio, > figure, > iframe, > canvas, > [data-lr-preserve-media="true"])) > .lr-bilingual-block[data-lr-mode="chinese"] {
+  display: block;
+}
 `.trim();
 
 export interface DomRendererOptions {
@@ -410,6 +646,7 @@ export interface DomRendererOptions {
   onRequestBlockRevision?: (sourceEl: HTMLElement) => void;
   onRequestBlockErrorReport?: (sourceEl: HTMLElement) => void;
   onBlockRemoved?: (sourceEl: HTMLElement) => void;
+  runWithOwnDomMutation?: <T>(fn: () => T) => T;
 }
 
 interface HoverPairBinding {
@@ -430,6 +667,7 @@ export class DomRenderer {
   private readonly sourceShadowRoot = new Map<HTMLElement, ShadowRoot>();
   private readonly hoverBindings = new Map<HTMLElement, HoverPairBinding>();
   private readonly peekingSources = new Set<HTMLElement>();
+  private readonly ownedPeekingSources = new WeakSet<HTMLElement>();
   private style: BilingualStyle;
   private highlightKeyPoints: boolean;
   private readonly requireTrustedRetryEvents: boolean;
@@ -447,6 +685,7 @@ export class DomRenderer {
   private readonly onRequestBlockRevision?: (sourceEl: HTMLElement) => void;
   private readonly onRequestBlockErrorReport?: (sourceEl: HTMLElement) => void;
   private readonly onBlockRemoved?: (sourceEl: HTMLElement) => void;
+  private readonly runWithOwnDomMutation?: <T>(fn: () => T) => T;
 
   constructor(options: DomRendererOptions) {
     this.style = options.style;
@@ -458,6 +697,11 @@ export class DomRenderer {
     this.onRequestBlockRevision = options.onRequestBlockRevision;
     this.onRequestBlockErrorReport = options.onRequestBlockErrorReport;
     this.onBlockRemoved = options.onBlockRemoved;
+    this.runWithOwnDomMutation = options.runWithOwnDomMutation;
+  }
+
+  private withOwnDomMutation<T>(fn: () => T): T {
+    return this.runWithOwnDomMutation ? this.runWithOwnDomMutation(fn) : fn();
   }
 
   getBlock(sourceEl: HTMLElement): HTMLElement | undefined {
@@ -491,8 +735,28 @@ export class DomRenderer {
     }
   }
 
+  private setHiddenSource(el: HTMLElement): void {
+    markOwnedHiddenSource(el);
+    el.dataset.lrHiddenSource = 'true';
+  }
+
+  private clearHiddenSource(el: HTMLElement): void {
+    if (isOwnedHiddenSource(el)) {
+      unmarkOwnedHiddenSource(el);
+      delete el.dataset.lrHiddenSource;
+    }
+  }
+
+  private isOwnHiddenState(el: HTMLElement): boolean {
+    return (
+      (isOwnedHiddenSource(el) && el.dataset.lrHiddenSource === 'true') ||
+      (isOwnedHiddenNested(el) && el.dataset.lrHiddenNested === 'true')
+    );
+  }
+
   private applyHiddenNestedState(sourceEl: HTMLElement): void {
-    delete sourceEl.dataset.lrHiddenSource;
+    this.clearHiddenSource(sourceEl);
+    markOwnedHiddenNested(sourceEl);
     sourceEl.dataset.lrHiddenNested = 'true';
     const containsMedia = hasEmbeddedMedia(sourceEl);
     for (const child of Array.from(sourceEl.children)) {
@@ -513,7 +777,10 @@ export class DomRenderer {
 
   private clearPeekState(sourceEl: HTMLElement, block?: HTMLElement): void {
     this.peekingSources.delete(sourceEl);
-    delete sourceEl.dataset.lrPeekingSource;
+    if (this.ownedPeekingSources.has(sourceEl)) {
+      this.ownedPeekingSources.delete(sourceEl);
+      delete sourceEl.dataset.lrPeekingSource;
+    }
     if (block) {
       delete block.dataset.lrPeekingSource;
       const peekBtn = block.querySelector<HTMLElement>('.lr-peek-source-btn');
@@ -528,42 +795,47 @@ export class DomRenderer {
 
   private togglePeekSource(sourceEl: HTMLElement, block: HTMLElement): void {
     if (block.dataset.lrMode !== 'chinese') return;
-    const isNested = block.parentElement === sourceEl;
-    const isCurrentlyPeeking = this.peekingSources.has(sourceEl);
-    const peekBtn = block.querySelector<HTMLElement>('.lr-peek-source-btn');
+    this.withOwnDomMutation(() => {
+      const isNested = block.parentElement === sourceEl;
+      const isCurrentlyPeeking = this.peekingSources.has(sourceEl);
+      const peekBtn = block.querySelector<HTMLElement>('.lr-peek-source-btn');
 
-    if (isCurrentlyPeeking) {
-      this.peekingSources.delete(sourceEl);
-      delete sourceEl.dataset.lrPeekingSource;
-      delete block.dataset.lrPeekingSource;
-      if (isNested) {
-        this.applyHiddenNestedState(sourceEl);
-      } else {
-        clearHiddenNested(sourceEl);
-        sourceEl.dataset.lrHiddenSource = 'true';
+      if (isCurrentlyPeeking) {
+        this.peekingSources.delete(sourceEl);
+        this.ownedPeekingSources.delete(sourceEl);
+        delete sourceEl.dataset.lrPeekingSource;
+        delete block.dataset.lrPeekingSource;
+        if (isNested) {
+          this.applyHiddenNestedState(sourceEl);
+        } else {
+          clearHiddenNested(sourceEl);
+          this.setHiddenSource(sourceEl);
+        }
+        if (peekBtn) {
+          peekBtn.setAttribute('aria-pressed', 'false');
+          peekBtn.title = '临时查看原文';
+          peekBtn.setAttribute('aria-label', '临时查看原文');
+          peekBtn.dataset.lrLabel = '原文';
+        }
+        return;
+      }
+
+      this.peekingSources.add(sourceEl);
+      this.ownedPeekingSources.add(sourceEl);
+      sourceEl.dataset.lrPeekingSource = 'true';
+      block.dataset.lrPeekingSource = 'true';
+      this.clearHiddenSource(sourceEl);
+      if (isNested && isOwnedHiddenNested(sourceEl)) {
+        unmarkOwnedHiddenNested(sourceEl);
+        delete sourceEl.dataset.lrHiddenNested;
       }
       if (peekBtn) {
-        peekBtn.setAttribute('aria-pressed', 'false');
-        peekBtn.title = '临时查看原文';
-        peekBtn.setAttribute('aria-label', '临时查看原文');
-        peekBtn.dataset.lrLabel = '原文';
+        peekBtn.setAttribute('aria-pressed', 'true');
+        peekBtn.title = '隐藏原文';
+        peekBtn.setAttribute('aria-label', '隐藏原文');
+        peekBtn.dataset.lrLabel = '收起原文';
       }
-      return;
-    }
-
-    this.peekingSources.add(sourceEl);
-    sourceEl.dataset.lrPeekingSource = 'true';
-    block.dataset.lrPeekingSource = 'true';
-    delete sourceEl.dataset.lrHiddenSource;
-    if (isNested) {
-      delete sourceEl.dataset.lrHiddenNested;
-    }
-    if (peekBtn) {
-      peekBtn.setAttribute('aria-pressed', 'true');
-      peekBtn.title = '隐藏原文';
-      peekBtn.setAttribute('aria-label', '隐藏原文');
-      peekBtn.dataset.lrLabel = '收起原文';
-    }
+    });
   }
 
   private syncPeekButton(
@@ -682,22 +954,26 @@ export class DomRenderer {
       block,
       hadClassAttrBeforePair: sourceEl.hasAttribute('class'),
       onEnter: () => {
-        if (!sourceEl.classList.contains('lr-pair-active')) {
-          binding.hadClassAttrBeforePair = sourceEl.hasAttribute('class');
-        }
-        sourceEl.classList.add('lr-pair-active');
-        block.classList.add('lr-pair-active');
+        this.withOwnDomMutation(() => {
+          if (!sourceEl.classList.contains('lr-pair-active')) {
+            binding.hadClassAttrBeforePair = sourceEl.hasAttribute('class');
+          }
+          sourceEl.classList.add('lr-pair-active');
+          block.classList.add('lr-pair-active');
+        });
       },
       onLeave: (ev: PointerEvent) => {
         const next = ev.relatedTarget;
         if (next instanceof Node && (sourceEl.contains(next) || block.contains(next))) {
           return;
         }
-        sourceEl.classList.remove('lr-pair-active');
-        if (!binding.hadClassAttrBeforePair && sourceEl.getAttribute('class') === '') {
-          sourceEl.removeAttribute('class');
-        }
-        block.classList.remove('lr-pair-active');
+        this.withOwnDomMutation(() => {
+          sourceEl.classList.remove('lr-pair-active');
+          if (!binding.hadClassAttrBeforePair && sourceEl.getAttribute('class') === '') {
+            sourceEl.removeAttribute('class');
+          }
+          block.classList.remove('lr-pair-active');
+        });
       },
     };
 
@@ -723,30 +999,158 @@ export class DomRenderer {
     this.hoverBindings.delete(sourceEl);
   }
 
-  applyModeToBlock(sourceEl: HTMLElement, block: HTMLElement, mode: PageTranslationMode): void {
-    const isLoading = block.dataset.lrLoading === 'true';
-    const isStreaming = block.dataset.lrStreaming === 'true';
-    const isError = block.dataset.lrError === 'true';
-    const isProvisional =
-      block.dataset.lrProvisional === 'true' ||
-      block.dataset.lrAcceptanceTier === 'provisional';
-    const isBlockedTier =
-      block.dataset.lrAcceptanceTier === 'failed' ||
-      block.dataset.lrAcceptanceTier === 'legacy_flagged';
+  private captureScrollAnchors(
+    entries: Array<[HTMLElement, HTMLElement]>,
+    mode: PageTranslationMode,
+    effectiveModes: Map<HTMLElement, PreferredPageTranslationMode>,
+  ): ScrollAnchorSnapshot[] {
+    if (entries.length === 0 || typeof window === 'undefined') return [];
+
+    const scrollContainerCache = new Map<Element, HTMLElement | null>();
+    const containerRectCache = new Map<HTMLElement, DOMRect>();
+    const viewportHeight = window.innerHeight > 0 ? window.innerHeight : 800;
+
+    type SurfaceCandidate = {
+      bestInView: { snapshot: ScrollAnchorSnapshot; pairTop: number } | null;
+      bestSpanningTop: { snapshot: ScrollAnchorSnapshot; pairTop: number } | null;
+    };
+    const perSurface = new Map<HTMLElement | null, SurfaceCandidate>();
+
+    for (const [sourceEl, block] of entries) {
+      if (!sourceEl.isConnected || !block.isConnected) continue;
+      if (
+        typeof sourceEl.getBoundingClientRect !== 'function' ||
+        typeof block.getBoundingClientRect !== 'function'
+      ) {
+        continue;
+      }
+
+      const scrollContainer = findScrollContainer(block, scrollContainerCache);
+      const currentScrollTop = scrollContainer ? scrollContainer.scrollTop : getWindowScrollY();
+      if (currentScrollTop <= 2) {
+        continue;
+      }
+
+      let viewTop = 0;
+      let viewBottom = viewportHeight;
+      let scTop = 0;
+      if (scrollContainer) {
+        if (typeof scrollContainer.getBoundingClientRect !== 'function') {
+          continue;
+        }
+        let scRect = containerRectCache.get(scrollContainer);
+        if (!scRect) {
+          scRect = scrollContainer.getBoundingClientRect();
+          containerRectCache.set(scrollContainer, scRect);
+        }
+        viewTop = Math.max(0, scRect.top);
+        viewBottom = Math.min(viewportHeight, scRect.bottom);
+        if (scRect.height <= 0 || viewBottom <= viewTop + 1) {
+          continue;
+        }
+        scTop = scRect.top;
+      }
+
+      const sourceRect = sourceEl.getBoundingClientRect();
+      const blockRect = block.getBoundingClientRect();
+      const sourceVisible =
+        sourceRect.height > 0 && sourceRect.bottom > viewTop + 1 && sourceRect.top < viewBottom;
+      const blockVisible =
+        blockRect.height > 0 && blockRect.bottom > viewTop + 1 && blockRect.top < viewBottom;
+      if (!sourceVisible && !blockVisible) {
+        continue;
+      }
+
+      const pairTop =
+        sourceVisible && blockVisible
+          ? Math.min(sourceRect.top, blockRect.top)
+          : sourceVisible
+            ? sourceRect.top
+            : blockRect.top;
+
+      const isNested = block.parentElement === sourceEl;
+      const nextEffective = effectiveModes.get(sourceEl) ?? resolveEffectiveModeForBlock(sourceEl, block, mode);
+
+      let anchorEl: HTMLElement = block;
+      let targetTop = blockVisible ? blockRect.top : sourceRect.top;
+
+      if (nextEffective === 'chinese') {
+        if (isNested) {
+          anchorEl = sourceEl;
+          targetTop = sourceVisible ? sourceRect.top : blockRect.top;
+        } else {
+          anchorEl = block;
+          targetTop =
+            sourceVisible && sourceRect.top >= viewTop - 8 ? sourceRect.top : blockRect.top;
+        }
+      } else if (
+        !isNested &&
+        isOwnedHiddenSource(sourceEl) &&
+        sourceEl.dataset.lrHiddenSource === 'true' &&
+        blockVisible &&
+        blockRect.top >= viewTop - 8
+      ) {
+        anchorEl = sourceEl;
+        targetTop = blockRect.top;
+      } else if (!isNested && sourceVisible && sourceRect.top >= viewTop - 8) {
+        anchorEl = sourceEl;
+        targetTop = sourceRect.top;
+      } else if (isNested && sourceVisible) {
+        anchorEl = sourceEl;
+        targetTop = sourceRect.top;
+      }
+
+      const snapshot: ScrollAnchorSnapshot = {
+        scrollContainer,
+        anchorEl,
+        targetOffset: scrollContainer ? targetTop - scTop : targetTop,
+      };
+
+      let surface = perSurface.get(scrollContainer);
+      if (!surface) {
+        surface = { bestInView: null, bestSpanningTop: null };
+        perSurface.set(scrollContainer, surface);
+      }
+
+      if (pairTop >= viewTop - 8) {
+        if (!surface.bestInView || pairTop < surface.bestInView.pairTop) {
+          surface.bestInView = { snapshot, pairTop };
+        }
+      } else if (!surface.bestSpanningTop || pairTop > surface.bestSpanningTop.pairTop) {
+        surface.bestSpanningTop = { snapshot, pairTop };
+      }
+    }
+
+    const snapshots: ScrollAnchorSnapshot[] = [];
+    const windowCandidate = perSurface.get(null);
+    if (windowCandidate) {
+      const winner = windowCandidate.bestInView?.snapshot ?? windowCandidate.bestSpanningTop?.snapshot;
+      if (winner) {
+        snapshots.push(winner);
+      }
+    }
+    for (const [container, candidate] of perSurface.entries()) {
+      if (container === null) continue;
+      const winner = candidate.bestInView?.snapshot ?? candidate.bestSpanningTop?.snapshot;
+      if (winner) {
+        snapshots.push(winner);
+      }
+    }
+    return snapshots;
+  }
+
+  private applyModeToBlockInternal(
+    sourceEl: HTMLElement,
+    block: HTMLElement,
+    mode: PageTranslationMode,
+    precomputed?: {
+      effectiveMode: PreferredPageTranslationMode;
+      typography?: CapturedSourceTypography;
+    },
+  ): void {
     const isNested = block.parentElement === sourceEl;
-    const effectiveMode: PreferredPageTranslationMode =
-      mode === 'annotated'
-        ? 'annotated'
-        : mode === 'chinese' &&
-            !isLoading &&
-            !isStreaming &&
-            !isError &&
-            !isProvisional &&
-            !isBlockedTier &&
-            !(hasEmbeddedMedia(sourceEl) && !isNested) &&
-            !hasOperableInlineControl(sourceEl)
-          ? 'chinese'
-          : 'bilingual';
+    const effectiveMode =
+      precomputed?.effectiveMode ?? resolveEffectiveModeForBlock(sourceEl, block, mode);
 
     block.dataset.lrMode = effectiveMode;
     block.dataset.lrTag = sourceEl.tagName.toLowerCase();
@@ -754,38 +1158,42 @@ export class DomRenderer {
 
     if (effectiveMode === 'chinese') {
       if (this.peekingSources.has(sourceEl)) {
-        delete sourceEl.dataset.lrHiddenSource;
-        if (isNested) {
+        this.clearHiddenSource(sourceEl);
+        if (isNested && isOwnedHiddenNested(sourceEl)) {
+          unmarkOwnedHiddenNested(sourceEl);
           delete sourceEl.dataset.lrHiddenNested;
         }
+        this.ownedPeekingSources.add(sourceEl);
         sourceEl.dataset.lrPeekingSource = 'true';
         block.dataset.lrPeekingSource = 'true';
       } else {
-        if (
-          sourceEl.dataset.lrHiddenSource !== 'true' &&
-          sourceEl.dataset.lrHiddenNested !== 'true'
-        ) {
-          const cs = window.getComputedStyle(sourceEl);
-          if (isValidNonZeroCssValue(cs.fontSize)) {
-            applySourceTypographyVar(block, sourceEl, isNested, '--lr-source-font-size', cs.fontSize);
+        if (!this.isOwnHiddenState(sourceEl)) {
+          const typography = precomputed?.typography ?? captureSourceTypography(sourceEl);
+          if (typography.fontSize) {
+            applySourceTypographyVar(
+              block,
+              sourceEl,
+              isNested,
+              '--lr-source-font-size',
+              typography.fontSize,
+            );
           }
-          if (isValidNonZeroCssValue(cs.lineHeight)) {
+          if (typography.lineHeight) {
             applySourceTypographyVar(
               block,
               sourceEl,
               isNested,
               '--lr-source-line-height',
-              cs.lineHeight,
+              typography.lineHeight,
             );
           }
-          const fontWeight = cs.fontWeight?.trim();
-          if (fontWeight) {
+          if (typography.fontWeight) {
             applySourceTypographyVar(
               block,
               sourceEl,
               isNested,
               '--lr-source-font-weight',
-              fontWeight,
+              typography.fontWeight,
             );
           }
         }
@@ -794,12 +1202,12 @@ export class DomRenderer {
           this.applyHiddenNestedState(sourceEl);
         } else {
           clearHiddenNested(sourceEl);
-          sourceEl.dataset.lrHiddenSource = 'true';
+          this.setHiddenSource(sourceEl);
         }
       }
     } else {
       this.clearPeekState(sourceEl, block);
-      delete sourceEl.dataset.lrHiddenSource;
+      this.clearHiddenSource(sourceEl);
       clearHiddenNested(sourceEl);
       clearTypographyVars(block);
     }
@@ -807,10 +1215,66 @@ export class DomRenderer {
     this.syncPeekButton(sourceEl, block, effectiveMode);
   }
 
+  applyModeToBlock(sourceEl: HTMLElement, block: HTMLElement, mode: PageTranslationMode): void {
+    const effectiveMode = resolveEffectiveModeForBlock(sourceEl, block, mode);
+    const needsTypography =
+      effectiveMode === 'chinese' &&
+      !this.peekingSources.has(sourceEl) &&
+      !this.isOwnHiddenState(sourceEl);
+    const typography = needsTypography ? captureSourceTypography(sourceEl) : undefined;
+    this.withOwnDomMutation(() => {
+      this.applyModeToBlockInternal(sourceEl, block, mode, { effectiveMode, typography });
+    });
+  }
+
   applyModeToAll(mode: PageTranslationMode): void {
-    for (const [sourceEl, block] of this.injectedBySource.entries()) {
-      this.clearPeekState(sourceEl, block);
-      this.applyModeToBlock(sourceEl, block, mode);
+    const entries = Array.from(this.injectedBySource.entries());
+    if (entries.length === 0) return;
+
+    // Phase 1 (READ-ONLY): resolve effective modes, capture scroll anchors, and snapshot source
+    // typography BEFORE any DOM mutation so Chromium performs 0 interleaved forced reflows.
+    const effectiveModes = new Map<HTMLElement, PreferredPageTranslationMode>();
+    const capturedTypography = new Map<HTMLElement, CapturedSourceTypography>();
+    for (const [sourceEl, block] of entries) {
+      const effectiveMode = resolveEffectiveModeForBlock(sourceEl, block, mode);
+      effectiveModes.set(sourceEl, effectiveMode);
+      if (effectiveMode === 'chinese' && !this.isOwnHiddenState(sourceEl)) {
+        capturedTypography.set(sourceEl, captureSourceTypography(sourceEl));
+      }
+    }
+    const scrollAnchors = this.captureScrollAnchors(entries, mode, effectiveModes);
+
+    // Phase 2 (WRITE-ONLY): apply all DOM/dataset/style updates in one batch while suppressing
+    // self-triggered MutationObserver revalidation storms.
+    this.withOwnDomMutation(() => {
+      for (const [sourceEl, block] of entries) {
+        this.clearPeekState(sourceEl, block);
+        this.applyModeToBlockInternal(sourceEl, block, mode, {
+          effectiveMode: effectiveModes.get(sourceEl) ?? 'bilingual',
+          typography: capturedTypography.get(sourceEl),
+        });
+      }
+    });
+
+    // Phase 3 (INSTANT SCROLL LOCK): compensate window first, then each visible inner scroll surface,
+    // synchronously before the browser paints a single frame so reading position never jumps.
+    for (const anchor of scrollAnchors) {
+      if (!anchor.anchorEl.isConnected) continue;
+      if (anchor.scrollContainer && !anchor.scrollContainer.isConnected) continue;
+      const afterRect = anchor.anchorEl.getBoundingClientRect();
+      if (afterRect.height <= 0) continue;
+      let afterOffset = afterRect.top;
+      if (anchor.scrollContainer) {
+        const scRect = anchor.scrollContainer.getBoundingClientRect();
+        if (scRect.height <= 0) continue;
+        afterOffset -= scRect.top;
+      }
+      const delta = afterOffset - anchor.targetOffset;
+      if (Math.abs(delta) <= 0.5) continue;
+      const currentTop = anchor.scrollContainer
+        ? anchor.scrollContainer.scrollTop
+        : getWindowScrollY();
+      scrollInstant(anchor.scrollContainer, currentTop + delta);
     }
   }
 
@@ -951,19 +1415,22 @@ export class DomRenderer {
 
   private ensureShadowStyle(shadowRoot: ShadowRoot): void {
     const existing = this.ownedShadowStyles.get(shadowRoot);
-    if (existing && existing.isConnected && existing.getRootNode() === shadowRoot) {
+    if (
+      existing &&
+      existing.isConnected &&
+      existing.getRootNode() === shadowRoot &&
+      isOwnedShadowStyle(existing)
+    ) {
       return;
     }
-    const existingDomStyle = shadowRoot.querySelector<HTMLStyleElement>(
-      'style[data-lr-shadow-style="true"]',
-    );
-    if (existingDomStyle) {
-      this.ownedShadowStyles.set(shadowRoot, existingDomStyle);
-      return;
+    if (existing) {
+      unmarkOwnedShadowStyle(existing);
+      this.ownedShadowStyles.delete(shadowRoot);
     }
     const styleEl = document.createElement('style');
     styleEl.dataset.lrShadowStyle = 'true';
     styleEl.textContent = SHADOW_BLOCK_CSS;
+    markOwnedShadowStyle(styleEl);
     shadowRoot.appendChild(styleEl);
     this.ownedShadowStyles.set(shadowRoot, styleEl);
   }
@@ -971,13 +1438,9 @@ export class DomRenderer {
   private removeShadowStyle(shadowRoot: ShadowRoot): void {
     const owned = this.ownedShadowStyles.get(shadowRoot);
     if (owned) {
+      unmarkOwnedShadowStyle(owned);
       owned.remove();
       this.ownedShadowStyles.delete(shadowRoot);
-    }
-    for (const stray of Array.from(
-      shadowRoot.querySelectorAll('style[data-lr-shadow-style="true"]'),
-    )) {
-      stray.remove();
     }
   }
 
@@ -1000,100 +1463,8 @@ export class DomRenderer {
     state: RenderTranslationStateWithProvenance,
     mode: PageTranslationMode,
   ): void {
-    const rootNode = sourceEl.getRootNode();
-    if (typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot) {
-      this.ensureShadowStyle(rootNode);
-      this.sourceShadowRoot.set(sourceEl, rootNode);
-    } else {
-      this.sourceShadowRoot.delete(sourceEl);
-    }
     const placement = getNestingPlacement(sourceEl);
-    const desiredTag = placement.phrasingNest ? 'SPAN' : 'DIV';
-    let block = this.injectedBySource.get(sourceEl);
-    if (block && block.tagName.toUpperCase() !== desiredTag) {
-      this.detachHoverPairing(sourceEl);
-      block.remove();
-      block = undefined;
-    }
-    if (!block) {
-      block = document.createElement(placement.phrasingNest ? 'span' : 'div');
-      block.className = 'lr-bilingual-block';
-      block.dataset.lrStyle = this.style;
-      block.dataset.lrHighlights = this.highlightKeyPoints ? 'on' : 'off';
-      block.setAttribute('lang', 'zh-CN');
-      this.injectedBySource.set(sourceEl, block);
-    } else {
-      block.dataset.lrHighlights = this.highlightKeyPoints ? 'on' : 'off';
-    }
-    this.clearPeekState(sourceEl, block);
-    this.attachHoverPairing(sourceEl, block);
-
-    if (placement.styledCard) {
-      block.dataset.lrNestedCard = 'true';
-    } else {
-      delete block.dataset.lrNestedCard;
-    }
-    const needsAttach =
-      !block.isConnected ||
-      (placement.nest
-        ? block.parentElement !== sourceEl
-        : block.previousElementSibling !== sourceEl);
-    if (needsAttach) {
-      if (placement.nest) {
-        sourceEl.appendChild(block);
-      } else {
-        sourceEl.insertAdjacentElement('afterend', block);
-      }
-    }
-    this.syncMirroredSlotAttribute(sourceEl);
-    block.dataset.lrLoading = state.loading ? 'true' : 'false';
-    block.dataset.lrStreaming = state.streaming ? 'true' : 'false';
-    block.dataset.lrError = state.isError ? 'true' : 'false';
-    if (state.provisional) {
-      block.dataset.lrProvisional = 'true';
-    } else {
-      delete block.dataset.lrProvisional;
-    }
-    if (state.acceptanceTier) {
-      block.dataset.lrAcceptanceTier = state.acceptanceTier;
-    } else {
-      delete block.dataset.lrAcceptanceTier;
-    }
     const resolvedStatus = resolveQualityStatus(state);
-    if (resolvedStatus) {
-      block.dataset.lrQualityStatus = resolvedStatus;
-      block.dataset.lrQualityLabel = QUALITY_STATUS_LABELS[resolvedStatus];
-    } else {
-      delete block.dataset.lrQualityStatus;
-      delete block.dataset.lrQualityLabel;
-    }
-    if (state.conciseFallback) {
-      block.dataset.lrConciseFallback = 'true';
-    } else {
-      delete block.dataset.lrConciseFallback;
-    }
-    if (state.loading || state.isError) {
-      delete block.dataset.lrEffectiveStyle;
-      delete block.dataset.lrProviderFingerprint;
-    } else if (!state.streaming) {
-      if (state.effectiveStyle && VALID_TRANSLATION_STYLES.has(state.effectiveStyle)) {
-        block.dataset.lrEffectiveStyle = state.effectiveStyle;
-      } else if (state.qualityStatus !== 'user_revised') {
-        delete block.dataset.lrEffectiveStyle;
-      }
-      const trimmedFp = state.providerFingerprint?.trim();
-      if (trimmedFp) {
-        block.dataset.lrProviderFingerprint = trimmedFp;
-      } else if (state.qualityStatus !== 'user_revised') {
-        delete block.dataset.lrProviderFingerprint;
-      }
-    }
-    renderInlineHighlightedText(block, text, {
-      enableHighlights: state.enableHighlights ?? true,
-      streaming: state.streaming,
-    });
-    this.appendBlockActions(block, state);
-    this.appendBlockControls(sourceEl, block, state, resolvedStatus);
     const canSeedGlossary =
       !state.loading &&
       !state.streaming &&
@@ -1102,37 +1473,148 @@ export class DomRenderer {
       state.acceptanceTier !== 'provisional' &&
       state.acceptanceTier !== 'failed' &&
       state.acceptanceTier !== 'legacy_flagged';
+
+    this.withOwnDomMutation(() => {
+      const rootNode = sourceEl.getRootNode();
+      if (typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot) {
+        this.ensureShadowStyle(rootNode);
+        this.sourceShadowRoot.set(sourceEl, rootNode);
+      } else {
+        this.sourceShadowRoot.delete(sourceEl);
+      }
+      const desiredTag = placement.phrasingNest ? 'SPAN' : 'DIV';
+      let block = this.injectedBySource.get(sourceEl);
+      if (block && block.tagName.toUpperCase() !== desiredTag) {
+        this.detachHoverPairing(sourceEl);
+        block.remove();
+        block = undefined;
+      }
+      if (!block) {
+        block = document.createElement(placement.phrasingNest ? 'span' : 'div');
+        block.className = 'lr-bilingual-block';
+        block.dataset.lrStyle = this.style;
+        block.dataset.lrHighlights = this.highlightKeyPoints ? 'on' : 'off';
+        block.setAttribute('lang', 'zh-CN');
+        this.injectedBySource.set(sourceEl, block);
+      } else {
+        block.dataset.lrHighlights = this.highlightKeyPoints ? 'on' : 'off';
+      }
+      this.clearPeekState(sourceEl, block);
+      this.attachHoverPairing(sourceEl, block);
+
+      if (placement.styledCard) {
+        block.dataset.lrNestedCard = 'true';
+      } else {
+        delete block.dataset.lrNestedCard;
+      }
+      const needsAttach =
+        !block.isConnected ||
+        (placement.nest
+          ? block.parentElement !== sourceEl
+          : block.previousElementSibling !== sourceEl);
+      if (needsAttach) {
+        if (placement.nest) {
+          sourceEl.appendChild(block);
+        } else {
+          sourceEl.insertAdjacentElement('afterend', block);
+        }
+      }
+      this.syncMirroredSlotAttribute(sourceEl);
+      block.dataset.lrLoading = state.loading ? 'true' : 'false';
+      block.dataset.lrStreaming = state.streaming ? 'true' : 'false';
+      block.dataset.lrError = state.isError ? 'true' : 'false';
+      if (state.provisional) {
+        block.dataset.lrProvisional = 'true';
+      } else {
+        delete block.dataset.lrProvisional;
+      }
+      if (state.acceptanceTier) {
+        block.dataset.lrAcceptanceTier = state.acceptanceTier;
+      } else {
+        delete block.dataset.lrAcceptanceTier;
+      }
+      if (resolvedStatus) {
+        block.dataset.lrQualityStatus = resolvedStatus;
+        block.dataset.lrQualityLabel = QUALITY_STATUS_LABELS[resolvedStatus];
+      } else {
+        delete block.dataset.lrQualityStatus;
+        delete block.dataset.lrQualityLabel;
+      }
+      if (state.conciseFallback) {
+        block.dataset.lrConciseFallback = 'true';
+      } else {
+        delete block.dataset.lrConciseFallback;
+      }
+      if (state.loading || state.isError) {
+        delete block.dataset.lrEffectiveStyle;
+        delete block.dataset.lrProviderFingerprint;
+      } else if (!state.streaming) {
+        if (state.effectiveStyle && VALID_TRANSLATION_STYLES.has(state.effectiveStyle)) {
+          block.dataset.lrEffectiveStyle = state.effectiveStyle;
+        } else if (state.qualityStatus !== 'user_revised') {
+          delete block.dataset.lrEffectiveStyle;
+        }
+        const trimmedFp = state.providerFingerprint?.trim();
+        if (trimmedFp) {
+          block.dataset.lrProviderFingerprint = trimmedFp;
+        } else if (state.qualityStatus !== 'user_revised') {
+          delete block.dataset.lrProviderFingerprint;
+        }
+      }
+      renderInlineHighlightedText(block, text, {
+        enableHighlights: state.enableHighlights ?? true,
+        streaming: state.streaming,
+      });
+      this.appendBlockActions(block, state);
+      this.appendBlockControls(sourceEl, block, state, resolvedStatus);
+      this.applyModeToBlock(sourceEl, block, mode);
+    });
+
     if (canSeedGlossary) {
       this.onFinalizedRender?.(text);
     }
-    this.applyModeToBlock(sourceEl, block, mode);
     this.onRenderedTranslation?.(sourceEl, text, {
       ...state,
       ...(resolvedStatus ? { qualityStatus: resolvedStatus } : {}),
     });
   }
 
+  private cleanupOwnedLeftoverAttributes(leftover: HTMLElement): void {
+    if (isOwnedHiddenSource(leftover)) {
+      this.clearHiddenSource(leftover);
+    }
+    if (isOwnedHiddenNested(leftover)) {
+      clearHiddenNested(leftover);
+    }
+    if (this.ownedPeekingSources.has(leftover)) {
+      this.ownedPeekingSources.delete(leftover);
+      delete leftover.dataset.lrPeekingSource;
+    }
+  }
+
   removeBlockAndResetSource(sourceEl: HTMLElement): void {
-    const existing = this.injectedBySource.get(sourceEl);
-    const trackedRoot = this.sourceShadowRoot.get(sourceEl);
-    const existingRoot = existing?.getRootNode();
-    const shadowRoot =
-      trackedRoot ??
-      (typeof ShadowRoot !== 'undefined' && existingRoot instanceof ShadowRoot
-        ? existingRoot
-        : undefined);
-    this.detachHoverPairing(sourceEl);
-    this.clearPeekState(sourceEl, existing);
-    if (existing) {
-      existing.remove();
-      this.injectedBySource.delete(sourceEl);
-    }
-    this.sourceShadowRoot.delete(sourceEl);
-    delete sourceEl.dataset.lrHiddenSource;
-    clearHiddenNested(sourceEl);
-    if (shadowRoot && !this.hasAnyTrackedBlockInShadowRoot(shadowRoot)) {
-      this.removeShadowStyle(shadowRoot);
-    }
+    this.withOwnDomMutation(() => {
+      const existing = this.injectedBySource.get(sourceEl);
+      const trackedRoot = this.sourceShadowRoot.get(sourceEl);
+      const existingRoot = existing?.getRootNode();
+      const shadowRoot =
+        trackedRoot ??
+        (typeof ShadowRoot !== 'undefined' && existingRoot instanceof ShadowRoot
+          ? existingRoot
+          : undefined);
+      this.detachHoverPairing(sourceEl);
+      this.clearPeekState(sourceEl, existing);
+      if (existing) {
+        existing.remove();
+        this.injectedBySource.delete(sourceEl);
+      }
+      this.sourceShadowRoot.delete(sourceEl);
+      this.clearHiddenSource(sourceEl);
+      clearHiddenNested(sourceEl);
+      if (shadowRoot && !this.hasAnyTrackedBlockInShadowRoot(shadowRoot)) {
+        this.removeShadowStyle(shadowRoot);
+      }
+    });
     this.onBlockRemoved?.(sourceEl);
   }
 
@@ -1148,7 +1630,7 @@ export class DomRenderer {
         block.remove();
         this.injectedBySource.delete(sourceEl);
         this.sourceShadowRoot.delete(sourceEl);
-        delete sourceEl.dataset.lrHiddenSource;
+        this.clearHiddenSource(sourceEl);
         clearHiddenNested(sourceEl);
         this.onBlockRemoved?.(sourceEl);
       }
@@ -1167,9 +1649,7 @@ export class DomRenderer {
         '[data-lr-hidden-source], [data-lr-hidden-nested], [data-lr-peeking-source]',
       ),
     )) {
-      delete leftover.dataset.lrHiddenSource;
-      delete leftover.dataset.lrPeekingSource;
-      clearHiddenNested(leftover);
+      this.cleanupOwnedLeftoverAttributes(leftover);
     }
     this.removeShadowStyle(shadowRoot);
   }
@@ -1191,7 +1671,7 @@ export class DomRenderer {
       this.detachHoverPairing(sourceEl);
       this.clearPeekState(sourceEl, block);
       block.remove();
-      delete sourceEl.dataset.lrHiddenSource;
+      this.clearHiddenSource(sourceEl);
       clearHiddenNested(sourceEl);
     }
     this.injectedBySource.clear();
@@ -1205,9 +1685,7 @@ export class DomRenderer {
     for (const leftover of document.querySelectorAll<HTMLElement>(
       '[data-lr-hidden-source], [data-lr-hidden-nested], [data-lr-peeking-source]',
     )) {
-      delete leftover.dataset.lrHiddenSource;
-      delete leftover.dataset.lrPeekingSource;
-      clearHiddenNested(leftover);
+      this.cleanupOwnedLeftoverAttributes(leftover);
     }
 
     for (const shadowRoot of trackedShadowRoots) {
@@ -1224,9 +1702,7 @@ export class DomRenderer {
           '[data-lr-hidden-source], [data-lr-hidden-nested], [data-lr-peeking-source]',
         ),
       )) {
-        delete leftover.dataset.lrHiddenSource;
-        delete leftover.dataset.lrPeekingSource;
-        clearHiddenNested(leftover);
+        this.cleanupOwnedLeftoverAttributes(leftover);
       }
       this.removeShadowStyle(shadowRoot);
     }

@@ -1223,4 +1223,167 @@ describe('batch-recovery & unified acceptance pipeline', () => {
       recoveredOutcomes: {},
     });
   });
+
+  it('Scheme A: soft-degrades post-recovery non-empty heuristic mismatches to provisional (displayable, non-cached) while still hard-failing empty/untranslated-echo outputs', async () => {
+    const pageUrl = 'https://example.com/scheme-a-soft-degrade';
+    const src1 = 'The cluster runs smoothly across regions.';
+    const src2 = 'Workers must never bypass the 90-day audit policy.';
+    const src3 =
+      'Modern cloud infrastructure enforces strict runtime sandboxing for untrusted workloads.';
+
+    const fetchMock = vi
+      .fn()
+      // Primary stream: P1 accepted, P2 drops negation + 90-day (non-empty Chinese), P3 echoes English verbatim
+      .mockResolvedValueOnce(
+        makeSseResponse(
+          [
+            '<<<P1>>>\n集群在多个区域内平稳运行。\n',
+            '<<<P2>>>\n工作节点会遵循审计策略执行。\n',
+            `<<<P3>>>\n${src3}`,
+          ],
+          {
+            finishReason: 'stop',
+            includeDone: true,
+            usage: { prompt_tokens: 45, completion_tokens: 30, total_tokens: 75 },
+          },
+        ),
+      );
+    // Note: 2/3 sections failed (> 50% threshold), so single-round recovery is skipped — testing terminal delivery directly
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mock = createMockPort();
+    attachStreamPort(mock.port);
+    mock.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: [src1, src2, src3],
+      pageTitle: 'Scheme A Soft Degrade Page',
+      pageUrl,
+    });
+
+    await vi.waitFor(() => {
+      expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    const done = mock.posted.find((e) => e.type === 'DONE') as Extract<
+      StreamEvent,
+      { type: 'DONE' }
+    >;
+
+    // P1: accepted; P2: soft-degraded to provisional preserving non-empty Chinese text; P3: UNTRANSLATED_ECHO stays hard failed ('')
+    expect(done.payload.translations).toEqual([
+      '集群在多个区域内平稳运行。',
+      '工作节点会遵循审计策略执行。',
+      '',
+    ]);
+    expect(done.payload.translationAcceptanceTiers).toEqual(['accepted', 'provisional', 'failed']);
+    expect(done.payload.translationQualityStatuses).toEqual([
+      'structure_passed',
+      'potential_ambiguity',
+      'failed',
+    ]);
+
+    // Final BATCH_PROGRESS for P2 keeps Chinese text with provisional: true (never wiped to '')
+    const p2ProgressEvents = mock.posted.filter(
+      (e): e is Extract<StreamEvent, { type: 'BATCH_PROGRESS' }> =>
+        e.type === 'BATCH_PROGRESS' && e.index === 1 && e.done === true,
+    );
+    const lastP2 = p2ProgressEvents[p2ProgressEvents.length - 1];
+    expect(lastP2).toMatchObject({
+      text: '工作节点会遵循审计策略执行。',
+      provisional: true,
+      acceptanceTier: 'provisional',
+      qualityStatus: 'potential_ambiguity',
+    });
+
+    // Neither P2 (soft-degraded provisional) nor P3 (hard failed) may pollute IDB cache!
+    const cached = await getPageScopedCachedTranslations({
+      pageUrl,
+      provider: DEFAULT_SETTINGS.primaryProvider,
+      texts: [src1, src2, src3],
+      restrictToPageKeys: true,
+    });
+    expect(cached.translations).toEqual({ 0: '集群在多个区域内平稳运行。' });
+  });
+
+  it('Scheme A: executes single-round recovery for <=50% failed sections and soft-degrades post-recovery heuristic mismatches to provisional', async () => {
+    const pageUrl = 'https://example.com/scheme-a-post-recovery-soft-degrade';
+    const src1 = 'The cluster runs smoothly across regions.';
+    const src2 = 'Workers must never bypass the 90-day audit policy.';
+
+    const fetchMock = vi
+      .fn()
+      // Primary stream: P1 accepted, P2 drops negation + 90-day (non-empty Chinese) -> 1/2 (50% <= threshold)
+      .mockResolvedValueOnce(
+        makeSseResponse(
+          [
+            '<<<P1>>>\n集群在多个区域内平稳运行。\n',
+            '<<<P2>>>\n工作节点会遵循审计策略执行。\n',
+          ],
+          {
+            finishReason: 'stop',
+            includeDone: true,
+            usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+          },
+        ),
+      )
+      // Recovery call: returns non-empty Chinese that still drops negation + 90-day
+      .mockResolvedValueOnce(
+        makeJsonChatResponse('<<<P1>>>\n工作节点必须遵循审计策略。', {
+          prompt_tokens: 22,
+          completion_tokens: 12,
+          total_tokens: 34,
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mock = createMockPort();
+    attachStreamPort(mock.port);
+    mock.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: [src1, src2],
+      pageTitle: 'Scheme A Post-Recovery Soft Degrade Page',
+      pageUrl,
+    });
+
+    await vi.waitFor(() => {
+      expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const done = mock.posted.find((e) => e.type === 'DONE') as Extract<
+      StreamEvent,
+      { type: 'DONE' }
+    >;
+
+    expect(done.payload.translations).toEqual([
+      '集群在多个区域内平稳运行。',
+      '工作节点会遵循审计策略执行。',
+    ]);
+    expect(done.payload.translationAcceptanceTiers).toEqual(['accepted', 'provisional']);
+    expect(done.payload.translationQualityStatuses).toEqual([
+      'structure_passed',
+      'potential_ambiguity',
+    ]);
+
+    const p2ProgressEvents = mock.posted.filter(
+      (e): e is Extract<StreamEvent, { type: 'BATCH_PROGRESS' }> =>
+        e.type === 'BATCH_PROGRESS' && e.index === 1 && e.done === true,
+    );
+    const lastP2 = p2ProgressEvents[p2ProgressEvents.length - 1];
+    expect(lastP2).toMatchObject({
+      text: '工作节点会遵循审计策略执行。',
+      provisional: true,
+      acceptanceTier: 'provisional',
+      qualityStatus: 'potential_ambiguity',
+    });
+
+    const cached = await getPageScopedCachedTranslations({
+      pageUrl,
+      provider: DEFAULT_SETTINGS.primaryProvider,
+      texts: [src1, src2],
+      restrictToPageKeys: true,
+    });
+    expect(cached.translations).toEqual({ 0: '集群在多个区域内平稳运行。' });
+  });
 });

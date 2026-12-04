@@ -327,8 +327,358 @@ const CHINESE_SMALL_NUMERALS: Readonly<Record<number, readonly string[]>> = {
   10: ['十'],
 };
 
+const CHINESE_DIGIT_CHARS = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'] as const;
+
+function buildChineseIntegerRepresentations(n: number): readonly string[] {
+  if (!Number.isInteger(n) || n < 1 || n > 999) return [];
+  if (n <= 10) {
+    return CHINESE_SMALL_NUMERALS[n] ?? [];
+  }
+  if (n < 100) {
+    const tens = Math.floor(n / 10);
+    const ones = n % 10;
+    if (tens === 1) {
+      return [`十${CHINESE_DIGIT_CHARS[ones]}`];
+    }
+    if (ones === 0) {
+      return [`${CHINESE_DIGIT_CHARS[tens]}十`];
+    }
+    return [`${CHINESE_DIGIT_CHARS[tens]}十${CHINESE_DIGIT_CHARS[ones]}`];
+  }
+  const hundreds = Math.floor(n / 100);
+  const rem = n % 100;
+  const hPrefixes = hundreds === 2 ? ['两百', '二百'] : [`${CHINESE_DIGIT_CHARS[hundreds]}百`];
+  if (rem === 0) {
+    return hPrefixes;
+  }
+  const results: string[] = [];
+  if (rem < 10) {
+    const onesChar = CHINESE_DIGIT_CHARS[rem];
+    for (const h of hPrefixes) {
+      results.push(`${h}零${onesChar}`, `${h}〇${onesChar}`);
+    }
+    return results;
+  }
+  const tens = Math.floor(rem / 10);
+  const ones = rem % 10;
+  const tensChar = CHINESE_DIGIT_CHARS[tens];
+  if (ones === 0) {
+    for (const h of hPrefixes) {
+      results.push(`${h}${tensChar}十`, `${h}${tensChar}`);
+      if (tens === 1) {
+        results.push(`${h}十`);
+      }
+    }
+    return results;
+  }
+  const onesChar = CHINESE_DIGIT_CHARS[ones];
+  for (const h of hPrefixes) {
+    results.push(`${h}${tensChar}十${onesChar}`);
+    if (tens === 1) {
+      results.push(`${h}十${onesChar}`);
+    }
+  }
+  return results;
+}
+
+const FOUR_DIGIT_DECADE_RAW_REGEX = /^(?:1\d|20)\d0s$/;
+const EXACT_SECONDS_PRE_APPROX_GUARD =
+  '(?<!(?:大约|大概|约莫|约[有需为]|将近|差不多|[~～≈])\\s*)(?<!(?<![节预合契违签解履续邀特简隐制条公盟规])约\\s*)';
+const EXACT_SECONDS_APPROX_SUFFIX_ALT =
+  '\\s*(?:[多余来几]|左右|上下|年代)|\\s*(?:秒钟?|(?:sec(?:onds?)?|s)(?![A-Za-z0-9_]))\\s*(?:左右|上下|多|余)';
+
+function isFourDigitDecadeAnchor(anchor: {
+  raw: string;
+  normalized: string;
+  value: number;
+  isPercent: boolean;
+}): boolean {
+  return (
+    !anchor.isPercent &&
+    anchor.value >= 0 &&
+    FOUR_DIGIT_DECADE_RAW_REGEX.test(anchor.raw) &&
+    anchor.normalized !== anchor.raw &&
+    !anchor.normalized.endsWith('sec')
+  );
+}
+
+function isExactSecondsAnchor(anchor: {
+  raw: string;
+  normalized: string;
+  value: number;
+  isPercent: boolean;
+}): boolean {
+  return !anchor.isPercent && anchor.value >= 0 && anchor.normalized.endsWith('sec');
+}
+
+const CHINESE_CENTURY_TO_INT: ReadonlyMap<string, number> = (() => {
+  const map = new Map<string, number>();
+  for (let n = 1; n <= 99; n += 1) {
+    for (const repr of buildChineseIntegerRepresentations(n)) {
+      // Exclude '两' (e.g. "两世纪" denotes duration, not "2nd century")
+      if (repr.includes('两')) continue;
+      map.set(repr, n);
+    }
+  }
+  return map;
+})();
+
+interface DecadeMatchSpan {
+  start: number;
+  end: number;
+  explicitCentury: boolean;
+}
+
+interface ExtractedCenturyPrefix {
+  century: number;
+  matchLength: number;
+}
+
+function spansOverlap(a: DecadeMatchSpan, b: DecadeMatchSpan): boolean {
+  return a.start < b.end && b.start < a.end;
+}
+
+function extractCenturyFromPrefix(prefix: string): ExtractedCenturyPrefix | null {
+  // Contemporary 21st-century reference convention:
+  // "上世纪" / "上个世纪" / "上一世纪" = 20th century (1900s..1990s),
+  // "本世纪" / "这世纪" / "这个世纪" / "这一世纪" = 21st century (2000s..2090s).
+  // Checked before Chinese numerals so "上一世纪" / "这一世纪" are not misread as "一世纪" (1st century).
+  const prevRelativeMatch = prefix.match(/上\s*(?:一个?|个)?\s*世纪\s*(?:[的之]\s*)?$/);
+  if (prevRelativeMatch) {
+    return { century: 20, matchLength: prevRelativeMatch[0].length };
+  }
+  const currRelativeMatch = prefix.match(/(?:本|这\s*(?:一个?|个)?)\s*世纪\s*(?:[的之]\s*)?$/);
+  if (currRelativeMatch) {
+    return { century: 21, matchLength: currRelativeMatch[0].length };
+  }
+  const numCenturyMatch = prefix.match(/(\d+)\s*世纪\s*(?:[的之]\s*)?$/);
+  if (numCenturyMatch) {
+    return { century: Number(numCenturyMatch[1]), matchLength: numCenturyMatch[0].length };
+  }
+  const cnCenturyMatch = prefix.match(/([一二三四五六七八九十百]{1,4})\s*世纪\s*(?:[的之]\s*)?$/);
+  if (cnCenturyMatch) {
+    const parsed = CHINESE_CENTURY_TO_INT.get(cnCenturyMatch[1]);
+    return { century: parsed ?? -1, matchLength: cnCenturyMatch[0].length };
+  }
+  return null;
+}
+
+function findDecadeMatchesInTranslation(
+  translation: string,
+  decadeRaw: string,
+): DecadeMatchSpan[] {
+  const decadeMatch = decadeRaw.match(/^((?:1\d|20)(\d)0)s$/);
+  if (!decadeMatch) return [];
+  const fullYear = Number(decadeMatch[1]);
+  const expectedCentury = Math.floor(fullYear / 100) + 1;
+  const tensDigit = Number(decadeMatch[2]);
+  const twoDigit = `${tensDigit}0`;
+  const expectedCenturyCn = buildChineseIntegerRepresentations(expectedCentury);
+
+  const candidates: DecadeMatchSpan[] = [];
+  const addMatchesFromRegex = (regex: RegExp, inherentExplicitCentury: boolean): void => {
+    for (const m of translation.matchAll(regex)) {
+      const mStart = m.index ?? 0;
+      const mEnd = mStart + m[0].length;
+      const prefix = translation.slice(Math.max(0, mStart - 16), mStart);
+      const centuryPrefix = extractCenturyFromPrefix(prefix);
+      if (centuryPrefix !== null && centuryPrefix.century !== expectedCentury) {
+        continue;
+      }
+      candidates.push({
+        start: centuryPrefix !== null ? mStart - centuryPrefix.matchLength : mStart,
+        end: mEnd,
+        explicitCentury: inherentExplicitCentury || centuryPrefix !== null,
+      });
+    }
+  };
+
+  // Match full 4-digit Arabic decade forms (e.g. "1990年代", "1990 年代", "1990s", "1990's", "1990’s")
+  const fourDigitDecadeRegex = new RegExp(
+    `(?<!\\d)${decadeMatch[1]}\\s*(?:年代|['’]?s(?![A-Za-z0-9_]))`,
+    'gi',
+  );
+  addMatchesFromRegex(fourDigitDecadeRegex, true);
+
+  // Match two-digit Arabic decade forms (e.g. "20世纪90年代末", "上世纪90年代", "90年代", "'90s", "90s")
+  const twoDigitDecadeRegex = new RegExp(
+    `(?<!\\d)${twoDigit}\\s*(?:年代|['’]?s(?![A-Za-z0-9_]))`,
+    'gi',
+  );
+  addMatchesFromRegex(twoDigitDecadeRegex, false);
+
+  // Match full 4-digit Chinese digit decade (e.g. "一九九零年代", "一九九〇年代")
+  const fullYearDigits = decadeMatch[1]
+    .split('')
+    .map((d) => (d === '0' ? '[零〇]' : CHINESE_DIGIT_CHARS[Number(d)]))
+    .join('');
+  const fullYearCnDecadeRegex = new RegExp(
+    `(?<![零〇一二两三四五六七八九十百千万亿])${fullYearDigits}\\s*年代`,
+    'g',
+  );
+  addMatchesFromRegex(fullYearCnDecadeRegex, true);
+
+  if (tensDigit >= 2) {
+    const cnTen = CHINESE_DIGIT_CHARS[tensDigit];
+    // e.g. "九十年代", "20世纪九十年代末", "上世纪九十年代", "九零年代", "九〇年代"
+    const cnDecadeRegex = new RegExp(
+      `(?<![零〇一二两三四五六七八九十百千万亿])${cnTen}(?:十|[零〇])\\s*年代`,
+      'g',
+    );
+    addMatchesFromRegex(cnDecadeRegex, false);
+  } else if (tensDigit === 1) {
+    const cnTens10Regex = /(?<![零〇一二两三四五六七八九十百千万亿])(?:一[零〇]|一?十)\s*年代/g;
+    addMatchesFromRegex(cnTens10Regex, false);
+  } else {
+    // tensDigit === 0 (e.g. 2000s -> "零零年代", "21世纪初", "二十一世纪初", "本世纪初", "千禧年代", "两千年代")
+    const cnZeroDecadeRegex = /(?<![零〇一二两三四五六七八九十百千万亿])[零〇]{2}\s*年代/g;
+    addMatchesFromRegex(cnZeroDecadeRegex, false);
+
+    const centuryAlts = [String(expectedCentury), ...expectedCenturyCn].map(escapeRegExp).join('|');
+    const centuryEarlyRegex = new RegExp(
+      `(?<![零〇一二两三四五六七八九十百千万亿\\d])(?:${centuryAlts})\\s*世纪\\s*(?:初期|初)`,
+      'g',
+    );
+    for (const m of translation.matchAll(centuryEarlyRegex)) {
+      const start = m.index ?? 0;
+      candidates.push({
+        start,
+        end: start + m[0].length,
+        explicitCentury: true,
+      });
+    }
+
+    if (expectedCentury === 20) {
+      const prevCenturyEarlyRegex = /上\s*(?:一个?|个)?\s*世纪\s*(?:初期|初)/g;
+      for (const m of translation.matchAll(prevCenturyEarlyRegex)) {
+        const start = m.index ?? 0;
+        candidates.push({
+          start,
+          end: start + m[0].length,
+          explicitCentury: true,
+        });
+      }
+    } else if (expectedCentury === 21) {
+      const currCenturyEarlyRegex = /(?:本|这\s*(?:一个?|个)?)\s*世纪\s*(?:初期|初)/g;
+      for (const m of translation.matchAll(currCenturyEarlyRegex)) {
+        const start = m.index ?? 0;
+        candidates.push({
+          start,
+          end: start + m[0].length,
+          explicitCentury: true,
+        });
+      }
+    }
+
+    if (fullYear === 2000) {
+      const cnMillenniumDecadeRegex =
+        /(?<![零〇一二两三四五六七八九十百千万亿])(?:千禧|两千|二千)\s*年代/g;
+      addMatchesFromRegex(cnMillenniumDecadeRegex, true);
+    }
+  }
+
+  if (candidates.length <= 1) {
+    return candidates;
+  }
+
+  // Deduplicate overlapping candidate spans for the same anchor,
+  // preferring explicitCentury: true and longer spans.
+  candidates.sort((a, b) => {
+    if (a.explicitCentury !== b.explicitCentury) {
+      return a.explicitCentury ? -1 : 1;
+    }
+    const lenDiff = b.end - b.start - (a.end - a.start);
+    if (lenDiff !== 0) return lenDiff;
+    return a.start - b.start;
+  });
+
+  const deduped: DecadeMatchSpan[] = [];
+  for (const cand of candidates) {
+    if (!deduped.some((existing) => spansOverlap(existing, cand))) {
+      deduped.push(cand);
+    }
+  }
+  deduped.sort((a, b) => a.start - b.start);
+  return deduped;
+}
+
+function matchDecadeInTranslation(translation: string, decadeRaw: string): boolean {
+  return findDecadeMatchesInTranslation(translation, decadeRaw).length > 0;
+}
+
+function findUnmatchedDecadeAnchors<T extends { raw: string }>(
+  translation: string,
+  group: readonly T[],
+): T[] {
+  const candidatesByAnchor = group.map((anchor) =>
+    findDecadeMatchesInTranslation(translation, anchor.raw).sort((a, b) => {
+      if (a.explicitCentury !== b.explicitCentury) {
+        return a.explicitCentury ? -1 : 1;
+      }
+      return a.start - b.start;
+    }),
+  );
+
+  // Map overlapping spans to shared slots so two anchors cannot claim the same occurrence.
+  const slotSpans: DecadeMatchSpan[] = [];
+  const anchorEdges: number[][] = candidatesByAnchor.map((spans) => {
+    const edges: number[] = [];
+    for (const span of spans) {
+      let slotIdx = slotSpans.findIndex((existing) => spansOverlap(existing, span));
+      if (slotIdx === -1) {
+        slotIdx = slotSpans.length;
+        slotSpans.push(span);
+      }
+      if (!edges.includes(slotIdx)) {
+        edges.push(slotIdx);
+      }
+    }
+    return edges;
+  });
+
+  // Prefer matching anchors with explicit-century spans first, then more constrained anchors.
+  const anchorOrder = group
+    .map((_, idx) => idx)
+    .sort((a, b) => {
+      const aHasExplicit = candidatesByAnchor[a].some((s) => s.explicitCentury);
+      const bHasExplicit = candidatesByAnchor[b].some((s) => s.explicitCentury);
+      if (aHasExplicit !== bHasExplicit) return aHasExplicit ? -1 : 1;
+      return candidatesByAnchor[a].length - candidatesByAnchor[b].length;
+    });
+
+  // Maximum-cardinality bipartite matching (Kuhn's augmenting path algorithm)
+  const slotOwner = new Array<number>(slotSpans.length).fill(-1);
+  const matchedAnchor = new Array<boolean>(group.length).fill(false);
+
+  const tryAugment = (anchorIdx: number, visitedSlots: Set<number>): boolean => {
+    for (const slotIdx of anchorEdges[anchorIdx]) {
+      if (visitedSlots.has(slotIdx)) continue;
+      visitedSlots.add(slotIdx);
+      if (slotOwner[slotIdx] === -1 || tryAugment(slotOwner[slotIdx], visitedSlots)) {
+        slotOwner[slotIdx] = anchorIdx;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const anchorIdx of anchorOrder) {
+    if (tryAugment(anchorIdx, new Set<number>())) {
+      matchedAnchor[anchorIdx] = true;
+    }
+  }
+
+  const unmatched: T[] = [];
+  for (let i = 0; i < group.length; i += 1) {
+    if (!matchedAnchor[i]) {
+      unmatched.push(group[i]);
+    }
+  }
+  return unmatched;
+}
+
 const CHINESE_NEGATION_SCRUB_REGEX =
-  /(?:非常|未来|特别|分别|区别|类别|级别|别人|个别|各别|辨别|识别|告别|临别|派别|性别|绝对|绝佳|绝妙|绝美|是非|未知|无条件|无限|无穷|无尽|无关|无意|无数|无非|免费)/g;
+  /(?:非常|未来|特别|分别|区别|类别|级别|别人|个别|各别|辨别|识别|告别|临别|派别|性别|绝对|绝佳|绝妙|绝美|是非|无数)/g;
 
 const SOURCE_LEXICAL_NEGATION_SCRUBS: ReadonlyArray<{
   sourcePattern: RegExp;
@@ -347,7 +697,7 @@ const SOURCE_LEXICAL_NEGATION_SCRUBS: ReadonlyArray<{
 ];
 
 const CHINESE_NEGATION_REGEX =
-  /(?:不|没|没有|无|未|非|别|勿|禁|绝|不得|不能|无法|无需|不再|切勿|禁止|拒绝|不可|失效|不予|防止|避免|免于|排除|零|否|并非|从未|毫不|均不|决不|绝不|无须|未能|不会|并不|切忌|杜绝|严禁|免除|以免)/;
+  /(?:不|没|没有|无|未|非|别|勿|禁|绝|不得|不能|无法|无需|不再|切勿|禁止|拒绝|不可|失效|不予|防止|避免|免于|排除|零|否|并非|从未|毫不|均不|决不|绝不|无须|未能|不会|并不|切忌|杜绝|严禁|免除|以免|阻止|拦截|屏蔽|封禁|停用|弃用|废止|废弃|阻断|制止|驳回|缺乏|缺少|缺失|免受|规避|鲜有|罕见)/;
 
 const CHINESE_CONDITIONAL_SCRUB_REGEX =
   /(?:若干|刚才|人才|天才|口才|方才|才华|才干|无条件|毫无条件|不设条件|无论(?:在)?什么情况下|无论任何情况下)/g;
@@ -375,6 +725,12 @@ const NON_NEGATING_IDIOM_PATTERNS: readonly RegExp[] = [
   /\bnone\s+other\s+than\b/gi,
   /\bnothing\s+short\s+of\b/gi,
   /\bnothing\s+but\b/gi,
+  /\bnothing\s+more\s+than\b/gi,
+  /\bnothing\s+less\s+than\b/gi,
+  /\bnothing\s+other\s+than\b/gi,
+  /\bnot\s+(?:merely|simply|solely)\b/gi,
+  /\bno\s+(?:small|stranger\s+to|big\s+deal|surprise|secret)\b/gi,
+  /\bfor\s+nothing\b/gi,
   /\byes\s*(?:\/|\bor\b)\s*no\b/gi,
   /\bno\.\s*\d+\b/gi,
   /\bwhether\b[^.!?\n]{0,80}\bor\s+not\b/gi,
@@ -998,13 +1354,28 @@ function extractNumbers(
   const seen = new Set<string>();
   const masked = maskSpans(sourceText, excludeSpans);
 
+  const localMaskSpans: TextSpan[] = [];
+  const twentyFourSevenRegex = /(?<![A-Za-z0-9./-])24\s*\/\s*7(?![A-Za-z0-9/-]|\.\d)/g;
+  for (const match of masked.matchAll(twentyFourSevenRegex)) {
+    const start = match.index ?? -1;
+    if (start < 0) continue;
+    localMaskSpans.push({ start, end: start + match[0].length });
+    const dedupeKey = '24/7|24/7';
+    if (!seen.has(dedupeKey)) {
+      seen.add(dedupeKey);
+      numbers.push({ raw: '24/7', normalized: '24/7', value: 24, isPercent: false });
+    }
+  }
+  const maskedForTokens =
+    localMaskSpans.length > 0 ? maskSpans(masked, localMaskSpans) : masked;
+
   // Match numbers with optional attached minus sign, optional currency symbol, commas/decimals,
   // and optional % or unit/multiplier. Never allow whitespace between '-' and digits so ranges
   // like "10 - 20" parse as positive numbers.
   const tokenRegex =
     /(?<![A-Za-z0-9_.])(-)?(?:([$€£¥])\s*)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(%)?(k|K|M|B|ms|s|m|h|d|KB|MB|GB|TB|KiB|MiB|GiB|px|em|rem|Hz|kHz|MHz|GHz|fps|x|st|nd|rd|th)?(?![A-Za-z0-9_])/g;
 
-  for (const match of masked.matchAll(tokenRegex)) {
+  for (const match of maskedForTokens.matchAll(tokenRegex)) {
     const start = match.index ?? -1;
     if (start < 0) continue;
 
@@ -1013,8 +1384,8 @@ function extractNumbers(
     if (/^0[xX]/.test(fullMatch)) continue;
 
     // Skip digits attached to a letter-hyphen identifier prefix like "UTF-8" or "SHA-256"
-    const prevChar = start > 0 ? masked[start - 1] : '';
-    if (!match[1] && prevChar === '-' && start >= 2 && /[A-Za-z]/.test(masked[start - 2])) {
+    const prevChar = start > 0 ? maskedForTokens[start - 1] : '';
+    if (!match[1] && prevChar === '-' && start >= 2 && /[A-Za-z]/.test(maskedForTokens[start - 2])) {
       continue;
     }
 
@@ -1032,7 +1403,11 @@ function extractNumbers(
 
     // If followed directly by '.' and another digit (e.g. partial dotted tuple), skip
     const endPos = start + fullMatch.length;
-    if (endPos < masked.length && masked[endPos] === '.' && /\d/.test(masked[endPos + 1] ?? '')) {
+    if (
+      endPos < maskedForTokens.length &&
+      maskedForTokens[endPos] === '.' &&
+      /\d/.test(maskedForTokens[endPos + 1] ?? '')
+    ) {
       continue;
     }
 
@@ -1043,8 +1418,69 @@ function extractNumbers(
     const isPercent = percentSign === '%';
     let multiplier = 1;
     let keepSuffixInRaw = isPercent;
+    const cleanIntPart = intPart.replace(/,/g, '');
+    const beforeToken = maskedForTokens.slice(Math.max(0, start - 32), start);
+    const afterTokenLong = maskedForTokens.slice(endPos, endPos + 40);
+    const isFollowedByOf = /^\s+of\b/i.test(afterTokenLong);
+    const isFourDigitYearCandidate = /^(?:1\d|20)\d0$/.test(intPart);
+    const isPrecededByDecadeContext =
+      /\b(?:the|early|mid|late|by|since|from|during)\s*-?\s*$/i.test(beforeToken);
+    const isStrongPrecedingDurationCue =
+      /\b(?:(?:wait(?:ing|ed)?|sleep(?:ing|t)?|paus(?:e|ing|ed))(?:\s+for)?|timeout(?:\s*(?:of|is|=|:))?|delay(?:\s*(?:of|is|=|:))?|takes?|took|lasts?|lasted|runs?|ran|within|every)\s*$/i.test(
+        beforeToken,
+      );
+    const isGenericPrecedingDurationPrep =
+      /\b(?:for|after|under|over|about|around|up\s+to|in)\s*$/i.test(beforeToken);
+    const isPrecededByApproxDurationCue =
+      /(?:\b(?:about|around|over|approximately|approx\.?|roughly|nearly)\s*|[~≈]\s*)$/i.test(
+        beforeToken,
+      );
+    const isPrecededByDurationCue = isFourDigitYearCandidate
+      ? isStrongPrecedingDurationCue
+      : isStrongPrecedingDurationCue || isGenericPrecedingDurationPrep;
+    const isFollowedByDurationNoun = /^\s+(?:timeout|delay|window|interval|ttl)\b/i.test(
+      afterTokenLong,
+    );
+    const isFollowedByDurationAdverb = /^\s+(?:before|after|later|ago)\b/i.test(afterTokenLong);
+    const isFollowedByDurationOf =
+      /^\s+of\s+(?:inactivity|idle|silence|delay|latency|downtime|uptime|waiting|polling|backoff|timeout|cooldown|sleep|pause|audio|video|recording|playback|runtime|execution)\b/i.test(
+        afterTokenLong,
+      );
+    const isClearDurationSeconds =
+      !sign &&
+      !currency &&
+      !fracPart &&
+      !isPercent &&
+      suffix === 's' &&
+      ((isPrecededByDurationCue && !isFollowedByOf) ||
+        isFollowedByDurationNoun ||
+        (isFollowedByDurationAdverb && !isPrecededByDecadeContext) ||
+        isFollowedByDurationOf);
+    const isExactDurationSeconds = isClearDurationSeconds && !isPrecededByApproxDurationCue;
+    const isApproxPluralQuantifier =
+      !isClearDurationSeconds &&
+      !sign &&
+      !currency &&
+      !fracPart &&
+      !isPercent &&
+      suffix === 's' &&
+      (cleanIntPart === '100' ||
+        (cleanIntPart === '10' && isFollowedByOf) ||
+        (cleanIntPart === '1000' && (isFollowedByOf || !isPrecededByDecadeContext)));
+    const isFourDigitDecade =
+      !isClearDurationSeconds &&
+      !isApproxPluralQuantifier &&
+      !sign &&
+      !currency &&
+      !fracPart &&
+      !isPercent &&
+      isFourDigitYearCandidate &&
+      (suffix === 's' ||
+        (!suffix && /^['’]s(?![A-Za-z0-9_])/.test(maskedForTokens.slice(endPos, endPos + 3))));
 
-    if (!isPercent && suffix) {
+    if (isFourDigitDecade || isApproxPluralQuantifier || isExactDurationSeconds) {
+      keepSuffixInRaw = true;
+    } else if (!isPercent && suffix) {
       if (suffix === 'k' || suffix === 'K') {
         multiplier = 1_000;
         keepSuffixInRaw = true;
@@ -1060,10 +1496,23 @@ function extractNumbers(
 
     value *= multiplier;
     const rawCore = `${sign}${intPart}${fracPart ? `.${fracPart}` : ''}`;
-    const raw = keepSuffixInRaw ? `${rawCore}${percentSign || suffix}` : rawCore;
+    const raw =
+      isFourDigitDecade || isExactDurationSeconds
+        ? `${rawCore}s`
+        : isApproxPluralQuantifier
+          ? `${cleanIntPart}s`
+          : keepSuffixInRaw
+            ? `${rawCore}${percentSign || suffix}`
+            : rawCore;
     const normalizedCore =
       multiplier > 1 ? String(value) : normalizeDecimalString(rawCore);
-    const normalized = isPercent ? `${normalizedCore}%` : normalizedCore;
+    const normalized = isPercent
+      ? `${normalizedCore}%`
+      : isExactDurationSeconds
+        ? `${normalizedCore}sec`
+        : isApproxPluralQuantifier
+          ? `${cleanIntPart}s`
+          : normalizedCore;
 
     const dedupeKey = `${normalized}|${raw}`;
     if (seen.has(dedupeKey)) continue;
@@ -1340,6 +1789,30 @@ export function getAcceptancePermissions(tier: AcceptanceTier): SectionAcceptanc
         canSeedContext: false,
       };
   }
+}
+
+const HARD_UNUSABLE_FAILURE_CODES: ReadonlySet<QualityIssueCode> = new Set<QualityIssueCode>([
+  'EMPTY_TRANSLATION',
+  'TRUNCATED_UNCLOSED',
+  'UNTRANSLATED_ECHO',
+]);
+
+/**
+ * Returns true when a post-recovery `failed` section still carries non-empty translated text
+ * and failed only on heuristic fact/negation/terminology checks rather than hard unusable
+ * failure modes (`EMPTY_TRANSLATION`, `TRUNCATED_UNCLOSED`, `UNTRANSLATED_ECHO`).
+ */
+export function isSoftDegradableFailedOutcome(
+  result: SectionAcceptanceResult,
+  translationText: string,
+): boolean {
+  if (result.tier !== 'failed') return false;
+  const visible = stripSafeInlineMarkup(translationText, { enableHighlights: true }).trim();
+  if (visible.length === 0) return false;
+  if (result.issues.length === 0) return false;
+  return !result.issues.some(
+    (issue) => issue.severity === 'blocking' && HARD_UNUSABLE_FAILURE_CODES.has(issue.code),
+  );
 }
 
 export function extractFactAnchors(sourceText: string): TranslationFactAnchors {
@@ -1629,6 +2102,7 @@ function matchChineseMultiplier(
   divisor: number,
   unitChar: string,
   allowSmallChineseWords: boolean,
+  rejectApproxSuffix = false,
 ): boolean {
   const scaled = Number((absValue / divisor).toPrecision(12));
   if (!Number.isFinite(scaled) || scaled <= 0) return false;
@@ -1637,7 +2111,14 @@ function matchChineseMultiplier(
   if ((scaledStr.split('.')[1]?.length ?? 0) > 2) return false;
 
   const numPattern = buildNumberPattern(scaledStr);
-  const arabicRegex = new RegExp(`(?<![\\d.]|\\d,)${numPattern}\\s*${unitChar}`);
+  const preApproxGuard = rejectApproxSuffix ? EXACT_SECONDS_PRE_APPROX_GUARD : '';
+  const postApproxGuard = rejectApproxSuffix
+    ? `(?![零〇一二两三四五六七八九十百千万亿]|${EXACT_SECONDS_APPROX_SUFFIX_ALT})`
+    : '';
+  const arabicRegex = new RegExp(
+    `(?<![\\d.]|\\d,)${preApproxGuard}${numPattern}\\s*${unitChar}${postApproxGuard}`,
+    rejectApproxSuffix ? 'i' : '',
+  );
   if (arabicRegex.test(translation)) {
     return true;
   }
@@ -1646,7 +2127,15 @@ function matchChineseMultiplier(
     const cnDigits = CHINESE_SMALL_NUMERALS[scaled];
     if (cnDigits) {
       for (const cn of cnDigits) {
-        if (translation.includes(`${cn}${unitChar}`)) {
+        if (rejectApproxSuffix) {
+          const cnRegex = new RegExp(
+            `(?<![零〇一二两三四五六七八九十百千万亿数几上])${preApproxGuard}${escapeRegExp(cn)}\\s*${unitChar}${postApproxGuard}`,
+            'i',
+          );
+          if (cnRegex.test(translation)) {
+            return true;
+          }
+        } else if (translation.includes(`${cn}${unitChar}`)) {
           return true;
         }
       }
@@ -1660,7 +2149,8 @@ function matchNumberInTranslation(
   anchor: { raw: string; normalized: string; value: number; isPercent: boolean },
 ): boolean {
   const absValue = Math.abs(anchor.value);
-  const absNorm = anchor.normalized.replace(/%$/, '').replace(/^-/, '');
+  const isExactSeconds = isExactSecondsAnchor(anchor);
+  const absNorm = anchor.normalized.replace(/(?:sec|[%s])$/, '').replace(/^-/, '');
   const isNegative = anchor.value < 0;
   const signPrefix = isNegative ? '(?:-|负\\s*)' : '';
   const numPreBoundary = '(?<![\\d.]|\\d,)';
@@ -1676,9 +2166,44 @@ function matchNumberInTranslation(
     return false;
   }
 
+  if (anchor.raw === '24/7') {
+    return /(?:(?<!\d|\d\.)24\s*[/×xX*]\s*7(?!\d|\.\d)|(?<!\d|\d\.)7\s*[/×xX*]\s*24(?!\d|\.\d)|全天候|全年无休|全天\s*24\s*小时|24\s*小时不间断|全天不间断)/.test(
+      translation,
+    );
+  }
+
+  // Decade expressions (e.g. "1990s" -> "1990年代", "1990s", "20世纪90年代末", "上世纪90年代", "90年代", "九十年代")
+  if (isFourDigitDecadeAnchor(anchor)) {
+    return matchDecadeInTranslation(translation, anchor.raw);
+  }
+
+  // Approximate plural quantifiers (e.g. "10s of" -> "数十/几十", "100s" -> "数百/几百/上百", "1000s" -> "数千/几千/上千")
+  if (!isNegative && anchor.normalized === anchor.raw && /^(?:10|100|1000)s$/.test(anchor.raw)) {
+    const approxRegex =
+      anchor.raw === '10s'
+        ? /(?:数十|几十|上十|(?<!\d)10\s*(?:s(?![A-Za-z0-9_])|[余多]))/i
+        : anchor.raw === '100s'
+          ? /(?:数百|几百|上百|成百|(?<!\d)100\s*(?:s(?![A-Za-z0-9_])|[余多]))/i
+          : /(?:数千|几千|上千|成千|(?<!\d)1,?000\s*(?:s(?![A-Za-z0-9_])|[余多]))/i;
+    if (approxRegex.test(translation)) {
+      return true;
+    }
+  }
+
   // Exact numeric token (with optional commas / trailing .0*)
   const absPat = buildNumberPattern(absNorm);
-  const exactRegex = new RegExp(`${numPreBoundary}${signPrefix}${absPat}${numPostBoundary}`);
+  const exactPreBoundary = isExactSeconds
+    ? `${numPreBoundary}${EXACT_SECONDS_PRE_APPROX_GUARD}`
+    : numPreBoundary;
+  const exactPostBoundary = isExactSeconds
+    ? `(?![\\d]|,\\d{3}|\\.\\d|${EXACT_SECONDS_APPROX_SUFFIX_ALT})`
+    : !isNegative && /^(?:1\d|20)\d0$/.test(absNorm)
+      ? '(?![\\d]|,\\d{3}|\\.\\d|\\s*年代)'
+      : numPostBoundary;
+  const exactRegex = new RegExp(
+    `${exactPreBoundary}${signPrefix}${absPat}${exactPostBoundary}`,
+    isExactSeconds ? 'i' : '',
+  );
   if (exactRegex.test(translation)) {
     return true;
   }
@@ -1710,27 +2235,27 @@ function matchNumberInTranslation(
 
   // Chinese large unit equivalents: 千 / 万 / 百万 / 千万 / 亿
   if (absValue >= 100_000_000) {
-    if (matchChineseMultiplier(translation, absValue, 100_000_000, '亿', true)) {
+    if (matchChineseMultiplier(translation, absValue, 100_000_000, '亿', true, isExactSeconds)) {
       return true;
     }
   }
   if (absValue >= 10_000_000) {
-    if (matchChineseMultiplier(translation, absValue, 10_000_000, '千万', true)) {
+    if (matchChineseMultiplier(translation, absValue, 10_000_000, '千万', true, isExactSeconds)) {
       return true;
     }
   }
   if (absValue >= 1_000_000) {
-    if (matchChineseMultiplier(translation, absValue, 1_000_000, '百万', true)) {
+    if (matchChineseMultiplier(translation, absValue, 1_000_000, '百万', true, isExactSeconds)) {
       return true;
     }
   }
   if (absValue >= 10_000) {
-    if (matchChineseMultiplier(translation, absValue, 10_000, '万', true)) {
+    if (matchChineseMultiplier(translation, absValue, 10_000, '万', true, isExactSeconds)) {
       return true;
     }
   }
   if (absValue >= 1_000 && absValue < 10_000 && absValue % 1_000 === 0) {
-    if (matchChineseMultiplier(translation, absValue, 1_000, '千', true)) {
+    if (matchChineseMultiplier(translation, absValue, 1_000, '千', true, isExactSeconds)) {
       return true;
     }
   }
@@ -1739,12 +2264,21 @@ function matchNumberInTranslation(
     return true;
   }
 
-  if (Number.isInteger(absValue) && absValue >= 1 && absValue <= 10) {
-    const cnDigits = CHINESE_SMALL_NUMERALS[absValue];
-    if (cnDigits) {
+  if (Number.isInteger(absValue) && absValue >= 1 && absValue <= 999) {
+    const cnDigits = buildChineseIntegerRepresentations(absValue);
+    if (cnDigits.length > 0) {
       for (const cn of cnDigits) {
+        const preBoundary =
+          cn === '十'
+            ? '(?<![零〇一二两三四五六七八九十百千万亿数几上])'
+            : '(?<![零〇一二两三四五六七八九十百千万亿])';
+        const preApproxGuard = isExactSeconds ? EXACT_SECONDS_PRE_APPROX_GUARD : '';
+        const measurePattern = isExactSeconds
+          ? '[个次项条种步倍台组位名家层段页行天年周月小时分秒毫秒遍]'
+          : '(?:[个次项条种步倍台组位名家层段页行天年周月小时分秒毫秒遍]|世纪|年代)';
+        const postMeasureGuard = isExactSeconds ? '(?!\\s*(?:钟\\s*)?(?:左右|上下|多|余))' : '';
         const cnMeasureRegex = new RegExp(
-          `(?:第\\s*${cn}|${cn}[个次项条种步倍台组位名家层段页行天年周月小时分秒毫秒万千百遍])`,
+          `${preBoundary}${preApproxGuard}(?:第\\s*${cn}(?![零〇一二两三四五六七八九十百千万亿])|${cn}(?![零〇一二两三四五六七八九十百千万亿])\\s*${measurePattern}${postMeasureGuard})`,
         );
         if (cnMeasureRegex.test(translation)) {
           return true;
@@ -2078,8 +2612,44 @@ export function evaluateSectionAcceptance(
       }
     }
 
+    const decadeGroups = new Map<string, Array<(typeof anchors.numbers)[number]>>();
     for (const num of anchors.numbers) {
+      if (isFourDigitDecadeAnchor(num)) {
+        const ending = num.raw.slice(2, 4);
+        const group = decadeGroups.get(ending);
+        if (group) {
+          group.push(num);
+        } else {
+          decadeGroups.set(ending, [num]);
+        }
+        continue;
+      }
+
       if (!matchNumberInTranslation(cleanTranslation, num)) {
+        issues.push({
+          code: 'NUMBER_DROPPED',
+          severity: 'blocking',
+          message: `Number '${num.raw}' was dropped or altered.`,
+          expected: num.raw,
+        });
+      }
+    }
+
+    for (const group of decadeGroups.values()) {
+      if (group.length === 1) {
+        const num = group[0];
+        if (findDecadeMatchesInTranslation(cleanTranslation, num.raw).length === 0) {
+          issues.push({
+            code: 'NUMBER_DROPPED',
+            severity: 'blocking',
+            message: `Number '${num.raw}' was dropped or altered.`,
+            expected: num.raw,
+          });
+        }
+        continue;
+      }
+
+      for (const num of findUnmatchedDecadeAnchors(cleanTranslation, group)) {
         issues.push({
           code: 'NUMBER_DROPPED',
           severity: 'blocking',
@@ -2304,7 +2874,7 @@ function collectSectionAnchorTokens(
   for (const num of anchors.numbers) {
     tokens.push({
       kind: 'number',
-      key: `num:${num.normalized}`,
+      key: `num:${num.normalized.replace(/sec$/, '')}`,
       matches: (tr) => matchNumberInTranslation(tr, num),
     });
   }

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
@@ -12,7 +14,7 @@ import {
   DEFAULT_CONTENT_PUBLIC_SETTINGS,
 } from '../../src/content/index';
 import { createTranslateBatchStreamBridge } from '../../src/content/translate-batch-bridge';
-import { QUALITY_STATUS_LABELS } from '../../src/content/translator/dom-renderer';
+import { QUALITY_STATUS_LABELS, SHADOW_BLOCK_CSS } from '../../src/content/translator/dom-renderer';
 import type {
   BlockFeedbackTarget,
   TranslationRevisionRecord,
@@ -61,6 +63,107 @@ class FakeIntersectionObserver implements IntersectionObserver {
   takeRecords(): IntersectionObserverEntry[] {
     return [];
   }
+}
+
+interface ParsedCssRule {
+  selectors: string[];
+  body: string;
+  declarations: Map<string, string>;
+  order: number;
+}
+
+function splitCssSelectorList(header: string): string[] {
+  const selectors: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < header.length; i += 1) {
+    const ch = header[i];
+    if (ch === '(' || ch === '[') depth += 1;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      const sel = header.slice(start, i).replace(/\s+/g, ' ').trim();
+      if (sel) selectors.push(sel);
+      start = i + 1;
+    }
+  }
+  const tail = header.slice(start).replace(/\s+/g, ' ').trim();
+  if (tail) selectors.push(tail);
+  return selectors;
+}
+
+function parseTopLevelCssRules(cssText: string): ParsedCssRule[] {
+  const stripped = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules: ParsedCssRule[] = [];
+  let i = 0;
+  let order = 0;
+  while (i < stripped.length) {
+    while (i < stripped.length && /\s/.test(stripped[i])) i += 1;
+    if (i >= stripped.length) break;
+    const headerStart = i;
+    while (i < stripped.length && stripped[i] !== '{') i += 1;
+    if (i >= stripped.length) break;
+    const header = stripped.slice(headerStart, i).trim();
+    i += 1;
+    const bodyStart = i;
+    let depth = 1;
+    while (i < stripped.length && depth > 0) {
+      if (stripped[i] === '{') depth += 1;
+      else if (stripped[i] === '}') depth -= 1;
+      i += 1;
+    }
+    const body = stripped.slice(bodyStart, i - 1);
+    if (!header.startsWith('@')) {
+      const declarations = new Map<string, string>();
+      for (const part of body.split(';')) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const colonIdx = trimmed.indexOf(':');
+        if (colonIdx === -1) continue;
+        const prop = trimmed.slice(0, colonIdx).trim().toLowerCase();
+        const val = trimmed.slice(colonIdx + 1).replace(/\s+/g, ' ').trim();
+        declarations.set(prop, val);
+      }
+      rules.push({
+        selectors: splitCssSelectorList(header),
+        body,
+        declarations,
+        order: order++,
+      });
+    }
+  }
+  return rules;
+}
+
+function computeCssSpecificity(selector: string): [number, number, number] {
+  let rest = selector;
+  let ids = 0;
+  let classAttrPseudo = 0;
+  let elements = 0;
+
+  rest = rest.replace(/\[[^\]]*\]/g, () => {
+    classAttrPseudo += 1;
+    return ' ';
+  });
+  rest = rest.replace(/::[a-z-]+/gi, () => {
+    elements += 1;
+    return ' ';
+  });
+  rest = rest.replace(/:[a-z-]+(?:\([^)]*\))?/gi, () => {
+    classAttrPseudo += 1;
+    return ' ';
+  });
+  rest = rest.replace(/#[a-zA-Z0-9_-]+/g, () => {
+    ids += 1;
+    return ' ';
+  });
+  rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, () => {
+    classAttrPseudo += 1;
+    return ' ';
+  });
+  for (const token of rest.split(/[\s>+~]+/)) {
+    if (token && token !== '*') elements += 1;
+  }
+  return [ids, classAttrPseudo, elements];
 }
 
 function triggerAllVisible(obs: MockObserver, targets?: HTMLElement[]): void {
@@ -674,6 +777,180 @@ describe('Phase 4 & 6: annotated mode, 8 quality statuses, hover pairing, Chines
     expect(shadowStyle?.textContent).toContain('.lr-quality-dot');
     expect(shadowStyle?.textContent).toContain('.lr-peek-source-btn');
     expect(shadowStyle?.textContent).toContain('.lr-citation-flash');
+
+    // Keyboard reachability without adding a block-level tab stop:
+    // `.lr-bilingual-block` has no tabindex, while its action buttons stay focusable.
+    const shBlock = shadow.querySelector<HTMLElement>('.lr-annotated-block')!;
+    expect(shBlock.getAttribute('tabindex')).toBeNull();
+    const shActionBtns = Array.from(shBlock.querySelectorAll<HTMLElement>('.lr-block-action-btn'));
+    expect(shActionBtns.length).toBeGreaterThan(0);
+    for (const btn of shActionBtns) {
+      expect(btn.tabIndex).toBe(0);
+    }
+
+    // Keep healthy block controls hidden with zero inline layout footprint at rest,
+    // allow native Tab to reach resting buttons via `visibility: visible` without `pointer-events: auto`,
+    // reveal immediately on focus/peek with >= nested-hover specificity, and keep error/provisional inline.
+    const lightCss = readFileSync(
+      resolve(process.cwd(), 'src/content/styles/page-markers.css'),
+      'utf8',
+    );
+    const syncedSnapshots: Array<Record<string, Record<string, string>>> = [];
+
+    for (const css of [lightCss, SHADOW_BLOCK_CSS]) {
+      expect(css).not.toContain('opacity: 0.56');
+
+      // Single-rule-block regex check (strictly `[^}]*`, never crosses rule boundaries)
+      const exactControlsMatch = css.match(/(?:^|\n)\.lr-block-controls\s*\{([^}]*)\}/);
+      expect(exactControlsMatch).not.toBeNull();
+      expect(exactControlsMatch![1]).toMatch(/(?:^|;)\s*position:\s*absolute;/);
+      expect(exactControlsMatch![1]).toMatch(/(?:^|;)\s*left:\s*0;/);
+      expect(exactControlsMatch![1]).toMatch(/(?:^|;)\s*top:\s*100%;/);
+      expect(exactControlsMatch![1]).toMatch(/(?:^|;)\s*opacity:\s*0;/);
+      expect(exactControlsMatch![1]).toMatch(/(?:^|;)\s*visibility:\s*hidden;/);
+      expect(exactControlsMatch![1]).toMatch(/(?:^|;)\s*pointer-events:\s*none;/);
+      expect(exactControlsMatch![1]).toMatch(/(?:^|;)\s*transform:\s*translateY\(-2px\);/);
+
+      const rules = parseTopLevelCssRules(css);
+
+      // 1. Resting `.lr-block-controls` single rule block
+      const restingControlsRules = rules.filter(
+        (r) => r.selectors.length === 1 && r.selectors[0] === '.lr-block-controls',
+      );
+      expect(restingControlsRules).toHaveLength(1);
+      const restingControls = restingControlsRules[0];
+      expect(restingControls.declarations.get('position')).toBe('absolute');
+      expect(restingControls.declarations.get('left')).toBe('0');
+      expect(restingControls.declarations.get('top')).toBe('100%');
+      expect(restingControls.declarations.get('opacity')).toBe('0');
+      expect(restingControls.declarations.get('visibility')).toBe('hidden');
+      expect(restingControls.declarations.get('pointer-events')).toBe('none');
+      expect(restingControls.declarations.get('transform')).toBe('translateY(-2px)');
+      expect(restingControls.declarations.get('backdrop-filter')).toBeUndefined();
+      expect(restingControls.declarations.get('box-shadow')).toBeUndefined();
+
+      // 2. Resting interactive buttons: `visibility: visible` for keyboard Tab reachability,
+      // and NEVER `pointer-events: auto` so resting buttons inherit `pointer-events: none`.
+      const restingActionBtnRule = rules.find(
+        (r) =>
+          r.selectors.includes('.lr-peek-source-btn') &&
+          r.selectors.includes('.lr-block-action-btn'),
+      );
+      expect(restingActionBtnRule).toBeDefined();
+      expect(restingActionBtnRule!.declarations.get('visibility')).toBe('visible');
+      expect(restingActionBtnRule!.declarations.get('pointer-events')).toBeUndefined();
+      for (const btnRule of rules.filter((r) =>
+        r.selectors.some((s) => s === '.lr-peek-source-btn' || s === '.lr-block-action-btn'),
+      )) {
+        expect(btnRule.declarations.get('pointer-events')).not.toBe('auto');
+      }
+
+      // 3. Crisp `:focus-visible` outline on interactive buttons
+      const focusVisibleRule = rules.find(
+        (r) =>
+          r.selectors.includes('.lr-peek-source-btn:focus-visible') &&
+          r.selectors.includes('.lr-block-action-btn:focus-visible'),
+      );
+      expect(focusVisibleRule).toBeDefined();
+      expect(focusVisibleRule!.declarations.get('outline')).toBe('2px solid #38bdf8');
+      expect(focusVisibleRule!.declarations.get('outline-offset')).toBe('1px');
+
+      // 4. Delayed hover reveal vs immediate focus/peek reveal (order + specificity parity)
+      const nestedHoverSelector =
+        '[data-lr-hidden-nested="true"]:hover > .lr-bilingual-block > .lr-block-controls';
+      const delayedHoverRule = rules.find((r) => r.selectors.includes(nestedHoverSelector));
+      expect(delayedHoverRule).toBeDefined();
+      expect(delayedHoverRule!.selectors).toContain('.lr-bilingual-block:hover > .lr-block-controls');
+      expect(delayedHoverRule!.selectors).toContain(
+        '.lr-bilingual-block.lr-pair-active > .lr-block-controls',
+      );
+      expect(delayedHoverRule!.declarations.get('opacity')).toBe('1');
+      expect(delayedHoverRule!.declarations.get('visibility')).toBe('visible');
+      expect(delayedHoverRule!.declarations.get('pointer-events')).toBe('auto');
+      expect(delayedHoverRule!.declarations.get('transform')).toBe('translateY(0)');
+      expect(delayedHoverRule!.declarations.get('transition')).toContain('160ms');
+
+      const immediateSelectors = [
+        '.lr-block-controls:focus-within',
+        '.lr-bilingual-block:focus-within > .lr-block-controls',
+        '[data-lr-hidden-nested="true"] > .lr-bilingual-block:focus-within > .lr-block-controls',
+        '.lr-bilingual-block[data-lr-peeking-source="true"] > .lr-block-controls',
+        '[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-peeking-source="true"] > .lr-block-controls',
+      ] as const;
+      const immediateRevealRule = rules.find((r) =>
+        r.selectors.includes('.lr-block-controls:focus-within'),
+      );
+      expect(immediateRevealRule).toBeDefined();
+      for (const sel of immediateSelectors) {
+        expect(immediateRevealRule!.selectors).toContain(sel);
+      }
+      expect(immediateRevealRule!.order).toBeGreaterThan(delayedHoverRule!.order);
+      expect(immediateRevealRule!.declarations.get('opacity')).toBe('1');
+      expect(immediateRevealRule!.declarations.get('visibility')).toBe('visible');
+      expect(immediateRevealRule!.declarations.get('pointer-events')).toBe('auto');
+      expect(immediateRevealRule!.declarations.get('transform')).toBe('translateY(0)');
+      expect(immediateRevealRule!.declarations.get('transition')).toBe(
+        'opacity 120ms ease 0ms, transform 120ms ease 0ms, visibility 0s linear 0ms',
+      );
+
+      const nestedHoverSpec = computeCssSpecificity(nestedHoverSelector);
+      expect(nestedHoverSpec).toEqual([0, 4, 0]);
+      expect(
+        computeCssSpecificity(
+          '[data-lr-hidden-nested="true"] > .lr-bilingual-block:focus-within > .lr-block-controls',
+        ),
+      ).toEqual(nestedHoverSpec);
+      expect(
+        computeCssSpecificity(
+          '[data-lr-hidden-nested="true"] > .lr-bilingual-block[data-lr-peeking-source="true"] > .lr-block-controls',
+        ),
+      ).toEqual(nestedHoverSpec);
+
+      // 5. Inline error/failed/potential_ambiguity/provisional/legacy_flagged rules stay inline
+      // even inside `[data-lr-hidden-nested="true"]` on hover/focus (order + (0,4,0) specificity).
+      const inlineStates = [
+        '[data-lr-error="true"]',
+        '[data-lr-quality-status="failed"]',
+        '[data-lr-quality-status="potential_ambiguity"]',
+        '[data-lr-provisional="true"]',
+        '[data-lr-acceptance-tier="legacy_flagged"]',
+      ] as const;
+      const inlineErrorRule = rules.find((r) =>
+        r.selectors.includes('.lr-bilingual-block[data-lr-error="true"] > .lr-block-controls'),
+      );
+      expect(inlineErrorRule).toBeDefined();
+      expect(inlineErrorRule!.order).toBeGreaterThan(immediateRevealRule!.order);
+      for (const stateAttr of inlineStates) {
+        const directSel = `.lr-bilingual-block${stateAttr} > .lr-block-controls`;
+        const nestedSel = `[data-lr-hidden-nested="true"] > .lr-bilingual-block${stateAttr} > .lr-block-controls`;
+        expect(inlineErrorRule!.selectors).toContain(directSel);
+        expect(inlineErrorRule!.selectors).toContain(nestedSel);
+        expect(computeCssSpecificity(nestedSel)).toEqual(nestedHoverSpec);
+      }
+      expect(inlineErrorRule!.declarations.get('position')).toBe('static');
+      expect(inlineErrorRule!.declarations.get('visibility')).toBe('visible');
+      expect(inlineErrorRule!.declarations.get('pointer-events')).toBe('auto');
+      expect(inlineErrorRule!.declarations.get('transform')).toBe('none');
+      expect(inlineErrorRule!.declarations.get('transition')).toBe('opacity 140ms ease');
+
+      expect(
+        rules.some(
+          (r) => r.selectors.length === 1 && r.selectors[0] === '.lr-semantic-unverified-dot',
+        ),
+      ).toBe(true);
+
+      syncedSnapshots.push({
+        restingControls: Object.fromEntries(restingControls.declarations),
+        restingActionBtn: Object.fromEntries(restingActionBtnRule!.declarations),
+        focusVisible: Object.fromEntries(focusVisibleRule!.declarations),
+        delayedHover: Object.fromEntries(delayedHoverRule!.declarations),
+        immediateReveal: Object.fromEntries(immediateRevealRule!.declarations),
+        inlineError: Object.fromEntries(inlineErrorRule!.declarations),
+      });
+    }
+
+    // Light DOM CSS (`page-markers.css`) and Shadow DOM CSS (`SHADOW_BLOCK_CSS`) stay synchronized
+    expect(syncedSnapshots[0]).toEqual(syncedSnapshots[1]);
 
     translator.disable();
     expect(shadow.querySelectorAll('.lr-annotated-block')).toHaveLength(0);

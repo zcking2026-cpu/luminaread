@@ -99,6 +99,8 @@ export class BilingualTranslator {
       onBlockRemoved: (sourceEl) => {
         clearRenderedSource(this.state, sourceEl);
       },
+      runWithOwnDomMutation: (fn) =>
+        this.scheduler ? this.scheduler.runWithOwnDomMutation(fn) : fn(),
     });
 
     this.revisionManager = new RevisionManager({

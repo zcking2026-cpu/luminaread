@@ -8,6 +8,7 @@ export interface DocumentMutationHubOptions {
   onMutations: (mutations: MutationRecord[]) => void;
   onShadowRootRemoved?: (root: ShadowRoot) => void;
   onSlotChange?: (slot: HTMLSlotElement, root: ShadowRoot) => void;
+  onDocumentRootStyleChange?: () => void;
   maxShadowRoots?: number;
   maxShadowDepth?: number;
 }
@@ -25,6 +26,21 @@ const MUTATION_OBSERVER_INIT: MutationObserverInit = {
     'aria-hidden',
     'open',
     'aria-expanded',
+    'aria-sort',
+    'aria-haspopup',
+    'role',
+    'aria-pressed',
+    'aria-checked',
+    'aria-selected',
+    'aria-label',
+    'data-glossary',
+    'data-term',
+    'data-tooltip',
+    'data-tip',
+    'data-tippy-content',
+    'data-state',
+    'aria-describedby',
+    'data-testid',
     'style',
     'class',
     'slot',
@@ -36,6 +52,43 @@ interface TrackedSlotListener {
   listener: EventListener;
 }
 
+function isStyleOrLinkElement(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  const tag = node.tagName.toUpperCase();
+  return tag === 'STYLE' || tag === 'LINK';
+}
+
+function hasStyleOrLinkNode(nodes: NodeList): boolean {
+  for (const node of Array.from(nodes)) {
+    if (isStyleOrLinkElement(node)) {
+      return true;
+    }
+    if (node instanceof Element && node.querySelector('style, link') !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isHeadStylesheetMutation(m: MutationRecord, docHead: HTMLHeadElement): boolean {
+  if (m.target !== docHead && !docHead.contains(m.target)) {
+    return false;
+  }
+  if (m.type === 'characterData') {
+    return m.target.parentElement?.tagName.toUpperCase() === 'STYLE';
+  }
+  if (m.type === 'attributes') {
+    return isStyleOrLinkElement(m.target);
+  }
+  if (m.type === 'childList') {
+    if (m.target instanceof Element && m.target.tagName.toUpperCase() === 'STYLE') {
+      return true;
+    }
+    return hasStyleOrLinkNode(m.addedNodes) || hasStyleOrLinkNode(m.removedNodes);
+  }
+  return false;
+}
+
 /**
  * Coordinates a Light DOM `MutationObserver` alongside bounded open `ShadowRoot`
  * `MutationObserver`s and `<slot>` `slotchange` listeners with clean teardown.
@@ -45,6 +98,8 @@ export class DocumentMutationHub {
   private readonly maxShadowRoots: number;
   private readonly maxShadowDepth: number;
   private rootObserver: MutationObserver | null = null;
+  private observedHead: HTMLHeadElement | null = null;
+  private headLoadListener: EventListener | null = null;
   private readonly shadowObservers = new Map<ShadowRoot, MutationObserver>();
   private readonly slotListeners = new Map<HTMLSlotElement, TrackedSlotListener>();
   private started = false;
@@ -61,14 +116,106 @@ export class DocumentMutationHub {
     );
   }
 
+  private partitionMutations(mutations: MutationRecord[]): {
+    contentMutations: MutationRecord[];
+    sawRootStyleChange: boolean;
+  } {
+    const docEl = typeof document !== 'undefined' ? document.documentElement : null;
+    const docHead = typeof document !== 'undefined' ? document.head : null;
+    let sawRootStyleChange = false;
+    const contentMutations: MutationRecord[] = [];
+    for (const m of mutations) {
+      if (docEl && m.target === docEl) {
+        sawRootStyleChange = true;
+      } else if (docHead && (m.target === docHead || docHead.contains(m.target))) {
+        if (isHeadStylesheetMutation(m, docHead)) {
+          sawRootStyleChange = true;
+        }
+      } else {
+        contentMutations.push(m);
+      }
+    }
+    return { contentMutations, sawRootStyleChange };
+  }
+
+  takeRecords(): { contentMutations: MutationRecord[]; sawRootStyleChange: boolean } {
+    if (!this.started) {
+      return { contentMutations: [], sawRootStyleChange: false };
+    }
+    const raw: MutationRecord[] = [];
+    if (this.rootObserver) {
+      raw.push(...this.rootObserver.takeRecords());
+    }
+    for (const mo of this.shadowObservers.values()) {
+      raw.push(...mo.takeRecords());
+    }
+    return this.partitionMutations(raw);
+  }
+
   start(root: HTMLElement): void {
     this.disconnect();
     this.started = true;
     if (typeof MutationObserver !== 'undefined') {
       this.rootObserver = new MutationObserver((mutations) => {
-        this.options.onMutations(mutations);
+        if (!this.started) return;
+        const { contentMutations, sawRootStyleChange } = this.partitionMutations(mutations);
+        if (contentMutations.length > 0) {
+          this.options.onMutations(contentMutations);
+        }
+        if (sawRootStyleChange) {
+          this.options.onDocumentRootStyleChange?.();
+        }
       });
       this.rootObserver.observe(root, MUTATION_OBSERVER_INIT);
+      if (
+        typeof document !== 'undefined' &&
+        root === document.body &&
+        this.options.onDocumentRootStyleChange
+      ) {
+        if (document.documentElement) {
+          this.rootObserver.observe(document.documentElement, {
+            attributes: true,
+            subtree: false,
+            attributeFilter: ['style', 'class'],
+          });
+        }
+        if (document.head) {
+          this.rootObserver.observe(document.head, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ['href', 'media', 'disabled', 'rel'],
+          });
+        }
+      }
+    }
+    if (
+      typeof document !== 'undefined' &&
+      root === document.body &&
+      this.options.onDocumentRootStyleChange &&
+      document.head
+    ) {
+      const head = document.head;
+      const listener: EventListener = (ev: Event) => {
+        if (!this.started) return;
+        const target = ev.target;
+        const isLinkElement =
+          (typeof HTMLLinkElement !== 'undefined' && target instanceof HTMLLinkElement) ||
+          (target instanceof Element && target.tagName.toUpperCase() === 'LINK' && 'rel' in target);
+        if (!isLinkElement) return;
+        const link = target as HTMLLinkElement;
+        if (link.disabled) return;
+        const relAttr = link.rel || link.getAttribute('rel') || '';
+        const isStylesheet =
+          Boolean(link.relList?.contains('stylesheet')) || /\bstylesheet\b/i.test(relAttr);
+        if (!isStylesheet) return;
+        this.options.onDocumentRootStyleChange?.();
+      };
+      // `load` on <link> does not bubble; capture on <head> detects external stylesheet completion.
+      head.addEventListener('load', listener, true);
+      this.observedHead = head;
+      this.headLoadListener = listener;
     }
     this.syncShadowRoots(root);
   }
@@ -111,6 +258,11 @@ export class DocumentMutationHub {
     this.started = false;
     this.rootObserver?.disconnect();
     this.rootObserver = null;
+    if (this.observedHead && this.headLoadListener) {
+      this.observedHead.removeEventListener('load', this.headLoadListener, true);
+    }
+    this.observedHead = null;
+    this.headLoadListener = null;
 
     for (const mo of this.shadowObservers.values()) {
       mo.disconnect();

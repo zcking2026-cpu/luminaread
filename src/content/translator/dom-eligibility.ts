@@ -1,4 +1,5 @@
 import type { GlossaryDomain } from '../../shared/types/context';
+import type { AcceptanceTier } from '../../shared/types/quality';
 import type { TranslationStyle } from '../../shared/types/settings';
 import { detectArticleDomain } from '../../shared/utils/domain-glossary';
 import {
@@ -7,6 +8,7 @@ import {
   type TermPair,
 } from '../../shared/utils/glossary';
 import { isTranslatableProseText, isTranslatableTableCellText } from '../../shared/utils/text';
+import { getAcceptancePermissions } from '../../shared/validation/translation-quality';
 import type { NestingPlacement, SourceSnapshot } from './types';
 
 export const LONG_BLOCK_SPLIT_TARGET = 3_500;
@@ -61,6 +63,344 @@ const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'MATH',
 
 const MIN_NON_BUTTON_TEXT_CHARS = 8;
 const PREFORMATTED_WHITE_SPACE = new Set(['pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+const INTERACTIVE_BUTTON_WIDGET_ROLES = new Set([
+  'combobox',
+  'menuitem',
+  'menuitemcheckbox',
+  'menuitemradio',
+  'tab',
+  'switch',
+  'checkbox',
+  'radio',
+  'option',
+  'treeitem',
+]);
+const RECOGNIZED_WAI_ARIA_ROLES = new Set<string>([
+  ...INTERACTIVE_BUTTON_WIDGET_ROLES,
+  'alert',
+  'alertdialog',
+  'application',
+  'article',
+  'banner',
+  'blockquote',
+  'button',
+  'caption',
+  'cell',
+  'code',
+  'columnheader',
+  'comment',
+  'complementary',
+  'contentinfo',
+  'definition',
+  'deletion',
+  'dialog',
+  'directory',
+  'document',
+  'emphasis',
+  'feed',
+  'figure',
+  'form',
+  'generic',
+  'grid',
+  'gridcell',
+  'group',
+  'heading',
+  'image',
+  'img',
+  'insertion',
+  'link',
+  'list',
+  'listbox',
+  'listitem',
+  'log',
+  'main',
+  'mark',
+  'marquee',
+  'math',
+  'menu',
+  'menubar',
+  'meter',
+  'navigation',
+  'none',
+  'note',
+  'paragraph',
+  'presentation',
+  'progressbar',
+  'radiogroup',
+  'region',
+  'row',
+  'rowgroup',
+  'rowheader',
+  'scrollbar',
+  'search',
+  'searchbox',
+  'separator',
+  'slider',
+  'spinbutton',
+  'status',
+  'strong',
+  'subscript',
+  'suggestion',
+  'superscript',
+  'table',
+  'tablist',
+  'tabpanel',
+  'term',
+  'textbox',
+  'time',
+  'timer',
+  'toolbar',
+  'tooltip',
+  'tree',
+  'treegrid',
+]);
+const MENU_POPUP_VALUES = new Set(['true', 'menu', 'listbox', 'tree', 'grid']);
+const INLINE_TYPOGRAPHY_TAGS = new Set(['STRONG', 'B', 'EM', 'I', 'DFN', 'ABBR', 'MARK']);
+const EXPLICIT_GLOSSARY_ATTR_NAMES = ['data-glossary', 'data-term'];
+const GENERIC_TOOLTIP_ATTR_NAMES = [
+  'aria-describedby',
+  'data-tooltip',
+  'data-tip',
+  'data-tippy-content',
+  'data-state',
+];
+const EXPLICIT_GLOSSARY_CLASS_REGEX = /\b(?:glossary|term|define|definition)\b/i;
+const GENERIC_TOOLTIP_CLASS_REGEX = /\btooltip\b/i;
+const UNAMBIGUOUS_CRUD_ACTION_VERBS = new Set([
+  'edit',
+  'delete',
+  'remove',
+  'copy',
+  'download',
+  'open',
+  'close',
+  'view',
+  'save',
+  'cancel',
+  'submit',
+  'apply',
+  'reset',
+  'retry',
+  'deploy',
+  'create',
+  'add',
+  'update',
+  'manage',
+  'export',
+  'import',
+  'rename',
+  'archive',
+  'restore',
+  'dismiss',
+  'approve',
+  'reject',
+  'sort',
+  'actions',
+  'menu',
+]);
+const UI_ACTION_BUTTON_LEADING_VERBS = new Set([
+  'edit',
+  'delete',
+  'remove',
+  'copy',
+  'download',
+  'open',
+  'close',
+  'view',
+  'show',
+  'hide',
+  'save',
+  'cancel',
+  'submit',
+  'apply',
+  'reset',
+  'retry',
+  'start',
+  'stop',
+  'run',
+  'deploy',
+  'launch',
+  'install',
+  'add',
+  'create',
+  'update',
+  'rename',
+  'new',
+  'select',
+  'share',
+  'export',
+  'import',
+  'sort',
+  'filter',
+  'more',
+  'actions',
+  'action',
+  'menu',
+  'next',
+  'prev',
+  'previous',
+  'back',
+  'continue',
+  'upgrade',
+  'subscribe',
+  'login',
+  'logout',
+  'sign',
+  'star',
+  'fork',
+  'watch',
+  'follow',
+  'like',
+  'reply',
+  'mute',
+  'block',
+  'report',
+  'flag',
+  'pin',
+  'archive',
+  'restore',
+  'refresh',
+  'reload',
+  'manage',
+  'settings',
+  'configure',
+  'connect',
+  'disconnect',
+  'enable',
+  'disable',
+  'activate',
+  'deactivate',
+  'approve',
+  'reject',
+  'dismiss',
+  'undo',
+  'redo',
+  'clear',
+  'search',
+  'compare',
+  'expand',
+  'collapse',
+  'toggle',
+  'details',
+]);
+
+const UI_ACTION_OBJECT_OR_PREP_TOKENS = new Set([
+  'by',
+  'all',
+  'more',
+  'less',
+  'items',
+  'item',
+  'rows',
+  'row',
+  'columns',
+  'column',
+  'results',
+  'result',
+  'entries',
+  'entry',
+  'records',
+  'record',
+  'list',
+  'lists',
+  'table',
+  'tables',
+  'view',
+  'views',
+  'menu',
+  'menus',
+  'panel',
+  'modal',
+  'dialog',
+  'details',
+  'info',
+  'options',
+  'option',
+  'settings',
+  'filters',
+  'filter',
+  'selected',
+  'selection',
+  'users',
+  'user',
+  'account',
+  'post',
+  'posts',
+  'comment',
+  'comments',
+  'message',
+  'messages',
+  'issue',
+  'issues',
+  'link',
+  'links',
+  'url',
+  'page',
+  'pages',
+  'tab',
+  'tabs',
+  'section',
+  'sections',
+  'now',
+  'here',
+  'this',
+  'that',
+  'machine',
+  'machines',
+  'lab',
+  'instance',
+  'box',
+  'target',
+  'scan',
+  'server',
+  'service',
+  'agent',
+  'container',
+  'file',
+  'files',
+  'folder',
+  'repo',
+  'repository',
+  'branch',
+  'commit',
+  'logs',
+  'log',
+  'history',
+  'cache',
+]);
+
+const STANDALONE_UI_CONTROL_WORDS = new Set([
+  'filter',
+  'search',
+  'show',
+  'hide',
+  'expand',
+  'collapse',
+  'toggle',
+  'clear',
+  'select',
+  'more',
+  'details',
+  'next',
+  'prev',
+  'previous',
+  'back',
+  'continue',
+  'refresh',
+  'reload',
+  'login',
+  'logout',
+  'subscribe',
+  'upgrade',
+  'share',
+  'follow',
+  'mute',
+  'reply',
+  'settings',
+  'configure',
+  'undo',
+  'redo',
+]);
 
 const MAX_DOM_CONTEXT_CHARS = 900;
 const MAX_HEADING_CONTEXT_CHARS = 120;
@@ -207,9 +547,20 @@ function isSlotWithAssignedNodes(el: Element): boolean {
   return flattened.some((node) => node.parentNode !== slot);
 }
 
+function resolveWaiAriaRole(el: Element): string | null {
+  const raw = el.getAttribute('role');
+  if (!raw) return null;
+  for (const token of raw.trim().toLowerCase().split(/\s+/)) {
+    if (token && RECOGNIZED_WAI_ARIA_ROLES.has(token)) {
+      return token;
+    }
+  }
+  return null;
+}
+
 function isAriaGridCell(el: Element): boolean {
-  const role = el.getAttribute('role')?.trim().toLowerCase() ?? '';
-  return ARIA_GRID_CELL_ROLES.has(role);
+  const role = resolveWaiAriaRole(el);
+  return role !== null && ARIA_GRID_CELL_ROLES.has(role);
 }
 
 function findLastParagraphBreak(text: string, minPos: number, limit: number): number {
@@ -536,15 +887,103 @@ function hasInlineVisibilityVisible(el: Element): boolean {
   return el instanceof HTMLElement && el.style.visibility.trim().toLowerCase() === 'visible';
 }
 
+const ownedHiddenSourceElements = new WeakSet<HTMLElement>();
+const ownedHiddenNestedElements = new WeakSet<HTMLElement>();
+const ownedShadowStyleElements = new WeakSet<HTMLStyleElement>();
+
+export function markOwnedHiddenSource(el: HTMLElement): void {
+  ownedHiddenSourceElements.add(el);
+}
+
+export function unmarkOwnedHiddenSource(el: HTMLElement): void {
+  ownedHiddenSourceElements.delete(el);
+}
+
+export function isOwnedHiddenSource(el: Element): boolean {
+  return el instanceof HTMLElement && ownedHiddenSourceElements.has(el);
+}
+
+export function markOwnedHiddenNested(el: HTMLElement): void {
+  ownedHiddenNestedElements.add(el);
+}
+
+export function unmarkOwnedHiddenNested(el: HTMLElement): void {
+  ownedHiddenNestedElements.delete(el);
+}
+
+export function isOwnedHiddenNested(el: Element): boolean {
+  return el instanceof HTMLElement && ownedHiddenNestedElements.has(el);
+}
+
+export function markOwnedShadowStyle(el: HTMLStyleElement): void {
+  ownedShadowStyleElements.add(el);
+}
+
+export function unmarkOwnedShadowStyle(el: HTMLStyleElement): void {
+  ownedShadowStyleElements.delete(el);
+}
+
+export function isOwnedShadowStyle(el: Element): boolean {
+  return typeof HTMLStyleElement !== 'undefined'
+    ? el instanceof HTMLStyleElement && ownedShadowStyleElements.has(el)
+    : el.tagName.toUpperCase() === 'STYLE' && ownedShadowStyleElements.has(el as HTMLStyleElement);
+}
+
 function isDirectChildHiddenByNestedChineseMode(el: Element): boolean {
   const parent = el.parentElement;
-  if (!(parent instanceof HTMLElement) || parent.dataset.lrHiddenNested !== 'true') {
+  if (
+    !(parent instanceof HTMLElement) ||
+    parent.dataset.lrHiddenNested !== 'true' ||
+    !isOwnedHiddenNested(parent)
+  ) {
     return false;
   }
   if (el.classList.contains('lr-bilingual-block')) return false;
   if (el.matches(EMBEDDED_MEDIA_SELECTOR)) return false;
   if (el instanceof HTMLElement && el.dataset.lrPreserveMedia === 'true') return false;
   return true;
+}
+
+function flushShadowStyleCacheInJsdom(targetEl: Element): boolean {
+  if (typeof navigator === 'undefined' || !/\bjsdom\b/i.test(navigator.userAgent)) {
+    return false;
+  }
+  const docEl = targetEl.ownerDocument?.documentElement;
+  if (!docEl) return false;
+  docEl.setAttribute('data-lr-style-probe', '1');
+  docEl.removeAttribute('data-lr-style-probe');
+  return true;
+}
+
+/**
+ * Temporarily removes LuminaRead's hide marker attribute on `hideHostEl` to test whether
+ * `targetEl` is still `display: none` due to an independent host CSS rule.
+ */
+function isDisplayNoneWithoutOwnHideAttr(
+  targetEl: Element,
+  hideHostEl: HTMLElement,
+  attrName: 'data-lr-hidden-source' | 'data-lr-hidden-nested',
+): boolean {
+  if (hideHostEl.getAttribute(attrName) !== 'true') {
+    return true;
+  }
+  const inShadowRoot =
+    typeof ShadowRoot !== 'undefined' && hideHostEl.getRootNode() instanceof ShadowRoot;
+  let flushedForShadow = false;
+  try {
+    hideHostEl.removeAttribute(attrName);
+    if (inShadowRoot) {
+      // jsdom only invalidates `_ownerDocument._styleCache` on `_attached` Light DOM mutations.
+      flushedForShadow = flushShadowStyleCacheInJsdom(targetEl);
+    }
+    const probedDisplay = window.getComputedStyle(targetEl).display?.trim().toLowerCase();
+    return probedDisplay === 'none';
+  } finally {
+    hideHostEl.setAttribute(attrName, 'true');
+    if (flushedForShadow) {
+      flushShadowStyleCacheInJsdom(targetEl);
+    }
+  }
 }
 
 function computeRootHasAuthorStyles(root: Node): boolean {
@@ -566,17 +1005,32 @@ function computeRootHasAuthorStyles(root: Node): boolean {
     );
   }
   if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot) {
-    const styleSheetsLen =
-      'styleSheets' in root && root.styleSheets ? root.styleSheets.length : 0;
+    const hasAuthorSheet =
+      'styleSheets' in root && root.styleSheets
+        ? Array.from(root.styleSheets).some(
+            (sheet) =>
+              !(
+                sheet.ownerNode instanceof HTMLStyleElement &&
+                isOwnedShadowStyle(sheet.ownerNode)
+              ),
+          )
+        : false;
+    if (hasAuthorSheet) {
+      return true;
+    }
     const adoptedLen =
       'adoptedStyleSheets' in root && Array.isArray(root.adoptedStyleSheets)
         ? root.adoptedStyleSheets.length
         : 0;
-    return (
-      styleSheetsLen > 0 ||
-      adoptedLen > 0 ||
-      root.querySelector('style, link[rel="stylesheet"]') !== null
-    );
+    if (adoptedLen > 0) {
+      return true;
+    }
+    for (const node of Array.from(root.querySelectorAll('style, link[rel="stylesheet"]'))) {
+      if (node.tagName.toUpperCase() === 'LINK' || !isOwnedShadowStyle(node)) {
+        return true;
+      }
+    }
+    return false;
   }
   return true;
 }
@@ -616,11 +1070,18 @@ function hasComputedCssHiddenSelf(
   const disp = cs.display?.trim().toLowerCase();
   if (disp !== 'none') return false;
   // Chinese mode sets [data-lr-hidden-source="true"] { display: none !important } on the source itself
-  if (el instanceof HTMLElement && el.dataset.lrHiddenSource === 'true') {
-    return false;
+  // and [data-lr-hidden-nested="true"] > :not(...) { display: none !important } on direct children;
+  // probe without our attribute so independent host CSS hiding rules are never bypassed.
+  if (
+    el instanceof HTMLElement &&
+    el.dataset.lrHiddenSource === 'true' &&
+    isOwnedHiddenSource(el)
+  ) {
+    return isDisplayNoneWithoutOwnHideAttr(el, el, 'data-lr-hidden-source');
   }
   if (allowNestedChineseChild && isDirectChildHiddenByNestedChineseMode(el)) {
-    return false;
+    const parent = el.parentElement as HTMLElement;
+    return isDisplayNoneWithoutOwnHideAttr(el, parent, 'data-lr-hidden-nested');
   }
   return true;
 }
@@ -655,7 +1116,22 @@ function getOwnAncestorVisibilityState(
   }
   const cs = window.getComputedStyle(el);
   if (cs.display?.trim().toLowerCase() === 'none') {
-    return 'hard_hidden';
+    if (
+      el instanceof HTMLElement &&
+      el.dataset.lrHiddenSource === 'true' &&
+      isOwnedHiddenSource(el)
+    ) {
+      if (isDisplayNoneWithoutOwnHideAttr(el, el, 'data-lr-hidden-source')) {
+        return 'hard_hidden';
+      }
+    } else if (isDirectChildHiddenByNestedChineseMode(el)) {
+      const parent = el.parentElement as HTMLElement;
+      if (isDisplayNoneWithoutOwnHideAttr(el, parent, 'data-lr-hidden-nested')) {
+        return 'hard_hidden';
+      }
+    } else {
+      return 'hard_hidden';
+    }
   }
   const vis = cs.visibility?.trim().toLowerCase();
   if (vis === 'hidden' || vis === 'collapse') {
@@ -990,7 +1466,9 @@ export function getElementSourceSnapshot(
  */
 export function isNearViewport(el: HTMLElement, fallbackBlock?: HTMLElement): boolean {
   const target =
-    el.dataset.lrHiddenSource === 'true' && fallbackBlock?.isConnected ? fallbackBlock : el;
+    isOwnedHiddenSource(el) && el.dataset.lrHiddenSource === 'true' && fallbackBlock?.isConnected
+      ? fallbackBlock
+      : el;
   if (typeof target.getBoundingClientRect !== 'function') return true;
   const rect = target.getBoundingClientRect();
   const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
@@ -1029,13 +1507,613 @@ function isInsideInjectedBlock(el: Element): boolean {
   return el.closest('.lr-bilingual-block') !== null;
 }
 
-function hasHostButtonDescendant(el: HTMLElement): boolean {
-  if (!el.firstElementChild) return false;
-  const buttons = el.querySelectorAll('button');
-  for (const btn of Array.from(buttons)) {
-    if (!isInsideInjectedBlock(btn)) return true;
+function collectHostButtons(el: HTMLElement): HTMLButtonElement[] {
+  if (!el.firstElementChild) return [];
+  const out: HTMLButtonElement[] = [];
+  for (const btn of Array.from(el.querySelectorAll('button'))) {
+    if (!isInsideInjectedBlock(btn)) {
+      out.push(btn);
+    }
+  }
+  return out;
+}
+
+function getVisibleButtonText(btn: HTMLElement): string {
+  return collectTextFromChildren(btn, false, false).replace(/\s+/g, ' ').trim();
+}
+
+function hasPaintedBackgroundImage(raw: string | undefined): boolean {
+  const trimmed = raw?.trim().toLowerCase() ?? '';
+  return Boolean(trimmed) && trimmed !== 'none' && trimmed !== 'initial' && trimmed !== 'unset';
+}
+
+function isVisibleComputedBorderEdge(style: string, width: string): boolean {
+  const s = style.trim().toLowerCase();
+  return Boolean(s) && s !== 'none' && s !== 'hidden' && parseFloat(width || '0') > 0;
+}
+
+function hasComputedBoxBorderExcludingBottom(cs: CSSStyleDeclaration): boolean {
+  return (
+    isVisibleComputedBorderEdge(cs.borderTopStyle, cs.borderTopWidth) ||
+    isVisibleComputedBorderEdge(cs.borderRightStyle, cs.borderRightWidth) ||
+    isVisibleComputedBorderEdge(cs.borderLeftStyle, cs.borderLeftWidth)
+  );
+}
+
+function hasVisibleInlineOrComputedEdgeBorder(
+  inlineStyle: string,
+  inlineWidth: string,
+  computedStyle: string,
+  computedWidth: string,
+): boolean {
+  const s = inlineStyle.trim().toLowerCase();
+  const w = inlineWidth.trim().toLowerCase();
+  if (s === 'none' || s === 'hidden') return false;
+  if (w !== '' && parseFloat(w) <= 0) return false;
+  if (s !== '' && w !== '') return parseFloat(w) > 0;
+  if (w !== '' && parseFloat(w) > 0) {
+    const effectiveStyle = s || computedStyle.trim().toLowerCase();
+    return Boolean(effectiveStyle) && effectiveStyle !== 'none' && effectiveStyle !== 'hidden';
+  }
+  return isVisibleComputedBorderEdge(computedStyle, computedWidth);
+}
+
+const LOGICAL_APPEARANCE_INLINE_PROPS = [
+  'padding-inline',
+  'padding-inline-start',
+  'padding-inline-end',
+  'padding-block',
+  'padding-block-start',
+  'padding-block-end',
+  'border-inline',
+  'border-inline-width',
+  'border-inline-style',
+  'border-inline-start',
+  'border-inline-start-width',
+  'border-inline-start-style',
+  'border-inline-end',
+  'border-inline-end-width',
+  'border-inline-end-style',
+  'border-block',
+  'border-block-width',
+  'border-block-style',
+  'border-block-start',
+  'border-block-start-width',
+  'border-block-start-style',
+] as const;
+
+const LOGICAL_BORDER_VISIBLE_STYLES = new Set([
+  'dotted',
+  'dashed',
+  'solid',
+  'double',
+  'groove',
+  'ridge',
+  'inset',
+  'outset',
+]);
+
+function getInlineStyleProp(btn: HTMLElement, kebabName: string): string {
+  return btn.style.getPropertyValue(kebabName).trim();
+}
+
+function parseBorderShorthandParts(raw: string): { style: string; width: string } {
+  let style = '';
+  let width = '';
+  for (const token of raw.trim().toLowerCase().split(/\s+/)) {
+    if (!token) continue;
+    if (token === 'none' || token === 'hidden' || LOGICAL_BORDER_VISIBLE_STYLES.has(token)) {
+      style = token;
+    } else if (
+      token === 'thin' ||
+      token === 'medium' ||
+      token === 'thick' ||
+      /^(?:0|(?:\d+(?:\.\d+)?|\.\d+)(?:px|r?em|ch|ex|pt|pc|in|cm|mm|%)?)$/i.test(token)
+    ) {
+      width = token;
+    }
+  }
+  return { style, width };
+}
+
+function isLogicalBorderEdgeVisible(
+  btn: HTMLElement,
+  edge: string,
+  fallbackEdge?: string,
+): boolean {
+  const shorthand = getInlineStyleProp(btn, edge);
+  const styleProp = getInlineStyleProp(btn, `${edge}-style`);
+  const widthProp = getInlineStyleProp(btn, `${edge}-width`);
+
+  if (shorthand || styleProp || widthProp) {
+    const parsed = shorthand ? parseBorderShorthandParts(shorthand) : { style: '', width: '' };
+    const effectiveStyle = (styleProp || parsed.style).toLowerCase();
+    const effectiveWidth = (widthProp || parsed.width).toLowerCase();
+
+    if (effectiveStyle === 'none' || effectiveStyle === 'hidden') return false;
+    if (
+      effectiveWidth !== '' &&
+      effectiveWidth !== 'thin' &&
+      effectiveWidth !== 'medium' &&
+      effectiveWidth !== 'thick' &&
+      parseFloat(effectiveWidth) <= 0
+    ) {
+      return false;
+    }
+    if (LOGICAL_BORDER_VISIBLE_STYLES.has(effectiveStyle)) {
+      return true;
+    }
+    if (effectiveWidth !== '') {
+      const globalStyle = btn.style.borderStyle.trim().toLowerCase();
+      if (LOGICAL_BORDER_VISIBLE_STYLES.has(globalStyle)) {
+        return true;
+      }
+      if (fallbackEdge) {
+        const fbParsed = parseBorderShorthandParts(getInlineStyleProp(btn, fallbackEdge));
+        const fbStyle = (
+          getInlineStyleProp(btn, `${fallbackEdge}-style`) || fbParsed.style
+        ).toLowerCase();
+        if (LOGICAL_BORDER_VISIBLE_STYLES.has(fbStyle)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  return fallbackEdge ? isLogicalBorderEdgeVisible(btn, fallbackEdge) : false;
+}
+
+function hasLogicalInlineBoxBorderExcludingBottom(btn: HTMLElement): boolean {
+  return (
+    isLogicalBorderEdgeVisible(btn, 'border-inline-start', 'border-inline') ||
+    isLogicalBorderEdgeVisible(btn, 'border-inline-end', 'border-inline') ||
+    isLogicalBorderEdgeVisible(btn, 'border-block-start', 'border-block')
+  );
+}
+
+function hasVisibleBoxBorderExcludingBottom(btn: HTMLElement, cs: CSSStyleDeclaration): boolean {
+  const s = btn.style;
+  return (
+    hasVisibleInlineOrComputedEdgeBorder(
+      s.borderTopStyle || s.borderStyle,
+      s.borderTopWidth || s.borderWidth,
+      cs.borderTopStyle,
+      cs.borderTopWidth,
+    ) ||
+    hasVisibleInlineOrComputedEdgeBorder(
+      s.borderRightStyle || s.borderStyle,
+      s.borderRightWidth || s.borderWidth,
+      cs.borderRightStyle,
+      cs.borderRightWidth,
+    ) ||
+    hasVisibleInlineOrComputedEdgeBorder(
+      s.borderLeftStyle || s.borderStyle,
+      s.borderLeftWidth || s.borderWidth,
+      cs.borderLeftStyle,
+      cs.borderLeftWidth,
+    ) ||
+    hasLogicalInlineBoxBorderExcludingBottom(btn)
+  );
+}
+
+function resolveButtonBackgroundColor(btn: HTMLElement, cs: CSSStyleDeclaration): string {
+  const inlineBgColor = btn.style.backgroundColor.trim();
+  if (inlineBgColor) {
+    return inlineBgColor;
+  }
+  const inlineBg = btn.style.background.trim().toLowerCase();
+  if (inlineBg === 'none' || inlineBg === 'transparent') {
+    return 'transparent';
+  }
+  return cs.backgroundColor;
+}
+
+const PIXEL_OR_ZERO_LENGTH_REGEX = /^(?:0|(?:\d+(?:\.\d+)?|\.\d+)px)$/i;
+
+function resolvePxFontSize(rawFontSize: string | undefined, basePx: number = 16): number {
+  const trimmed = rawFontSize?.trim() ?? '';
+  if (!trimmed) return basePx;
+  if (PIXEL_OR_ZERO_LENGTH_REGEX.test(trimmed)) {
+    const parsed = parseFloat(trimmed);
+    if (parsed > 0) return parsed;
+    return basePx;
+  }
+  const pctMatch = trimmed.match(/^(\d+(?:\.\d+)?|\.\d+)%$/);
+  if (pctMatch) {
+    const parsed = (parseFloat(pctMatch[1]) / 100) * basePx;
+    if (parsed > 0) return parsed;
+    return basePx;
+  }
+  const relMatch = trimmed.match(/^(\d+(?:\.\d+)?|\.\d+)(?:r?em)$/i);
+  if (relMatch) {
+    const parsed = parseFloat(relMatch[1]) * basePx;
+    if (parsed > 0) return parsed;
+    return basePx;
+  }
+  return basePx;
+}
+
+function resolveRootFontSizePx(): number {
+  const rootFontRaw =
+    typeof document !== 'undefined' && document.documentElement
+      ? window.getComputedStyle(document.documentElement)?.fontSize
+      : '';
+  return resolvePxFontSize(rootFontRaw, 16);
+}
+
+function resolveComputedLengthPx(rawVal: string | undefined, cs: CSSStyleDeclaration): number {
+  const raw = rawVal?.trim() ?? '';
+  if (!raw) return 0;
+  if (PIXEL_OR_ZERO_LENGTH_REGEX.test(raw)) {
+    return parseFloat(raw) || 0;
+  }
+  const remMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)rem$/i);
+  if (remMatch) {
+    return parseFloat(remMatch[1]) * resolveRootFontSizePx();
+  }
+  const emMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)em$/i);
+  if (emMatch) {
+    return parseFloat(emMatch[1]) * resolvePxFontSize(cs.fontSize, resolveRootFontSizePx());
+  }
+  const ptMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)pt$/i);
+  if (ptMatch) {
+    return (parseFloat(ptMatch[1]) * 96) / 72;
+  }
+  const pcMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)pc$/i);
+  if (pcMatch) {
+    return parseFloat(pcMatch[1]) * 16;
+  }
+  const inMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)in$/i);
+  if (inMatch) {
+    return parseFloat(inMatch[1]) * 96;
+  }
+  const cmMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)cm$/i);
+  if (cmMatch) {
+    return (parseFloat(cmMatch[1]) * 96) / 2.54;
+  }
+  const mmMatch = raw.match(/^(\d+(?:\.\d+)?|\.\d+)mm$/i);
+  if (mmMatch) {
+    return (parseFloat(mmMatch[1]) * 96) / 25.4;
+  }
+  // Never misinterpret unresolved percentage lengths (e.g. "8%" returned by Chromium for
+  // display:none glossary buttons in Pure Chinese mode) as pixel values.
+  if (raw.endsWith('%')) {
+    return 0;
+  }
+  return parseFloat(raw) || 0;
+}
+
+function resolveMaxShorthandLengthPx(rawShorthand: string, cs: CSSStyleDeclaration): number {
+  const trimmed = rawShorthand.trim();
+  if (!trimmed) return 0;
+  let maxPx = 0;
+  for (const part of trimmed.split(/\s+/)) {
+    const px = resolveComputedLengthPx(part, cs);
+    if (px > maxPx) {
+      maxPx = px;
+    }
+  }
+  return maxPx;
+}
+
+function hasLogicalInlineHorizontalPaddingChrome(
+  btn: HTMLElement,
+  cs: CSSStyleDeclaration,
+): boolean {
+  return (
+    resolveMaxShorthandLengthPx(getInlineStyleProp(btn, 'padding-inline'), cs) >= 6 ||
+    resolveComputedLengthPx(getInlineStyleProp(btn, 'padding-inline-start'), cs) >= 6 ||
+    resolveComputedLengthPx(getInlineStyleProp(btn, 'padding-inline-end'), cs) >= 6
+  );
+}
+
+function hasLogicalInlineVerticalPaddingChrome(
+  btn: HTMLElement,
+  cs: CSSStyleDeclaration,
+): boolean {
+  return (
+    resolveMaxShorthandLengthPx(getInlineStyleProp(btn, 'padding-block'), cs) >= 4 ||
+    resolveComputedLengthPx(getInlineStyleProp(btn, 'padding-block-start'), cs) >= 4 ||
+    resolveComputedLengthPx(getInlineStyleProp(btn, 'padding-block-end'), cs) >= 4
+  );
+}
+
+function resolveInlineOrComputedPaddingPx(
+  inlineVal: string,
+  computedVal: string,
+  cs: CSSStyleDeclaration,
+): number {
+  const inline = inlineVal.trim();
+  if (inline) {
+    return resolveComputedLengthPx(inline, cs);
+  }
+  return resolveComputedLengthPx(computedVal, cs);
+}
+
+function hasExplicitInlineButtonAppearance(btn: HTMLElement): boolean {
+  const s = btn.style;
+  if (
+    s.backgroundColor ||
+    s.backgroundImage ||
+    s.background ||
+    s.border ||
+    s.borderWidth ||
+    s.borderStyle ||
+    s.borderTop ||
+    s.borderTopWidth ||
+    s.borderTopStyle ||
+    s.borderRight ||
+    s.borderRightWidth ||
+    s.borderRightStyle ||
+    s.borderBottom ||
+    s.borderBottomWidth ||
+    s.borderBottomStyle ||
+    s.borderLeft ||
+    s.borderLeftWidth ||
+    s.borderLeftStyle ||
+    s.padding ||
+    s.paddingLeft ||
+    s.paddingRight ||
+    s.paddingTop ||
+    s.paddingBottom ||
+    s.appearance ||
+    s.all
+  ) {
+    return true;
+  }
+  return LOGICAL_APPEARANCE_INLINE_PROPS.some((prop) => Boolean(getInlineStyleProp(btn, prop)));
+}
+
+function hasInlineGradientOrUrlBackground(btn: HTMLElement): boolean {
+  return (
+    hasPaintedBackgroundImage(btn.style.backgroundImage) ||
+    /gradient\(|url\(/i.test(btn.style.background)
+  );
+}
+
+function hasComputedButtonChrome(btn: HTMLElement, cs: CSSStyleDeclaration): boolean {
+  if (!isTransparentColor(cs.backgroundColor)) return true;
+  if (hasPaintedBackgroundImage(cs.backgroundImage)) return true;
+  // Guard jsdom inline gradient/shorthand/logical-property quirks when computed styles stay unset.
+  if (hasInlineGradientOrUrlBackground(btn)) return true;
+  if (hasComputedBoxBorderExcludingBottom(cs) || hasLogicalInlineBoxBorderExcludingBottom(btn)) {
+    return true;
+  }
+  if (
+    resolveComputedLengthPx(cs.paddingLeft, cs) >= 6 ||
+    resolveComputedLengthPx(cs.paddingRight, cs) >= 6 ||
+    hasLogicalInlineHorizontalPaddingChrome(btn, cs) ||
+    resolveComputedLengthPx(cs.paddingTop, cs) >= 4 ||
+    resolveComputedLengthPx(cs.paddingBottom, cs) >= 4 ||
+    hasLogicalInlineVerticalPaddingChrome(btn, cs)
+  ) {
+    return true;
   }
   return false;
+}
+
+function hasInlineFirstButtonBackgroundImage(btn: HTMLElement, cs: CSSStyleDeclaration): boolean {
+  if (hasInlineGradientOrUrlBackground(btn)) return true;
+  const inlineBgImg = btn.style.backgroundImage.trim().toLowerCase();
+  const inlineBg = btn.style.background.trim().toLowerCase();
+  if (inlineBgImg === 'none' || inlineBg === 'none' || inlineBg === 'transparent') {
+    return false;
+  }
+  return hasPaintedBackgroundImage(cs.backgroundImage);
+}
+
+function hasInlineFirstButtonChrome(btn: HTMLElement, cs: CSSStyleDeclaration): boolean {
+  // Prefer explicit inline style declarations over window.getComputedStyle because jsdom caches
+  // Shadow DOM computed styles across inline style mutations.
+  if (!isTransparentColor(resolveButtonBackgroundColor(btn, cs))) return true;
+  if (hasInlineFirstButtonBackgroundImage(btn, cs)) return true;
+  if (hasVisibleBoxBorderExcludingBottom(btn, cs)) return true;
+  if (
+    resolveInlineOrComputedPaddingPx(btn.style.paddingLeft, cs.paddingLeft, cs) >= 6 ||
+    resolveInlineOrComputedPaddingPx(btn.style.paddingRight, cs.paddingRight, cs) >= 6 ||
+    hasLogicalInlineHorizontalPaddingChrome(btn, cs) ||
+    resolveInlineOrComputedPaddingPx(btn.style.paddingTop, cs.paddingTop, cs) >= 4 ||
+    resolveInlineOrComputedPaddingPx(btn.style.paddingBottom, cs.paddingBottom, cs) >= 4 ||
+    hasLogicalInlineVerticalPaddingChrome(btn, cs)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasStyledButtonChrome(
+  btn: HTMLElement,
+  rootStyleCache?: Map<Node, boolean>,
+): boolean {
+  const hasRootAuthorStyles = hasAuthorStylesForElement(btn, rootStyleCache);
+  const hasInlineAppearance = hasExplicitInlineButtonAppearance(btn);
+  if (
+    typeof window === 'undefined' ||
+    typeof window.getComputedStyle !== 'function' ||
+    (!hasRootAuthorStyles && !hasInlineAppearance)
+  ) {
+    return false;
+  }
+  const cs = window.getComputedStyle(btn);
+  if (hasRootAuthorStyles) {
+    return hasComputedButtonChrome(btn, cs);
+  }
+  return hasInlineFirstButtonChrome(btn, cs);
+}
+
+function isSortableHeaderCell(el: HTMLElement): boolean {
+  if (el.hasAttribute('aria-sort')) return true;
+  const headerCell = closestComposed(el, 'th, [role="columnheader"]');
+  return Boolean(headerCell && headerCell.hasAttribute('aria-sort'));
+}
+
+function classifyTooltipOrGlossarySemantics(
+  btn: HTMLElement,
+  boundaryEl: HTMLElement,
+): 'glossary' | 'tooltip' | null {
+  let hasGenericTooltip = false;
+  let cur: Element | null = btn;
+  while (cur && cur !== boundaryEl) {
+    for (const attr of EXPLICIT_GLOSSARY_ATTR_NAMES) {
+      if (cur.hasAttribute(attr)) return 'glossary';
+    }
+    const className = typeof cur.className === 'string' ? cur.className : '';
+    const testId = cur.getAttribute('data-testid') ?? '';
+    if (
+      EXPLICIT_GLOSSARY_CLASS_REGEX.test(className) ||
+      EXPLICIT_GLOSSARY_CLASS_REGEX.test(testId)
+    ) {
+      return 'glossary';
+    }
+    if (!hasGenericTooltip) {
+      for (const attr of GENERIC_TOOLTIP_ATTR_NAMES) {
+        if (cur.hasAttribute(attr)) {
+          hasGenericTooltip = true;
+          break;
+        }
+      }
+      if (
+        !hasGenericTooltip &&
+        (cur.getAttribute('aria-haspopup')?.trim().toLowerCase() === 'dialog' ||
+          GENERIC_TOOLTIP_CLASS_REGEX.test(className) ||
+          GENERIC_TOOLTIP_CLASS_REGEX.test(testId))
+      ) {
+        hasGenericTooltip = true;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return hasGenericTooltip ? 'tooltip' : null;
+}
+
+function hasInlineTypographyBinding(btn: HTMLElement, boundaryEl: HTMLElement): boolean {
+  let cur: Element | null = btn.parentElement;
+  while (cur && cur !== boundaryEl) {
+    if (INLINE_TYPOGRAPHY_TAGS.has(cur.tagName.toUpperCase())) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return btn.querySelector('strong, b, em, i, dfn, abbr, mark') !== null;
+}
+
+function isUnambiguousCrudActionLabel(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  const match = trimmed.match(/^[A-Za-z]+/);
+  return Boolean(match && UNAMBIGUOUS_CRUD_ACTION_VERBS.has(match[0].toLowerCase()));
+}
+
+function isClearGlossaryActionPhrase(text: string): boolean {
+  if (isUnambiguousCrudActionLabel(text)) return true;
+  const tokens = text.trim().toLowerCase().match(/[a-z]+/g);
+  if (!tokens || tokens.length === 0) return false;
+  if (tokens.length === 1) {
+    return STANDALONE_UI_CONTROL_WORDS.has(tokens[0]);
+  }
+  return (
+    UI_ACTION_BUTTON_LEADING_VERBS.has(tokens[0]) &&
+    UI_ACTION_OBJECT_OR_PREP_TOKENS.has(tokens[1])
+  );
+}
+
+function isUiActionButtonLabel(text: string): boolean {
+  if (isUnambiguousCrudActionLabel(text)) return true;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  const match = trimmed.match(/^[A-Za-z]+/);
+  return Boolean(match && UI_ACTION_BUTTON_LEADING_VERBS.has(match[0].toLowerCase()));
+}
+
+function isInlineGlossaryButtonTableCell(
+  el: HTMLElement,
+  buttons: HTMLButtonElement[],
+  nonButtonText: string,
+  rootStyleCache?: Map<Node, boolean>,
+): boolean {
+  if (buttons.length !== 1 || isSortableHeaderCell(el)) return false;
+
+  const btn = buttons[0];
+  if (isBlockingFormControl(btn)) return false;
+  const role = resolveWaiAriaRole(btn);
+  if (role && INTERACTIVE_BUTTON_WIDGET_ROLES.has(role)) return false;
+  const popup = btn.getAttribute('aria-haspopup')?.trim().toLowerCase() ?? '';
+  if (popup && MENU_POPUP_VALUES.has(popup)) return false;
+  if (
+    btn.hasAttribute('aria-pressed') ||
+    btn.hasAttribute('aria-checked') ||
+    btn.hasAttribute('aria-selected')
+  ) {
+    return false;
+  }
+  const visibleText = getVisibleButtonText(btn);
+  if (!visibleText) return false;
+  const semantics = classifyTooltipOrGlossarySemantics(btn, el);
+  const ariaLabel = btn.getAttribute('aria-label')?.replace(/\s+/g, ' ').trim();
+  if (ariaLabel) {
+    const sameAsVisible = ariaLabel.toLowerCase() === visibleText.toLowerCase();
+    if (semantics === 'glossary') {
+      if (sameAsVisible) {
+        // Allow explicit glossary terms whose accessible name repeats the term (e.g. "Block Cipher"),
+        // while still rejecting unambiguous CRUD/sort actions and clear UI action phrases (e.g. "Filter items").
+        if (isClearGlossaryActionPhrase(ariaLabel)) return false;
+      } else if (isUiActionButtonLabel(ariaLabel)) {
+        // Distinct explicit action aria-label (e.g. aria-label="Sort by Weight" or "Copy term") is rejected,
+        // while descriptive glossary labels (e.g. aria-label="Training Data glossary") stay allowed.
+        return false;
+      }
+    } else if (isUiActionButtonLabel(ariaLabel)) {
+      return false;
+    }
+  }
+  if (hasStyledButtonChrome(btn, rootStyleCache)) return false;
+
+  if (semantics === 'glossary') {
+    if (isClearGlossaryActionPhrase(visibleText)) return false;
+  } else if (isUiActionButtonLabel(visibleText)) {
+    return false;
+  }
+
+  const hasAccompanyingProse =
+    nonButtonText.length >= MIN_NON_BUTTON_TEXT_CHARS || /[A-Za-z]{3,}/.test(nonButtonText);
+  if (hasAccompanyingProse) {
+    return true;
+  }
+
+  if (semantics === 'glossary' || semantics === 'tooltip' || hasInlineTypographyBinding(btn, el)) {
+    return true;
+  }
+
+  // Real-browser / inline-styled flat inline text button (transparent bg, no box border,
+  // minimal padding, no embedded icon, not a UI action label, and no distinct action aria-label).
+  const hasStyles =
+    hasAuthorStylesForElement(btn, rootStyleCache) || hasExplicitInlineButtonAppearance(btn);
+  if (!hasStyles) {
+    return false;
+  }
+  if (btn.querySelector('svg, img')) {
+    return false;
+  }
+  if (ariaLabel && ariaLabel.toLowerCase() !== visibleText.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+function hasDisallowedHostButtons(
+  el: HTMLElement,
+  tableCellCache?: Map<Element, boolean>,
+  rootStyleCache?: Map<Node, boolean>,
+): boolean {
+  const buttons = collectHostButtons(el);
+  if (buttons.length === 0) return false;
+  const nonButtonText = extractTextExcludingButtons(el);
+  if (isTableCellElement(el, tableCellCache)) {
+    return !isInlineGlossaryButtonTableCell(el, buttons, nonButtonText, rootStyleCache);
+  }
+  if (nonButtonText.length >= MIN_NON_BUTTON_TEXT_CHARS) return false;
+  return true;
 }
 
 function hasBlockingFormControlDescendant(el: HTMLElement): boolean {
@@ -1056,7 +2134,7 @@ export function hasOperableInlineControl(el: HTMLElement): boolean {
     if (isInsideInjectedBlock(btn)) continue;
     // Text-bearing inline glossary buttons are part of translated prose; only empty icon-only
     // action buttons require keeping the source visible in Chinese mode.
-    if (!isBlockingFormControl(btn) && (btn.textContent?.trim().length ?? 0) === 0) {
+    if (!isBlockingFormControl(btn) && getVisibleButtonText(btn).length === 0) {
       return true;
     }
   }
@@ -1139,14 +2217,14 @@ function isEligibleReadableElementInternal(
   el: HTMLElement,
   ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
   excludedCache?: Map<Element, boolean>,
+  tableCellCache?: Map<Element, boolean>,
+  rootStyleCache?: Map<Node, boolean>,
 ): boolean {
   if (!el.isConnected) return false;
   if (hasExcludedAncestorInternal(el, excludedCache)) return false;
-  if (isElementHiddenInternal(el, ancestorHiddenCache)) return false;
+  if (isElementHiddenInternal(el, ancestorHiddenCache, rootStyleCache)) return false;
   if (hasBlockingFormControlDescendant(el)) return false;
-  if (hasHostButtonDescendant(el)) {
-    if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) return false;
-  }
+  if (hasDisallowedHostButtons(el, tableCellCache, rootStyleCache)) return false;
   if (el.firstElementChild && el.querySelector(NESTED_CONTAINER_CHILDREN)) return false;
   return true;
 }
@@ -1217,9 +2295,7 @@ function collectReadableBlocksIn(
     const hasChildEl = el.firstElementChild !== null;
     if (hasChildEl) {
       if (hasBlockingFormControlDescendant(el)) continue;
-      if (hasHostButtonDescendant(el)) {
-        if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
-      }
+      if (hasDisallowedHostButtons(el, tableCellCache, rootStyleCache)) continue;
       if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
     }
 
@@ -1570,6 +2646,29 @@ function getHeadingLevel(el: HTMLElement): number | null {
   return Number(el.tagName[1]);
 }
 
+const KNOWN_ACCEPTANCE_TIERS: ReadonlySet<string> = new Set<AcceptanceTier>([
+  'accepted',
+  'legacy_revalidated_ok',
+  'legacy_flagged',
+  'provisional',
+  'failed',
+]);
+
+function isKnownAcceptanceTier(value: string): value is AcceptanceTier {
+  return KNOWN_ACCEPTANCE_TIERS.has(value);
+}
+
+function canRenderedBlockSeedContext(renderedBlock: HTMLElement): boolean {
+  if (renderedBlock.dataset.lrProvisional === 'true') {
+    return false;
+  }
+  const tier = renderedBlock.dataset.lrAcceptanceTier;
+  if (tier !== undefined) {
+    return isKnownAcceptanceTier(tier) && getAcceptancePermissions(tier).canSeedContext;
+  }
+  return true;
+}
+
 /**
  * Builds bounded preceding DOM context (`[Heading]`, `[Prev]`, `[Prev ZH]`, glossary terms)
  * for a batch without crossing major H1/H2 section boundaries.
@@ -1649,10 +2748,6 @@ export function buildPrecedingDomContext(
 
     if (immediatePrevEl && isEligibleReadableElementInternal(immediatePrevEl, ancestorHiddenCache)) {
       const renderedBlock = renderedBlocks.get(immediatePrevEl);
-      const renderedSourceText = renderedSourceTextByElement?.get(immediatePrevEl);
-      const isSourceFresh =
-        renderedSourceText === undefined ||
-        renderedSourceText === extractFormattedSourceText(immediatePrevEl);
       if (
         renderedBlock &&
         renderedBlock.isConnected &&
@@ -1660,14 +2755,21 @@ export function buildPrecedingDomContext(
         renderedBlock.dataset.lrStreaming !== 'true' &&
         renderedBlock.dataset.lrError !== 'true' &&
         renderedBlock.dataset.lrStale !== 'true' &&
-        isSourceFresh
+        canRenderedBlockSeedContext(renderedBlock)
       ) {
-        const zhSnippet = compactContextSnippet(
-          renderedBlock.textContent ?? '',
-          MAX_PREV_ZH_CONTEXT_CHARS,
-        );
-        if (zhSnippet) {
-          prevZhLine = `[Prev ZH] ${zhSnippet}`;
+        const renderedSourceText = renderedSourceTextByElement?.get(immediatePrevEl);
+        const isSourceFresh =
+          renderedSourceTextByElement === undefined ||
+          (renderedSourceText !== undefined &&
+            renderedSourceText === extractFormattedSourceText(immediatePrevEl));
+        if (isSourceFresh) {
+          const zhSnippet = compactContextSnippet(
+            renderedBlock.textContent ?? '',
+            MAX_PREV_ZH_CONTEXT_CHARS,
+          );
+          if (zhSnippet) {
+            prevZhLine = `[Prev ZH] ${zhSnippet}`;
+          }
         }
       }
     }
