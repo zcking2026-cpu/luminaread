@@ -1,0 +1,49 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "gitbook",
+  "siteName": "6. GitBook hierarchical documentation with callout, table & CLI code",
+  "observedUrlPattern": "https://<org>.gitbook.io/<space>/<section>",
+  "layoutSignature": "header.gitbook-header + main.gitbook-main > article.gitbook-page (h1/p/h2/ul>li/h3/table>thead+tbody/div.callout/pre.language-bash>code)",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<header class=\"gitbook-header\" id=\"gb-header\"><p id=\"gb-header-p\">PROTECTED_GITBOOK_HEADER Space switcher Search documentation Ask</p></header><main class=\"gitbook-main\"><article class=\"gitbook-page\"><h1 id=\"gb-h1\">Workspace Configuration Guide</h1><p id=\"gb-p1\">Follow these configuration steps to initialize local environment variables safely.</p><h2 id=\"gb-h2\">Required Environment Flags</h2><ul><li id=\"gb-li1\">Enable strict schema verification before loading workspace plugins.</li><li id=\"gb-li2\">Rotate scoped API tokens after completing staging deployment tests.</li></ul><h3 id=\"gb-h3\">Configuration Reference Matrix</h3><table><thead><tr><th id=\"gb-th1\">Setting Name</th><th id=\"gb-th2\">Behavior Description</th></tr></thead><tbody><tr><td id=\"gb-td1\">Stream Mode</td><td id=\"gb-td2\">Streams incremental chunks into viewport blocks as tokens arrive.</td></tr></tbody></table><div class=\"callout\" id=\"gb-callout\">Warning callout advises keeping credentials isolated inside background storage.</div><pre class=\"language-bash\" id=\"gb-pre\"><code id=\"gb-code\">PROTECTED_GITBOOK_CLI pnpm run build &amp;&amp; pnpm run check:manifest -- --check-dist</code></pre></article></main>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "gb-h1",
+      "gb-p1",
+      "gb-h2",
+      "gb-li1",
+      "gb-li2",
+      "gb-h3",
+      "gb-th1",
+      "gb-th2",
+      "gb-td1",
+      "gb-td2",
+      "gb-callout"
+    ],
+    "restorableEligibleIds": [
+      "gb-h1",
+      "gb-p1",
+      "gb-h2",
+      "gb-li1",
+      "gb-li2",
+      "gb-h3",
+      "gb-th1",
+      "gb-th2",
+      "gb-td1",
+      "gb-td2",
+      "gb-callout"
+    ],
+    "protectedIds": [
+      "gb-header",
+      "gb-header-p",
+      "gb-pre",
+      "gb-code"
+    ],
+    "protectedSentinels": [
+      "PROTECTED_GITBOOK_HEADER",
+      "PROTECTED_GITBOOK_CLI"
+    ]
+  }
+}

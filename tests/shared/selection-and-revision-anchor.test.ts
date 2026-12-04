@@ -323,4 +323,38 @@ describe('revision-anchor helpers & F-011 Positive Continuity Evidence', () => {
     expect(removedRes.appliedByItemId.size).toBe(0);
     expect(removedRes.unapplied).toEqual([{ revision: rev, reason: 'not_found' }]);
   });
+
+  it('A3 F-006: refuses auto-reattachment when duplicate siblings share identical anchorContextHash without a WeakMap handle, while honoring WeakMap handle', () => {
+    // Both dup0 and dup1 have identical neighbors (prev = 'Separator.', next = 'Separator.')
+    const live = buildOccurrenceDescriptors([
+      { id: 'sep0', sectionPath: 'Repeated', tagName: 'p', sourceText: 'Separator.' },
+      { id: 'dup0', sectionPath: 'Repeated', tagName: 'p', sourceText: 'Verify checksum.' },
+      { id: 'sep1', sectionPath: 'Repeated', tagName: 'p', sourceText: 'Separator.' },
+      { id: 'dup1', sectionPath: 'Repeated', tagName: 'p', sourceText: 'Verify checksum.' },
+      { id: 'sep2', sectionPath: 'Repeated', tagName: 'p', sourceText: 'Separator.' },
+    ]);
+
+    expect(live[1].descriptor.duplicateGroupSize).toBe(2);
+    expect(live[3].descriptor.duplicateGroupSize).toBe(2);
+    expect(live[1].descriptor.anchorContextHash).toBe(live[3].descriptor.anchorContextHash);
+
+    const revOnDup1 = makeRevisionFromDescriptor(live[3].descriptor, {
+      revisedTranslation: '第二处校验和人工修订',
+    });
+
+    // Without WeakMap handle -> ambiguous duplicate context MUST remain unapplied
+    const withoutWeakMap = resolveRevisionReattachment([revOnDup1], live);
+    expect(withoutWeakMap.appliedByItemId.size).toBe(0);
+    expect(withoutWeakMap.unapplied).toEqual([
+      { revision: revOnDup1, reason: 'anchor_context_mismatch' },
+    ]);
+
+    // With surviving WeakMap handle -> binds deterministically to the exact DOM block
+    const weakBound = new Map<string, string>([['dup1', revOnDup1.id]]);
+    const withWeakMap = resolveRevisionReattachment([revOnDup1], live, weakBound);
+    expect(withWeakMap.appliedByItemId.size).toBe(1);
+    expect(withWeakMap.appliedByItemId.get('dup1')?.id).toBe(revOnDup1.id);
+    expect(withWeakMap.appliedByItemId.has('dup0')).toBe(false);
+    expect(withWeakMap.unapplied).toEqual([]);
+  });
 });

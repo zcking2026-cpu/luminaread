@@ -80,3 +80,12 @@ export interface ModelInfo {
   id: string;
   label?: string;
 }
+
+export interface LlmAttemptLifecycle {
+  getActiveAttemptId(): string;
+  beforeRetrySend(info: {
+    priorAttemptId: string;
+    reason: string;
+    retryIndex: number;
+  }): Promise<{ nextAttemptId: string }>;
+}

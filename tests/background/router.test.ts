@@ -249,7 +249,10 @@ describe('background router RPC', () => {
     expect(res.ok).toBe(true);
     expect(fetchMock.mock.calls[0][0]).toBe('http://127.0.0.1:7777/v1/chat/completions');
     if (res.ok) {
-      expect(res.data).toEqual(['你好世界']);
+      expect(res.data).toMatchObject({
+        translations: ['你好世界'],
+        acceptanceTiers: ['accepted'],
+      });
     }
 
     // Second call with same text & provider model should hit IndexedDB cache without fetching
@@ -265,7 +268,10 @@ describe('background router RPC', () => {
     expect(resCached.ok).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
     if (resCached.ok) {
-      expect(resCached.data).toEqual(['你好世界']);
+      expect(resCached.data).toMatchObject({
+        translations: ['你好世界'],
+        acceptanceTiers: ['accepted'],
+      });
     }
   });
 
@@ -640,7 +646,10 @@ describe('background router RPC', () => {
     );
     expect(batchRes.ok).toBe(true);
     if (batchRes.ok) {
-      expect(batchRes.data).toEqual(['新译文1']);
+      expect(batchRes.data).toMatchObject({
+        translations: ['新译文1'],
+        acceptanceTiers: ['accepted'],
+      });
     }
 
     const pageState = await getPageTranslationState(

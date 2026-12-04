@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   commitBatchCache,
   prepareBatchTranslation,
+  resetInferredRevisionRegistryForTest,
 } from '../../src/background/batch-cache';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
@@ -99,6 +100,7 @@ describe('Phase 2 (F-008) pre-lookup glossary resolution & dual-layer cache inva
     resetConcurrencyForTest();
     resetRouterStateForTest();
     resetDnrStateForTest();
+    resetInferredRevisionRegistryForTest();
     for (const k of Object.keys(storageMap)) delete storageMap[k];
 
     vi.stubGlobal('chrome', {
@@ -226,11 +228,11 @@ describe('Phase 2 (F-008) pre-lookup glossary resolution & dual-layer cache inva
     ]);
   });
 
-  it('incrementing glossaryRevision selectively evicts matching entries from memoryCache, misses old IDB cache, and fences pre-edit in-flight commits', async () => {
+  it('incrementing glossaryRevision enforces active revision across memoryCache reads/writes, misses old IDB cache, and fences pre-edit in-flight commits', async () => {
     const canaryText = 'Canary rollouts limit blast radius during deployment.';
     const unrelatedText = 'Database backups run every midnight without downtime.';
 
-    // 1. Memory cache selective eviction + in-flight fencing
+    // 1. Memory cache active glossaryRevision enforcement + in-flight fencing (A1 F-005)
     const memCache = new TranslationMemoryCache();
     expect(memCache.getGlossaryRevision()).toBe(0);
 
@@ -254,35 +256,47 @@ describe('Phase 2 (F-008) pre-lookup glossary resolution & dual-layer cache inva
     memCache.handleGlossaryUpdated(1, ['Canary']);
     expect(memCache.getGlossaryRevision()).toBe(1);
     expect(memCache.get(canaryText, undefined, 'standard')).toBeUndefined();
-    expect(memCache.get(unrelatedText, undefined, 'standard')?.text).toBe(
-      '数据库备份每晚零点执行。',
-    );
+    // Strict active revision fence: prior rev 0 entries miss and are evicted on get(...) once rev advances to 1
+    expect(memCache.get(unrelatedText, undefined, 'standard')).toBeUndefined();
 
-    // Delayed pre-edit write for affected term at captured glossaryRevision = 0 MUST be fenced out!
+    // Delayed pre-edit writes at captured glossaryRevision = 0 MUST be rejected!
     expect(
       memCache.set(
         canaryText,
         undefined,
         'standard',
-        { text: '过期的金丝雀译文。' },
+        { text: '过期的金丝雀译文。', capturedGlossaryRevision: 0 },
+        memCache.getGeneration(),
+      ),
+    ).toBe(false);
+    expect(
+      memCache.set(
+        unrelatedText,
+        undefined,
+        'standard',
+        { text: '过期的无关段译文。' },
         memCache.getGeneration(),
         { glossarySig: '', glossaryRevision: 0 },
       ),
     ).toBe(false);
     expect(memCache.get(canaryText, undefined, 'standard')).toBeUndefined();
+    expect(memCache.get(unrelatedText, undefined, 'standard')).toBeUndefined();
 
-    // Delayed pre-edit write for UNRELATED text still succeeds cleanly!
+    // Writes captured at the NEW active glossaryRevision (1) succeed cleanly!
     const otherUnrelated = 'Health checks verify worker readiness every 5 seconds.';
     expect(
       memCache.set(
         otherUnrelated,
         undefined,
         'standard',
-        { text: '健康检查每 5 秒验证一次工作进程状态。' },
+        { text: '健康检查每 5 秒验证一次工作进程状态。', capturedGlossaryRevision: 1 },
         memCache.getGeneration(),
-        { glossarySig: '', glossaryRevision: 0 },
+        { glossarySig: '', glossaryRevision: 1 },
       ),
     ).toBe(true);
+    expect(memCache.get(otherUnrelated, undefined, 'standard')?.text).toBe(
+      '健康检查每 5 秒验证一次工作进程状态。',
+    );
 
     // 2. IDB prepare + mid-flight glossary update + commit fencing
     const pageUrl = 'https://docs.example.com/canary-fence';
@@ -569,5 +583,254 @@ describe('Phase 2 (F-008) pre-lookup glossary resolution & dual-layer cache inva
     });
     expect(directLookup.hitCount).toBe(2);
     expect(directLookup.resolvedIdentities[1].glossarySig).toBe(prep!.glossarySigs[1]);
+  });
+
+  it('enforces inferredRevision and glossarySig across TranslationMemoryCache get/set and resets inferredRevision on clear (A1 F-005)', () => {
+    const cache = new TranslationMemoryCache();
+    expect(cache.getGlossaryRevision()).toBe(0);
+    expect(cache.getInferredRevision()).toBe(0);
+
+    const p1 = 'First sentence written before term discovery.';
+    expect(
+      cache.set(
+        p1,
+        undefined,
+        'standard',
+        { text: '术语发现前的第一句译文。', capturedGlossaryRevision: 0, capturedInferredRevision: 0 },
+        cache.getGeneration(),
+        { glossarySig: 'sig-v0', glossaryRevision: 0, inferredRevision: 0 },
+      ),
+    ).toBe(true);
+
+    expect(
+      cache.get(p1, undefined, 'standard', { glossarySig: 'sig-v0' })?.text,
+    ).toBe('术语发现前的第一句译文。');
+
+    // Recording an inferred term increments inferredRevision 0 -> 1; duplicate recording is a no-op!
+    cache.recordGlossaryTerms('本文定义流水线（Pipeline）机制。');
+    expect(cache.getInferredRevision()).toBe(1);
+    cache.recordGlossaryTerms('再次出现流水线（Pipeline）机制。');
+    expect(cache.getInferredRevision()).toBe(1);
+
+    // Entry stored under inferredRevision 0 MUST miss & be evicted once inferredRevision === 1
+    expect(
+      cache.get(p1, undefined, 'standard', { glossarySig: 'sig-v0' }),
+    ).toBeUndefined();
+
+    // Stale capturedInferredRevision write MUST be rejected (return false)
+    expect(
+      cache.set(
+        p1,
+        undefined,
+        'standard',
+        { text: '陈旧 inferredRevision=0 写入。', capturedGlossaryRevision: 0, capturedInferredRevision: 0 },
+        cache.getGeneration(),
+      ),
+    ).toBe(false);
+
+    // Write captured at current revisions (0, 1) with glossarySig 'sig-v1' succeeds,
+    // while mismatched glossarySig query misses & evicts
+    const p2 = 'Second sentence referencing the pipeline cleanly.';
+    expect(
+      cache.set(
+        p2,
+        undefined,
+        'standard',
+        { text: '第二句准确引用流水线。', capturedGlossaryRevision: 0, capturedInferredRevision: 1 },
+        cache.getGeneration(),
+        { glossarySig: 'sig-v1', glossaryRevision: 0, inferredRevision: 1 },
+      ),
+    ).toBe(true);
+    expect(cache.get(p2, undefined, 'standard', { glossarySig: 'sig-v1' })?.text).toBe(
+      '第二句准确引用流水线。',
+    );
+    expect(cache.get(p2, undefined, 'standard', { glossarySig: 'sig-wrong' })).toBeUndefined();
+
+    // clear() resets inferredRevision to 0 and increments generation
+    const prevGen = cache.getGeneration();
+    const nextGen = cache.clear();
+    expect(nextGen).toBe(prevGen + 1);
+    expect(cache.getInferredRevision()).toBe(0);
+    expect(cache.getGlossaryRevision()).toBe(0);
+  });
+
+  it('fences stale inferredRevision commits in batch-cache while isolating separate tabs on the same URL by senderDocKey (A1 F-005)', async () => {
+    const sharedUrl = 'https://docs.example.com/shared-same-url';
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const baseFp = makeProviderFingerprint(provider);
+    const tab1DocKey = '101:doc-tab-one';
+    const tab2DocKey = '202:doc-tab-two';
+
+    // 1. Tab 1 prepares Batch A with inferredRevision = 0
+    const textA = 'Batch A started before pipeline term inference.';
+    const textB = 'Batch B started after pipeline term inference.';
+    const prepTab1Old = await prepareBatchTranslation({
+      texts: [textA],
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      bypassCache: false,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey: tab1DocKey,
+    });
+    expect(prepTab1Old?.rejectedCode).toBeUndefined();
+
+    // 2. Tab 1 starts Batch B with newer inferredRevision = 1 on same (tab1DocKey, sharedUrl, navGen=1)
+    const prepTab1New = await prepareBatchTranslation({
+      texts: [textB],
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      bypassCache: false,
+      inferredTermSnapshot: {
+        navigationGeneration: 1,
+        inferredRevision: 1,
+        terms: [{ en: 'Pipeline', zh: '流水线' }],
+      },
+      navigationGeneration: 1,
+      senderDocKey: tab1DocKey,
+    });
+    expect(prepTab1New?.rejectedCode).toBeUndefined();
+
+    // 3. Stale Batch A (inferredRevision = 0) finishes late and tries to commit -> MUST be rejected (false)!
+    const staleCommit = await commitBatchCache({
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: textA,
+          translation: '不应写入的过期 inferredRevision=0 译文。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: baseFp,
+            glossarySig: prepTab1Old!.glossarySigs[0],
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepTab1Old!.epochSnap,
+      startGlossaryRevision: prepTab1Old!.glossaryRevision,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey: tab1DocKey,
+    });
+    expect(staleCommit).toBe(false);
+
+    // Also an even later prepare+commit arriving with inferredRevision = 0 fails closed!
+    const delayedPrep = await prepareBatchTranslation({
+      texts: [textA],
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      bypassCache: false,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey: tab1DocKey,
+    });
+    expect(delayedPrep?.epochSnap?.staleRevisionObserved).toBe(true);
+    const delayedCommit = await commitBatchCache({
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: textA,
+          translation: '延迟到达的旧修订不应入库。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: baseFp,
+            glossarySig: delayedPrep!.glossarySigs[0],
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: delayedPrep!.epochSnap,
+      startGlossaryRevision: delayedPrep!.glossaryRevision,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey: tab1DocKey,
+    });
+    expect(delayedCommit).toBe(false);
+
+    // 4. Newer Batch B (inferredRevision = 1) on Tab 1 commits cleanly!
+    const newCommit = await commitBatchCache({
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: textB,
+          translation: '新修订 inferredRevision=1 译文成功入库。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: baseFp,
+            glossarySig: prepTab1New!.glossarySigs[0],
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepTab1New!.epochSnap,
+      startGlossaryRevision: prepTab1New!.glossaryRevision,
+      inferredTermSnapshot: {
+        navigationGeneration: 1,
+        inferredRevision: 1,
+        terms: [{ en: 'Pipeline', zh: '流水线' }],
+      },
+      navigationGeneration: 1,
+      senderDocKey: tab1DocKey,
+    });
+    expect(newCommit).toBe(true);
+
+    // 5. Tab 2 (different senderDocKey) on the EXACT SAME URL & navigationGeneration=1
+    //    with its own local inferredRevision=0 MUST NOT be blocked by Tab 1's revision=1!
+    const tab2Text = 'Independent second tab text at local inferredRevision=0.';
+    const prepTab2 = await prepareBatchTranslation({
+      texts: [tab2Text],
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      bypassCache: false,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey: tab2DocKey,
+    });
+    expect(prepTab2?.epochSnap?.staleRevisionObserved).toBeUndefined();
+    const tab2Commit = await commitBatchCache({
+      pageUrl: sharedUrl,
+      pageTitle: 'Shared Article',
+      provider,
+      translationStyle: 'standard',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: tab2Text,
+          translation: '第二标签页独立修订正常入库。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: baseFp,
+            glossarySig: prepTab2!.glossarySigs[0],
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepTab2!.epochSnap,
+      startGlossaryRevision: prepTab2!.glossaryRevision,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey: tab2DocKey,
+    });
+    expect(tab2Commit).toBe(true);
   });
 });

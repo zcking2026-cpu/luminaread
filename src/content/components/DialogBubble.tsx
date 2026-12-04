@@ -435,6 +435,7 @@ export function DialogBubble({
   const [structuredWord, setStructuredWord] = useState<ParsedWordPayload | null>(null);
   const [structuredSentence, setStructuredSentence] = useState<ParsedSentencePayload | null>(null);
   const [parseFallback, setParseFallback] = useState(false);
+  const [localGlossaryMatched, setLocalGlossaryMatched] = useState(false);
   const [error, setError] = useState<{ message: string; code: string } | null>(null);
 
   const [savedWordRef, setSavedWordRef] = useState<SavedWordState | null>(null);
@@ -549,7 +550,11 @@ export function DialogBubble({
     setArticleOutline(outlineHeadings);
   }, [mode]);
 
-  const runAnalysis = (targetMode: BubbleMode, targetKind?: SelectionKind) => {
+  const runAnalysis = (
+    targetMode: BubbleMode,
+    targetKind?: SelectionKind,
+    options?: { forceDeepExplain?: boolean },
+  ) => {
     if (!ensurePageStillCurrent()) return;
     activeStreamRef.current?.abort();
     if (copyTimerRef.current) {
@@ -561,6 +566,7 @@ export function DialogBubble({
     setStructuredWord(null);
     setStructuredSentence(null);
     setParseFallback(false);
+    setLocalGlossaryMatched(false);
     setSavedWordRef(null);
     setSavedSentenceRef(null);
     setSaveFeedback(null);
@@ -587,6 +593,7 @@ export function DialogBubble({
             sourceTitle: boundedSourceTitle,
             autoSave,
             ...(targetKind ? { selectionKind: targetKind } : {}),
+            ...(options?.forceDeepExplain ? { forceDeepExplain: true } : {}),
           }
         : targetMode === 'sentence'
           ? {
@@ -615,6 +622,7 @@ export function DialogBubble({
         setStreaming(false);
         setProse(payload.fullProse);
         if (targetMode === 'word') {
+          setLocalGlossaryMatched(Boolean(payload.localGlossaryMatch));
           setStructuredWord(payload.structuredWord ?? null);
           setParseFallback(!payload.structuredWord);
           if (payload.tabWordReceipt) {
@@ -1014,13 +1022,17 @@ export function DialogBubble({
     const outlineHeadings = rawCollection?.outlineHeadings ?? [];
     const freeModeFields = isFreeMode
       ? {
+          mode: 'free' as const,
+          targetText: '',
           paragraph: '',
           expectedPageUrl,
           articleNavigationGeneration: startGen,
-          ...(verifiedManifest.length > 0 ? { excerptManifest: verifiedManifest } : {}),
-          ...(outlineHeadings.length > 0 ? { outlineHeadings } : {}),
+          excerptManifest: verifiedManifest,
+          outlineHeadings,
         }
       : {
+          mode: mode === 'translate' ? ('sentence' as const) : mode,
+          targetText: snapshot.text,
           paragraph: snapshot.paragraph,
           ...(selectionKind && mode !== 'translate' ? { selectionKind } : {}),
         };
@@ -1029,8 +1041,6 @@ export function DialogBubble({
     activeStreamRef.current = openStream(
       {
         kind: 'FOLLOW_UP',
-        mode: mode === 'translate' ? 'free' : mode,
-        targetText: snapshot.text,
         ...freeModeFields,
         sourceTitle: boundedSourceTitle,
         sourceUrl: snapshot.sourceUrl,
@@ -1315,6 +1325,28 @@ export function DialogBubble({
         {streaming && !prose && (
           <div className="lr-muted">
             {mode === 'translate' ? '正在快速翻译…' : '正在结合上下文思考…'}
+          </div>
+        )}
+
+        {mode === 'word' && localGlossaryMatched && !streaming && !error && (
+          <div
+            className="lr-past-badge"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span className="lr-tag">已命中本地确认术语 · 0 Token</span>
+            <button
+              type="button"
+              className="lr-chip-btn"
+              onClick={() => runAnalysis('word', selectionKind, { forceDeepExplain: true })}
+            >
+              深度 AI 上下文解析
+            </button>
           </div>
         )}
 

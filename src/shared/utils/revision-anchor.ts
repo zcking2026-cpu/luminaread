@@ -244,6 +244,22 @@ export function resolveRevisionReattachment<
       continue;
     }
 
+    // A3 F-006: Without an explicit WeakMap handle, if multiple live siblings in a duplicate group
+    // share the exact same anchorContextHash, occurrence index alone cannot prove identity safely
+    // (reordering or identical neighbors make occurrence-index matching ambiguous).
+    if (liveGroupSize > 1) {
+      let matchingAnchorCount = 0;
+      for (const item of groupItems) {
+        if (item.descriptor.anchorContextHash === rev.anchorContextHash) {
+          matchingAnchorCount += 1;
+        }
+      }
+      if (matchingAnchorCount > 1) {
+        unapplied.push({ revision: rev, reason: 'anchor_context_mismatch' });
+        continue;
+      }
+    }
+
     if (liveGroupSize > 0) {
       const exactMatch = groupItems.find(
         (item) =>

@@ -1,13 +1,13 @@
 # LuminaRead — TRANSLATION_QUALITY_BENCHMARK.md
 
-- **Corpus Version**: `1.0.0` (frozen `2026-12-04`)
-- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts)
+- **Corpus Version**: `1.1.0` (frozen `2026-12-04`)
+- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts) + [stream-parser.ts](../../src/shared/utils/stream-parser.ts)
 - **Corpus File**: [corpus.json](../../benchmarks/translation-quality/corpus.json)
-- **Generated At**: `2026-12-04T10:44:48.916Z`
+- **Generated At**: `2026-12-04T11:53:24.843Z`
 - **Node Runtime**: `v24.20.0`
 
 > [!IMPORTANT]
-> **Strict Evidence Boundary (`F-014`)**: Tier 1 verifies deterministic completeness, alignment, fact-anchor retention, negation/conditional cues, terminology adherence, and false-positive rate offline (`0` network calls). Deterministic rule passes ALWAYS report `semanticVerified: false` and NEVER substitute for Tier 2 live multi-model evaluation or Tier 3 human blind evaluation. Unexecuted Tier 2 / Tier 3 metrics are explicitly marked **`UNVERIFIED`**. 
+> **Strict Evidence Boundary (`F-014`)**: Tier 1 verifies deterministic completeness, production-parser structural encoding alignment, fact-anchor retention, negation/conditional cues, terminology adherence, and false-positive rate offline (`0` network calls). Deterministic rule passes ALWAYS report `semanticVerified: false` and NEVER substitute for Tier 2 live cross-family holdout evaluation or Tier 3 human blind evaluation. Unexecuted or incomplete Tier 2 / Tier 3 metrics are explicitly marked **`UNVERIFIED`**.
 
 ---
 
@@ -17,9 +17,11 @@
 |---|---:|---|
 | 10-Domain Benchmark Passages (`passages`) | 12 | 10 domains + idiom non-negation + IPv6/multi-URL |
 | Concise Mode Benchmark Passages (`conciseBenchmarkPassages`) | 3 | TLS handshake, TryHackMe firewall log, UFW command |
-| Total Frozen Passages | 15 | Sum of `passages` + `conciseBenchmarkPassages` |
+| Total Tier 1 Frozen Passages | 15 | Sum of `passages` + `conciseBenchmarkPassages` |
 | Valid Reference Translations & Variants | 60 | `referenceStandard`, `referenceConcise`, and all `acceptableVariants` |
-| Synthetic Defect Cases (`syntheticDefectCases`) | 30 | Across 19 defect classes |
+| Synthetic Defect Cases (`syntheticDefectCases`) | 30 | Across 19/19 required defect classes |
+| Raw-Output Production-Parser Encoding Cases (`structuralEncodingCases`) | 21 | Fed directly through `SectionedTranslationStreamParser` & `parseBatchTranslationsDetailed` |
+| Frozen Tier 2 Holdout Passages (`holdoutPassages`) | 6 | Disjoint from Tier 1 (`disjoint=true`) |
 
 ---
 
@@ -34,9 +36,10 @@
 | Blocking or Warning Rejections | 0 | 60 | 0.00% | <= 2.00% | **PASS** |
 | `checks.semanticVerified === false` invariant | 60 | 60 | 100.00% | 100.00% | **PASS** |
 
-### 2.2 Per-Class Synthetic Defect Recall
+### 2.2 Per-Class Synthetic Defect Recall & Required Completeness
 
 - **Aggregate Defect Detection**: 30 / 30 (100.00%)
+- **Required Defect-Class Completeness**: 19 / 19 (**PASS**)
 - **Concise Fallback Recommendation Match**: 13 / 13 concise cases (all 30 cases matched: **PASS**)
 
 | Defect Class | Detected | Denominator | Recall | Required | Mapped `QualityIssueCode`(s) | Status |
@@ -61,10 +64,37 @@
 | `terminology_violation` | 2 | 2 | 100.00% | >= 99.00% | `TERMINOLOGY_VIOLATION` | **PASS** |
 | `unbalanced_highlight` | 1 | 1 | 100.00% | >= 100.00% | `UNBALANCED_HIGHLIGHT_MARKUP` | **PASS** |
 
-> [!NOTE]
-> `unbalanced_highlight` emits `UNBALANCED_HIGHLIGHT_MARKUP` with `severity: 'warning'` and `status: 'potential_ambiguity'` (allowing `inline-markup.ts` to strip orphaned `[[hl]]` delimiters cleanly without dropping valid prose), whereas all other 18 defect classes (29/29 cases) emit `blocking` errors with `accepted: false`.
+### 2.3 Production-Parser Structural Encoding Matrix (A1 F-006)
 
-### 2.3 Concise Reference Compression Ratios (Visible Text)
+- **Matrix Status**: **PASS** (21 / 21 raw-output cases passed; clean multi-section FP: 0 / 24 sections)
+- **Required Encodings Complete**: **PASS** (`section_marker`, `keyed_json`, `numbered_list`, `positional_json`, `line_split`)
+- **Required Scenarios Complete**: **PASS** (`clean_accepted`, `missing_section`, `duplicate_conflict`, `out_of_range_or_merge_split`, `swapped_or_invalid_id`, `truncated_unclosed`, `positional_json_downgrade`, `line_split_downgrade`)
+
+| Case ID | Encoding | Scenario | Parser Path(s) | Parsed Source | Section Tiers | Emitted Codes | Status |
+|---|---|---|---|---|---|---|---|
+| `enc_section_marker_clean_stream` | `section_marker` | `clean_accepted` | `stream_parser`, `batch_detailed` | `section_marker` | `accepted`, `accepted`, `accepted` | — | **PASS** |
+| `enc_keyed_json_clean` | `keyed_json` | `clean_accepted` | `stream_parser`, `batch_detailed` | `keyed_json` | `accepted`, `accepted`, `accepted` | — | **PASS** |
+| `enc_numbered_list_bracketed_clean` | `numbered_list` | `clean_accepted` | `stream_parser`, `batch_detailed` | `numbered_list` | `accepted`, `accepted`, `accepted` | — | **PASS** |
+| `enc_numbered_list_plain_clean` | `numbered_list` | `clean_accepted` | `stream_parser`, `batch_detailed` | `numbered_list` | `accepted`, `accepted`, `accepted` | — | **PASS** |
+| `enc_section_marker_missing_id` | `section_marker` | `missing_section` | `stream_parser` | `section_marker` | `accepted`, `failed`, `accepted` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_keyed_json_missing_id` | `keyed_json` | `missing_section` | `stream_parser`, `batch_detailed` | `keyed_json` | `accepted`, `failed`, `accepted` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_numbered_list_missing_section` | `numbered_list` | `missing_section` | `stream_parser`, `batch_detailed` | `numbered_list` | `accepted`, `accepted`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_section_marker_duplicate_conflict` | `section_marker` | `duplicate_conflict` | `stream_parser` | `section_marker` | `provisional`, `accepted` | `LATE_DUPLICATE_CONFLICT` | **PASS** |
+| `enc_keyed_json_duplicate_id` | `keyed_json` | `duplicate_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_numbered_list_duplicate_bracketed` | `numbered_list` | `duplicate_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_numbered_list_duplicate_plain` | `numbered_list` | `duplicate_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_section_marker_out_of_range_id` | `section_marker` | `out_of_range_or_merge_split` | `stream_parser` | `section_marker` | `accepted`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_keyed_json_out_of_range_id` | `keyed_json` | `out_of_range_or_merge_split` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_section_marker_merge_split_equal_count` | `section_marker` | `out_of_range_or_merge_split` | `stream_parser` | `section_marker` | `failed`, `accepted` | `PORT_DROPPED` | **PASS** |
+| `enc_section_marker_equal_count_swapped` | `section_marker` | `swapped_or_invalid_id` | `stream_parser` | `section_marker` | `failed`, `failed` | `PORT_DROPPED`, `VERSION_DROPPED`, `NUMBER_DROPPED`, `CONDITIONAL_DROPPED` | **PASS** |
+| `enc_keyed_json_invalid_ids` | `keyed_json` | `swapped_or_invalid_id` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_keyed_json_equal_count_swapped` | `keyed_json` | `swapped_or_invalid_id` | `stream_parser`, `batch_detailed` | `keyed_json` | `failed`, `failed` | `PORT_DROPPED`, `VERSION_DROPPED`, `NUMBER_DROPPED`, `CONDITIONAL_DROPPED` | **PASS** |
+| `enc_numbered_list_reversed_ids` | `numbered_list` | `swapped_or_invalid_id` | `stream_parser`, `batch_detailed` | `line_split` | `failed`, `failed` | `UNVERIFIED_POSITIONAL_ALIGNMENT`, `PORT_DROPPED`, `VERSION_DROPPED`, `NUMBER_DROPPED`, `CONDITIONAL_DROPPED` | **PASS** |
+| `enc_section_marker_truncated_unclosed` | `section_marker` | `truncated_unclosed` | `stream_parser` | `section_marker` | `accepted`, `failed` | `TRUNCATED_UNCLOSED`, `EMPTY_TRANSLATION` | **PASS** |
+| `enc_positional_json_multi_downgrade` | `positional_json` | `positional_json_downgrade` | `stream_parser`, `batch_detailed` | `positional_json` | `provisional`, `provisional` | `UNVERIFIED_POSITIONAL_ALIGNMENT` | **PASS** |
+| `enc_line_split_multi_downgrade` | `line_split` | `line_split_downgrade` | `stream_parser`, `batch_detailed` | `line_split` | `provisional`, `provisional` | `UNVERIFIED_POSITIONAL_ALIGNMENT` | **PASS** |
+
+### 2.4 Concise Reference Compression Ratios (Visible Text)
 
 | Passage ID | Category | Fact-Density Exception | Standard Chars | Concise Chars | Ratio | Max Allowed | Status |
 |---|---|---|---:|---:|---:|---:|---|
@@ -86,17 +116,17 @@
 
 ---
 
-## 3. Tier 2 — Live Multi-Model Cross-Evaluation
+## 3. Tier 2 — Live Multi-Model Cross-Evaluation (Frozen Holdout Partition)
 
-- **Execution Status**: **`UNVERIFIED`** (`--mode=live` was not executed; requires `LUMINAREAD_BENCH_BASE_URL` and `LUMINAREAD_BENCH_MODEL`).
+- **Execution Status**: **`UNVERIFIED`** (`--mode=live` was not executed; requires candidate credentials `LUMINAREAD_BENCH_BASE_URL` / `LUMINAREAD_BENCH_MODEL` AND a known different-family judge `LUMINAREAD_JUDGE_BASE_URL` / `LUMINAREAD_JUDGE_MODEL` across the 6 frozen `holdoutPassages`).
 
-| Metric | Target | Measured Value | Status |
-|---|---|---|---|
-| Live Model Output Key Fact Retention | >= 99.5% | `UNVERIFIED` | **`UNVERIFIED`** |
-| Same-Model `concise` vs `standard` Compression (Prose) | <= 0.70x (honoring high-density exceptions) | `UNVERIFIED` | **`UNVERIFIED`** |
-| Concise Fallback-to-Standard Trigger Rate | <= 10.0% | `UNVERIFIED` | **`UNVERIFIED`** |
-| Independent Non-Same-Family Judge Semantic Score | >= 95.0% | `UNVERIFIED` | **`UNVERIFIED`** |
-| ID-Valid Semantic Misalignment & Scope Error Rate | Measured with denominator | `UNVERIFIED` | **`UNVERIFIED`** |
+| Metric | Target | Standard | Concise | Status |
+|---|---|---|---|---|
+| Key Fact Retention (`factsRetained / factsTotal`) | >= 99.5% | `UNVERIFIED` | `UNVERIFIED` | **`UNVERIFIED`** |
+| Negation & Conditional Scope Error Rate (`scopeErrors / relationsTotal`) | 0.00% | `UNVERIFIED` | `UNVERIFIED` | **`UNVERIFIED`** |
+| ID-Valid Semantic Misalignment Rate (`misaligned / validIdSections`) | 0.00% | `UNVERIFIED` | `UNVERIFIED` | **`UNVERIFIED`** |
+| Same-Config `concise` vs `standard` Compression (honoring `factDensityException`) | <= 0.70x prose / <= 0.95x exception | — | `UNVERIFIED` | **`UNVERIFIED`** |
+| Concise Fallback-to-Standard Trigger Rate | <= 10.0% | — | `UNVERIFIED` | **`UNVERIFIED`** |
 
 ---
 
@@ -107,6 +137,6 @@
 | Target Claim | Required Evidence | Current Status |
 |---|---|---|
 | Standard Translation Semantic Accuracy >= 95% | Blind human rating sheet + explicit sample denominator | **`UNVERIFIED`** |
-| Key Fact Retention Rate >= 99.5% | Human fact checklist audit across frozen passages | **`UNVERIFIED`** |
+| Key Fact Retention Rate >= 99.5% | Human fact checklist audit across frozen holdout passages | **`UNVERIFIED`** |
 | Negation & Conditional Scope Retention 100% | Human scope verification on conditional/negation subset | **`UNVERIFIED`** |
 | Terminology Consistency >= 98% | Human terminology audit across confirmed glossary terms | **`UNVERIFIED`** |

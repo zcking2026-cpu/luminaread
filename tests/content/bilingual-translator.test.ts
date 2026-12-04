@@ -4509,11 +4509,12 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     expect(seenOptions[0]?.glossaryRevision).toBe(2);
     expect(seenOptions[0]?.articleDomain).toBeDefined();
 
-    // Update glossary rev 2 -> 3 affecting ONLY 'Canary'
+    // Update glossary rev 2 -> 3 affecting 'Canary'
     translator.handleGlossaryUpdated(3, ['Canary']);
 
-    // Disable & re-enable: g2 ('Database backups...') is served from memory cache (0 calls),
-    // while g1 ('Canary...') was selectively evicted and re-translates with glossaryRevision: 3 + inferredTermSnapshot!
+    // Disable & re-enable: under strict active revision enforcement (A1 F-005), prior rev (2, 0)
+    // memory entries miss once glossaryRevision advances to 3 (and inferredRevision advances to 1),
+    // forwarding glossaryRevision: 3 + inferredTermSnapshot to background for IDB/live resolution.
     translator.disable();
     translator.enable();
 
@@ -4527,14 +4528,32 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     await vi.waitFor(() => {
       expect(translateBatchStream).toHaveBeenCalledTimes(2);
     });
-    expect(translateBatchStream.mock.calls[1][0]).toEqual([
+    expect(translateBatchStream.mock.calls[1][0]).toContain(
       'Canary deployments reduce blast radius during rollout.',
-    ]);
+    );
     expect(seenOptions[1]?.glossaryRevision).toBe(3);
+    expect(seenOptions[1]?.inferredTermSnapshot?.inferredRevision).toBe(1);
     expect(seenOptions[1]?.inferredTermSnapshot?.terms).toContainEqual({
       en: 'Canary',
       zh: '金丝雀发布',
     });
+
+    // Once settled at matching (glossaryRevision: 3, inferredRevision: 1), a subsequent disable &
+    // re-enable hits TranslationMemoryCache with 0 extra batch calls!
+    translator.disable();
+    translator.enable();
+
+    observers[2].callback(
+      observers[2].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+    });
+    expect(translateBatchStream).toHaveBeenCalledTimes(2);
 
     translator.destroy();
   });

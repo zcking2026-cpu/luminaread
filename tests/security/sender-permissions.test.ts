@@ -2752,4 +2752,100 @@ describe('background sender boundaries, capability tokens, DNR isolation, concur
       expect(afterNoteSents[0].followUpHistory).toHaveLength(8);
     }
   });
+
+  it('27. revalidates same-document SPA history.pushState (status=loading with url) via live PING_CONTENT_READY while rejecting BFCache/cross-document/reload STALE_DOCUMENT', async () => {
+    const urlA = 'https://spa.example.com/article-0';
+    const urlB = 'https://spa.example.com/article-1';
+    const urlC = 'https://spa.example.com/article-2';
+    openTabs = [makeTab(urlA, 10)];
+
+    let liveDocId = 'doc-spa-live';
+    let liveUrl = urlA;
+    tabsSendMessage.mockImplementation(
+      async (
+        _tabId: number,
+        cmd: { type: string; expectedUrl?: string },
+        opts?: { documentId?: string },
+      ) => {
+        if (cmd.type === 'PING_CONTENT_READY') {
+          if (opts?.documentId === liveDocId && (!cmd.expectedUrl || cmd.expectedUrl === liveUrl)) {
+            return { ok: true, ready: true };
+          }
+          return { ok: false, ready: false };
+        }
+        return { ok: true };
+      },
+    );
+
+    // 1. Initial enrollment at urlA
+    const senderA = makeContentSender(urlA, 10, 'doc-spa-live');
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderA)).ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'doc-spa-live')).toBe(true);
+
+    // 2. Chromium emits status:'loading' + nextUrl on same-document history.pushState('/article-1')
+    liveUrl = urlB;
+    openTabs = [makeTab(urlB, 10)];
+    await markTabNavigated(10, { nextUrl: urlB });
+    expect(await isDocumentCurrentForTab(10, 'doc-spa-live')).toBe(false);
+
+    // Same documentId at live urlB revalidates cleanly on page-scoped RPC and TRANSLATE_BATCH stream
+    const senderB = makeContentSender(urlB, 10, 'doc-spa-live');
+    const stateB = await handleRuntimeMessage(
+      { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlB },
+      senderB,
+    );
+    expect(stateB.ok).toBe(true);
+    expect(await isDocumentCurrentForTab(10, 'doc-spa-live')).toBe(true);
+
+    const trackedB = await getTrackedActiveDocumentForTab(10);
+    expect(trackedB?.url).toBe(urlB);
+    expect(trackedB?.needsRevalidation).toBeUndefined();
+
+    // 3. SPA pushState urlB -> urlC (no RPC) -> back to urlB still revalidates via pendingSpaUrl
+    liveUrl = urlC;
+    openTabs = [makeTab(urlC, 10)];
+    await markTabNavigated(10, { nextUrl: urlC });
+    liveUrl = urlB;
+    openTabs = [makeTab(urlB, 10)];
+    await markTabNavigated(10, { nextUrl: urlB });
+
+    const portB = createMockPort(senderB);
+    attachStreamPort(portB.port);
+    portB.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: [],
+      pageTitle: 'SPA B',
+      pageUrl: urlB,
+      expectedPageUrl: urlB,
+    });
+    await vi.waitFor(() => {
+      expect(portB.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+
+    // 4. Cross-document navigation to urlC (new doc-next-2, old doc-spa-live frozen/unresponsive) -> STALE_DOCUMENT
+    liveDocId = 'doc-next-2';
+    liveUrl = urlC;
+    openTabs = [makeTab(urlC, 10)];
+    await markTabNavigated(10, { nextUrl: urlC });
+
+    const spoofedOldDocAtUrlC = makeContentSender(urlC, 10, 'doc-spa-live');
+    expect(
+      await handleRuntimeMessage(
+        { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlC },
+        spoofedOldDocAtUrlC,
+      ),
+    ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+
+    // 5. Full reload without URL change (markTabNavigated(10) without nextUrl) -> STALE_DOCUMENT even if ping would reply
+    liveDocId = 'doc-next-2';
+    const senderC = makeContentSender(urlC, 10, 'doc-next-2');
+    expect((await handleRuntimeMessage({ type: 'GET_PUBLIC_SETTINGS' }, senderC)).ok).toBe(true);
+    await markTabNavigated(10);
+    expect(
+      await handleRuntimeMessage(
+        { type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: urlC },
+        senderC,
+      ),
+    ).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+  });
 });

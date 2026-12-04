@@ -1,5 +1,10 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  commitBatchCache,
+  prepareBatchTranslation,
+  resetInferredRevisionRegistryForTest,
+} from '../../src/background/batch-cache';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
 import {
@@ -31,9 +36,12 @@ import {
 } from '../../src/shared/utils/stream-parser';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
 import { resetDbForTest } from '../../src/storage/db';
+import { upsertUserGlossaryEntry } from '../../src/storage/glossary-repo';
 import { getPageScopedCachedTranslations } from '../../src/storage/page-state-repo';
+import { getGlobalUsageSummary } from '../../src/storage/usage-repo';
 import {
   loadPublicSettings,
+  makePublicProviderFingerprint,
   projectContentSettings,
   resetSettingsStoreForTest,
   resolveScopedReadingPreference,
@@ -269,6 +277,7 @@ describe('Phase 5 Wave 1 Part A — Service Routing, Coexisting styleBuckets, an
     resetConcurrencyForTest();
     resetRouterStateForTest();
     resetDnrStateForTest();
+    resetInferredRevisionRegistryForTest();
     for (const k of Object.keys(storageMap)) delete storageMap[k];
     sentTabMessages.length = 0;
     openTabs = [];
@@ -691,6 +700,353 @@ describe('Phase 5 Wave 1 Part A — Service Routing, Coexisting styleBuckets, an
       autoSave: false,
     });
     await vi.waitFor(() => expect(studyPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+    expect(String(fetchMock.mock.calls[1][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
+  });
+
+  it('commits site/article-scoped styles independently of global and foreign-site preference changes while still fencing same-page and provider A->B->A races (A1 F-003, A2 F-001)', async () => {
+    const siteAUrl = 'https://site-a.example/article-1';
+    const baseFp = makeProviderFingerprint(primaryProvider);
+
+    await saveSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+      translationStyle: 'standard',
+      persistScopedPreferences: true,
+    });
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'site-a.example',
+      translationStyle: 'professional',
+    });
+
+    // 1. Live stream batch on site-a with site-scoped 'professional' routes to primary (:4100) while global style is 'standard',
+    //    and survives mid-flight edits to another site AND global translationStyle!
+    let resolveFetch!: (res: Response) => void;
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const streamPort = createMockPort();
+    attachStreamPort(streamPort.port);
+    streamPort.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Zero-trust policy enforcement runs at the edge.'],
+      pageTitle: 'Site A Article',
+      pageUrl: siteAUrl,
+      translationStyle: 'professional',
+      expectedPageUrl: siteAUrl,
+    });
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(String(fetchMock.mock.calls[0][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
+
+    // Mutate unrelated site-b AND global style while site-a request is in flight!
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'site-b.example',
+      translationStyle: 'concise',
+    });
+    await savePublicSettings({ translationStyle: 'plain' });
+
+    resolveFetch(makeSseResponse(['<<<P1>>>\n零信任策略在边缘节点强制执行。']));
+    await vi.waitFor(() => expect(streamPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+
+    const cachedAfterUnrelatedEdits = await getPageScopedCachedTranslations({
+      pageUrl: siteAUrl,
+      provider: { ...fastProvider, translationStyle: 'professional' },
+      texts: ['Zero-trust policy enforcement runs at the edge.'],
+      restrictToPageKeys: true,
+    });
+    expect(cachedAfterUnrelatedEdits.translations[0]).toBe('零信任策略在边缘节点强制执行。');
+    expect(cachedAfterUnrelatedEdits.resolvedIdentities[0].providerFingerprint).toBe(
+      makeProviderFingerprint(primaryProvider),
+    );
+
+    // 2. SAVE_PAGE_TRANSLATION_STATE & CLEAR_PAGE_TRANSLATION_CACHE accept site-scoped 'professional' style cleanly!
+    const publicAnchorFp = makePublicProviderFingerprint(fastProvider);
+    const saveStateRes = await handleTranslationMessage(
+      {
+        type: 'SAVE_PAGE_TRANSLATION_STATE',
+        pageUrl: siteAUrl,
+        expectedPageUrl: siteAUrl,
+        pageTitle: 'Site A Article',
+        mode: 'bilingual',
+        translationStyle: 'professional',
+        expectedProviderFingerprint: publicAnchorFp,
+      },
+      makeTrustedScope(),
+    );
+    expect(saveStateRes.ok).toBe(true);
+
+    const clearCacheRes = await handleTranslationMessage(
+      {
+        type: 'CLEAR_PAGE_TRANSLATION_CACHE',
+        pageUrl: siteAUrl,
+        expectedPageUrl: siteAUrl,
+        translationStyle: 'professional',
+        expectedProviderFingerprint: publicAnchorFp,
+      },
+      makeTrustedScope(),
+    );
+    expect(clearCacheRes.ok).toBe(true);
+
+    // 3. Direct commitBatchCache fencing:
+    //    (a) foreign-site change still allows commit;
+    //    (b) same-site A->B->A toggle rejects stale commit;
+    //    (c) provider A->B->A toggle rejects stale commit.
+    const anchorProvider = fastProvider;
+    const prepOk = await prepareBatchTranslation({
+      texts: ['Scoped paragraph ok.'],
+      pageUrl: siteAUrl,
+      pageTitle: 'Site A Article',
+      provider: anchorProvider,
+      translationStyle: 'professional',
+      bypassCache: false,
+    });
+    expect(prepOk?.rejectedCode).toBeUndefined();
+
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'site-c.example',
+      translationStyle: 'faithful',
+    });
+    const commitAfterSiteC = await commitBatchCache({
+      pageUrl: siteAUrl,
+      pageTitle: 'Site A Article',
+      provider: anchorProvider,
+      translationStyle: 'professional',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: 'Scoped paragraph ok.',
+          translation: '站点 C 变更后仍成功提交。',
+          resolvedIdentity: {
+            effectiveStyle: 'professional',
+            providerFingerprint: baseFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepOk!.epochSnap,
+      startGlossaryRevision: prepOk!.glossaryRevision,
+    });
+    expect(commitAfterSiteC).toBe(true);
+
+    // Toggle site-a itself: professional -> concise -> professional (A -> B -> A)
+    const prepStaleSiteAba = await prepareBatchTranslation({
+      texts: ['Stale site A->B->A paragraph.'],
+      pageUrl: siteAUrl,
+      pageTitle: 'Site A Article',
+      provider: anchorProvider,
+      translationStyle: 'professional',
+      bypassCache: false,
+    });
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'site-a.example',
+      translationStyle: 'concise',
+    });
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: 'site-a.example',
+      translationStyle: 'professional',
+    });
+    const commitAfterSameSiteAba = await commitBatchCache({
+      pageUrl: siteAUrl,
+      pageTitle: 'Site A Article',
+      provider: anchorProvider,
+      translationStyle: 'professional',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: 'Stale site A->B->A paragraph.',
+          translation: '不应写入的站点陈旧提交。',
+          resolvedIdentity: {
+            effectiveStyle: 'professional',
+            providerFingerprint: baseFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepStaleSiteAba!.epochSnap,
+      startGlossaryRevision: prepStaleSiteAba!.glossaryRevision,
+    });
+    expect(commitAfterSameSiteAba).toBe(false);
+
+    // Toggle primaryProvider config: model gpt-5 -> gpt-4o -> gpt-5 (A -> B -> A)
+    const prepStaleProviderAba = await prepareBatchTranslation({
+      texts: ['Stale provider A->B->A paragraph.'],
+      pageUrl: siteAUrl,
+      pageTitle: 'Site A Article',
+      provider: anchorProvider,
+      translationStyle: 'professional',
+      bypassCache: false,
+    });
+    await savePublicSettings({
+      primaryProvider: { ...primaryProvider, model: 'gpt-4o' },
+    });
+    await savePublicSettings({
+      primaryProvider,
+    });
+    const commitAfterProviderAba = await commitBatchCache({
+      pageUrl: siteAUrl,
+      pageTitle: 'Site A Article',
+      provider: anchorProvider,
+      translationStyle: 'professional',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: 'Stale provider A->B->A paragraph.',
+          translation: '不应写入的模型切换陈旧提交。',
+          resolvedIdentity: {
+            effectiveStyle: 'professional',
+            providerFingerprint: baseFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepStaleProviderAba!.epochSnap,
+      startGlossaryRevision: prepStaleProviderAba!.glossaryRevision,
+    });
+    expect(commitAfterProviderAba).toBe(false);
+  });
+
+  it('serves confirmed concept WORD_LOOKUP locally with 0 LLM calls / 0 budget spend, and falls back to primary on forceDeepExplain or miss (A1 F-008)', async () => {
+    const pageUrl = 'https://docs.example.com/security/zero-trust';
+    // Configure tight budget (dailyLimitTokens: 1) so ONLY true 0-spend local hits can succeed before budget block
+    await saveSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+      budgetConfig: {
+        enabled: true,
+        dailyLimitTokens: 1,
+        dailyLimitUsd: null,
+        perPageLimitTokens: null,
+        perPageLimitUsd: null,
+      },
+    });
+
+    await upsertUserGlossaryEntry({
+      sourceTerm: 'Zero Trust',
+      targetTranslation: '零信任（全局）',
+      alternatives: ['永不信任架构'],
+      domain: 'cybersecurity',
+      scope: 'global',
+      confirmed: true,
+    });
+    await upsertUserGlossaryEntry({
+      sourceTerm: 'Zero Trust',
+      targetTranslation: '零信任安全模型（文章级）',
+      alternatives: ['持续验证架构'],
+      notes: '强调每次访问都须显式鉴权。',
+      domain: 'cybersecurity',
+      scope: 'article',
+      scopeKey: pageUrl,
+      confirmed: true,
+    });
+    await upsertUserGlossaryEntry({
+      sourceTerm: 'Unconfirmed Term',
+      targetTranslation: '未确认术语',
+      domain: 'systems_engineering',
+      scope: 'global',
+      confirmed: false,
+    });
+
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      makeSseResponse([
+        '语境释义：深度解析结果。\n<<<LUMINAREAD_JSON>>>\n{"lemma":"zero trust","displayWord":"Zero Trust","inflections":["Zero Trust"],"contextMeaning":"深度零信任释义","nuanceNote":"模型展开解释","otherSenses":[],"distractors":[]}',
+      ]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Exact confirmed concept hit -> 0 LLM calls, 0 budget spend, prefers article scope, returns structuredWord + localGlossaryMatch: true
+    const localPort = createMockPort();
+    attachStreamPort(localPort.port);
+    localPort.emitMessage({
+      kind: 'WORD_LOOKUP',
+      word: 'zero trust',
+      sentence: 'Zero trust eliminates implicit network perimeter trust.',
+      paragraph: 'Zero trust eliminates implicit network perimeter trust.',
+      sourceUrl: pageUrl,
+      sourceTitle: 'Zero Trust Spec',
+      selectionKind: 'concept',
+      autoSave: false,
+    });
+    await vi.waitFor(() => expect(localPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(localPort.posted.some((e) => e.type === 'DELTA')).toBe(true);
+    const localDone = localPort.posted.find((e) => e.type === 'DONE') as Extract<
+      StreamEvent,
+      { type: 'DONE' }
+    >;
+    expect(localDone.payload.localGlossaryMatch).toBe(true);
+    expect(localDone.payload.structuredWord).toMatchObject({
+      displayWord: 'Zero Trust',
+      contextMeaning: '零信任安全模型（文章级）',
+      otherSenses: ['持续验证架构'],
+    });
+    const usageAfterLocal = await getGlobalUsageSummary();
+    expect(usageAfterLocal.totals.requestCount).toBe(0);
+    expect(usageAfterLocal.totals.totalTokens).toBe(0);
+
+    // 2. Relax budget and verify forceDeepExplain: true bypasses local glossary and routes to primaryProvider (:4100)
+    await savePublicSettings({
+      budgetConfig: {
+        enabled: false,
+        dailyLimitTokens: null,
+        dailyLimitUsd: null,
+        perPageLimitTokens: null,
+        perPageLimitUsd: null,
+      },
+    });
+
+    const deepPort = createMockPort();
+    attachStreamPort(deepPort.port);
+    deepPort.emitMessage({
+      kind: 'WORD_LOOKUP',
+      word: 'Zero Trust',
+      sentence: 'Zero trust eliminates implicit network perimeter trust.',
+      paragraph: 'Zero trust eliminates implicit network perimeter trust.',
+      sourceUrl: pageUrl,
+      sourceTitle: 'Zero Trust Spec',
+      selectionKind: 'concept',
+      forceDeepExplain: true,
+      autoSave: false,
+    });
+    await vi.waitFor(() => expect(deepPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
+    const deepDone = deepPort.posted.find((e) => e.type === 'DONE') as Extract<
+      StreamEvent,
+      { type: 'DONE' }
+    >;
+    expect(deepDone.payload.localGlossaryMatch).toBeUndefined();
+
+    // 3. Unconfirmed term & missing term fall back to primaryProvider (:4100)
+    const unconfirmedPort = createMockPort();
+    attachStreamPort(unconfirmedPort.port);
+    unconfirmedPort.emitMessage({
+      kind: 'WORD_LOOKUP',
+      word: 'Unconfirmed Term',
+      sentence: 'An unconfirmed term is treated as a glossary miss.',
+      paragraph: 'An unconfirmed term is treated as a glossary miss.',
+      sourceUrl: pageUrl,
+      sourceTitle: 'Zero Trust Spec',
+      selectionKind: 'concept',
+      autoSave: false,
+    });
+    await vi.waitFor(() =>
+      expect(unconfirmedPort.posted.some((e) => e.type === 'DONE')).toBe(true),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[1][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
   });
 });

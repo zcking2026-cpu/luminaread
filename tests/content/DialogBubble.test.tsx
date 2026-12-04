@@ -368,7 +368,7 @@ describe('DialogBubble', () => {
       expect(openStream).toHaveBeenCalledTimes(2);
       expect(openStream.mock.calls[1][0]).toMatchObject({
         kind: 'FOLLOW_UP',
-        mode: 'free',
+        mode: 'sentence',
         sourceUrl: sampleSnapshot.sourceUrl,
         question: '这里的 switches 翻成交换机准确吗？',
       });
@@ -997,5 +997,113 @@ describe('DialogBubble', () => {
     } finally {
       document.body.innerHTML = '';
     }
+  });
+
+  it('sends targetText: "" and paragraph: "" with excerptManifest when switching a selection-backed dialog to free mode (A3 F-004)', () => {
+    document.body.innerHTML = '<main><h1>Title</h1><p id="p1">Manifest paragraph for free ask.</p></main>';
+    try {
+      const openStream = vi.fn((_req: StreamRequest) => ({ abort: vi.fn() }));
+      render(
+        <DialogBubble
+          snapshot={sampleSnapshot}
+          initialMode="word"
+          autoSave={false}
+          existingWord={null}
+          onClose={vi.fn()}
+          onOpenSettings={vi.fn()}
+          openStream={openStream}
+          getNavigationGeneration={() => 9}
+          onUndoTabSave={vi.fn()}
+          onSaveWordSense={vi.fn()}
+          onSaveSentence={vi.fn()}
+        />,
+      );
+
+      // Switch selection-backed dialog to free mode ("全文提问")
+      fireEvent.click(screen.getByRole('button', { name: '全文提问' }));
+
+      const input = screen.getByPlaceholderText(/继续追问/);
+      fireEvent.change(input, { target: { value: '总结全文核心意思' } });
+      fireEvent.submit(input.closest('form')!);
+
+      const followUpCall = openStream.mock.calls
+        .map((c) => c[0])
+        .find((req) => req.kind === 'FOLLOW_UP');
+      expect(followUpCall).toBeDefined();
+      if (followUpCall?.kind === 'FOLLOW_UP') {
+        expect(followUpCall.mode).toBe('free');
+        expect(followUpCall.targetText).toBe('');
+        expect(followUpCall.paragraph).toBe('');
+        expect(followUpCall.expectedPageUrl).toBe(window.location.href);
+        expect(followUpCall.articleNavigationGeneration).toBe(9);
+        expect(followUpCall.outlineHeadings).toEqual(['H1: Title']);
+        expect(followUpCall.excerptManifest?.length).toBeGreaterThanOrEqual(1);
+      }
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+
+  it('renders 0-token local glossary badge and deep AI explain button when localGlossaryMatch is true (A1 F-008)', () => {
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+
+    render(
+      <DialogBubble
+        snapshot={{ ...sampleSnapshot, text: 'zero trust', sentence: 'We adopt zero trust.' }}
+        initialMode="word"
+        initialSelectionKind="concept"
+        autoSave={false}
+        existingWord={null}
+        onClose={vi.fn()}
+        onOpenSettings={vi.fn()}
+        openStream={openStream}
+        onUndoTabSave={vi.fn()}
+        onSaveWordSense={vi.fn()}
+        onSaveSentence={vi.fn()}
+      />,
+    );
+
+    expect(openStream.mock.calls[0][0]).toMatchObject({
+      kind: 'WORD_LOOKUP',
+      selectionKind: 'concept',
+    });
+    expect(openStream.mock.calls[0][0]).not.toHaveProperty('forceDeepExplain');
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '本地已确认术语：零信任',
+        localGlossaryMatch: true,
+        structuredWord: {
+          lemma: 'zero trust',
+          displayWord: 'zero trust',
+          inflections: [],
+          contextMeaning: '零信任',
+          nuanceNote: '来自本地确认术语表',
+          otherSenses: [],
+          distractors: [],
+        },
+      });
+    });
+
+    expect(screen.getByText('已命中本地确认术语 · 0 Token')).toBeInTheDocument();
+    const deepBtn = screen.getByRole('button', { name: '深度 AI 上下文解析' });
+    expect(deepBtn).toBeInTheDocument();
+
+    fireEvent.click(deepBtn);
+    expect(openStream).toHaveBeenCalledTimes(2);
+    expect(openStream.mock.calls[1][0]).toMatchObject({
+      kind: 'WORD_LOOKUP',
+      word: 'zero trust',
+      selectionKind: 'concept',
+      forceDeepExplain: true,
+    });
   });
 });

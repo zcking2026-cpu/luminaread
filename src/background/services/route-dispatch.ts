@@ -92,6 +92,7 @@ export async function dispatchRuntimeRequest(
 
     case 'LIST_PAGE_REVISIONS':
     case 'UPSERT_TRANSLATION_REVISION':
+    case 'REBIND_TRANSLATION_REVISION':
     case 'DELETE_TRANSLATION_REVISION':
     case 'CREATE_ERROR_REPORT':
     case 'LIST_ERROR_REPORTS':

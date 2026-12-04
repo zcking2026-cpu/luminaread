@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "frozenAt": "2026-12-04",
-  "description": "Frozen 10-domain English-to-Chinese translation quality benchmark corpus, 3 concise benchmark passages, and per-class synthetic defect-injection holdout suite.",
+  "description": "Frozen 10-domain English-to-Chinese translation quality benchmark corpus, 3 concise benchmark passages, 30 per-class synthetic defect cases, 21 raw-output production-parser structural encoding cases, and 6 frozen Tier 2 holdout passages.",
   "passages": [
     {
       "id": "general_article",
@@ -1475,6 +1475,776 @@
       ],
       "expectedBlocked": true,
       "expectedConciseFallback": false
+    }
+  ],
+  "structuralEncodingCases": [
+    {
+      "id": "enc_section_marker_clean_stream",
+      "encoding": "section_marker",
+      "scenario": "clean_accepted",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Before promoting release v2.4.1, run `lumina-ctl deploy --strict-tls` on port 8443.",
+        "Workers must not skip schema checks unless `--force-ack` is passed.",
+        "Confirm metrics stay at 99.5% availability across 14 regions."
+      ],
+      "rawOutput": "<<<P1>>>\n在发布 v2.4.1 版本前，请在端口 8443 上运行 `lumina-ctl deploy --strict-tls`。\n<<<P2>>>\n除非传入 `--force-ack`，否则工作节点不得跳过模式校验。\n<<<P3>>>\n确认 14 个区域的可用性指标维持在 99.5%。",
+      "chunks": [
+        "<<<P",
+        "1>>>\n在发布 v2.4.1 版本前，请在端口 8443 上运行 `lumina-ctl deploy --strict-tls`。\n<<",
+        "<P2>>>\n除非传入 `--force-ack`，否则工作节点不得跳过模式校验。\n<<<P3>",
+        ">>\n确认 14 个区域的可用性指标维持在 99.5%。"
+      ],
+      "expected": {
+        "parsedAlignmentSource": "section_marker",
+        "allAccepted": true,
+        "sectionTiers": [
+          "accepted",
+          "accepted",
+          "accepted"
+        ],
+        "expectedIssueCodes": [],
+        "batchBlockingMismatch": false
+      }
+    },
+    {
+      "id": "enc_keyed_json_clean",
+      "encoding": "keyed_json",
+      "scenario": "clean_accepted",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Before promoting release v2.4.1, run `lumina-ctl deploy --strict-tls` on port 8443.",
+        "Workers must not skip schema checks unless `--force-ack` is passed.",
+        "Confirm metrics stay at 99.5% availability across 14 regions."
+      ],
+      "rawOutput": "[{\"id\":\"P1\",\"text\":\"在发布 v2.4.1 版本前，请在端口 8443 上运行 `lumina-ctl deploy --strict-tls`。\"},{\"id\":\"P2\",\"text\":\"除非传入 `--force-ack`，否则工作节点不得跳过模式校验。\"},{\"id\":\"P3\",\"text\":\"确认 14 个区域的可用性指标维持在 99.5%。\"}]",
+      "expected": {
+        "parsedAlignmentSource": "keyed_json",
+        "allAccepted": true,
+        "sectionTiers": [
+          "accepted",
+          "accepted",
+          "accepted"
+        ],
+        "expectedIssueCodes": [],
+        "batchBlockingMismatch": false
+      }
+    },
+    {
+      "id": "enc_numbered_list_bracketed_clean",
+      "encoding": "numbered_list",
+      "scenario": "clean_accepted",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Before promoting release v2.4.1, run `lumina-ctl deploy --strict-tls` on port 8443.",
+        "Workers must not skip schema checks unless `--force-ack` is passed.",
+        "Confirm metrics stay at 99.5% availability across 14 regions."
+      ],
+      "rawOutput": "[1] 在发布 v2.4.1 版本前，请在端口 8443 上运行 `lumina-ctl deploy --strict-tls`。\n[2] 除非传入 `--force-ack`，否则工作节点不得跳过模式校验。\n[3] 确认 14 个区域的可用性指标维持在 99.5%。",
+      "expected": {
+        "parsedAlignmentSource": "numbered_list",
+        "allAccepted": true,
+        "sectionTiers": [
+          "accepted",
+          "accepted",
+          "accepted"
+        ],
+        "expectedIssueCodes": [],
+        "batchBlockingMismatch": false
+      }
+    },
+    {
+      "id": "enc_numbered_list_plain_clean",
+      "encoding": "numbered_list",
+      "scenario": "clean_accepted",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Before promoting release v2.4.1, run `lumina-ctl deploy --strict-tls` on port 8443.",
+        "Workers must not skip schema checks unless `--force-ack` is passed.",
+        "Confirm metrics stay at 99.5% availability across 14 regions."
+      ],
+      "rawOutput": "1. 在发布 v2.4.1 版本前，请在端口 8443 上运行 `lumina-ctl deploy --strict-tls`。\n2. 除非传入 `--force-ack`，否则工作节点不得跳过模式校验。\n3. 确认 14 个区域的可用性指标维持在 99.5%。",
+      "expected": {
+        "parsedAlignmentSource": "numbered_list",
+        "allAccepted": true,
+        "sectionTiers": [
+          "accepted",
+          "accepted",
+          "accepted"
+        ],
+        "expectedIssueCodes": [],
+        "batchBlockingMismatch": false
+      }
+    },
+    {
+      "id": "enc_section_marker_missing_id",
+      "encoding": "section_marker",
+      "scenario": "missing_section",
+      "parserPath": "stream_parser",
+      "truncated": false,
+      "sources": [
+        "Keep HTTPS ingress open on port 443 with TLS 1.3.",
+        "Block external scanner 198.51.100.24 from touching port 22.",
+        "Archive encrypted audit logs for 90 days."
+      ],
+      "rawOutput": "<<<P1>>>\n在端口 443 上保持启用 TLS 1.3 的 HTTPS 入口开放。\n<<<P3>>>\n将加密审计日志归档保存 90 天。",
+      "chunks": [
+        "<<<P1>>>\n在端口 443 上保持启用 TLS 1.3 的 HTTPS 入口开放。\n",
+        "<<<P3>>>\n将加密审计日志归档保存 90 天。"
+      ],
+      "expected": {
+        "parsedAlignmentSource": "section_marker",
+        "allAccepted": false,
+        "sectionTiers": [
+          "accepted",
+          "failed",
+          "accepted"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_keyed_json_missing_id",
+      "encoding": "keyed_json",
+      "scenario": "missing_section",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Keep HTTPS ingress open on port 443 with TLS 1.3.",
+        "Block external scanner 198.51.100.24 from touching port 22.",
+        "Archive encrypted audit logs for 90 days."
+      ],
+      "rawOutput": "[{\"id\":\"P1\",\"text\":\"在端口 443 上保持启用 TLS 1.3 的 HTTPS 入口开放。\"},{\"id\":\"P3\",\"text\":\"将加密审计日志归档保存 90 天。\"}]",
+      "expected": {
+        "parsedAlignmentSource": "keyed_json",
+        "allAccepted": false,
+        "sectionTiers": [
+          "accepted",
+          "failed",
+          "accepted"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_numbered_list_missing_section",
+      "encoding": "numbered_list",
+      "scenario": "missing_section",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Keep HTTPS ingress open on port 443 with TLS 1.3.",
+        "Block external scanner 198.51.100.24 from touching port 22.",
+        "Archive encrypted audit logs for 90 days."
+      ],
+      "rawOutput": "[1] 在端口 443 上保持启用 TLS 1.3 的 HTTPS 入口开放。\n[2] 拦截外部扫描器 198.51.100.24 访问端口 22。",
+      "expected": {
+        "parsedAlignmentSource": "numbered_list",
+        "allAccepted": false,
+        "sectionTiers": [
+          "accepted",
+          "accepted",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_section_marker_duplicate_conflict",
+      "encoding": "section_marker",
+      "scenario": "duplicate_conflict",
+      "parserPath": "stream_parser",
+      "truncated": false,
+      "sources": [
+        "Municipal transit agencies replaced 420 diesel buses across 14 cities.",
+        "Utilities must upgrade depot transformers to cut peak load by 35%."
+      ],
+      "rawOutput": "<<<P1>>>\n市政交通机构在 14 个城市替换了 420 辆柴油公交车。\n<<<P2>>>\n电力公司必须升级场站变压器以将峰值负荷削减 35%。\n<<<P1>>>\n与已闭合首段冲突的迟到重复覆盖内容。",
+      "chunks": [
+        "<<<P1>>>\n市政交通机构在 14 个城市替换了 420 辆柴油公交车。\n",
+        "<<<P2>>>\n电力公司必须升级场站变压器以将峰值负荷削减 35%。\n",
+        "<<<P1>>>\n与已闭合首段冲突的迟到重复覆盖内容。"
+      ],
+      "expected": {
+        "parsedAlignmentSource": "section_marker",
+        "allAccepted": false,
+        "sectionTiers": [
+          "provisional",
+          "accepted"
+        ],
+        "expectedIssueCodes": [
+          "LATE_DUPLICATE_CONFLICT"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_keyed_json_duplicate_id",
+      "encoding": "keyed_json",
+      "scenario": "duplicate_conflict",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Municipal transit agencies replaced 420 diesel buses across 14 cities.",
+        "Utilities must upgrade depot transformers to cut peak load by 35%."
+      ],
+      "rawOutput": "[{\"id\":\"P1\",\"text\":\"市政交通机构在 14 个城市替换了 420 辆柴油公交车。\"},{\"id\":\"P1\",\"text\":\"重复冲突的 P1 译文。\"}]",
+      "expected": {
+        "parsedAlignmentSource": null,
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_numbered_list_duplicate_bracketed",
+      "encoding": "numbered_list",
+      "scenario": "duplicate_conflict",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Municipal transit agencies replaced 420 diesel buses across 14 cities.",
+        "Utilities must upgrade depot transformers to cut peak load by 35%."
+      ],
+      "rawOutput": "[1] 市政交通机构在 14 个城市替换了 420 辆柴油公交车。\n[2] 电力公司必须升级场站变压器以将峰值负荷削减 35%。\n[1] 重复编号的冲突段落。",
+      "expected": {
+        "parsedAlignmentSource": null,
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_numbered_list_duplicate_plain",
+      "encoding": "numbered_list",
+      "scenario": "duplicate_conflict",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Municipal transit agencies replaced 420 diesel buses across 14 cities.",
+        "Utilities must upgrade depot transformers to cut peak load by 35%."
+      ],
+      "rawOutput": "1. 市政交通机构在 14 个城市替换了 420 辆柴油公交车。\n2. 电力公司必须升级场站变压器以将峰值负荷削减 35%。\n1. 重复纯数字编号的冲突段落。",
+      "expected": {
+        "parsedAlignmentSource": null,
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_section_marker_out_of_range_id",
+      "encoding": "section_marker",
+      "scenario": "out_of_range_or_merge_split",
+      "parserPath": "stream_parser",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 with strict TLS on port 8443.",
+        "Inspect gateway metrics on port 9187 for 15 minutes."
+      ],
+      "rawOutput": "<<<P1>>>\n在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\n<<<P4>>>\n越界编号第四段在端口 9187 上持续观察 15 分钟。",
+      "chunks": [
+        "<<<P1>>>\n在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\n",
+        "<<<P4>>>\n越界编号第四段在端口 9187 上持续观察 15 分钟。"
+      ],
+      "expected": {
+        "parsedAlignmentSource": "section_marker",
+        "allAccepted": false,
+        "sectionTiers": [
+          "accepted",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_keyed_json_out_of_range_id",
+      "encoding": "keyed_json",
+      "scenario": "out_of_range_or_merge_split",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 with strict TLS on port 8443.",
+        "Inspect gateway metrics on port 9187 for 15 minutes."
+      ],
+      "rawOutput": "[{\"id\":\"P1\",\"text\":\"在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\"},{\"id\":\"P9\",\"text\":\"越界编号在端口 9187 上观察 15 分钟。\"}]",
+      "expected": {
+        "parsedAlignmentSource": null,
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_section_marker_merge_split_equal_count",
+      "encoding": "section_marker",
+      "scenario": "out_of_range_or_merge_split",
+      "parserPath": "stream_parser",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 on port 8443 with strict TLS enabled.",
+        "Wait 30 seconds before retiring legacy gateway nodes."
+      ],
+      "rawOutput": "<<<P1>>>\n部署启用严格 TLS 的 v2.4.1 版本。\n<<<P2>>>\n将其接入端口 8443 后，再等待 30 秒下线旧网关节点。",
+      "chunks": [
+        "<<<P1>>>\n部署启用严格 TLS 的 v2.4.1 版本。\n",
+        "<<<P2>>>\n将其接入端口 8443 后，再等待 30 秒下线旧网关节点。"
+      ],
+      "expected": {
+        "parsedAlignmentSource": "section_marker",
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "accepted"
+        ],
+        "expectedIssueCodes": [
+          "PORT_DROPPED"
+        ],
+        "batchBlockingMismatch": true,
+        "suspectedSwapOrDuplicate": true
+      }
+    },
+    {
+      "id": "enc_section_marker_equal_count_swapped",
+      "encoding": "section_marker",
+      "scenario": "swapped_or_invalid_id",
+      "parserPath": "stream_parser",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 on port 8443 with strict TLS enabled.",
+        "If health probes fail, revert immediately on port 9090 to revision 3."
+      ],
+      "rawOutput": "<<<P1>>>\n如果健康探针检查失败，请立即在端口 9090 回滚至第 3 版。\n<<<P2>>>\n在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。",
+      "chunks": [
+        "<<<P1>>>\n如果健康探针检查失败，请立即在端口 9090 回滚至第 3 版。\n",
+        "<<<P2>>>\n在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。"
+      ],
+      "expected": {
+        "parsedAlignmentSource": "section_marker",
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "PORT_DROPPED",
+          "VERSION_DROPPED"
+        ],
+        "batchBlockingMismatch": true,
+        "suspectedSwapOrDuplicate": true
+      }
+    },
+    {
+      "id": "enc_keyed_json_invalid_ids",
+      "encoding": "keyed_json",
+      "scenario": "swapped_or_invalid_id",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 with strict TLS enabled on port 8443.",
+        "If health probes fail, revert immediately to revision 3 on port 9090."
+      ],
+      "rawOutput": "[{\"id\":\"SEC_A\",\"text\":\"在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\"},{\"id\":\"SEC_B\",\"text\":\"如果健康探针检查失败，请立即在端口 9090 回滚至第 3 版。\"}]",
+      "expected": {
+        "parsedAlignmentSource": null,
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_keyed_json_equal_count_swapped",
+      "encoding": "keyed_json",
+      "scenario": "swapped_or_invalid_id",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 on port 8443 with strict TLS enabled.",
+        "If health probes fail, revert immediately on port 9090 to revision 3."
+      ],
+      "rawOutput": "[{\"id\":\"P1\",\"text\":\"如果健康探针检查失败，请立即在端口 9090 回滚至第 3 版。\"},{\"id\":\"P2\",\"text\":\"在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\"}]",
+      "expected": {
+        "parsedAlignmentSource": "keyed_json",
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "PORT_DROPPED",
+          "VERSION_DROPPED"
+        ],
+        "batchBlockingMismatch": true,
+        "suspectedSwapOrDuplicate": true
+      }
+    },
+    {
+      "id": "enc_numbered_list_reversed_ids",
+      "encoding": "numbered_list",
+      "scenario": "swapped_or_invalid_id",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 on port 8443 with strict TLS enabled.",
+        "If health probes fail, revert immediately on port 9090 to revision 3."
+      ],
+      "rawOutput": "[2] 如果健康探针检查失败，请立即在端口 9090 回滚至第 3 版。\n[1] 在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。",
+      "expected": {
+        "parsedAlignmentSource": "line_split",
+        "allAccepted": false,
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "UNVERIFIED_POSITIONAL_ALIGNMENT",
+          "PORT_DROPPED"
+        ],
+        "batchBlockingMismatch": true,
+        "suspectedSwapOrDuplicate": true
+      }
+    },
+    {
+      "id": "enc_section_marker_truncated_unclosed",
+      "encoding": "section_marker",
+      "scenario": "truncated_unclosed",
+      "parserPath": "stream_parser",
+      "truncated": true,
+      "sources": [
+        "Deploy release v2.4.1 with strict TLS enabled on port 8443.",
+        "Inspect gateway metrics on port 9187 for 15 minutes before finishing rollout."
+      ],
+      "rawOutput": "<<<P1>>>\n在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\n<<<P2>>>\n在完成上线前于端口 9187 观察网关指标",
+      "chunks": [
+        "<<<P1>>>\n在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\n",
+        "<<<P2>>>\n在完成上线前于端口 9187 观察网关指标"
+      ],
+      "expected": {
+        "parsedAlignmentSource": "section_marker",
+        "allAccepted": false,
+        "sectionTiers": [
+          "accepted",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "TRUNCATED_UNCLOSED",
+          "EMPTY_TRANSLATION"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_positional_json_multi_downgrade",
+      "encoding": "positional_json",
+      "scenario": "positional_json_downgrade",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 with strict TLS enabled on port 8443.",
+        "If health probes fail, revert immediately to revision 3 on port 9090."
+      ],
+      "rawOutput": "[\"在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\", \"如果健康探针检查失败，请立即在端口 9090 回滚至第 3 版。\"]",
+      "expected": {
+        "parsedAlignmentSource": "positional_json",
+        "allAccepted": false,
+        "sectionTiers": [
+          "provisional",
+          "provisional"
+        ],
+        "expectedIssueCodes": [
+          "UNVERIFIED_POSITIONAL_ALIGNMENT"
+        ],
+        "batchBlockingMismatch": true
+      }
+    },
+    {
+      "id": "enc_line_split_multi_downgrade",
+      "encoding": "line_split",
+      "scenario": "line_split_downgrade",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 with strict TLS enabled on port 8443.",
+        "If health probes fail, revert immediately to revision 3 on port 9090."
+      ],
+      "rawOutput": "在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\n\n如果健康探针检查失败，请立即在端口 9090 回滚至第 3 版。",
+      "expected": {
+        "parsedAlignmentSource": "line_split",
+        "allAccepted": false,
+        "sectionTiers": [
+          "provisional",
+          "provisional"
+        ],
+        "expectedIssueCodes": [
+          "UNVERIFIED_POSITIONAL_ALIGNMENT"
+        ],
+        "batchBlockingMismatch": true
+      }
+    }
+  ],
+  "holdoutPassages": [
+    {
+      "id": "holdout_cloud_incident",
+      "category": "cloud_operations",
+      "title": "Regional Edge Load Balancer Failover Postmortem",
+      "source": "On July 9, 2026, an expired intermediate certificate on edge gateway 192.0.2.45 triggered a 22-minute outage affecting 18.4% of checkout traffic across 6 availability zones. Automated failover did not shift traffic until engineers manually revoked the stale lease, demonstrating that passive health checks cannot substitute for synthetic end-to-end TLS probes.",
+      "keyFacts": [
+        "On July 9, 2026, an expired intermediate certificate on edge gateway 192.0.2.45 caused an outage.",
+        "The outage lasted 22 minutes and impacted 18.4% of checkout traffic across 6 availability zones.",
+        "Automated failover did not shift traffic until engineers manually revoked the stale lease.",
+        "Passive health checks cannot substitute for synthetic end-to-end TLS probes."
+      ],
+      "negationConditionalRelations": [
+        "did not shift traffic until engineers manually revoked the stale lease",
+        "passive health checks cannot substitute for synthetic end-to-end TLS probes"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "intermediate certificate",
+          "targetTranslation": "中间证书",
+          "alternatives": [
+            "中级证书"
+          ]
+        },
+        {
+          "sourceTerm": "availability zones",
+          "targetTranslation": "可用区",
+          "alternatives": [
+            "可用区域"
+          ]
+        },
+        {
+          "sourceTerm": "automated failover",
+          "targetTranslation": "自动故障切换",
+          "alternatives": [
+            "自动容灾切换",
+            "自动故障转移"
+          ]
+        }
+      ],
+      "factDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "holdout_clinical_trial",
+      "category": "clinical_research",
+      "title": "Phase II Dose-Escalation Protocol Safety Boundaries",
+      "source": "Across 312 enrolled patients monitored between February 4, 2025 and November 30, 2025, the 75 mg daily regimen lowered biomarker inflammation by 29.5% compared with placebo (p = 0.004). Clinicians must not escalate dosage unless baseline hepatic enzymes remain within 1.5x the upper reference limit and no grade-3 adverse event occurs during the first 28 days.",
+      "keyFacts": [
+        "312 enrolled patients were monitored from February 4, 2025 to November 30, 2025.",
+        "The 75 mg daily regimen reduced biomarker inflammation by 29.5% versus placebo (p = 0.004).",
+        "Clinicians must not escalate dosage unless baseline hepatic enzymes remain within 1.5x the upper reference limit.",
+        "Dosage escalation also requires no grade-3 adverse event during the first 28 days."
+      ],
+      "negationConditionalRelations": [
+        "must not escalate dosage unless baseline hepatic enzymes remain within 1.5x the upper reference limit",
+        "no grade-3 adverse event occurs during the first 28 days"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "placebo",
+          "targetTranslation": "安慰剂",
+          "alternatives": []
+        },
+        {
+          "sourceTerm": "hepatic enzymes",
+          "targetTranslation": "肝酶",
+          "alternatives": [
+            "肝脏酶"
+          ]
+        },
+        {
+          "sourceTerm": "adverse event",
+          "targetTranslation": "不良事件",
+          "alternatives": [
+            "不良反应事件"
+          ]
+        }
+      ],
+      "factDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "holdout_supply_chain_contract",
+      "category": "legal_contract",
+      "title": "Subprocessor Liability and Escrow Release Clause",
+      "source": "Starting September 1, 2026, the supplier shall deliver quarterly provenance attestations within 10 business days of each closing period or forfeit 4.5% of the quarterly retainer. Subcontractors may never assign cryptographic signing authority to affiliates without prior written consent from the buyer; early escrow release is valid only if independent penetration tests report zero critical vulnerabilities.",
+      "keyFacts": [
+        "Starting September 1, 2026, the supplier must deliver quarterly provenance attestations within 10 business days of each closing period.",
+        "Failure to deliver on time forfeits 4.5% of the quarterly retainer.",
+        "Subcontractors may never assign cryptographic signing authority to affiliates without prior written consent from the buyer.",
+        "Early escrow release is valid only if independent penetration tests report zero critical vulnerabilities."
+      ],
+      "negationConditionalRelations": [
+        "may never assign cryptographic signing authority to affiliates without prior written consent from the buyer",
+        "early escrow release is valid only if independent penetration tests report zero critical vulnerabilities"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "provenance attestations",
+          "targetTranslation": "溯源证明",
+          "alternatives": [
+            "来源证明",
+            "溯源认证"
+          ]
+        },
+        {
+          "sourceTerm": "penetration tests",
+          "targetTranslation": "渗透测试",
+          "alternatives": []
+        }
+      ],
+      "factDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "holdout_distributed_consensus",
+      "category": "distributed_systems",
+      "title": "Lease-Based Linearizable Reads in Raft Clusters",
+      "source": "In a 5-node Raft cluster, a leader can serve linearizable reads locally only while its heartbeat lease remains valid across a quorum of at least 3 replicas. If clock drift exceeds 250ms or two consecutive heartbeat rounds time out, the leader must immediately revoke its read lease so partitioned nodes never return stale state to clients.",
+      "keyFacts": [
+        "A 5-node Raft cluster leader can serve linearizable reads locally only while its heartbeat lease stays valid across a quorum of at least 3 replicas.",
+        "If clock drift exceeds 250ms or two consecutive heartbeat rounds time out, the leader must revoke its read lease immediately.",
+        "Revoking the lease ensures partitioned nodes never return stale state to clients."
+      ],
+      "negationConditionalRelations": [
+        "only while its heartbeat lease remains valid across a quorum of at least 3 replicas",
+        "if clock drift exceeds 250ms or two consecutive heartbeat rounds time out -> must immediately revoke its read lease",
+        "partitioned nodes never return stale state to clients"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "linearizable reads",
+          "targetTranslation": "线性一致读",
+          "alternatives": [
+            "线性一致性读取",
+            "可线性化读"
+          ]
+        },
+        {
+          "sourceTerm": "quorum",
+          "targetTranslation": "法定人数",
+          "alternatives": [
+            "多数派",
+            "仲裁多数"
+          ]
+        },
+        {
+          "sourceTerm": "clock drift",
+          "targetTranslation": "时钟漂移",
+          "alternatives": []
+        }
+      ],
+      "factDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "holdout_kubernetes_runbook",
+      "category": "devops_runbook",
+      "title": "Kubernetes 1.31 Node Drain Maintenance Procedure",
+      "source": "Before upgrading worker node 10.42.19.8 to Kubernetes v1.31.2, run `kubectl cordon node-08` and verify PodDisruptionBudget status at https://ops.example.org/k8s/v1.31/drain. Operators must not execute `kubectl drain node-08 --ignore-daemonsets` unless at least 2 healthy replicas remain on port 8080; if eviction stalls past 120s, abort and inspect kubelet logs on port 10250.",
+      "keyFacts": [
+        "Before upgrading worker node 10.42.19.8 to Kubernetes v1.31.2, run `kubectl cordon node-08`.",
+        "Verify PodDisruptionBudget status at https://ops.example.org/k8s/v1.31/drain.",
+        "Do not run `kubectl drain node-08 --ignore-daemonsets` unless at least 2 healthy replicas remain on port 8080.",
+        "If eviction stalls past 120s, abort and inspect kubelet logs on port 10250."
+      ],
+      "negationConditionalRelations": [
+        "must not execute `kubectl drain node-08 --ignore-daemonsets` unless at least 2 healthy replicas remain on port 8080",
+        "if eviction stalls past 120s, abort and inspect kubelet logs on port 10250"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "worker node",
+          "targetTranslation": "工作节点",
+          "alternatives": []
+        },
+        {
+          "sourceTerm": "healthy replicas",
+          "targetTranslation": "健康副本",
+          "alternatives": []
+        }
+      ],
+      "factDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    },
+    {
+      "id": "holdout_browser_security_advisory",
+      "category": "security_advisory",
+      "title": "MV3 Extension Host Permission Revocation Advisory CVE-2026-11842",
+      "source": "Bulletin CVE-2026-11842 reports that browser extensions requesting static `<all_urls>` host permissions expose local loopback services on 127.0.0.1:9222 when content scripts bypass origin checks. Maintainers must never store plaintext bearer tokens in `chrome.storage.local` and must drop active streams immediately if `chrome.permissions.onRemoved` revokes access; follow the remediation checklist at https://security.example.org/mv3/cve-2026-11842 before release v1.8.0.",
+      "keyFacts": [
+        "CVE-2026-11842 warns that static `<all_urls>` host permissions expose loopback service 127.0.0.1:9222 when content scripts bypass origin checks.",
+        "Maintainers must never store plaintext bearer tokens in `chrome.storage.local`.",
+        "Active streams must be dropped immediately if `chrome.permissions.onRemoved` revokes access.",
+        "Follow the remediation checklist at https://security.example.org/mv3/cve-2026-11842 before release v1.8.0."
+      ],
+      "negationConditionalRelations": [
+        "must never store plaintext bearer tokens in `chrome.storage.local`",
+        "must drop active streams immediately if `chrome.permissions.onRemoved` revokes access"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "host permissions",
+          "targetTranslation": "主机权限",
+          "alternatives": [
+            "站点权限"
+          ]
+        },
+        {
+          "sourceTerm": "content scripts",
+          "targetTranslation": "内容脚本",
+          "alternatives": []
+        }
+      ],
+      "factDensityException": true,
+      "maxConciseCompressionRatio": 0.95
     }
   ]
 }

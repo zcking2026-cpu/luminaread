@@ -1,6 +1,7 @@
 import { AppError } from '../shared/errors';
 import type {
   ExportedErrorReportBundle,
+  RebindTranslationRevisionInput,
   TranslationErrorCategory,
   TranslationErrorReportInput,
   TranslationErrorReportRecord,
@@ -10,6 +11,10 @@ import type {
 import type { TranslationStyle } from '../shared/types/settings';
 import { buildRevisionId } from '../shared/utils/revision-anchor';
 import { normalizePageUrl } from '../shared/utils/url';
+import {
+  isBlockedMetadataOrUnspecifiedHost,
+  isLocalOrPrivateHostname,
+} from '../shared/validation/url-security';
 import { getDb } from './db';
 
 const DEFAULT_ERROR_REPORT_LIMIT = 200;
@@ -21,6 +26,12 @@ const API_KEY_SECRET_REGEX =
   /\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
 const PRIVATE_IPV4_REGEX =
   /(?<![\d.])(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|169\.254\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?!(?:\d|\.\d))/g;
+const BARE_IPV4_HOST_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const VALID_OPAQUE_PROVIDER_FP_REGEX = /^fp:[0-9a-f]{16,64}$/i;
+
+export type RebindTranslationRevisionResult =
+  | { ok: true; record: TranslationRevisionRecord }
+  | { ok: false; code: 'NOT_FOUND' | 'CONFLICT' | 'FORBIDDEN'; error: string };
 
 function compareStringsLex(a: string, b: string): number {
   if (a === b) return 0;
@@ -48,6 +59,19 @@ function makeErrorReportId(now: number): string {
   return `err_${now}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function isPrivateOrIpHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (!host) return true;
+  if (isLocalOrPrivateHostname(host) || isBlockedMetadataOrUnspecifiedHost(host)) {
+    return true;
+  }
+  const unbracketed = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (BARE_IPV4_HOST_REGEX.test(unbracketed) || unbracketed.includes(':')) {
+    return true;
+  }
+  return false;
+}
+
 function redactUrlForExport(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '[redacted-url]';
@@ -56,18 +80,26 @@ function redactUrlForExport(rawUrl: string): string {
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
       return '[redacted-url]';
     }
+    if (isPrivateOrIpHostname(parsed.hostname)) {
+      return '[private-host]/[redacted]';
+    }
     return `${parsed.origin}/[redacted]`;
   } catch {
     return '[redacted-url]';
   }
 }
 
-function redactSensitiveText(text: string): string {
+function scrubSensitiveText(text: string): string {
   return text
     .replace(EMAIL_REGEX, '[EMAIL]')
     .replace(BEARER_SECRET_REGEX, '[SECRET]')
-    .replace(API_KEY_SECRET_REGEX, '[SECRET]')
-    .replace(PRIVATE_IPV4_REGEX, '[IP]');
+    .replace(PRIVATE_IPV4_REGEX, '[IP]')
+    .replace(API_KEY_SECRET_REGEX, '[SECRET]');
+}
+
+function sanitizeProviderFingerprint(rawFp: string): string {
+  const trimmed = rawFp.trim();
+  return VALID_OPAQUE_PROVIDER_FP_REGEX.test(trimmed) ? trimmed : '[redacted-fp]';
 }
 
 function sanitizeErrorReportForExport(
@@ -76,15 +108,17 @@ function sanitizeErrorReportForExport(
   return {
     ...record,
     pageUrl: redactUrlForExport(record.pageUrl),
-    pageTitle: redactSensitiveText(record.pageTitle),
-    sourceText: redactSensitiveText(record.sourceText),
-    translatedText: redactSensitiveText(record.translatedText),
+    pageTitle: scrubSensitiveText(record.pageTitle),
+    sourceText: scrubSensitiveText(record.sourceText),
+    translatedText: scrubSensitiveText(record.translatedText),
     ...(record.expectedCorrection !== undefined
-      ? { expectedCorrection: redactSensitiveText(record.expectedCorrection) }
+      ? { expectedCorrection: scrubSensitiveText(record.expectedCorrection) }
       : {}),
-    providerFingerprint: record.providerFingerprint.startsWith('fp:')
-      ? record.providerFingerprint
-      : redactSensitiveText(record.providerFingerprint),
+    model: scrubSensitiveText(record.model),
+    providerFingerprint: sanitizeProviderFingerprint(record.providerFingerprint),
+    ...(record.qualityStatus !== undefined
+      ? { qualityStatus: scrubSensitiveText(record.qualityStatus) }
+      : {}),
   };
 }
 
@@ -165,6 +199,80 @@ export async function upsertTranslationRevision(
   await store.put(record);
   await tx.done;
   return record;
+}
+
+export async function rebindTranslationRevision(
+  input: RebindTranslationRevisionInput,
+  now: number = Date.now(),
+): Promise<RebindTranslationRevisionResult> {
+  const sourceRevisionId = input.sourceRevisionId.trim();
+  if (!sourceRevisionId) {
+    return { ok: false, code: 'NOT_FOUND', error: '原修订记录不存在' };
+  }
+  const normalizedPageUrl = normalizePageUrl(input.pageUrl);
+  if (!normalizedPageUrl) {
+    throw new AppError('INVALID_PAYLOAD', '页面地址无效。');
+  }
+  const occurrenceKey = input.targetDescriptor.occurrenceKey.trim();
+  if (!occurrenceKey) {
+    throw new AppError('INVALID_PAYLOAD', '修订锚点键不能为空。');
+  }
+
+  const db = await getDb();
+  const tx = db.transaction('translationRevisions', 'readwrite');
+  const store = tx.objectStore('translationRevisions');
+
+  const existing = await store.get(sourceRevisionId);
+  if (!existing) {
+    await tx.done;
+    return { ok: false, code: 'NOT_FOUND', error: '原修订记录不存在' };
+  }
+
+  if (existing.pageUrl !== normalizedPageUrl) {
+    await tx.done;
+    return { ok: false, code: 'FORBIDDEN', error: '禁止跨页面重挂修订' };
+  }
+
+  const targetId = buildRevisionId(normalizedPageUrl, input.style, occurrenceKey);
+  if (targetId !== existing.id) {
+    const occupied = await store.get(targetId);
+    if (occupied) {
+      await tx.done;
+      return {
+        ok: false,
+        code: 'CONFLICT',
+        error: '目标段落已存在人工修订，无法覆盖',
+      };
+    }
+  }
+
+  const target = input.targetDescriptor;
+  const rebound: TranslationRevisionRecord = {
+    id: targetId,
+    pageUrl: normalizedPageUrl,
+    style: input.style,
+    occurrenceKey,
+    sectionPathHash: target.sectionPathHash.trim(),
+    tagName: target.tagName.trim().toLowerCase() || 'p',
+    sourceHash: target.sourceHash.trim(),
+    duplicateOccurrenceIndex: Math.max(0, Math.floor(target.duplicateOccurrenceIndex)),
+    duplicateGroupSize: Math.max(1, Math.floor(target.duplicateGroupSize)),
+    sourceRevision: Math.max(0, Math.floor(target.sourceRevision)),
+    anchorContextHash: target.anchorContextHash.trim(),
+    sourceText: target.sourceText,
+    originalTranslation: existing.originalTranslation,
+    revisedTranslation: existing.revisedTranslation,
+    ...(existing.note !== undefined ? { note: existing.note } : {}),
+    createdAt: existing.createdAt,
+    updatedAt: now,
+  };
+
+  if (targetId !== existing.id) {
+    await store.delete(existing.id);
+  }
+  await store.put(rebound);
+  await tx.done;
+  return { ok: true, record: rebound };
 }
 
 export async function deleteTranslationRevision(id: string): Promise<boolean> {

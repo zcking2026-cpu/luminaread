@@ -1,0 +1,45 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "dynamic-spa",
+  "siteName": "9. Dynamic SPA with appended feed posts, contenteditable composer & aria-hidden modal backdrop",
+  "observedUrlPattern": "https://app.example.org/workspace/<team>/feed",
+  "layoutSignature": "main#spa-main (h1 + div#spa-feed[role='feed'] + div#spa-composer[contenteditable='true'] + div#spa-backdrop[aria-hidden='true']) with MutationObserver late feed append",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<main id=\"spa-main\"><h1 id=\"spa-h1\">Engineering Activity Stream</h1><div id=\"spa-feed\" role=\"feed\"><p id=\"spa-p1\">Initial feed entry confirms successful rollout of zero-downtime schema migration.</p></div><div id=\"spa-composer\" contenteditable=\"true\"><p id=\"spa-composer-p\">PROTECTED_SPA_COMPOSER Drafting live reply inside rich contenteditable editor.</p></div><div id=\"spa-backdrop\" aria-hidden=\"true\"><p id=\"spa-backdrop-p\">PROTECTED_SPA_ARIA_HIDDEN Background modal overlay content.</p></div></main>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "spa-h1",
+      "spa-p1"
+    ],
+    "restorableEligibleIds": [
+      "spa-h1",
+      "spa-p1"
+    ],
+    "protectedIds": [
+      "spa-composer",
+      "spa-composer-p",
+      "spa-backdrop",
+      "spa-backdrop-p"
+    ],
+    "protectedSentinels": [
+      "PROTECTED_SPA_COMPOSER",
+      "PROTECTED_SPA_ARIA_HIDDEN"
+    ]
+  },
+  "postInitialMutation": {
+    "removeElementIds": [],
+    "removedEligibleIds": [],
+    "appendItems": [
+      {
+        "parentId": "spa-feed",
+        "html": "<p id=\"spa-p2\">Dynamically appended feed post announces streaming throughput gains across background workers.</p><p id=\"spa-p3\">Second dynamically mounted update verifies MutationObserver discovers late SPA paragraphs.</p>",
+        "addedEligibleIds": [
+          "spa-p2",
+          "spa-p3"
+        ]
+      }
+    ]
+  }
+}

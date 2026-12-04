@@ -1035,4 +1035,67 @@ describe('Phase 5 & Phase 7 Wave 1 Part B: Concept Cards, FSRS Preservation, V2 
     expect(deleteRes).toEqual({ ok: true, data: true });
     expect(await listConceptCards()).toHaveLength(2);
   });
+
+  it('A2 F-006: V3 export/import round-trips persisted revision pageUrl and article glossary scopeKey exceeding 2048 chars after CJK percent-encoding', async () => {
+    // Raw URL is 294 chars (< 2048), but UTF-8 percent-encoding expands 260 CJK chars to 2340 ASCII chars (~2374 chars total)
+    const rawCjkUrl = `https://docs.example.com/articles/${'安全'.repeat(130)}`;
+    expect(rawCjkUrl.length).toBeLessThan(2048);
+
+    const glossarySaved = await upsertUserGlossaryEntry(
+      {
+        sourceTerm: 'Zero Trust',
+        targetTranslation: '零信任',
+        domain: 'cybersecurity',
+        scope: 'article',
+        scopeKey: rawCjkUrl,
+        confirmed: true,
+      },
+      1_710_001_000_000,
+    );
+    expect(glossarySaved.entry.scopeKey.length).toBeGreaterThan(2048);
+
+    const revisionSaved = await upsertTranslationRevision(
+      {
+        pageUrl: rawCjkUrl,
+        style: 'standard',
+        occurrenceKey: 'sec-cjk:p:hash-cjk:0',
+        sectionPathHash: 'sec-cjk',
+        tagName: 'p',
+        sourceHash: 'hash-cjk',
+        duplicateOccurrenceIndex: 0,
+        duplicateGroupSize: 1,
+        sourceRevision: 77,
+        anchorContextHash: 'ctx-cjk',
+        sourceText: 'Zero Trust requires continuous verification.',
+        originalTranslation: '零信任需要持续验证。',
+        revisedTranslation: '零信任架构要求持续进行身份与权限校验。',
+      },
+      1_710_001_100_000,
+    );
+    expect(revisionSaved.pageUrl.length).toBeGreaterThan(2048);
+    expect(revisionSaved.pageUrl).toBe(glossarySaved.entry.scopeKey);
+
+    const v3Bundle = await exportNotebookBundle(3, 1_710_001_200_000);
+    const v3Json = JSON.stringify(v3Bundle);
+
+    const validated = validateExportBundleJson(v3Json);
+    expect(validated.ok).toBe(true);
+
+    // Wipe DB and round-trip import
+    await resetDbForTest();
+    const importRes = await importNotebookBundle(v3Json);
+    expect(importRes.detectedVersion).toBe(3);
+    expect(importRes.sanitizedUrlsCount).toBe(0);
+    expect(importRes.glossaryMerged).toBe(1);
+    expect(importRes.revisionsMerged).toBe(1);
+
+    const restoredGlossary = await listUserGlossaryEntries();
+    expect(restoredGlossary).toHaveLength(1);
+    expect(restoredGlossary[0].scopeKey).toBe(glossarySaved.entry.scopeKey);
+
+    const restoredRevisions = await listAllRevisions();
+    expect(restoredRevisions).toHaveLength(1);
+    expect(restoredRevisions[0].pageUrl).toBe(revisionSaved.pageUrl);
+    expect(restoredRevisions[0].revisedTranslation).toBe('零信任架构要求持续进行身份与权限校验。');
+  });
 });

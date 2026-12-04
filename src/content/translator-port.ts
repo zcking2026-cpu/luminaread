@@ -58,6 +58,10 @@ export interface TranslatorPort {
     revisionId: string,
     targetOccurrenceKey: string,
   ): TranslationRevisionRecord | null;
+  applyCommittedRebind?(
+    sourceRevisionId: string,
+    committed: TranslationRevisionRecord,
+  ): boolean;
   getUnappliedRevisions?(): UnappliedRevisionEntry[];
   getLiveBlockDescriptors?(): BlockOccurrenceDescriptor[];
   resetForNavigation(): void;
@@ -92,6 +96,10 @@ export interface TranslatorCallbackProps {
     revisionId: string,
     targetOccurrenceKey: string,
   ) => TranslationRevisionRecord | null;
+  onApplyCommittedRebind?: (
+    sourceRevisionId: string,
+    committed: TranslationRevisionRecord,
+  ) => boolean;
   getUnappliedRevisions?: () => UnappliedRevisionEntry[];
   getLiveBlockDescriptors?: () => BlockOccurrenceDescriptor[];
   onResetForNavigation?: () => void;
@@ -293,6 +301,22 @@ export function createTranslatorPort(
         return props.translator.rebindUnappliedRevision?.(revisionId, targetOccurrenceKey) ?? null;
       }
       return props.onRebindUnappliedRevision?.(revisionId, targetOccurrenceKey) ?? null;
+    },
+
+    applyCommittedRebind(sourceRevisionId: string, committed: TranslationRevisionRecord) {
+      const props = getProps();
+      if (props.translator) {
+        if (props.translator.applyCommittedRebind) {
+          return props.translator.applyCommittedRebind(sourceRevisionId, committed);
+        }
+        props.translator.removeRevisionById?.(sourceRevisionId);
+        return props.translator.applyRevisionUpdate?.(committed) ?? false;
+      }
+      if (props.onApplyCommittedRebind) {
+        return props.onApplyCommittedRebind(sourceRevisionId, committed);
+      }
+      props.onRemoveRevisionById?.(sourceRevisionId);
+      return props.onApplyRevisionUpdate?.(committed) ?? false;
     },
 
     getUnappliedRevisions() {

@@ -816,4 +816,154 @@ describe('Phase 3 Batch 3.1: Open Shadow DOM (F-009), slotchange, MathML/KaTeX, 
       expect(small.get('D', undefined, 'standard')?.text).toBe('丁');
     });
   });
+
+  describe('7. A3 F-001 Named-Slot Sibling Visibility & A3 F-002 Unrendered Light DOM Exclusion', () => {
+    it('mirrors named slot attribute on Light DOM sibling blocks across bilingual/chinese/reassignment and cleans up cleanly (A3 F-001)', async () => {
+      const host = document.createElement('my-slotted-article');
+      const shadow = host.attachShadow({ mode: 'open' });
+      shadow.innerHTML = `
+        <div id="wrap-body"><slot name="body"></slot></div>
+        <div id="wrap-alt"><slot name="alt"></slot></div>
+        <div id="wrap-default"><slot></slot></div>
+      `;
+
+      const pSlotted = document.createElement('p');
+      pSlotted.id = 'slotted-body-p';
+      pSlotted.setAttribute('slot', 'body');
+      pSlotted.textContent = 'Named slot paragraph projects both source and sibling translation cleanly.';
+      host.appendChild(pSlotted);
+      document.body.appendChild(host);
+
+      const slotBody = shadow.querySelector<HTMLSlotElement>('slot[name="body"]')!;
+      const slotAlt = shadow.querySelector<HTMLSlotElement>('slot[name="alt"]')!;
+      const slotDefault = shadow.querySelector<HTMLSlotElement>('slot:not([name])')!;
+
+      const translateBatch = vi.fn(async (texts: string[]) => texts.map((t) => `译文：${t}`));
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+
+      // 1. Bilingual mode: sibling block inserted in Light DOM with mirrored slot="body"
+      translator.setMode('bilingual');
+      triggerVisible(ioRecords[0], [pSlotted]);
+      await vi.waitFor(() => {
+        expect(pSlotted.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+      });
+
+      const siblingBlock = pSlotted.nextElementSibling as HTMLElement;
+      expect(siblingBlock.parentElement).toBe(host);
+      expect(shadow.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+      expect(siblingBlock.getAttribute('slot')).toBe('body');
+      expect(siblingBlock.dataset.lrMirroredSlot).toBe('body');
+      expect(slotBody.assignedElements()).toEqual([pSlotted, siblingBlock]);
+
+      // 2. Chinese mode: source hidden while sibling translation remains projected into slot="body"
+      translator.setMode('chinese');
+      expect(pSlotted.dataset.lrHiddenSource).toBe('true');
+      expect(siblingBlock.dataset.lrMode).toBe('chinese');
+      expect(siblingBlock.getAttribute('slot')).toBe('body');
+      expect(siblingBlock.dataset.lrMirroredSlot).toBe('body');
+      expect(slotBody.assignedElements()).toContain(siblingBlock);
+
+      // 3. Slot reassignment to another named slot updates sibling slot attribute dynamically
+      pSlotted.setAttribute('slot', 'alt');
+      await vi.waitFor(() => {
+        expect(siblingBlock.getAttribute('slot')).toBe('alt');
+        expect(siblingBlock.dataset.lrMirroredSlot).toBe('alt');
+      });
+      expect(slotAlt.assignedElements()).toEqual([pSlotted, siblingBlock]);
+      expect(slotBody.assignedElements()).toHaveLength(0);
+
+      // 4. Losing named slot (falling back to default <slot>) removes mirrored slot attribute
+      pSlotted.removeAttribute('slot');
+      await vi.waitFor(() => {
+        expect(siblingBlock.hasAttribute('slot')).toBe(false);
+        expect(siblingBlock.dataset.lrMirroredSlot).toBeUndefined();
+      });
+      expect(slotDefault.assignedElements()).toEqual([pSlotted, siblingBlock]);
+
+      // 5. Reassign back to named slot, then disable -> 0 residue
+      pSlotted.setAttribute('slot', 'body');
+      await vi.waitFor(() => {
+        expect(siblingBlock.getAttribute('slot')).toBe('body');
+      });
+
+      translator.disable();
+      expect(host.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+      expect(shadow.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
+      expect(pSlotted.dataset.lrHiddenSource).toBeUndefined();
+      expect(slotBody.assignedElements()).toEqual([pSlotted]);
+    });
+
+    it('excludes unrendered direct Light DOM child text and hidden-slot projected children during descendant text walks while preserving Chinese-mode bookkeeping (A3 F-002)', async () => {
+      const inlineHost = document.createElement('my-inline-widget');
+      const inlineShadow = inlineHost.attachShadow({ mode: 'open' });
+      inlineShadow.innerHTML = `
+        <div hidden><slot name="hid"></slot></div>
+        <details><summary>Toggle</summary><slot name="det-hid"></slot></details>
+        <dialog><slot name="dlg-hid"></slot></dialog>
+        <slot name="vis"></slot>
+      `;
+      inlineHost.appendChild(document.createTextNode('Unassigned direct light text '));
+      const unslottedSpan = document.createElement('span');
+      unslottedSpan.textContent = 'Unslotted child text ';
+      const hidSpan = document.createElement('span');
+      hidSpan.setAttribute('slot', 'hid');
+      hidSpan.textContent = 'Hidden slot text ';
+      const detHidSpan = document.createElement('span');
+      detHidSpan.setAttribute('slot', 'det-hid');
+      detHidSpan.textContent = 'Closed details slot text ';
+      const dlgHidSpan = document.createElement('span');
+      dlgHidSpan.setAttribute('slot', 'dlg-hid');
+      dlgHidSpan.textContent = 'Closed dialog slot text ';
+      const visSpan = document.createElement('span');
+      visSpan.setAttribute('slot', 'vis');
+      visSpan.textContent = 'Rendered slotted phrase';
+      inlineHost.append(unslottedSpan, hidSpan, detHidSpan, dlgHidSpan, visSpan);
+
+      const defaultVisibleHost = document.createElement('my-default-widget');
+      defaultVisibleHost.attachShadow({ mode: 'open' }).innerHTML = '<span><slot></slot></span>';
+      defaultVisibleHost.textContent = 'Projected default text';
+
+      const defaultHiddenHost = document.createElement('my-default-hidden');
+      defaultHiddenHost.attachShadow({ mode: 'open' }).innerHTML = '<div hidden><slot></slot></div>';
+      defaultHiddenHost.textContent = 'Hidden default text';
+
+      const pWrap = document.createElement('p');
+      pWrap.id = 'composed-walk-p';
+      pWrap.append(
+        document.createTextNode('Visible intro '),
+        inlineHost,
+        document.createTextNode(' and '),
+        defaultVisibleHost,
+        document.createTextNode(' '),
+        defaultHiddenHost,
+        document.createTextNode(' tail.'),
+      );
+      document.body.appendChild(pWrap);
+
+      expect(extractSourceText(pWrap)).toBe(
+        'Visible intro Rendered slotted phrase and Projected default text tail.',
+      );
+
+      const translateBatch = vi.fn(async (texts: string[]) => texts.map(() => '组合可见性测试译文。'));
+      const translator = trackTranslator(
+        new BilingualTranslator({ translateBatch, style: 'subtle' }),
+      );
+      translator.setMode('chinese');
+      triggerVisible(ioRecords[0], [pWrap]);
+
+      await vi.waitFor(() => {
+        expect(pWrap.dataset.lrHiddenSource).toBe('true');
+      });
+      expect(translateBatch).toHaveBeenCalledTimes(1);
+      expect(translateBatch.mock.calls[0][0]).toEqual([
+        'Visible intro Rendered slotted phrase and Projected default text tail.',
+      ]);
+      // Even while sourceEl is hidden in Chinese mode, extractSourceText still resolves identically
+      expect(extractSourceText(pWrap)).toBe(
+        'Visible intro Rendered slotted phrase and Projected default text tail.',
+      );
+    });
+  });
 });

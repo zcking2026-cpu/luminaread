@@ -4,6 +4,7 @@ import type {
   GlossaryDomain,
   GlossaryScope,
   InferredTermSnapshot,
+  RebindTranslationRevisionInput,
   TranslationErrorCategory,
   TranslationErrorReportInput,
   TranslationRevisionInput,
@@ -307,6 +308,7 @@ export type RuntimeRequest =
   | { type: 'GET_GLOSSARY_SNAPSHOT'; pageUrl?: string }
   | { type: 'LIST_PAGE_REVISIONS'; pageUrl: string; style?: TranslationStyle; targetTabId?: number }
   | { type: 'UPSERT_TRANSLATION_REVISION'; input: TranslationRevisionInput }
+  | { type: 'REBIND_TRANSLATION_REVISION'; input: RebindTranslationRevisionInput }
   | { type: 'DELETE_TRANSLATION_REVISION'; id: string }
   | { type: 'CREATE_ERROR_REPORT'; input: TranslationErrorReportInput }
   | {
@@ -375,6 +377,7 @@ export type StreamRequest =
       sourceTitle: string;
       autoSave?: boolean;
       selectionKind?: SelectionKind;
+      forceDeepExplain?: boolean;
     }
   | {
       kind: 'SENTENCE_DISSECT';
@@ -384,6 +387,7 @@ export type StreamRequest =
       sourceTitle: string;
       autoSave?: boolean;
       selectionKind?: SelectionKind;
+      forceDeepExplain?: boolean;
     }
   | {
       kind: 'FOLLOW_UP';
@@ -430,6 +434,7 @@ export type StreamRequest =
       glossaryRevision?: number;
       inferredTermSnapshot?: InferredTermSnapshot;
       articleDomain?: GlossaryDomain;
+      navigationGeneration?: number;
     }
   | {
       kind: 'SUMMARIZE_ARTICLE';
@@ -469,7 +474,9 @@ export interface StreamDonePayload {
   translationAcceptanceTiers?: Array<AcceptanceTier | undefined>;
   translationQualityStatuses?: Array<TranslationQualityStatus | undefined>;
   translationEffectiveStyles?: Array<TranslationStyle | undefined>;
+  translationProviderFingerprints?: Array<string | undefined>;
   translationIssues?: Array<QualityIssue[] | undefined>;
+  localGlossaryMatch?: boolean;
   savedWord?: WordEntry;
   savedSense?: WordSense;
   savedSentence?: SentenceEntry;
@@ -487,6 +494,7 @@ export interface BatchProgressEventMeta {
   acceptanceTier?: AcceptanceTier;
   qualityStatus?: TranslationQualityStatus;
   effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
   conciseFallback?: boolean;
 }
 

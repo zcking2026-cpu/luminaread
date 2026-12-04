@@ -3,6 +3,7 @@ import type { TranslationQualityStatus } from '../../shared/types/quality';
 import type {
   BilingualStyle,
   PreferredPageTranslationMode,
+  TranslationStyle,
 } from '../../shared/types/settings';
 import { parseSafeInlineMarkup } from '../../shared/utils/inline-markup';
 import {
@@ -22,6 +23,20 @@ export const QUALITY_STATUS_LABELS: Readonly<Record<TranslationQualityStatus, st
   potential_ambiguity: '潜在歧义',
   failed: '翻译失败',
   user_revised: '人工修订',
+};
+
+const RULE_PASS_STATUSES = new Set<TranslationQualityStatus>([
+  'completeness_passed',
+  'structure_passed',
+  'facts_passed',
+  'terminology_passed',
+]);
+
+const VALID_TRANSLATION_STYLES = new Set<TranslationStyle>(['standard', 'professional', 'concise']);
+
+type RenderTranslationStateWithProvenance = RenderTranslationState & {
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
 };
 
 function resolveQualityStatus(
@@ -303,6 +318,20 @@ export const SHADOW_BLOCK_CSS = `
 .lr-quality-dot[data-lr-quality-status="user_revised"]::before {
   background: #4f46e5;
 }
+.lr-semantic-unverified-dot {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.72em;
+  line-height: 1.3;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px dashed rgba(148, 163, 184, 0.55);
+  color: inherit;
+  opacity: 0.82;
+}
+.lr-semantic-unverified-dot::after {
+  content: attr(data-lr-label);
+}
 .lr-peek-source-btn,
 .lr-block-action-btn {
   display: inline-flex;
@@ -371,7 +400,12 @@ export interface DomRendererOptions {
   onRenderedTranslation?: (
     sourceEl: HTMLElement,
     text: string,
-    state: RenderTranslationState,
+    state: RenderTranslationStateWithProvenance,
+  ) => void;
+  onProvenanceUpdated?: (
+    sourceEl: HTMLElement,
+    effectiveStyle?: TranslationStyle,
+    providerFingerprint?: string,
   ) => void;
   onRequestBlockRevision?: (sourceEl: HTMLElement) => void;
   onRequestBlockErrorReport?: (sourceEl: HTMLElement) => void;
@@ -403,7 +437,12 @@ export class DomRenderer {
   private readonly onRenderedTranslation?: (
     sourceEl: HTMLElement,
     text: string,
-    state: RenderTranslationState,
+    state: RenderTranslationStateWithProvenance,
+  ) => void;
+  private readonly onProvenanceUpdated?: (
+    sourceEl: HTMLElement,
+    effectiveStyle?: TranslationStyle,
+    providerFingerprint?: string,
   ) => void;
   private readonly onRequestBlockRevision?: (sourceEl: HTMLElement) => void;
   private readonly onRequestBlockErrorReport?: (sourceEl: HTMLElement) => void;
@@ -415,6 +454,7 @@ export class DomRenderer {
     this.requireTrustedRetryEvents = options.requireTrustedRetryEvents ?? true;
     this.onFinalizedRender = options.onFinalizedRender;
     this.onRenderedTranslation = options.onRenderedTranslation;
+    this.onProvenanceUpdated = options.onProvenanceUpdated;
     this.onRequestBlockRevision = options.onRequestBlockRevision;
     this.onRequestBlockErrorReport = options.onRequestBlockErrorReport;
     this.onBlockRemoved = options.onBlockRemoved;
@@ -569,12 +609,66 @@ export class DomRenderer {
         activate(ev);
       }
     });
-    const dot = controls.querySelector('.lr-quality-dot');
-    if (dot && dot.nextSibling) {
-      controls.insertBefore(btn, dot.nextSibling);
+    const anchor =
+      controls.querySelector('[data-lr-semantic-verified="false"]') ??
+      controls.querySelector('.lr-quality-dot');
+    if (anchor && anchor.nextSibling) {
+      controls.insertBefore(btn, anchor.nextSibling);
     } else {
       controls.appendChild(btn);
     }
+  }
+
+  /**
+   * Synchronizes a sibling `.lr-bilingual-block`'s `slot` attribute with `sourceEl`
+   * so Light DOM sibling translations project into the same named `<slot>` as their source.
+   */
+  syncMirroredSlotAttribute(sourceEl: HTMLElement): void {
+    const block = this.injectedBySource.get(sourceEl);
+    if (!block) return;
+
+    if (block.parentElement === sourceEl) {
+      if (block.dataset.lrMirroredSlot !== undefined) {
+        block.removeAttribute('slot');
+        delete block.dataset.lrMirroredSlot;
+      }
+      return;
+    }
+
+    const slotAttr = sourceEl.getAttribute('slot');
+    if (slotAttr !== null && slotAttr !== '') {
+      if (block.getAttribute('slot') !== slotAttr) {
+        block.setAttribute('slot', slotAttr);
+      }
+      block.dataset.lrMirroredSlot = slotAttr;
+    } else if (block.dataset.lrMirroredSlot !== undefined || block.hasAttribute('slot')) {
+      block.removeAttribute('slot');
+      delete block.dataset.lrMirroredSlot;
+    }
+  }
+
+  /**
+   * Updates provenance datasets (`lrEffectiveStyle`, `lrProviderFingerprint`) on a finalized block.
+   */
+  updateBlockProvenance(
+    sourceEl: HTMLElement,
+    effectiveStyle?: TranslationStyle,
+    providerFingerprint?: string,
+  ): void {
+    const block = this.injectedBySource.get(sourceEl);
+    if (!block || !block.isConnected || block.dataset.lrLoading === 'true' || block.dataset.lrError === 'true') {
+      return;
+    }
+    const resolvedStyle =
+      effectiveStyle && VALID_TRANSLATION_STYLES.has(effectiveStyle) ? effectiveStyle : undefined;
+    if (resolvedStyle) {
+      block.dataset.lrEffectiveStyle = resolvedStyle;
+    }
+    const trimmedFp = providerFingerprint?.trim();
+    if (trimmedFp) {
+      block.dataset.lrProviderFingerprint = trimmedFp;
+    }
+    this.onProvenanceUpdated?.(sourceEl, resolvedStyle, trimmedFp);
   }
 
   private attachHoverPairing(sourceEl: HTMLElement, block: HTMLElement): void {
@@ -828,6 +922,16 @@ export class DomRenderer {
     dot.setAttribute('aria-label', label);
     controls.appendChild(dot);
 
+    if (RULE_PASS_STATUSES.has(resolvedStatus)) {
+      const unverified = document.createElement('span');
+      unverified.className = 'lr-semantic-unverified-dot';
+      unverified.dataset.lrSemanticVerified = 'false';
+      unverified.dataset.lrLabel = '未语义核验';
+      unverified.title = '规则已核验 · 未语义核验';
+      unverified.setAttribute('aria-label', '规则已核验 · 未语义核验');
+      controls.appendChild(unverified);
+    }
+
     if (!state.isError) {
       controls.appendChild(
         this.createBlockActionButton('revise', '修订', '修订译文', () => {
@@ -893,7 +997,7 @@ export class DomRenderer {
   renderTranslation(
     sourceEl: HTMLElement,
     text: string,
-    state: RenderTranslationState,
+    state: RenderTranslationStateWithProvenance,
     mode: PageTranslationMode,
   ): void {
     const rootNode = sourceEl.getRootNode();
@@ -941,6 +1045,7 @@ export class DomRenderer {
         sourceEl.insertAdjacentElement('afterend', block);
       }
     }
+    this.syncMirroredSlotAttribute(sourceEl);
     block.dataset.lrLoading = state.loading ? 'true' : 'false';
     block.dataset.lrStreaming = state.streaming ? 'true' : 'false';
     block.dataset.lrError = state.isError ? 'true' : 'false';
@@ -966,6 +1071,22 @@ export class DomRenderer {
       block.dataset.lrConciseFallback = 'true';
     } else {
       delete block.dataset.lrConciseFallback;
+    }
+    if (state.loading || state.isError) {
+      delete block.dataset.lrEffectiveStyle;
+      delete block.dataset.lrProviderFingerprint;
+    } else if (!state.streaming) {
+      if (state.effectiveStyle && VALID_TRANSLATION_STYLES.has(state.effectiveStyle)) {
+        block.dataset.lrEffectiveStyle = state.effectiveStyle;
+      } else if (state.qualityStatus !== 'user_revised') {
+        delete block.dataset.lrEffectiveStyle;
+      }
+      const trimmedFp = state.providerFingerprint?.trim();
+      if (trimmedFp) {
+        block.dataset.lrProviderFingerprint = trimmedFp;
+      } else if (state.qualityStatus !== 'user_revised') {
+        delete block.dataset.lrProviderFingerprint;
+      }
     }
     renderInlineHighlightedText(block, text, {
       enableHighlights: state.enableHighlights ?? true,

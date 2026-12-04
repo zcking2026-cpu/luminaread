@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "tryhackme",
+  "siteName": "7. TryHackMe interactive lab room with inline flags, hint details & answer form",
+  "observedUrlPattern": "https://tryhackme.com/room/<room-slug>",
+  "layoutSignature": "nav.thm-navbar + main.room-workspace > section.task-card (h2/p>code/details.hint-drawer>summary+collapsed-p/form.answer-form>input+button)",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<nav class=\"thm-navbar\" id=\"thm-nav\"><p id=\"thm-nav-p\">PROTECTED_THM_NAV Dashboard Learn Compete Modules</p></nav><main class=\"room-workspace\"><section class=\"task-card\"><h2 id=\"thm-h2\">Task 3 Network Enumeration Basics</h2><p id=\"thm-p1\">Run the discovery scanner with <code id=\"thm-inline-code\">-sV --min-rate 1000</code> against the target subnet.</p><details class=\"hint-drawer\" id=\"thm-details\"><summary id=\"thm-summary\">View enumeration syntax hint</summary><p id=\"thm-closed-hint\">PROTECTED_THM_CLOSED_HINT port 8443 exposes internal diagnostic metrics.</p></details><form class=\"answer-form\" id=\"thm-form\"><input id=\"thm-input\" type=\"text\" value=\"PROTECTED_THM_INPUT_FLAG\" /><button id=\"thm-submit\" type=\"submit\">PROTECTED_THM_SUBMIT_BTN</button></form></section></main>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "thm-h2",
+      "thm-p1",
+      "thm-summary"
+    ],
+    "restorableEligibleIds": [
+      "thm-h2",
+      "thm-p1",
+      "thm-summary"
+    ],
+    "protectedIds": [
+      "thm-nav",
+      "thm-nav-p",
+      "thm-closed-hint",
+      "thm-form",
+      "thm-input",
+      "thm-submit"
+    ],
+    "protectedSentinels": [
+      "PROTECTED_THM_NAV",
+      "PROTECTED_THM_CLOSED_HINT",
+      "PROTECTED_THM_INPUT_FLAG",
+      "PROTECTED_THM_SUBMIT_BTN"
+    ],
+    "inlinePreservedIds": [
+      "thm-inline-code"
+    ]
+  }
+}

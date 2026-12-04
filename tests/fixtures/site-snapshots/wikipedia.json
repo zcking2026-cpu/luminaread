@@ -1,0 +1,50 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "wikipedia",
+  "siteName": "2. Wikipedia encyclopedia article with infobox, MathML/KaTeX & navbox",
+  "observedUrlPattern": "https://en.wikipedia.org/wiki/<article>",
+  "layoutSignature": "nav#wiki-sidebar + main#content > #mw-content-text > .mw-parser-output (h1/p/.mwe-math-element>math/.katex-display>.katex/table.infobox) + nav.navbox",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<nav id=\"wiki-sidebar\" aria-label=\"Site navigation\"><p id=\"wiki-nav-p\">PROTECTED_WIKI_NAV Main page Contents Current events Random article</p></nav><main id=\"content\"><div id=\"mw-content-text\"><div class=\"mw-parser-output\"><h1 id=\"wiki-h1\">Relativistic Kinetic Energy</h1><p id=\"wiki-p1\">In special relativity, the total energy of a free particle increases rapidly as velocity approaches light speed.</p><div class=\"mwe-math-element\" id=\"wiki-math-block\"><math id=\"wiki-mathml\" xmlns=\"http://www.w3.org/1998/Math/MathML\"><mrow><mi>E</mi><mo>=</mo><mi>γ</mi><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup><mtext> PROTECTED_WIKI_MATH_FORMULA</mtext></mrow></math></div><span class=\"katex-display\" id=\"wiki-katex-display\"><span class=\"katex\" id=\"wiki-katex\"><span class=\"katex-mathml\"><math><mtext>PROTECTED_WIKI_KATEX</mtext></math></span><span class=\"katex-html\" aria-hidden=\"true\">E = mc^2</span></span></span><p id=\"wiki-p2\">Particle accelerator experiments confirm these relativistic momentum predictions across high energy regimes.</p><table class=\"infobox\"><tbody><tr><th id=\"wiki-th1\">Physical Quantity</th><td id=\"wiki-td1\">Invariant rest mass energy</td></tr><tr><th id=\"wiki-th2\">Measurement Unit</th><td id=\"wiki-td2\">Joule or megaelectronvolt</td></tr><tr><th id=\"wiki-th3\">Light Speed Value</th><td id=\"wiki-td-num\">299,792,458</td></tr></tbody></table><nav class=\"navbox\" id=\"wiki-navbox\" aria-label=\"Relativity navigation box\"><p id=\"wiki-navbox-p\">PROTECTED_WIKI_NAVBOX Special relativity General relativity Spacetime Lorentz factor</p></nav></div></div></main>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "wiki-h1",
+      "wiki-p1",
+      "wiki-p2",
+      "wiki-th1",
+      "wiki-td1",
+      "wiki-th2",
+      "wiki-td2",
+      "wiki-th3"
+    ],
+    "restorableEligibleIds": [
+      "wiki-h1",
+      "wiki-p1",
+      "wiki-p2",
+      "wiki-th1",
+      "wiki-td1",
+      "wiki-th2",
+      "wiki-td2",
+      "wiki-th3"
+    ],
+    "protectedIds": [
+      "wiki-sidebar",
+      "wiki-nav-p",
+      "wiki-math-block",
+      "wiki-mathml",
+      "wiki-katex",
+      "wiki-td-num",
+      "wiki-navbox",
+      "wiki-navbox-p"
+    ],
+    "protectedSentinels": [
+      "PROTECTED_WIKI_NAV",
+      "PROTECTED_WIKI_MATH_FORMULA",
+      "PROTECTED_WIKI_KATEX",
+      "299,792,458",
+      "PROTECTED_WIKI_NAVBOX"
+    ]
+  }
+}

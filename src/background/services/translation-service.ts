@@ -2,6 +2,7 @@ import { createLlmClient, extractUsageBreakdown } from '../../llm/client';
 import { buildQuickTranslateMessages, buildSectionedBatchMessages } from '../../llm/prompts';
 import {
   LlmError,
+  type LlmAttemptLifecycle,
   type LlmFinishReason,
   type RawUsage,
   type TokenUsage,
@@ -78,6 +79,8 @@ import {
 } from '../batch-recovery';
 import {
   admitBillableSend,
+  assertProviderOriginPermitted,
+  createAttemptLifecycle,
   resolveTaskMaxOutputTokens,
   settleBillableSend,
 } from '../budget-guard';
@@ -94,6 +97,7 @@ import {
   requireContentDocCurrent,
   resolveScopedReadPageUrl,
   resolveScopedWritePageUrl,
+  type AuthorizedSenderContext,
   type ServiceContext,
   type StreamSessionContext,
 } from './page-scope';
@@ -140,6 +144,68 @@ const PROFILE_MISMATCH_ERROR = {
   code: 'PROFILE_MISMATCH',
 } as const;
 
+type AdmittedBudgetWithLifecycle = {
+  attemptId: string;
+  maxOutputTokens: number;
+  attemptLifecycle?: LlmAttemptLifecycle;
+};
+
+function getAdmittedAttemptLifecycle(
+  admitted: AdmittedBudgetWithLifecycle,
+): LlmAttemptLifecycle | undefined {
+  return admitted.attemptLifecycle;
+}
+
+function buildSenderDocKey(ctx: AuthorizedSenderContext): string {
+  if (ctx.kind === 'content') {
+    return `${ctx.tabId}:${ctx.documentId ?? ''}`;
+  }
+  if (ctx.kind === 'study') {
+    return `study:${ctx.tabId ?? ''}`;
+  }
+  return 'popup';
+}
+
+function parseProviderPartsFromFingerprint(
+  canonicalFp: string,
+  fallback: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
+): Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'> {
+  const trimmed = canonicalFp.trim();
+  if (!trimmed || trimmed.startsWith('fp:')) {
+    return fallback;
+  }
+  const firstPipe = trimmed.indexOf('|');
+  const secondPipe = firstPipe >= 0 ? trimmed.indexOf('|', firstPipe + 1) : -1;
+  if (firstPipe > 0 && secondPipe > firstPipe) {
+    const candidateType = trimmed.slice(0, firstPipe);
+    const baseUrl = trimmed.slice(firstPipe + 1, secondPipe);
+    const model = trimmed.slice(secondPipe + 1).trim();
+    if (
+      (candidateType === 'openai-compatible' ||
+        candidateType === 'gemini' ||
+        candidateType === 'anthropic') &&
+      baseUrl &&
+      model
+    ) {
+      return { type: candidateType, baseUrl, model };
+    }
+  }
+  return fallback;
+}
+
+function toPublicFingerprintFromCanonical(
+  canonicalFp: string | undefined,
+  fallbackProvider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
+): string {
+  const trimmed = canonicalFp?.trim() ?? '';
+  if (trimmed.startsWith('fp:')) {
+    return trimmed;
+  }
+  return makePublicProviderFingerprint(
+    trimmed ? parseProviderPartsFromFingerprint(trimmed, fallbackProvider) : fallbackProvider,
+  );
+}
+
 function matchesExpectedProfile(
   reconciled: Awaited<ReturnType<typeof reconcileActiveProfileMetaLocked>>,
   expected: {
@@ -147,6 +213,7 @@ function matchesExpectedProfile(
     translationStyle?: TranslationStyle;
     expectedProfileGeneration?: number;
   },
+  pageUrl?: string,
 ): boolean {
   const publicFp = makePublicProviderFingerprint(reconciled.provider);
   const fpMismatch =
@@ -154,11 +221,13 @@ function matchesExpectedProfile(
     expected.expectedProviderFingerprint !== reconciled.activeBaseFp &&
     expected.expectedProviderFingerprint !== publicFp;
   if (fpMismatch) return false;
-  if (
-    expected.translationStyle !== undefined &&
-    expected.translationStyle !== reconciled.activeStyle
-  ) {
-    return false;
+  if (expected.translationStyle !== undefined) {
+    const boundEffectiveStyle = pageUrl
+      ? resolveScopedReadingPreference(reconciled.settings, pageUrl).translationStyle
+      : reconciled.activeStyle;
+    if (expected.translationStyle !== boundEffectiveStyle) {
+      return false;
+    }
   }
   if (
     expected.expectedProfileGeneration !== undefined &&
@@ -175,6 +244,7 @@ interface EvaluatedCacheHits {
   finalAcceptanceTiers: Array<AcceptanceTier | undefined>;
   finalQualityStatuses: Array<TranslationQualityStatus | undefined>;
   finalEffectiveStyles: Array<TranslationStyle | undefined>;
+  finalProviderFingerprints: Array<string | undefined>;
   finalIssues: Array<QualityIssue[] | undefined>;
   seedableCachedMap: Record<number, string>;
   hasAnyEvaluation: boolean;
@@ -188,6 +258,8 @@ function evaluateCachedBatchHits(params: {
   legacyFlags: Record<number, boolean>;
   requestedStyle: TranslationStyle;
   confirmedTermsByIndex?: Record<number, readonly ConfirmedTermExpectation[]>;
+  resolvedIdentities?: Record<number, ResolvedTranslationIdentity>;
+  fallbackProvider?: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>;
 }): EvaluatedCacheHits {
   const len = params.texts.length;
   const finalTranslations = new Array<string>(len).fill('');
@@ -195,6 +267,7 @@ function evaluateCachedBatchHits(params: {
   const finalAcceptanceTiers = new Array<AcceptanceTier | undefined>(len).fill(undefined);
   const finalQualityStatuses = new Array<TranslationQualityStatus | undefined>(len).fill(undefined);
   const finalEffectiveStyles = new Array<TranslationStyle | undefined>(len).fill(undefined);
+  const finalProviderFingerprints = new Array<string | undefined>(len).fill(undefined);
   const finalIssues = new Array<QualityIssue[] | undefined>(len).fill(undefined);
   const seedableCachedMap: Record<number, string> = {};
   let hasAnyEvaluation = false;
@@ -217,6 +290,12 @@ function evaluateCachedBatchHits(params: {
     finalAcceptanceTiers[i] = evalRes.tier;
     finalQualityStatuses[i] = evalRes.status;
     finalEffectiveStyles[i] = effectiveStyle;
+    if (evalRes.tier !== 'failed' && params.fallbackProvider) {
+      finalProviderFingerprints[i] = toPublicFingerprintFromCanonical(
+        params.resolvedIdentities?.[i]?.providerFingerprint,
+        params.fallbackProvider,
+      );
+    }
     if (evalRes.issues.length > 0) {
       finalIssues[i] = evalRes.issues;
     }
@@ -231,6 +310,7 @@ function evaluateCachedBatchHits(params: {
     finalAcceptanceTiers,
     finalQualityStatuses,
     finalEffectiveStyles,
+    finalProviderFingerprints,
     finalIssues,
     seedableCachedMap,
     hasAnyEvaluation,
@@ -247,6 +327,7 @@ function emitEvaluatedCachedProgress(
     const tier = evaluated.finalAcceptanceTiers[i];
     if (!text || tier === undefined) continue;
     const effectiveStyle = evaluated.finalEffectiveStyles[i] ?? requestedStyle;
+    const providerFingerprint = evaluated.finalProviderFingerprints[i];
     const isConciseFallback = effectiveStyle === 'standard' && requestedStyle === 'concise';
     safePost({
       type: 'BATCH_PROGRESS',
@@ -258,6 +339,7 @@ function emitEvaluatedCachedProgress(
       acceptanceTier: tier,
       qualityStatus: evaluated.finalQualityStatuses[i],
       effectiveStyle,
+      ...(providerFingerprint ? { providerFingerprint } : {}),
       ...(isConciseFallback ? { conciseFallback: true } : {}),
     });
   }
@@ -474,9 +556,19 @@ async function handleTranslateBatchRpc(
   }
 
   if (message.texts.length === 0) {
-    return { ok: true, data: [] };
+    return {
+      ok: true,
+      data: {
+        translations: [],
+        acceptanceTiers: [],
+        qualityStatuses: [],
+        effectiveStyles: [],
+        providerFingerprints: [],
+      },
+    };
   }
 
+  const senderDocKey = buildSenderDocKey(ctx);
   const pub = await loadPublicSettings();
   const translationStyle =
     message.translationStyle ?? resolveScopedReadingPreference(pub, pageUrl).translationStyle;
@@ -505,6 +597,7 @@ async function handleTranslateBatchRpc(
     translationStyle,
     bypassCache,
     expectedPageUrl: message.expectedPageUrl,
+    senderDocKey,
   }))!;
 
   if (prepared.rejectedCode) {
@@ -514,6 +607,18 @@ async function handleTranslateBatchRpc(
       code: prepared.rejectedCode,
     };
   }
+
+  const hitEval = evaluateCachedBatchHits({
+    texts: message.texts,
+    translations: prepared.cachedMap,
+    markupFormats: prepared.markupFormats,
+    effectiveStyles: prepared.effectiveStyles,
+    legacyFlags: prepared.legacyFlags,
+    requestedStyle: prepared.translationStyle,
+    confirmedTermsByIndex: prepared.confirmedTermsByIndex,
+    resolvedIdentities: prepared.resolvedIdentities,
+    fallbackProvider: provider,
+  });
 
   if (prepared.missingTexts.length === 0) {
     const staleBeforeCommit = await requireContentDocCurrent(ctx);
@@ -532,6 +637,7 @@ async function handleTranslateBatchRpc(
         epochSnap: prepared.epochSnap,
         startGlossaryRevision: prepared.glossaryRevision,
         articleDomain: prepared.articleDomain,
+        senderDocKey,
       });
       await persistUsage({
         pageUrl,
@@ -544,7 +650,20 @@ async function handleTranslateBatchRpc(
         savedEstimatedTokens: prepared.savedEstimatedTokens,
       });
     }
-    return { ok: true, data: prepared.finalTranslations };
+    const rpcTranslations = hitEval.finalTranslations.map((text, idx) => {
+      const tier = hitEval.finalAcceptanceTiers[idx];
+      return tier === 'failed' || tier === 'provisional' ? '' : text;
+    });
+    return {
+      ok: true,
+      data: {
+        translations: rpcTranslations,
+        acceptanceTiers: hitEval.finalAcceptanceTiers,
+        qualityStatuses: hitEval.finalQualityStatuses,
+        effectiveStyles: hitEval.finalEffectiveStyles,
+        providerFingerprints: hitEval.finalProviderFingerprints,
+      },
+    };
   }
 
   const staleBeforeLlm = await requireContentDocCurrent(ctx);
@@ -553,6 +672,7 @@ async function handleTranslateBatchRpc(
   }
   const tabId = ctx.kind === 'content' || ctx.kind === 'study' ? ctx.tabId : undefined;
   const batchStartedAtMs = Date.now();
+  const rpcDeadlineAtMs = batchStartedAtMs + LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS;
   const providerOrigin = new URL(provider.baseUrl).origin;
   let taskResult: {
     raw: string;
@@ -561,6 +681,7 @@ async function handleTranslateBatchRpc(
     finishReason: LlmFinishReason;
     providerConfirmedTerminal: boolean;
     attemptId: string;
+    parentOperationId: string;
     taskId: string;
   };
   try {
@@ -571,6 +692,7 @@ async function handleTranslateBatchRpc(
       finishReason: LlmFinishReason;
       providerConfirmedTerminal: boolean;
       attemptId: string;
+      parentOperationId: string;
       taskId: string;
     }>(
       {
@@ -588,15 +710,6 @@ async function handleTranslateBatchRpc(
         if (task.signal.aborted) {
           throw new LlmError('ABORTED', '翻译任务已取消。');
         }
-        const hitEval = evaluateCachedBatchHits({
-          texts: message.texts,
-          translations: prepared.cachedMap,
-          markupFormats: prepared.markupFormats,
-          effectiveStyles: prepared.effectiveStyles,
-          legacyFlags: prepared.legacyFlags,
-          requestedStyle: prepared.translationStyle,
-          confirmedTermsByIndex: prepared.confirmedTermsByIndex,
-        });
         const effectiveContextBefore = buildEffectiveBatchContext(
           message.contextBefore,
           message.texts,
@@ -617,6 +730,7 @@ async function handleTranslateBatchRpc(
           prepared.translationStyle,
           effectiveContextBefore,
         );
+        const maxOutputTokens = resolveTaskMaxOutputTokens('TRANSLATE_BATCH', provider);
         const decision = await admitBillableSend({
           config: pub.budgetConfig,
           provider,
@@ -624,6 +738,7 @@ async function handleTranslateBatchRpc(
           kind: 'TRANSLATE_BATCH',
           pageUrl,
           messages,
+          requestedMaxTokens: maxOutputTokens,
         });
         if (!decision.allowed) {
           throw new AppError('BUDGET_EXCEEDED', decision.error);
@@ -633,11 +748,37 @@ async function handleTranslateBatchRpc(
             attemptId: decision.attemptId,
             actualTokens: 0,
             actualCostUsd: 0,
+            unknownOutcome: false,
           }).catch(() => {});
           throw new LlmError('ABORTED', '翻译任务已取消。');
         }
 
-        const maxOutputTokens = resolveTaskMaxOutputTokens('TRANSLATE_BATCH', provider);
+        const attemptLifecycle = createAttemptLifecycle({
+          initialAttemptId: decision.attemptId,
+          parentOperationId: decision.attemptId,
+          provider,
+          messages,
+          maxOutputTokens,
+          kind: 'TRANSLATE_BATCH',
+          pageUrl,
+          customModelPricing: pub.customModelPricing,
+          budgetConfig: pub.budgetConfig,
+          signal: task.signal,
+          checkPreRetry: async () => {
+            if (task.signal.aborted) {
+              throw new LlmError('ABORTED', '翻译任务已取消。');
+            }
+            if (Date.now() >= rpcDeadlineAtMs) {
+              throw new LlmError('TIMEOUT', '后台任务执行超时，请稍后重试。');
+            }
+            const stalePreRetry = await requireContentDocCurrent(ctx);
+            if (stalePreRetry && !stalePreRetry.ok) {
+              throw new AppError('STALE_DOCUMENT', stalePreRetry.error);
+            }
+            await assertProviderOriginPermitted(provider.baseUrl);
+          },
+        });
+
         const client = createLlmClient(provider);
         let capturedRawUsage: RawUsage | null = null;
         let capturedFinish: LlmFinishReason = 'unknown';
@@ -649,6 +790,7 @@ async function handleTranslateBatchRpc(
             temperature: 0.2,
             maxTokens: maxOutputTokens,
             signal: task.signal,
+            attemptLifecycle,
             onUsage: (u) => {
               capturedRawUsage = u;
             },
@@ -666,10 +808,12 @@ async function handleTranslateBatchRpc(
             usageBreakdown: extractUsageBreakdown(capturedRawUsage),
             finishReason: capturedFinish,
             providerConfirmedTerminal,
-            attemptId: decision.attemptId,
+            attemptId: attemptLifecycle.getActiveAttemptId(),
+            parentOperationId: decision.attemptId,
             taskId: String(task.id),
           };
         } catch (err) {
+          const activeAttemptId = attemptLifecycle.getActiveAttemptId();
           if (err instanceof LlmError && err.partialUsage) {
             await persistUsage({
               pageUrl,
@@ -682,7 +826,7 @@ async function handleTranslateBatchRpc(
               cacheHitCount: prepared.hitCount,
               savedEstimatedTokens: prepared.savedEstimatedTokens,
               partialOrFailed: true,
-              attemptId: decision.attemptId,
+              attemptId: activeAttemptId,
               taskId: String(task.id),
             });
             attemptSettled = true;
@@ -697,7 +841,7 @@ async function handleTranslateBatchRpc(
               cacheHitCount: prepared.hitCount,
               savedEstimatedTokens: prepared.savedEstimatedTokens,
               partialOrFailed: true,
-              attemptId: decision.attemptId,
+              attemptId: activeAttemptId,
               taskId: String(task.id),
             });
             attemptSettled = true;
@@ -706,17 +850,21 @@ async function handleTranslateBatchRpc(
         } finally {
           if (!handedOff && !attemptSettled) {
             await settleBillableSend({
-              attemptId: decision.attemptId,
+              attemptId: attemptLifecycle.getActiveAttemptId(),
               actualTokens: 0,
               actualCostUsd: 0,
+              unknownOutcome: false,
             }).catch(() => {});
           }
         }
       },
     );
   } catch (err) {
-    if (err instanceof AppError && err.code === 'BUDGET_EXCEEDED') {
-      return { ok: false, error: err.message, code: 'BUDGET_EXCEEDED' };
+    if (
+      err instanceof AppError &&
+      (err.code === 'BUDGET_EXCEEDED' || err.code === 'STALE_DOCUMENT')
+    ) {
+      return { ok: false, error: err.message, code: err.code };
     }
     throw err;
   }
@@ -728,6 +876,7 @@ async function handleTranslateBatchRpc(
     finishReason,
     providerConfirmedTerminal,
     attemptId,
+    parentOperationId,
     taskId,
   } = taskResult;
   let usageSettled = false;
@@ -772,15 +921,6 @@ async function handleTranslateBatchRpc(
       return staleBeforeRecovery;
     }
 
-    const hitEval = evaluateCachedBatchHits({
-      texts: message.texts,
-      translations: prepared.cachedMap,
-      markupFormats: prepared.markupFormats,
-      effectiveStyles: prepared.effectiveStyles,
-      legacyFlags: prepared.legacyFlags,
-      requestedStyle: prepared.translationStyle,
-      confirmedTermsByIndex: prepared.confirmedTermsByIndex,
-    });
     const recoveryStartedAtMs = Date.now();
     const rpcSignal = new AbortController().signal;
     const recoveryRes = await runSingleRoundBatchRecovery({
@@ -808,7 +948,7 @@ async function handleTranslateBatchRpc(
         MAX_RECOVERY_BUDGET_MS,
         Math.max(0, batchStartedAtMs + LLM_STREAM_TIMEOUT_MS - recoveryStartedAtMs),
       ),
-      parentOperationId: attemptId,
+      parentOperationId,
       confirmedTermsByIndex: prepared.confirmedTermsByIndex,
       articleDomain: prepared.articleDomain,
       resolvedTerms: prepared.matchedTerms,
@@ -827,11 +967,50 @@ async function handleTranslateBatchRpc(
       return staleBeforeCommit;
     }
 
+    const rpcTranslations = new Array<string>(message.texts.length).fill('');
+    const acceptanceTiers = new Array<AcceptanceTier | undefined>(message.texts.length).fill(
+      undefined,
+    );
+    const qualityStatuses = new Array<TranslationQualityStatus | undefined>(
+      message.texts.length,
+    ).fill(undefined);
+    const effectiveStyles = new Array<TranslationStyle | undefined>(message.texts.length).fill(
+      undefined,
+    );
+    const providerFingerprints = new Array<string | undefined>(message.texts.length).fill(
+      undefined,
+    );
+
+    for (let i = 0; i < message.texts.length; i += 1) {
+      const hitTier = hitEval.finalAcceptanceTiers[i];
+      if (hitTier !== undefined) {
+        rpcTranslations[i] =
+          hitTier === 'failed' || hitTier === 'provisional' ? '' : hitEval.finalTranslations[i];
+        acceptanceTiers[i] = hitTier;
+        qualityStatuses[i] = hitEval.finalQualityStatuses[i];
+        effectiveStyles[i] = hitEval.finalEffectiveStyles[i];
+        providerFingerprints[i] =
+          hitTier === 'failed' ? undefined : hitEval.finalProviderFingerprints[i];
+      }
+    }
+
     for (let localIdx = 0; localIdx < prepared.missingTexts.length; localIdx += 1) {
       const outcome = outcomes[localIdx];
       const origIdx = prepared.missingIndices[localIdx];
-      prepared.finalTranslations[origIdx] =
-        !outcome || outcome.result.tier === 'failed' ? '' : outcome.text;
+      const tier = outcome?.result.tier ?? 'failed';
+      const status = outcome?.result.status ?? 'failed';
+      const effStyle = outcome?.effectiveStyle ?? prepared.translationStyle;
+      const publicFp =
+        tier === 'failed' || !outcome
+          ? undefined
+          : toPublicFingerprintFromCanonical(outcome.providerFingerprint, provider);
+
+      acceptanceTiers[origIdx] = tier;
+      qualityStatuses[origIdx] = status;
+      effectiveStyles[origIdx] = effStyle;
+      providerFingerprints[origIdx] = publicFp;
+      rpcTranslations[origIdx] =
+        !outcome || tier === 'failed' || tier === 'provisional' ? '' : outcome.text;
     }
 
     const newlyTranslated = collectAcceptedCacheEntries({
@@ -854,16 +1033,27 @@ async function handleTranslateBatchRpc(
         epochSnap: prepared.epochSnap,
         startGlossaryRevision: prepared.glossaryRevision,
         articleDomain: prepared.articleDomain,
+        senderDocKey,
       });
     }
 
-    return { ok: true, data: prepared.finalTranslations };
+    return {
+      ok: true,
+      data: {
+        translations: rpcTranslations,
+        acceptanceTiers,
+        qualityStatuses,
+        effectiveStyles,
+        providerFingerprints,
+      },
+    };
   } finally {
     if (!usageSettled) {
       await settleBillableSend({
         attemptId,
         actualTokens: 0,
         actualCostUsd: 0,
+        unknownOutcome: false,
       }).catch(() => {});
     }
   }
@@ -924,16 +1114,19 @@ export async function handleTranslationMessage(
           message.expectedProviderFingerprint !== undefined ||
           message.translationStyle !== undefined ||
           message.expectedProfileGeneration !== undefined;
-        if (hasScopedProfile && !matchesExpectedProfile(reconciled, message)) {
+        if (hasScopedProfile && !matchesExpectedProfile(reconciled, message, pageUrl)) {
           return PROFILE_MISMATCH_ERROR;
         }
+        const effectiveStyle =
+          message.translationStyle ??
+          resolveScopedReadingPreference(reconciled.settings, pageUrl).translationStyle;
         const saved = await savePageTranslationState({
           pageUrl,
           pageTitle: message.pageTitle,
           mode: message.mode,
           provider: {
             ...reconciled.provider,
-            translationStyle: reconciled.activeStyle,
+            translationStyle: effectiveStyle,
           },
           expectedProfileGeneration: reconciled.activeProfileGeneration,
           expectedProfileFingerprint: reconciled.activeProfileFp,
@@ -972,13 +1165,16 @@ export async function handleTranslationMessage(
         }
 
         const reconciled = await reconcileActiveProfileMetaLocked();
-        if (!matchesExpectedProfile(reconciled, message)) {
+        if (!matchesExpectedProfile(reconciled, message, pageUrl)) {
           return PROFILE_MISMATCH_ERROR;
         }
+        const effectiveStyle =
+          message.translationStyle ??
+          resolveScopedReadingPreference(reconciled.settings, pageUrl).translationStyle;
 
         const cleared = await clearPageTranslationCache(pageUrl, {
           targetBaseProviderFp: reconciled.activeBaseFp,
-          translationStyle: reconciled.activeStyle,
+          translationStyle: effectiveStyle,
           expectedProfileGeneration: reconciled.activeProfileGeneration,
           expectedProfileFingerprint: reconciled.activeProfileFp,
         });
@@ -1093,6 +1289,8 @@ export async function handleTranslateBatchStream(
       legacyFlags: lookup.legacyFlags,
       requestedStyle,
       confirmedTermsByIndex: glossaryMeta.confirmedTermsByIndex,
+      resolvedIdentities: lookup.resolvedIdentities,
+      fallbackProvider: pubTranslationProvider,
     });
     emitEvaluatedCachedProgress(evaluatedHits, requestedStyle, session.safePost);
 
@@ -1135,6 +1333,7 @@ export async function handleTranslateBatchStream(
               translationAcceptanceTiers: evaluatedHits.finalAcceptanceTiers,
               translationQualityStatuses: evaluatedHits.finalQualityStatuses,
               translationEffectiveStyles: evaluatedHits.finalEffectiveStyles,
+              translationProviderFingerprints: evaluatedHits.finalProviderFingerprints,
               translationIssues: evaluatedHits.finalIssues,
             }
           : {}),
@@ -1146,6 +1345,9 @@ export async function handleTranslateBatchStream(
 
   // Branch B: Live / forced retranslate
   const batchStartedAtMs = Date.now();
+  const senderDocKey = buildSenderDocKey(ctx);
+  const navigationGeneration =
+    req.navigationGeneration ?? req.inferredTermSnapshot?.navigationGeneration ?? 0;
   const taskKind = resolveTranslationTaskKind({ style: requestedStyle });
   const route = routeModelForTask(pub, taskKind);
   const slotName = route.slot;
@@ -1169,8 +1371,11 @@ export async function handleTranslateBatchStream(
     expectedPageUrl: req.expectedPageUrl,
     expectedProviderFingerprint: req.expectedProviderFingerprint,
     expectedProfileGeneration: req.expectedProfileGeneration,
+    glossaryRevision: req.glossaryRevision,
     inferredTermSnapshot: req.inferredTermSnapshot,
     articleDomain: req.articleDomain,
+    navigationGeneration,
+    senderDocKey,
     signal,
   });
   if (session.abortEarly()) return;
@@ -1195,6 +1400,7 @@ export async function handleTranslateBatchStream(
     markupFormats,
     effectiveStyles,
     legacyFlags,
+    resolvedIdentities,
     hitKeys,
     hitCount,
     savedEstimatedTokens,
@@ -1216,6 +1422,8 @@ export async function handleTranslateBatchStream(
     legacyFlags,
     requestedStyle: translationStyle,
     confirmedTermsByIndex,
+    resolvedIdentities,
+    fallbackProvider: translationProvider,
   });
   const {
     finalTranslations,
@@ -1223,6 +1431,7 @@ export async function handleTranslateBatchStream(
     finalAcceptanceTiers,
     finalQualityStatuses,
     finalEffectiveStyles,
+    finalProviderFingerprints,
     finalIssues,
     seedableCachedMap,
   } = evaluatedHits;
@@ -1247,8 +1456,11 @@ export async function handleTranslateBatchStream(
         bypassCache: false,
         epochSnap,
         startGlossaryRevision: glossaryRevision,
+        clientGlossaryRevision: req.glossaryRevision,
         inferredTermSnapshot: req.inferredTermSnapshot,
         articleDomain,
+        navigationGeneration,
+        senderDocKey,
       });
     }
 
@@ -1274,6 +1486,7 @@ export async function handleTranslateBatchStream(
         translationAcceptanceTiers: finalAcceptanceTiers,
         translationQualityStatuses: finalQualityStatuses,
         translationEffectiveStyles: finalEffectiveStyles,
+        translationProviderFingerprints: finalProviderFingerprints,
         translationIssues: finalIssues,
         usage: persistedInfo.usage,
         usagePersisted: persistedInfo.usagePersisted,
@@ -1321,10 +1534,12 @@ export async function handleTranslateBatchStream(
   });
   if (!admitted) return;
 
+  const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
   emitEvaluatedCachedProgress(evaluatedHits, translationStyle, session.safePost);
 
   const translationClient = createLlmClient(translationProvider);
   const providerBaseFp = makeProviderFingerprint(translationProvider);
+  const streamPublicFp = makePublicProviderFingerprint(translationProvider);
   const lastEmittedDoneState = new Map<
     number,
     {
@@ -1333,6 +1548,7 @@ export async function handleTranslateBatchStream(
       tier: AcceptanceTier;
       status: TranslationQualityStatus;
       effectiveStyle: TranslationStyle;
+      providerFingerprint: string;
       conciseFallback: boolean;
     }
   >();
@@ -1352,6 +1568,7 @@ export async function handleTranslateBatchStream(
           signal,
           temperature: 0.2,
           maxTokens: admitted.maxOutputTokens,
+          ...(attemptLifecycle ? { attemptLifecycle } : {}),
           onUsage: (u) => {
             capturedRawUsage = u;
           },
@@ -1377,6 +1594,7 @@ export async function handleTranslateBatchStream(
                   tier: 'provisional',
                   status: 'potential_ambiguity',
                   effectiveStyle: translationStyle,
+                  providerFingerprint: streamPublicFp,
                   conciseFallback: false,
                 });
                 session.safePost({
@@ -1389,6 +1607,7 @@ export async function handleTranslateBatchStream(
                   acceptanceTier: 'provisional',
                   qualityStatus: 'potential_ambiguity',
                   effectiveStyle: translationStyle,
+                  providerFingerprint: streamPublicFp,
                 });
               }
             }
@@ -1416,6 +1635,7 @@ export async function handleTranslateBatchStream(
                   tier: 'accepted',
                   status: evalRes.status,
                   effectiveStyle: translationStyle,
+                  providerFingerprint: streamPublicFp,
                   conciseFallback: false,
                 });
                 session.safePost({
@@ -1428,6 +1648,7 @@ export async function handleTranslateBatchStream(
                   acceptanceTier: 'accepted',
                   qualityStatus: evalRes.status,
                   effectiveStyle: translationStyle,
+                  providerFingerprint: streamPublicFp,
                 });
               } else if (item.text.trim().length > 0) {
                 lastEmittedDoneState.set(localIdx, {
@@ -1436,6 +1657,7 @@ export async function handleTranslateBatchStream(
                   tier: 'provisional',
                   status: evalRes.status,
                   effectiveStyle: translationStyle,
+                  providerFingerprint: streamPublicFp,
                   conciseFallback: false,
                 });
                 session.safePost({
@@ -1448,6 +1670,7 @@ export async function handleTranslateBatchStream(
                   acceptanceTier: 'provisional',
                   qualityStatus: evalRes.status,
                   effectiveStyle: translationStyle,
+                  providerFingerprint: streamPublicFp,
                 });
               }
             }
@@ -1475,6 +1698,7 @@ export async function handleTranslateBatchStream(
           signal,
           temperature: 0.2,
           maxTokens: admitted.maxOutputTokens,
+          ...(attemptLifecycle ? { attemptLifecycle } : {}),
           onUsage: (u) => {
             capturedRawUsage = u;
           },
@@ -1525,8 +1749,11 @@ export async function handleTranslateBatchStream(
               bypassCache: Boolean(req.bypassCache),
               epochSnap,
               startGlossaryRevision: glossaryRevision,
+              clientGlossaryRevision: req.glossaryRevision,
               inferredTermSnapshot: req.inferredTermSnapshot,
               articleDomain,
+              navigationGeneration,
+              senderDocKey,
             }).catch(() => {});
           }
         }
@@ -1561,7 +1788,7 @@ export async function handleTranslateBatchStream(
     usageBreakdown: extractUsageBreakdown(capturedRawUsage),
     cacheHitCount: hitCount,
     savedEstimatedTokens,
-    attemptId: admitted.attemptId,
+    attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
     ...(isTruncated ? { partialOrFailed: true } : {}),
   });
   const persistedInfo = session.setSettledUsage(persisted);
@@ -1625,6 +1852,7 @@ export async function handleTranslateBatchStream(
     if (tier === 'failed') {
       finalTranslations[origIdx] = '';
       finalMarkupFormats[origIdx] = undefined;
+      finalProviderFingerprints[origIdx] = undefined;
       if (!prevEmitted || prevEmitted.provisional || prevEmitted.tier !== 'failed' || prevEmitted.text !== '') {
         session.safePost({
           type: 'BATCH_PROGRESS',
@@ -1641,6 +1869,12 @@ export async function handleTranslateBatchStream(
       continue;
     }
 
+    const publicFp = toPublicFingerprintFromCanonical(
+      outcome.providerFingerprint,
+      translationProvider,
+    );
+    finalProviderFingerprints[origIdx] = publicFp;
+
     const isProvisional = tier === 'provisional';
     finalTranslations[origIdx] = outcome.text;
     finalMarkupFormats[origIdx] = outcome.markupFormat;
@@ -1652,6 +1886,7 @@ export async function handleTranslateBatchStream(
       prevEmitted.status !== status ||
       prevEmitted.text !== outcome.text ||
       prevEmitted.effectiveStyle !== outcome.effectiveStyle ||
+      prevEmitted.providerFingerprint !== publicFp ||
       prevEmitted.conciseFallback !== outcome.conciseFallback;
 
     if (needsProgressEmit) {
@@ -1665,6 +1900,7 @@ export async function handleTranslateBatchStream(
         acceptanceTier: tier,
         qualityStatus: status,
         effectiveStyle: outcome.effectiveStyle,
+        providerFingerprint: publicFp,
         ...(outcome.conciseFallback ? { conciseFallback: true } : {}),
       });
     }
@@ -1690,8 +1926,11 @@ export async function handleTranslateBatchStream(
       bypassCache: Boolean(req.bypassCache),
       epochSnap,
       startGlossaryRevision: glossaryRevision,
+      clientGlossaryRevision: req.glossaryRevision,
       inferredTermSnapshot: req.inferredTermSnapshot,
       articleDomain,
+      navigationGeneration,
+      senderDocKey,
     });
   }
 
@@ -1706,6 +1945,7 @@ export async function handleTranslateBatchStream(
       translationAcceptanceTiers: finalAcceptanceTiers,
       translationQualityStatuses: finalQualityStatuses,
       translationEffectiveStyles: finalEffectiveStyles,
+      translationProviderFingerprints: finalProviderFingerprints,
       translationIssues: finalIssues,
       usage: persistedInfo.usage,
       usagePersisted: persistedInfo.usagePersisted && recoveryRes.usagePersisted,
@@ -1754,6 +1994,7 @@ export async function handleQuickTranslateStream(
   });
   if (!admitted) return;
 
+  const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
   const translationClient = createLlmClient(translationProvider);
   let full = '';
   let lastEmittedQuick = '';
@@ -1764,6 +2005,7 @@ export async function handleQuickTranslateStream(
         signal: session.signal,
         temperature: 0.2,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           capturedRawUsage = u;
         },
@@ -1783,6 +2025,7 @@ export async function handleQuickTranslateStream(
         signal: session.signal,
         temperature: 0.2,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           capturedRawUsage = u;
         },
@@ -1804,7 +2047,7 @@ export async function handleQuickTranslateStream(
     kind: 'QUICK_TRANSLATE',
     usage,
     usageBreakdown: extractUsageBreakdown(capturedRawUsage),
-    attemptId: admitted.attemptId,
+    attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
     ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
   });
   const persistedInfo = session.setSettledUsage(persisted);

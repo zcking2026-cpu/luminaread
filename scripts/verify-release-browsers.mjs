@@ -14,6 +14,250 @@ const VAULT_SECRET_KEY = 'sk-vault-secret-9876';
 const EXPECTED_API_KEY_HINT = '••••9876';
 const XSS_PAYLOAD_TEXT = '<img src=x onerror="window.__lrXssFired=1"> 译文安全渲染';
 
+const PERF_FIRST_SCAN_MAX_MS = 150;
+const PERF_FIRST_SCREEN_LONG_TASK_MAX_MS = 100;
+const PERF_INCREMENTAL_LONG_TASK_MAX_MS = 50;
+const PERF_SPA_CYCLES = 10;
+const PERF_SPA_HEAP_DELTA_MAX_BYTES = 15 * 1024 * 1024;
+const PERF_CONCURRENT_TABS = 5;
+const PERF_TTFT_OVERHEAD_MAX_MS = 80;
+const PERF_PARAGRAPH_COUNT = 200;
+const PERF_WORDS_PER_PARAGRAPH = 50;
+
+const PERF_WORD_POOL = [
+  'modern',
+  'browser',
+  'runtime',
+  'architecture',
+  'balances',
+  'careful',
+  'memory',
+  'layout',
+  'against',
+  'smooth',
+  'scrolling',
+  'reading',
+  'sessions',
+  'across',
+  'complex',
+  'technical',
+  'articles',
+  'steady',
+  'blocking',
+  'rendering',
+  'frames',
+  'during',
+  'incremental',
+  'streaming',
+  'updates',
+  'while',
+  'keeping',
+  'latency',
+  'predictable',
+  'under',
+  'heavy',
+  'document',
+  'graphs',
+  'serving',
+  'readers',
+  'who',
+  'explore',
+  'detailed',
+  'engineering',
+  'essays',
+  'network',
+  'protocols',
+  'storage',
+  'engines',
+  'security',
+  'models',
+  'caching',
+  'layers',
+  'parser',
+  'pipelines',
+];
+
+function buildNamedSlotShadowHtml() {
+  return `<!doctype html>
+<html>
+  <head>
+    <title>LuminaRead Named Slot Shadow DOM Verification</title>
+    <style>
+      body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; line-height: 1.6; }
+      shreddit-card { display: block; padding: 12px; border: 1px solid #cbd5e1; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <shreddit-card id="named-slot-card">
+        <p id="slotted-visible" slot="body">Modern browser web components project visible article prose through named shadow tree slots cleanly during bilingual reading sessions.</p>
+        <p id="slotted-hidden" slot="collapsed">PROTECTED_HIDDEN_SLOT Collapsed thread prose stays hidden inside an inactive named slot container.</p>
+      </shreddit-card>
+    </main>
+    <script>
+      (function () {
+        const host = document.getElementById('named-slot-card');
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML =
+          '<div class="body"><slot name="body"></slot></div>' +
+          '<div id="hidden-slot-wrap" hidden><slot name="collapsed"></slot></div>';
+      })();
+    </script>
+  </body>
+</html>`;
+}
+
+function buildPerfBenchmarkHtml() {
+  return `<!doctype html>
+<html>
+  <head>
+    <title>LuminaRead Performance Benchmark Article</title>
+    <style>
+      body { font-family: system-ui, -apple-system, sans-serif; margin: 24px auto; max-width: 820px; line-height: 1.65; }
+      article p { margin: 0 0 18px 0; }
+    </style>
+    <script>
+      (function () {
+        const WORD_POOL = ${JSON.stringify(PERF_WORD_POOL)};
+        const PARA_COUNT = ${PERF_PARAGRAPH_COUNT};
+        const WORDS_PER_PARA = ${PERF_WORDS_PER_PARAGRAPH};
+        const perfState = {
+          phase: 'initial',
+          longTasks: [],
+          setPhase(nextPhase) {
+            this.phase = nextPhase;
+          },
+          getWorstDuration(phase) {
+            let max = 0;
+            for (const entry of this.longTasks) {
+              if (entry.phase === phase && entry.duration > max) {
+                max = entry.duration;
+              }
+            }
+            return Number(max.toFixed(2));
+          },
+          getLongTasks(phase) {
+            return this.longTasks.filter((entry) => entry.phase === phase);
+          },
+        };
+        window.__lrPerf = perfState;
+
+        if (typeof PerformanceObserver !== 'undefined') {
+          try {
+            const po = new PerformanceObserver((list) => {
+              for (const entry of list.getEntries()) {
+                perfState.longTasks.push({
+                  phase: perfState.phase,
+                  startTime: Number(entry.startTime.toFixed(2)),
+                  duration: Number(entry.duration.toFixed(2)),
+                });
+              }
+            });
+            po.observe({ type: 'longtask', buffered: true });
+          } catch {
+            // longtask observer unavailable
+          }
+        }
+
+        function createArticleElement(cycleIndex) {
+          const article = document.createElement('article');
+          article.id = 'perf-article';
+          article.dataset.cycle = String(cycleIndex);
+          const frag = document.createDocumentFragment();
+          let totalWords = 0;
+          for (let p = 0; p < PARA_COUNT; p += 1) {
+            const words = new Array(WORDS_PER_PARA);
+            const base = (cycleIndex * 11 + p * 7) % WORD_POOL.length;
+            for (let w = 0; w < WORDS_PER_PARA; w += 1) {
+              words[w] = WORD_POOL[(base + w) % WORD_POOL.length];
+            }
+            totalWords += WORDS_PER_PARA;
+            const para = document.createElement('p');
+            para.id = 'perf-p-' + cycleIndex + '-' + p;
+            para.textContent = words.join(' ') + '.';
+            frag.appendChild(para);
+          }
+          article.appendChild(frag);
+          return { article, paragraphCount: PARA_COUNT, wordCount: totalWords };
+        }
+
+        window.__lrPerfRenderInitial = function () {
+          const main = document.getElementById('perf-main');
+          const built = createArticleElement(0);
+          main.replaceChildren(built.article);
+          return {
+            cycle: 0,
+            url: window.location.href,
+            paragraphCount: built.paragraphCount,
+            wordCount: built.wordCount,
+          };
+        };
+
+        window.__lrPerfSwapArticle = function (cycleIndex) {
+          const nextPath = '/perf-benchmark/cycle-' + String(cycleIndex);
+          window.history.pushState({ cycle: cycleIndex }, '', nextPath);
+          const main = document.getElementById('perf-main');
+          const built = createArticleElement(cycleIndex);
+          main.replaceChildren(built.article);
+          window.scrollTo(0, 0);
+          return {
+            cycle: cycleIndex,
+            url: window.location.href,
+            paragraphCount: built.paragraphCount,
+            wordCount: built.wordCount,
+          };
+        };
+      })();
+    </script>
+  </head>
+  <body>
+    <main id="perf-main"></main>
+    <script>
+      window.__lrPerfRenderInitial();
+    </script>
+  </body>
+</html>`;
+}
+
+function buildDynamicMockSectionedContent(parsedBody) {
+  const messages = Array.isArray(parsedBody?.messages) ? parsedBody.messages : [];
+  let userContent = '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user' && typeof messages[i].content === 'string') {
+      userContent = messages[i].content;
+      break;
+    }
+  }
+
+  if (userContent.includes('LuminaRead Verification Article')) {
+    return '<<<P1>>>\n你好世界：验证文章标题\n<<<P2>>>\n现代浏览器隔离扩展存储并强制执行最小权限。';
+  }
+
+  const markerRegex = /<<<P(\d+)>>>/g;
+  const sectionNums = [];
+  const seen = new Set();
+  let match;
+  while ((match = markerRegex.exec(userContent)) !== null) {
+    const num = Number(match[1]);
+    if (Number.isInteger(num) && num >= 1 && !seen.has(num)) {
+      seen.add(num);
+      sectionNums.push(num);
+    }
+  }
+  sectionNums.sort((a, b) => a - b);
+
+  if (sectionNums.length === 0) {
+    return '<<<P1>>>\n现代浏览器扩展在流式增量解析与隔离渲染下保持稳定低延迟。';
+  }
+
+  return sectionNums
+    .map(
+      (num) =>
+        `<<<P${num}>>>\n浏览器组件与增量流式渲染译文：现代浏览器扩展在多标签页与单页路由切换下保持低延迟、高保真与零残留。`,
+    )
+    .join('\n');
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -447,6 +691,7 @@ function startLocalServers() {
         origin: req.headers.origin ?? null,
         authorization: req.headers.authorization ?? null,
         mode: state.llmMode,
+        hasProtectedHiddenSlot: rawBody.includes('PROTECTED_HIDDEN_SLOT'),
       });
 
       res.setHeader('Access-Control-Allow-Origin', '*');
@@ -470,7 +715,7 @@ function startLocalServers() {
         const content =
           state.llmMode === 'xss'
             ? `<<<P1>>>\n${XSS_PAYLOAD_TEXT}\n<<<P2>>>\n${XSS_PAYLOAD_TEXT}（第二段防注入验证）`
-            : '<<<P1>>>\n你好世界：验证文章标题\n<<<P2>>>\n现代浏览器隔离扩展存储并强制执行最小权限。';
+            : buildDynamicMockSectionedContent(parsedBody);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
         res.write(
           `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 18, completion_tokens: 12, total_tokens: 30 } })}\n\n`,
@@ -506,6 +751,16 @@ function startLocalServers() {
     </article>
   </body>
 </html>`);
+      return;
+    }
+
+    if (pathname === '/named-slot-shadow') {
+      res.end(buildNamedSlotShadowHtml());
+      return;
+    }
+
+    if (pathname === '/perf-benchmark' || pathname.startsWith('/perf-benchmark/')) {
+      res.end(buildPerfBenchmarkHtml());
       return;
     }
 
@@ -1045,6 +1300,950 @@ async function runBrowserScenario(browser, extDir, label, runChecks) {
     }
     await terminateProcessTree(proc);
     await removeDirWithRetry(userData);
+  }
+}
+
+function medianNumber(values) {
+  assert(Array.isArray(values) && values.length > 0, 'medianNumber requires non-empty array');
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+async function measureJsHeapUsedBytes(cdp, sessionId) {
+  await cdp.send('HeapProfiler.collectGarbage', {}, sessionId);
+  await sleep(60);
+  await cdp.send('HeapProfiler.collectGarbage', {}, sessionId);
+  await sleep(60);
+  const res = await cdp.send('Performance.getMetrics', {}, sessionId);
+  const metric = Array.isArray(res?.metrics)
+    ? res.metrics.find((m) => m.name === 'JSHeapUsedSize')
+    : null;
+  assert(
+    metric && typeof metric.value === 'number' && Number.isFinite(metric.value) && metric.value > 0,
+    `Failed to read JSHeapUsedSize from Performance.getMetrics: ${JSON.stringify(res)}`,
+  );
+  return Math.round(metric.value);
+}
+
+async function runNamedSlotShadowCheck({ cdp, swSession, servers }) {
+  const namedSlotUrl = `http://127.0.0.1:${servers.pagePort}/named-slot-shadow`;
+  servers.setLlmMode('normal');
+  servers.llmRequests.length = 0;
+
+  const page = await openTrackedTarget(cdp, namedSlotUrl, { activate: true });
+  try {
+    await sleep(150);
+    const setup = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => {
+        const tabs = await chrome.tabs.query({ url: ${JSON.stringify(namedSlotUrl + '*')} });
+        const tab = tabs.find((t) => t.url === ${JSON.stringify(namedSlotUrl)}) || tabs[0];
+        if (!tab || typeof tab.id !== 'number') return null;
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, frameIds: [0] },
+          files: ['content.js'],
+        });
+        const ping = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: 'PING_CONTENT_READY', expectedUrl: ${JSON.stringify(namedSlotUrl)} },
+          { frameId: 0 },
+        );
+        const modeRes = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: 'SET_TRANSLATION_MODE', mode: 'bilingual', expectedUrl: ${JSON.stringify(namedSlotUrl)} },
+          { frameId: 0 },
+        );
+        return { tabId: tab.id, ping, modeRes };
+      })()`,
+    );
+    assert(
+      setup && setup.ping?.ok === true && setup.ping?.ready === true && setup.modeRes?.ok === true,
+      `Named-slot shadow page setup failed: ${JSON.stringify(setup)}`,
+    );
+
+    const bilingualSnap = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const visibleSrc = document.getElementById('slotted-visible');
+            const hiddenSrc = document.getElementById('slotted-hidden');
+            const card = document.getElementById('named-slot-card');
+            const sr = card?.shadowRoot ?? null;
+            const visibleBlock =
+              visibleSrc?.querySelector(':scope > .lr-bilingual-block') ||
+              (visibleSrc?.nextElementSibling?.classList.contains('lr-bilingual-block')
+                ? visibleSrc.nextElementSibling
+                : null);
+            const hiddenBlock =
+              hiddenSrc?.querySelector(':scope > .lr-bilingual-block') ||
+              (hiddenSrc?.nextElementSibling?.classList.contains('lr-bilingual-block')
+                ? hiddenSrc.nextElementSibling
+                : null);
+            const blockRect = visibleBlock ? visibleBlock.getBoundingClientRect() : null;
+            const srcRect = visibleSrc ? visibleSrc.getBoundingClientRect() : null;
+            return {
+              hasShadowRoot: Boolean(sr),
+              totalLightBlocks: document.querySelectorAll('.lr-bilingual-block').length,
+              totalShadowBlocks: sr ? sr.querySelectorAll('.lr-bilingual-block').length : 0,
+              visibleBlockFound: Boolean(visibleBlock),
+              visibleBlockLoading: visibleBlock?.dataset.lrLoading ?? null,
+              visibleBlockStreaming: visibleBlock?.dataset.lrStreaming ?? null,
+              visibleBlockError: visibleBlock?.dataset.lrError ?? null,
+              visibleBlockMode: visibleBlock?.dataset.lrMode ?? null,
+              visibleBlockSlotAttr: visibleBlock?.getAttribute('slot') ?? null,
+              visibleBlockAssignedSlotName: visibleBlock?.assignedSlot?.name ?? null,
+              visibleBlockHeight: blockRect ? Number(blockRect.height.toFixed(2)) : 0,
+              visibleSourceHeight: srcRect ? Number(srcRect.height.toFixed(2)) : 0,
+              hiddenSlotTranslated: Boolean(hiddenBlock),
+            };
+          })()`,
+        );
+        return snap.visibleBlockFound &&
+          snap.visibleBlockLoading === 'false' &&
+          snap.visibleBlockStreaming === 'false' &&
+          snap.visibleBlockError === 'false'
+          ? snap
+          : null;
+      },
+      {
+        timeoutMs: 10_000,
+        intervalMs: 120,
+        description: '/named-slot-shadow bilingual translation render',
+      },
+    );
+
+    const hiddenSlotLeakedToLlm = servers.llmRequests.some((r) => r.hasProtectedHiddenSlot);
+    assert(bilingualSnap.hasShadowRoot === true, 'Expected open ShadowRoot on <shreddit-card>');
+    assert(
+      bilingualSnap.visibleBlockSlotAttr === 'body' &&
+        bilingualSnap.visibleBlockAssignedSlotName === 'body' &&
+        bilingualSnap.visibleBlockHeight > 0,
+      `Expected visible .lr-bilingual-block in slot="body" with height > 0 in bilingual mode, got ${JSON.stringify(bilingualSnap)}`,
+    );
+    assert(
+      bilingualSnap.hiddenSlotTranslated === false &&
+        bilingualSnap.totalLightBlocks === 1 &&
+        bilingualSnap.totalShadowBlocks === 0 &&
+        !hiddenSlotLeakedToLlm,
+      `Hidden slot paragraph must NOT be translated or sent to LLM: ${JSON.stringify({ bilingualSnap, hiddenSlotLeakedToLlm })}`,
+    );
+
+    // Switch to Chinese-only mode and confirm original is hidden while named-slot translation remains visible
+    const chineseModeRes = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${setup.tabId},
+        { type: 'SET_TRANSLATION_MODE', mode: 'chinese', expectedUrl: ${JSON.stringify(namedSlotUrl)} },
+        { frameId: 0 },
+      ))()`,
+    );
+    assert(
+      chineseModeRes?.ok === true,
+      `SET_TRANSLATION_MODE(chinese) failed on /named-slot-shadow: ${JSON.stringify(chineseModeRes)}`,
+    );
+
+    const chineseSnap = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const visibleSrc = document.getElementById('slotted-visible');
+            const visibleBlock =
+              visibleSrc?.querySelector(':scope > .lr-bilingual-block') ||
+              (visibleSrc?.nextElementSibling?.classList.contains('lr-bilingual-block')
+                ? visibleSrc.nextElementSibling
+                : null);
+            const srcRect = visibleSrc ? visibleSrc.getBoundingClientRect() : null;
+            const blockRect = visibleBlock ? visibleBlock.getBoundingClientRect() : null;
+            const srcDisplay = visibleSrc ? window.getComputedStyle(visibleSrc).display : '';
+            return {
+              sourceHiddenAttr: visibleSrc?.dataset.lrHiddenSource ?? null,
+              sourceDisplay: srcDisplay,
+              sourceHeight: srcRect ? Number(srcRect.height.toFixed(2)) : -1,
+              blockMode: visibleBlock?.dataset.lrMode ?? null,
+              blockSlotAttr: visibleBlock?.getAttribute('slot') ?? null,
+              blockAssignedSlotName: visibleBlock?.assignedSlot?.name ?? null,
+              blockHeight: blockRect ? Number(blockRect.height.toFixed(2)) : 0,
+            };
+          })()`,
+        );
+        return snap.sourceHiddenAttr === 'true' &&
+          snap.sourceDisplay === 'none' &&
+          snap.sourceHeight === 0 &&
+          snap.blockMode === 'chinese' &&
+          snap.blockSlotAttr === 'body' &&
+          snap.blockAssignedSlotName === 'body' &&
+          snap.blockHeight > 0
+          ? snap
+          : null;
+      },
+      {
+        timeoutMs: 6_000,
+        intervalMs: 100,
+        description: '/named-slot-shadow Chinese-only mode keeping named-slot block visible while hiding original',
+      },
+    );
+
+    // Teardown and verify 0 blocks, 0 shadow styles, and restored original
+    await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${setup.tabId},
+        { type: 'TEARDOWN_CONTENT_INSTANCE', reason: 'disabled' },
+        { frameId: 0 },
+      ))()`,
+    );
+
+    const teardownSnap = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          page.sessionId,
+          `(() => {
+            const card = document.getElementById('named-slot-card');
+            const sr = card?.shadowRoot ?? null;
+            const visibleSrc = document.getElementById('slotted-visible');
+            return {
+              roots: document.querySelectorAll('#luminaread-root').length,
+              lightBlocks: document.querySelectorAll('.lr-bilingual-block').length,
+              shadowBlocks: sr ? sr.querySelectorAll('.lr-bilingual-block').length : 0,
+              shadowStyles: sr ? sr.querySelectorAll('style[data-lr-shadow-style]').length : 0,
+              hiddenSources: document.querySelectorAll('[data-lr-hidden-source]').length,
+              restoredSourceHeight: visibleSrc ? Number(visibleSrc.getBoundingClientRect().height.toFixed(2)) : 0,
+            };
+          })()`,
+        );
+        return snap.roots === 0 &&
+          snap.lightBlocks === 0 &&
+          snap.shadowBlocks === 0 &&
+          snap.shadowStyles === 0 &&
+          snap.hiddenSources === 0 &&
+          snap.restoredSourceHeight > 0
+          ? snap
+          : null;
+      },
+      {
+        timeoutMs: 6_000,
+        intervalMs: 100,
+        description: '/named-slot-shadow teardown zero residue',
+      },
+    );
+
+    assert(
+      page.exceptions.length === 0,
+      `Uncaught exceptions on /named-slot-shadow: ${JSON.stringify(page.exceptions)}`,
+    );
+
+    return {
+      bilingual: {
+        slotAttr: bilingualSnap.visibleBlockSlotAttr,
+        assignedSlotName: bilingualSnap.visibleBlockAssignedSlotName,
+        blockHeightPx: bilingualSnap.visibleBlockHeight,
+        hiddenSlotTranslated: bilingualSnap.hiddenSlotTranslated,
+        hiddenSlotLeakedToLlm,
+      },
+      chineseOnly: {
+        sourceHidden: chineseSnap.sourceHiddenAttr === 'true' && chineseSnap.sourceDisplay === 'none',
+        sourceHeightPx: chineseSnap.sourceHeight,
+        blockSlotAttr: chineseSnap.blockSlotAttr,
+        blockAssignedSlotName: chineseSnap.blockAssignedSlotName,
+        blockHeightPx: chineseSnap.blockHeight,
+      },
+      teardown: teardownSnap,
+      uncaughtExceptions: page.exceptions.length,
+    };
+  } finally {
+    page.unsubscribe();
+    await cdp.send('Target.closeTarget', { targetId: page.targetId }).catch(() => {});
+  }
+}
+
+async function runPerformanceBenchmark({ cdp, swSession, servers }) {
+  const perfUrl0 = `http://127.0.0.1:${servers.pagePort}/perf-benchmark/cycle-0`;
+  const llmCompletionsUrl = `http://127.0.0.1:${servers.llmPort}/v1/chat/completions`;
+  servers.setLlmMode('normal');
+
+  const perfPage = await openTrackedTarget(cdp, perfUrl0, { activate: true });
+  let perfClosed = false;
+  const closePerfPage = async () => {
+    if (perfClosed) return;
+    perfClosed = true;
+    perfPage.unsubscribe();
+    await cdp.send('Target.closeTarget', { targetId: perfPage.targetId }).catch(() => {});
+  };
+
+  let firstScanDiscoveryMs = 0;
+  let firstScreenWorstLongTaskMs = 0;
+  let firstScreenBlocksRendered = 0;
+  let ttftMetrics = null;
+  let spaMetrics = null;
+
+  try {
+    await cdp.send('Performance.enable', {}, perfPage.sessionId);
+    await cdp.send('HeapProfiler.enable', {}, perfPage.sessionId);
+
+    const articleInfo = await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `(() => {
+        const paras = Array.from(document.querySelectorAll('#perf-article p'));
+        const words = paras.reduce((sum, p) => sum + (p.textContent || '').trim().split(/\\s+/).filter(Boolean).length, 0);
+        return { paragraphCount: paras.length, wordCount: words };
+      })()`,
+    );
+    assert(
+      articleInfo.paragraphCount === PERF_PARAGRAPH_COUNT &&
+        articleInfo.wordCount === PERF_PARAGRAPH_COUNT * PERF_WORDS_PER_PARAGRAPH,
+      `Expected ${PERF_PARAGRAPH_COUNT} paragraphs / ${PERF_PARAGRAPH_COUNT * PERF_WORDS_PER_PARAGRAPH} words on /perf-benchmark, got ${JSON.stringify(articleInfo)}`,
+    );
+
+    const perfTabSetup = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => {
+        const tabs = await chrome.tabs.query({ url: ${JSON.stringify(`http://127.0.0.1:${servers.pagePort}/perf-benchmark*`)} });
+        const tab = tabs.find((t) => t.url === ${JSON.stringify(perfUrl0)}) || tabs[0];
+        if (!tab || typeof tab.id !== 'number') return null;
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, frameIds: [0] },
+          files: ['content.js'],
+        });
+        const ping = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: 'PING_CONTENT_READY', expectedUrl: ${JSON.stringify(perfUrl0)} },
+          { frameId: 0 },
+        );
+        return { tabId: tab.id, ping };
+      })()`,
+    );
+    assert(
+      perfTabSetup && perfTabSetup.ping?.ok === true && perfTabSetup.ping?.ready === true,
+      `Perf benchmark tab setup failed: ${JSON.stringify(perfTabSetup)}`,
+    );
+
+    // 1. Measure first-scan mount / enable discovery duration (<= 150ms) and first-screen worst long task (<= 100ms)
+    await evalInSession(cdp, perfPage.sessionId, `window.__lrPerf.setPhase('first_screen')`);
+    const enableTiming = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => {
+        const t0 = performance.now();
+        const res = await chrome.tabs.sendMessage(
+          ${perfTabSetup.tabId},
+          { type: 'SET_TRANSLATION_MODE', mode: 'bilingual', expectedUrl: ${JSON.stringify(perfUrl0)} },
+          { frameId: 0 },
+        );
+        return { elapsedMs: Number((performance.now() - t0).toFixed(2)), res };
+      })()`,
+    );
+    assert(
+      enableTiming?.res?.ok === true,
+      `SET_TRANSLATION_MODE(bilingual) failed on /perf-benchmark: ${JSON.stringify(enableTiming)}`,
+    );
+    firstScanDiscoveryMs = enableTiming.elapsedMs;
+
+    const firstScreenSnap = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          perfPage.sessionId,
+          `(() => {
+            const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+            const loading = blocks.filter((b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true').length;
+            const errors = blocks.filter((b) => b.dataset.lrError === 'true').length;
+            const finalized = blocks.filter(
+              (b) => b.dataset.lrLoading === 'false' && b.dataset.lrStreaming === 'false' && b.dataset.lrError === 'false',
+            ).length;
+            return { total: blocks.length, loading, errors, finalized };
+          })()`,
+        );
+        return snap.finalized >= 2 && snap.loading === 0 && snap.errors === 0 ? snap : null;
+      },
+      {
+        timeoutMs: 12_000,
+        intervalMs: 100,
+        description: '/perf-benchmark first-screen finalized blocks',
+      },
+    );
+    firstScreenBlocksRendered = firstScreenSnap.finalized;
+    await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 120)))`,
+    );
+    firstScreenWorstLongTaskMs = await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `window.__lrPerf.getWorstDuration('first_screen')`,
+    );
+
+    assert(
+      firstScanDiscoveryMs <= PERF_FIRST_SCAN_MAX_MS,
+      `First-scan discovery duration ${firstScanDiscoveryMs}ms exceeded ${PERF_FIRST_SCAN_MAX_MS}ms budget`,
+    );
+    assert(
+      firstScreenWorstLongTaskMs <= PERF_FIRST_SCREEN_LONG_TASK_MAX_MS,
+      `First-screen worst long task ${firstScreenWorstLongTaskMs}ms exceeded ${PERF_FIRST_SCREEN_LONG_TASK_MAX_MS}ms budget`,
+    );
+
+    // 2. Measure TTFT extension overhead (direct loopback mock-LLM fetch vs extension-mediated first-delta/render TTFT <= 80ms)
+    await evalInSession(cdp, perfPage.sessionId, `window.__lrPerf.setPhase('ttft_probe')`);
+    const ttftProbeResult = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => {
+        const [execRes] = await chrome.scripting.executeScript({
+          target: { tabId: ${perfTabSetup.tabId}, frameIds: [0] },
+          args: [${JSON.stringify(llmCompletionsUrl)}],
+          func: async (llmUrl) => {
+            const sampleTags = ['alpha', 'beta', 'gamma', 'delta'];
+            const measureDirectOnce = async (tag) => {
+              const t0 = performance.now();
+              const resp = await fetch(llmUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain' },
+                body: JSON.stringify({
+                  model: 'mock-model',
+                  stream: true,
+                  messages: [
+                    {
+                      role: 'user',
+                      content: '<<<P1>>>\\nModern browser runtime streams direct probe ' + tag + ' cleanly.',
+                    },
+                  ],
+                }),
+              });
+              if (!resp.ok || !resp.body) {
+                throw new Error('Direct TTFT fetch failed with status ' + resp.status);
+              }
+              const reader = resp.body.getReader();
+              const decoder = new TextDecoder();
+              let buf = '';
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buf += decoder.decode(value, { stream: true });
+                if (buf.includes('data:')) {
+                  const elapsed = performance.now() - t0;
+                  reader.cancel().catch(() => {});
+                  return Number(elapsed.toFixed(2));
+                }
+              }
+              return Number((performance.now() - t0).toFixed(2));
+            };
+
+            const measureExtOnce = (tag) =>
+              new Promise((resolve, reject) => {
+                const t0 = performance.now();
+                const port = chrome.runtime.connect({ name: 'luminaread-stream' });
+                let settled = false;
+                const probeEl = document.createElement('div');
+                probeEl.dataset.lrTtftProbe = tag;
+                probeEl.style.cssText = 'position:fixed;top:-9999px;left:-9999px;';
+                document.body.appendChild(probeEl);
+                const finish = (err, elapsed) => {
+                  if (settled) return;
+                  settled = true;
+                  probeEl.remove();
+                  try {
+                    port.disconnect();
+                  } catch {
+                    // ignore
+                  }
+                  if (err) reject(err);
+                  else resolve(Number(elapsed.toFixed(2)));
+                };
+                port.onMessage.addListener((ev) => {
+                  if (ev && (ev.type === 'BATCH_PROGRESS' || ev.type === 'DELTA' || ev.type === 'DONE')) {
+                    const txt =
+                      typeof ev.text === 'string'
+                        ? ev.text
+                        : typeof ev.prose === 'string'
+                          ? ev.prose
+                          : Array.isArray(ev.payload?.translations)
+                            ? String(ev.payload.translations[0] || '')
+                            : '';
+                    probeEl.textContent = txt;
+                    finish(null, performance.now() - t0);
+                  } else if (ev && ev.type === 'ERROR') {
+                    finish(new Error('Extension TTFT error: ' + ev.code + ' ' + ev.error));
+                  }
+                });
+                port.onDisconnect.addListener(() => {
+                  if (!settled) {
+                    finish(new Error('Extension TTFT port disconnected before first delta'));
+                  }
+                });
+                port.postMessage({
+                  kind: 'TRANSLATE_BATCH',
+                  texts: [
+                    'Modern browser runtime streams extension probe ' +
+                      tag +
+                      ' cleanly across isolated tabs.',
+                  ],
+                  pageTitle: document.title,
+                  pageUrl: window.location.href,
+                  expectedPageUrl: window.location.href,
+                  bypassCache: true,
+                });
+              });
+
+            // Warm up loopback socket + SW stream pipeline once
+            await measureDirectOnce(sampleTags[0]);
+            await measureExtOnce(sampleTags[0]);
+
+            const directSamples = [];
+            const extSamples = [];
+            for (let i = 1; i < sampleTags.length; i += 1) {
+              directSamples.push(await measureDirectOnce(sampleTags[i]));
+              extSamples.push(await measureExtOnce(sampleTags[i]));
+            }
+            return { directSamples, extSamples };
+          },
+        });
+        return execRes.result;
+      })()`,
+    );
+    const directMedianMs = Number(medianNumber(ttftProbeResult.directSamples).toFixed(2));
+    const extMedianMs = Number(medianNumber(ttftProbeResult.extSamples).toFixed(2));
+    const ttftOverheadMs = Number(Math.max(0, extMedianMs - directMedianMs).toFixed(2));
+    ttftMetrics = {
+      directFetchTtftMs: directMedianMs,
+      extensionStreamTtftMs: extMedianMs,
+      ttftOverheadMs,
+      maxAllowedOverheadMs: PERF_TTFT_OVERHEAD_MAX_MS,
+      directSamplesMs: ttftProbeResult.directSamples,
+      extensionSamplesMs: ttftProbeResult.extSamples,
+    };
+    assert(
+      ttftOverheadMs <= PERF_TTFT_OVERHEAD_MAX_MS,
+      `TTFT extension overhead ${ttftOverheadMs}ms exceeded ${PERF_TTFT_OVERHEAD_MAX_MS}ms budget (${JSON.stringify(ttftMetrics)})`,
+    );
+
+    // 3. 10 consecutive SPA navigations: JS Heap net delta (<= 15 MB), incremental long tasks (<= 50 ms), 0 residue
+    await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${perfTabSetup.tabId},
+        { type: 'SET_TRANSLATION_MODE', mode: 'off', expectedUrl: ${JSON.stringify(perfUrl0)} },
+        { frameId: 0 },
+      ))()`,
+    );
+    await waitForCondition(
+      async () =>
+        (await evalInSession(cdp, perfPage.sessionId, `document.querySelectorAll('.lr-bilingual-block').length`)) ===
+        0,
+      { timeoutMs: 5_000, intervalMs: 80, description: '/perf-benchmark idle off state before SPA baseline heap' },
+    );
+
+    const heapBeforeBytes = await measureJsHeapUsedBytes(cdp, perfPage.sessionId);
+    await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 120)))`,
+    );
+    await evalInSession(cdp, perfPage.sessionId, `window.__lrPerf.setPhase('incremental')`);
+
+    for (let cycle = 1; cycle <= PERF_SPA_CYCLES; cycle += 1) {
+      const swapRes = await evalInSession(
+        cdp,
+        perfPage.sessionId,
+        `window.__lrPerfSwapArticle(${cycle})`,
+      );
+      assert(
+        swapRes.paragraphCount === PERF_PARAGRAPH_COUNT &&
+          swapRes.wordCount === PERF_PARAGRAPH_COUNT * PERF_WORDS_PER_PARAGRAPH,
+        `SPA cycle ${cycle} article swap count mismatch: ${JSON.stringify(swapRes)}`,
+      );
+
+      // Confirm autonomous SPA navigation detection resets mode to 'off' on subsequent cycles
+      if (cycle > 1) {
+        await waitForCondition(
+          async () => {
+            const state = await evalInSession(
+              cdp,
+              swSession,
+              `(async () => await chrome.tabs.sendMessage(${perfTabSetup.tabId}, { type: 'GET_PAGE_STATE' }, { frameId: 0 }))()`,
+            );
+            return state?.translationMode === 'off';
+          },
+          {
+            timeoutMs: 5_000,
+            intervalMs: 80,
+            description: `SPA cycle ${cycle} autonomous resetForNavigation`,
+          },
+        );
+      }
+
+      const cycleModeRes = await evalInSession(
+        cdp,
+        swSession,
+        `(async () => await chrome.tabs.sendMessage(
+          ${perfTabSetup.tabId},
+          { type: 'SET_TRANSLATION_MODE', mode: 'bilingual', expectedUrl: ${JSON.stringify(swapRes.url)} },
+          { frameId: 0 },
+        ))()`,
+      );
+      assert(
+        cycleModeRes?.ok === true,
+        `SPA cycle ${cycle} SET_TRANSLATION_MODE(bilingual) failed: ${JSON.stringify(cycleModeRes)}`,
+      );
+
+      let lastCycleSnap = null;
+      await waitForCondition(
+        async () => {
+          const snap = await evalInSession(
+            cdp,
+            perfPage.sessionId,
+            `(() => {
+              const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+              const loading = blocks.filter((b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true').length;
+              const errors = blocks.filter((b) => b.dataset.lrError === 'true').length;
+              const errorTexts = blocks.filter((b) => b.dataset.lrError === 'true').slice(0, 2).map((b) => b.textContent);
+              const finalized = blocks.filter(
+                (b) => b.dataset.lrLoading === 'false' && b.dataset.lrStreaming === 'false' && b.dataset.lrError === 'false',
+              ).length;
+              return { loading, errors, finalized, errorTexts, href: window.location.href };
+            })()`,
+          );
+          lastCycleSnap = snap;
+          return snap.finalized >= 2 && snap.loading === 0 && snap.errors === 0 ? snap : null;
+        },
+        {
+          timeoutMs: 10_000,
+          intervalMs: 100,
+          description: `SPA cycle ${cycle} bilingual finalized blocks`,
+        },
+      ).catch((err) => {
+        throw new Error(`${err.message} | finalSnap=${JSON.stringify(lastCycleSnap)}`);
+      });
+
+      if (cycle % 2 === 1) {
+        await evalInSession(cdp, perfPage.sessionId, `window.scrollBy(0, 480)`);
+        await sleep(180);
+        await waitForCondition(
+          async () => {
+            const snap = await evalInSession(
+              cdp,
+              perfPage.sessionId,
+              `(() => {
+                const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+                const loading = blocks.filter((b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true').length;
+                const errors = blocks.filter((b) => b.dataset.lrError === 'true').length;
+                return { loading, errors, total: blocks.length };
+              })()`,
+            );
+            return snap.loading === 0 && snap.errors === 0 && snap.total >= 2;
+          },
+          {
+            timeoutMs: 10_000,
+            intervalMs: 100,
+            description: `SPA cycle ${cycle} incremental scroll settle`,
+          },
+        );
+      } else {
+        await evalInSession(
+          cdp,
+          swSession,
+          `(async () => await chrome.tabs.sendMessage(
+            ${perfTabSetup.tabId},
+            { type: 'SET_TRANSLATION_MODE', mode: 'chinese', expectedUrl: ${JSON.stringify(swapRes.url)} },
+            { frameId: 0 },
+          ))()`,
+        );
+        await waitForCondition(
+          async () =>
+            (await evalInSession(
+              cdp,
+              perfPage.sessionId,
+              `document.querySelectorAll('[data-lr-hidden-source="true"]').length`,
+            )) >= 2,
+          {
+            timeoutMs: 5_000,
+            intervalMs: 80,
+            description: `SPA cycle ${cycle} Chinese-only source hiding`,
+          },
+        );
+      }
+    }
+
+    // Teardown after cycle 10 and verify 0 residual DOM/Shadow nodes/styles + heap delta <= 15MB
+    await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${perfTabSetup.tabId},
+        { type: 'TEARDOWN_CONTENT_INSTANCE', reason: 'disabled' },
+        { frameId: 0 },
+      ))()`,
+    );
+
+    const spaResidue = await waitForCondition(
+      async () => {
+        const snap = await evalInSession(
+          cdp,
+          perfPage.sessionId,
+          `(() => {
+            const roots = [document];
+            for (const el of Array.from(document.querySelectorAll('*'))) {
+              if (el.shadowRoot) roots.push(el.shadowRoot);
+            }
+            let bilingualBlocks = 0;
+            let hiddenSources = 0;
+            let hiddenNested = 0;
+            let shadowStyles = 0;
+            for (const r of roots) {
+              bilingualBlocks += r.querySelectorAll('.lr-bilingual-block').length;
+              hiddenSources += r.querySelectorAll('[data-lr-hidden-source]').length;
+              hiddenNested += r.querySelectorAll('[data-lr-hidden-nested]').length;
+              shadowStyles += r.querySelectorAll('style[data-lr-shadow-style]').length;
+            }
+            return {
+              extensionRoots: document.querySelectorAll('#luminaread-root').length,
+              bilingualBlocks,
+              hiddenSources,
+              hiddenNested,
+              shadowStyles,
+            };
+          })()`,
+        );
+        return snap.extensionRoots === 0 &&
+          snap.bilingualBlocks === 0 &&
+          snap.hiddenSources === 0 &&
+          snap.hiddenNested === 0 &&
+          snap.shadowStyles === 0
+          ? snap
+          : null;
+      },
+      {
+        timeoutMs: 6_000,
+        intervalMs: 100,
+        description: '/perf-benchmark teardown after 10 SPA cycles',
+      },
+    );
+
+    const heapAfterBytes = await measureJsHeapUsedBytes(cdp, perfPage.sessionId);
+    const spaHeapDeltaBytes = heapAfterBytes - heapBeforeBytes;
+    const spaHeapDeltaMb = Number((spaHeapDeltaBytes / (1024 * 1024)).toFixed(3));
+
+    const incrementalWorstLongTaskMs = await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `window.__lrPerf.getWorstDuration('incremental')`,
+    );
+    const incrementalLongTasks = await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `window.__lrPerf.getLongTasks('incremental')`,
+    );
+
+    spaMetrics = {
+      cyclesCompleted: PERF_SPA_CYCLES,
+      heapBeforeBytes,
+      heapAfterBytes,
+      heapDeltaBytes: spaHeapDeltaBytes,
+      heapDeltaMb: spaHeapDeltaMb,
+      maxAllowedHeapDeltaMb: Number((PERF_SPA_HEAP_DELTA_MAX_BYTES / (1024 * 1024)).toFixed(2)),
+      incrementalWorstLongTaskMs,
+      maxAllowedIncrementalLongTaskMs: PERF_INCREMENTAL_LONG_TASK_MAX_MS,
+      incrementalLongTaskCount: incrementalLongTasks.length,
+      residueAfterTeardown: spaResidue,
+    };
+
+    assert(
+      spaHeapDeltaBytes <= PERF_SPA_HEAP_DELTA_MAX_BYTES,
+      `10-cycle SPA JS heap net delta ${spaHeapDeltaMb} MB (${spaHeapDeltaBytes} bytes) exceeded 15 MB budget`,
+    );
+    assert(
+      incrementalWorstLongTaskMs <= PERF_INCREMENTAL_LONG_TASK_MAX_MS,
+      `Incremental worst long task ${incrementalWorstLongTaskMs}ms exceeded ${PERF_INCREMENTAL_LONG_TASK_MAX_MS}ms budget (${JSON.stringify(incrementalLongTasks)})`,
+    );
+    assert(
+      perfPage.exceptions.length === 0,
+      `Uncaught exceptions on /perf-benchmark: ${JSON.stringify(perfPage.exceptions)}`,
+    );
+
+    await closePerfPage();
+
+    // 4. 5 Concurrent Tabs on /perf-benchmark?tab=0..4
+    const tabUrls = Array.from(
+      { length: PERF_CONCURRENT_TABS },
+      (_, idx) => `http://127.0.0.1:${servers.pagePort}/perf-benchmark?tab=${idx}`,
+    );
+    const concurrentPages = await Promise.all(
+      tabUrls.map((url) => openTrackedTarget(cdp, url)),
+    );
+
+    try {
+      const concurrentSetup = await evalInSession(
+        cdp,
+        swSession,
+        `(async () => {
+          const urls = ${JSON.stringify(tabUrls)};
+          const tabs = await chrome.tabs.query({ url: ${JSON.stringify(`http://127.0.0.1:${servers.pagePort}/perf-benchmark*`)} });
+          const resolved = urls.map((u) => {
+            const match = tabs.find((t) => t.url === u);
+            if (!match || typeof match.id !== 'number') {
+              throw new Error('Concurrent tab not found for ' + u);
+            }
+            return { tabId: match.id, url: u };
+          });
+          await Promise.all(
+            resolved.map(({ tabId }) =>
+              chrome.scripting.executeScript({
+                target: { tabId, frameIds: [0] },
+                files: ['content.js'],
+              }),
+            ),
+          );
+          const pings = await Promise.all(
+            resolved.map(({ tabId, url }) =>
+              chrome.tabs.sendMessage(
+                tabId,
+                { type: 'PING_CONTENT_READY', expectedUrl: url },
+                { frameId: 0 },
+              ),
+            ),
+          );
+          const modes = await Promise.all(
+            resolved.map(({ tabId, url }) =>
+              chrome.tabs.sendMessage(
+                tabId,
+                { type: 'SET_TRANSLATION_MODE', mode: 'bilingual', expectedUrl: url },
+                { frameId: 0 },
+              ),
+            ),
+          );
+          return { resolved, pings, modes };
+        })()`,
+      );
+
+      assert(
+        concurrentSetup.pings.every((p) => p?.ok === true && p?.ready === true) &&
+          concurrentSetup.modes.every((m) => m?.ok === true),
+        `Concurrent 5-tab setup failed: ${JSON.stringify(concurrentSetup)}`,
+      );
+
+      const perTabCounts = await waitForCondition(
+        async () => {
+          const snaps = await Promise.all(
+            concurrentPages.map((tabPage) =>
+              evalInSession(
+                cdp,
+                tabPage.sessionId,
+                `(() => {
+                  const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+                  const loading = blocks.filter((b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true').length;
+                  const errors = blocks.filter((b) => b.dataset.lrError === 'true').length;
+                  const finalized = blocks.filter(
+                    (b) => b.dataset.lrLoading === 'false' && b.dataset.lrStreaming === 'false' && b.dataset.lrError === 'false',
+                  ).length;
+                  return { finalized, loading, errors };
+                })()`,
+              ),
+            ),
+          );
+          // Activate any tab whose headless IntersectionObserver has not yet fired
+          for (let i = 0; i < snaps.length; i += 1) {
+            if (snaps[i].finalized < 2 && snaps[i].loading === 0) {
+              await cdp.send('Target.activateTarget', { targetId: concurrentPages[i].targetId });
+            }
+          }
+          const allReady = snaps.every((s) => s.finalized >= 2 && s.loading === 0 && s.errors === 0);
+          return allReady ? snaps.map((s) => s.finalized) : null;
+        },
+        {
+          timeoutMs: 15_000,
+          intervalMs: 150,
+          description: '5 concurrent tabs finalized bilingual translation blocks',
+        },
+      );
+
+      const totalConcurrentExceptions = concurrentPages.reduce(
+        (sum, p) => sum + p.exceptions.length,
+        0,
+      );
+      assert(
+        totalConcurrentExceptions === 0,
+        `Uncaught exceptions across 5 concurrent tabs: ${JSON.stringify(concurrentPages.map((p) => p.exceptions))}`,
+      );
+
+      // Teardown all 5 tabs concurrently and verify 0 residue on every tab
+      await evalInSession(
+        cdp,
+        swSession,
+        `(async () => {
+          const tabIds = ${JSON.stringify(concurrentSetup.resolved.map((r) => r.tabId))};
+          await Promise.all(
+            tabIds.map((tabId) =>
+              chrome.tabs.sendMessage(
+                tabId,
+                { type: 'TEARDOWN_CONTENT_INSTANCE', reason: 'disabled' },
+                { frameId: 0 },
+              ),
+            ),
+          );
+        })()`,
+      );
+
+      const concurrentResidueZero = await waitForCondition(
+        async () => {
+          const snaps = await Promise.all(
+            concurrentPages.map((tabPage) =>
+              evalInSession(
+                cdp,
+                tabPage.sessionId,
+                `({
+                  roots: document.querySelectorAll('#luminaread-root').length,
+                  blocks: document.querySelectorAll('.lr-bilingual-block').length,
+                  hidden: document.querySelectorAll('[data-lr-hidden-source]').length
+                })`,
+              ),
+            ),
+          );
+          return snaps.every((s) => s.roots === 0 && s.blocks === 0 && s.hidden === 0);
+        },
+        {
+          timeoutMs: 8_000,
+          intervalMs: 120,
+          description: '5 concurrent tabs teardown zero residue',
+        },
+      );
+      assert(concurrentResidueZero === true, 'Residual extension DOM left on 5 concurrent tabs');
+
+      return {
+        articleParagraphs: PERF_PARAGRAPH_COUNT,
+        articleWords: PERF_PARAGRAPH_COUNT * PERF_WORDS_PER_PARAGRAPH,
+        firstScanDiscoveryMs,
+        maxAllowedFirstScanMs: PERF_FIRST_SCAN_MAX_MS,
+        firstScreenBlocksRendered,
+        firstScreenWorstLongTaskMs,
+        maxAllowedFirstScreenLongTaskMs: PERF_FIRST_SCREEN_LONG_TASK_MAX_MS,
+        ttft: ttftMetrics,
+        spaNavigation: spaMetrics,
+        concurrentTabs: {
+          tabCount: PERF_CONCURRENT_TABS,
+          finalizedBlocksPerTab: perTabCounts,
+          uncaughtExceptions: totalConcurrentExceptions,
+          residueAfterTeardownZero: concurrentResidueZero,
+        },
+      };
+    } finally {
+      for (const tabPage of concurrentPages) {
+        tabPage.unsubscribe();
+        await cdp.send('Target.closeTarget', { targetId: tabPage.targetId }).catch(() => {});
+      }
+    }
+  } finally {
+    await closePerfPage();
   }
 }
 
@@ -2344,6 +3543,20 @@ async function runScenario2GrantedRuntime(browser, servers) {
         const popupSurface = await verifySurface('popup.html', '.popup-shell');
         const studySurface = await verifySurface('study.html', '.study-shell');
 
+        // 9. Real-browser Named-Slot Shadow DOM verification (/named-slot-shadow)
+        const namedSlotShadow = await runNamedSlotShadowCheck({
+          cdp,
+          swSession,
+          servers,
+        });
+
+        // 10. Real-browser Performance & Scalability Benchmark (/perf-benchmark)
+        const performanceBenchmark = await runPerformanceBenchmark({
+          cdp,
+          swSession,
+          servers,
+        });
+
         return {
           extId,
           grantedOriginsVerified,
@@ -2396,6 +3609,8 @@ async function runScenario2GrantedRuntime(browser, servers) {
             popup: popupSurface,
             study: studySurface,
           },
+          namedSlotShadow,
+          performanceBenchmark,
         };
       },
     );

@@ -16,6 +16,7 @@ export interface ActiveDocumentRecord {
   updatedAt: number;
   supersededDocumentIds?: string[];
   needsRevalidation?: boolean;
+  pendingSpaUrl?: string;
 }
 
 export interface TrackedActiveDocumentEntry {
@@ -201,6 +202,9 @@ function sanitizePersistedActiveDocument(raw: unknown): ActiveDocumentRecord | n
     typeof raw.documentId === 'string' && raw.documentId.length > 0 ? raw.documentId : undefined;
   const supersededDocumentIds = sanitizeSupersededList(raw.supersededDocumentIds);
   const needsRevalidation = raw.needsRevalidation === true ? true : undefined;
+  const safePendingSpa =
+    typeof raw.pendingSpaUrl === 'string' ? sanitizeHttpUrl(raw.pendingSpaUrl) : null;
+  const pendingSpaUrl = safePendingSpa ? normalizePageUrl(safePendingSpa) : undefined;
 
   return {
     ...(documentId !== undefined ? { documentId } : {}),
@@ -208,6 +212,7 @@ function sanitizePersistedActiveDocument(raw: unknown): ActiveDocumentRecord | n
     updatedAt,
     ...(supersededDocumentIds !== undefined ? { supersededDocumentIds } : {}),
     ...(needsRevalidation !== undefined ? { needsRevalidation } : {}),
+    ...(pendingSpaUrl !== undefined ? { pendingSpaUrl } : {}),
   };
 }
 
@@ -354,6 +359,7 @@ async function persistTrustState(): Promise<void> {
         ? { supersededDocumentIds: [...rec.supersededDocumentIds] }
         : {}),
       ...(rec.needsRevalidation ? { needsRevalidation: true } : {}),
+      ...(rec.pendingSpaUrl !== undefined ? { pendingSpaUrl: rec.pendingSpaUrl } : {}),
     };
   }
 
@@ -780,7 +786,10 @@ export function clearActiveDocumentForTab(tabId: number): Promise<void> {
   });
 }
 
-export function markTabNavigated(tabId: number): Promise<void> {
+export function markTabNavigated(
+  tabId: number,
+  options?: { nextUrl?: string },
+): Promise<void> {
   return runTrustOp(async () => {
     let changed = false;
 
@@ -797,10 +806,21 @@ export function markTabNavigated(tabId: number): Promise<void> {
         tracked.supersededDocumentIds,
         tracked.documentId,
       );
+      const safeNextUrl = options?.nextUrl ? sanitizeHttpUrl(options.nextUrl) : null;
+      const normalizedNextUrl = safeNextUrl ? normalizePageUrl(safeNextUrl) : '';
+      const trackedOrigin = parseWebOrigin(tracked.url);
+      const nextOrigin = normalizedNextUrl ? parseWebOrigin(normalizedNextUrl) : null;
+      const pendingSpaUrl =
+        trackedOrigin && nextOrigin && trackedOrigin === nextOrigin
+          ? normalizedNextUrl
+          : undefined;
       activeDocuments.set(tabId, {
-        ...tracked,
+        ...(tracked.documentId !== undefined ? { documentId: tracked.documentId } : {}),
+        url: tracked.url,
+        updatedAt: tracked.updatedAt,
         ...(supersededDocumentIds !== undefined ? { supersededDocumentIds } : {}),
         needsRevalidation: true,
+        ...(pendingSpaUrl !== undefined ? { pendingSpaUrl } : {}),
       });
       changed = true;
     }
@@ -813,11 +833,58 @@ export function markTabNavigated(tabId: number): Promise<void> {
 
 export const invalidateTabDocument = markTabNavigated;
 
+/**
+ * Checks whether a content-script sender belongs to the currently active document of its tab.
+ *
+ * Chromium emits `chrome.tabs.onUpdated({ status: 'loading', url })` for same-document SPA
+ * transitions (`history.pushState` / `replaceState`), which marks the tracked document as
+ * `needsRevalidation`. When a subsequent request arrives from that exact same `documentId` on
+ * a same-origin SPA URL, fail-closed live revalidation (`chrome.tabs.get` + `PING_CONTENT_READY`
+ * scoped to `documentId` + `expectedUrl`) distinguishes a live SPA navigation from a reloaded,
+ * cross-document, or BFCache-frozen stale document.
+ */
+export async function ensureContentDocumentCurrent(ctx: ContentSenderContext): Promise<boolean> {
+  if (await isDocumentCurrentForTab(ctx.tabId, ctx.documentId)) {
+    return true;
+  }
+
+  if (
+    ctx.documentId === undefined ||
+    typeof chrome === 'undefined' ||
+    typeof chrome.tabs?.sendMessage !== 'function'
+  ) {
+    return false;
+  }
+
+  const safeCtxUrl = sanitizeHttpUrl(ctx.tabUrl);
+  const normalizedCtxUrl = safeCtxUrl ? normalizePageUrl(safeCtxUrl) : '';
+  if (!normalizedCtxUrl) {
+    return false;
+  }
+
+  const tracked = await getTrackedActiveDocumentForTab(ctx.tabId);
+  if (!tracked || !tracked.needsRevalidation || tracked.documentId !== ctx.documentId) {
+    return false;
+  }
+
+  const trackedOrigin = parseWebOrigin(tracked.url);
+  const ctxOrigin = parseWebOrigin(normalizedCtxUrl);
+  if (!trackedOrigin || !ctxOrigin || trackedOrigin !== ctxOrigin) {
+    return false;
+  }
+  if (tracked.url === normalizedCtxUrl && tracked.pendingSpaUrl !== normalizedCtxUrl) {
+    return false;
+  }
+
+  const revalidated = await verifyAndEnrollContentDocument(ctx);
+  return revalidated.ok;
+}
+
 export async function verifyContentPageBinding(
   ctx: ContentSenderContext,
   expectedPageUrl?: string,
 ): Promise<VerifyContentPageBindingResult> {
-  if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
+  if (!(await ensureContentDocumentCurrent(ctx))) {
     return staleDocumentFailure();
   }
 

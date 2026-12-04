@@ -74,6 +74,9 @@ export const openBgStream: OpenStreamFn = (req, handlers) => {
         ...(ev.acceptanceTier !== undefined ? { acceptanceTier: ev.acceptanceTier } : {}),
         ...(ev.qualityStatus !== undefined ? { qualityStatus: ev.qualityStatus } : {}),
         ...(ev.effectiveStyle !== undefined ? { effectiveStyle: ev.effectiveStyle } : {}),
+        ...(ev.providerFingerprint !== undefined
+          ? { providerFingerprint: ev.providerFingerprint }
+          : {}),
         ...(ev.conciseFallback !== undefined ? { conciseFallback: ev.conciseFallback } : {}),
       });
     } else if (ev.type === 'DONE') {

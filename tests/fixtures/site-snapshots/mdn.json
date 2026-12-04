@@ -1,0 +1,46 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "mdn",
+  "siteName": "3. MDN technical documentation with collapsed details, brush code & interactive controls",
+  "observedUrlPattern": "https://developer.mozilla.org/en-US/docs/Web/API/<interface>",
+  "layoutSignature": "header.top-navigation + main#content > article.main-page-content (h1/p/details>summary+collapsed-p/pre.brush>code/inline-kbd/standalone-kbd/.mdn-controls input+select)",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<header class=\"top-navigation\" id=\"mdn-header\"><p id=\"mdn-header-p\">PROTECTED_MDN_HEADER References Guides Plus Curriculum Blog</p></header><main id=\"content\"><article class=\"main-page-content\"><h1 id=\"mdn-h1\">IntersectionObserver Web API</h1><p id=\"mdn-p1\">The IntersectionObserver interface provides a way to asynchronously observe changes in target visibility.</p><details id=\"mdn-details\"><summary id=\"mdn-summary\">Browser compatibility implementation notes</summary><p id=\"mdn-closed-body\">PROTECTED_MDN_CLOSED_BODY collapsed section must remain protected until opened.</p></details><pre class=\"brush js\" id=\"mdn-pre\"><code id=\"mdn-code\">PROTECTED_MDN_PRE const observer = new IntersectionObserver(handleEntries, { rootMargin: '240px 0px' });</code></pre><p id=\"mdn-p2\">Press <kbd id=\"mdn-inline-kbd\">Ctrl+Shift+I</kbd> to inspect observer threshold rectangles in developer tools.</p><span class=\"shortcut-badge\"><kbd id=\"mdn-kbd\">PROTECTED_MDN_STANDALONE_KBD</kbd></span><div class=\"mdn-controls\"><input id=\"mdn-input\" type=\"search\" value=\"PROTECTED_MDN_INPUT_VALUE\" /><select id=\"mdn-select\"><option value=\"all\">PROTECTED_MDN_SELECT_OPTION</option></select></div></article></main>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "mdn-h1",
+      "mdn-p1",
+      "mdn-summary",
+      "mdn-p2"
+    ],
+    "restorableEligibleIds": [
+      "mdn-h1",
+      "mdn-p1",
+      "mdn-summary",
+      "mdn-p2"
+    ],
+    "protectedIds": [
+      "mdn-header",
+      "mdn-header-p",
+      "mdn-closed-body",
+      "mdn-pre",
+      "mdn-code",
+      "mdn-kbd",
+      "mdn-input",
+      "mdn-select"
+    ],
+    "protectedSentinels": [
+      "PROTECTED_MDN_HEADER",
+      "PROTECTED_MDN_CLOSED_BODY",
+      "PROTECTED_MDN_PRE",
+      "PROTECTED_MDN_STANDALONE_KBD",
+      "PROTECTED_MDN_INPUT_VALUE",
+      "PROTECTED_MDN_SELECT_OPTION"
+    ],
+    "inlinePreservedIds": [
+      "mdn-inline-kbd"
+    ]
+  }
+}

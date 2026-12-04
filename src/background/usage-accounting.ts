@@ -7,8 +7,10 @@ import {
   resolveDetailedModelPrice,
 } from '../shared/utils/pricing';
 import { makeProviderFingerprint, normalizePageUrl } from '../shared/utils/url';
-import { recordUsageEvent } from '../storage/usage-repo';
-import { settleBillableSend } from './budget-guard';
+import {
+  recordUsageAndSettleBudgetAttempt,
+  recordUsageEvent,
+} from '../storage/usage-repo';
 
 export const ZERO_API_USAGE: TokenUsage = {
   promptTokens: 0,
@@ -64,11 +66,13 @@ export async function persistUsage(params: {
   savedEstimatedTokens?: number;
   partialOrFailed?: boolean;
   attemptId?: string;
+  budgetAttemptId?: string;
   parentOperationId?: string;
   taskId?: string;
   isRetry?: boolean;
   retryAttempt?: number;
 }): Promise<{ entry: UsageLogEntry; persisted: boolean }> {
+  const effectiveAttemptId = params.budgetAttemptId ?? params.attemptId;
   const price = resolveDetailedModelPrice(params.provider, params.customPricing);
   const promptTokens = Number.isFinite(params.usage.promptTokens)
     ? Math.max(0, params.usage.promptTokens)
@@ -110,7 +114,7 @@ export async function persistUsage(params: {
     providerFingerprint: makeProviderFingerprint(params.provider),
     ...(params.isRetry !== undefined ? { isRetry: params.isRetry } : {}),
     ...(params.retryAttempt !== undefined ? { retryAttempt: params.retryAttempt } : {}),
-    ...(params.attemptId !== undefined ? { attemptId: params.attemptId } : {}),
+    ...(effectiveAttemptId !== undefined ? { attemptId: effectiveAttemptId } : {}),
     ...(params.parentOperationId !== undefined
       ? { parentOperationId: params.parentOperationId }
       : {}),
@@ -118,25 +122,20 @@ export async function persistUsage(params: {
     createdAt: Date.now(),
   };
 
-  let result: { entry: UsageLogEntry; persisted: boolean };
   try {
+    if (effectiveAttemptId) {
+      const saved = await recordUsageAndSettleBudgetAttempt({
+        ...builtEntry,
+        budgetAttemptId: effectiveAttemptId,
+      });
+      return { entry: saved.entry, persisted: true };
+    }
     const saved = await recordUsageEvent(builtEntry);
-    result = { entry: saved, persisted: true };
+    return { entry: saved, persisted: true };
   } catch (err) {
     if (!isTestEnvironment()) {
       console.warn('[LuminaRead] Failed to persist usage event:', err);
     }
-    result = { entry: builtEntry, persisted: false };
+    return { entry: builtEntry, persisted: false };
   }
-
-  if (params.attemptId) {
-    await settleBillableSend({
-      attemptId: params.attemptId,
-      actualTokens: builtEntry.totalTokens,
-      actualCostUsd: builtEntry.estimatedCostUsd,
-      unknownOutcome: builtEntry.unknownOutcome,
-    }).catch(() => {});
-  }
-
-  return result;
 }

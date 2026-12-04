@@ -1,7 +1,9 @@
 import type {
+  BlockOccurrenceDescriptor,
   GlossaryDomain,
   GlossaryScope,
   InferredTermSnapshot,
+  RebindTranslationRevisionInput,
   TranslationErrorCategory,
   TranslationErrorReportInput,
   TranslationRevisionInput,
@@ -1612,6 +1614,111 @@ function validateTranslationRevisionInput(
   });
 }
 
+function validateBlockOccurrenceDescriptor(
+  raw: unknown,
+  field: string,
+): ValidationResult<BlockOccurrenceDescriptor> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const occurrenceKey = validateString(raw.occurrenceKey, `${field}.occurrenceKey`, {
+    maxLen: MAX_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!occurrenceKey.ok) return occurrenceKey;
+  const sectionPathHash = validateString(raw.sectionPathHash, `${field}.sectionPathHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!sectionPathHash.ok) return sectionPathHash;
+  const tagName = validateString(raw.tagName, `${field}.tagName`, {
+    maxLen: MAX_REVISION_TAG_CHARS,
+    nonEmpty: true,
+  });
+  if (!tagName.ok) return tagName;
+  const sourceHash = validateString(raw.sourceHash, `${field}.sourceHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceHash.ok) return sourceHash;
+  const duplicateOccurrenceIndex = validateFiniteNumber(
+    raw.duplicateOccurrenceIndex,
+    `${field}.duplicateOccurrenceIndex`,
+    { integer: true, min: 0, max: MAX_REVISION_DUPLICATE_GROUP_SIZE },
+  );
+  if (!duplicateOccurrenceIndex.ok) return duplicateOccurrenceIndex;
+  const duplicateGroupSize = validateFiniteNumber(
+    raw.duplicateGroupSize,
+    `${field}.duplicateGroupSize`,
+    { integer: true, min: 1, max: MAX_REVISION_DUPLICATE_GROUP_SIZE },
+  );
+  if (!duplicateGroupSize.ok) return duplicateGroupSize;
+  if (duplicateOccurrenceIndex.value >= duplicateGroupSize.value) {
+    return failInvalid(`字段 ${field}.duplicateOccurrenceIndex 必须小于 duplicateGroupSize。`);
+  }
+  const sourceRevision = validateFiniteNumber(raw.sourceRevision, `${field}.sourceRevision`, {
+    integer: true,
+    min: 0,
+    max: MAX_UINT32,
+  });
+  if (!sourceRevision.ok) return sourceRevision;
+  const anchorContextHash = validateString(raw.anchorContextHash, `${field}.anchorContextHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!anchorContextHash.ok) return anchorContextHash;
+  const sourceText = validateString(raw.sourceText, `${field}.sourceText`, {
+    maxLen: MAX_REVISION_TEXT_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceText.ok) return sourceText;
+
+  return ok({
+    occurrenceKey: occurrenceKey.value,
+    sectionPathHash: sectionPathHash.value,
+    tagName: tagName.value,
+    sourceHash: sourceHash.value,
+    duplicateOccurrenceIndex: duplicateOccurrenceIndex.value,
+    duplicateGroupSize: duplicateGroupSize.value,
+    sourceRevision: sourceRevision.value,
+    anchorContextHash: anchorContextHash.value,
+    sourceText: sourceText.value,
+  });
+}
+
+function validateRebindTranslationRevisionInput(
+  raw: unknown,
+  field: string,
+): ValidationResult<RebindTranslationRevisionInput> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const sourceRevisionId = validateString(raw.sourceRevisionId, `${field}.sourceRevisionId`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceRevisionId.ok) return sourceRevisionId;
+  const pageUrl = validateString(raw.pageUrl, `${field}.pageUrl`, {
+    maxLen: MAX_URL_CHARS,
+    nonEmpty: true,
+  });
+  if (!pageUrl.ok) return pageUrl;
+  const style = validateEnum(raw.style, `${field}.style`, TRANSLATION_STYLES);
+  if (!style.ok) return style;
+  const targetDescriptor = validateBlockOccurrenceDescriptor(
+    raw.targetDescriptor,
+    `${field}.targetDescriptor`,
+  );
+  if (!targetDescriptor.ok) return targetDescriptor;
+
+  return ok({
+    sourceRevisionId: sourceRevisionId.value,
+    pageUrl: pageUrl.value,
+    style: style.value,
+    targetDescriptor: targetDescriptor.value,
+  });
+}
+
 function validateTranslationErrorReportInput(
   raw: unknown,
   field: string,
@@ -3198,6 +3305,12 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       return ok({ type: 'UPSERT_TRANSLATION_REVISION', input: input.value });
     }
 
+    case 'REBIND_TRANSLATION_REVISION': {
+      const input = validateRebindTranslationRevisionInput(raw.input, 'input');
+      if (!input.ok) return input;
+      return ok({ type: 'REBIND_TRANSLATION_REVISION', input: input.value });
+    }
+
     case 'DELETE_TRANSLATION_REVISION': {
       const id = validateString(raw.id, 'id', {
         maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
@@ -3300,6 +3413,8 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         SELECTION_KINDS,
       );
       if (!selectionKind.ok) return selectionKind;
+      const forceDeepExplain = validateOptionalBoolean(raw.forceDeepExplain, 'forceDeepExplain');
+      if (!forceDeepExplain.ok) return forceDeepExplain;
       return ok({
         kind: 'WORD_LOOKUP',
         word: word.value,
@@ -3309,6 +3424,9 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         sourceTitle: sourceTitle.value,
         ...(autoSave.value !== undefined ? { autoSave: autoSave.value } : {}),
         ...(selectionKind.value !== undefined ? { selectionKind: selectionKind.value } : {}),
+        ...(forceDeepExplain.value !== undefined
+          ? { forceDeepExplain: forceDeepExplain.value }
+          : {}),
       });
     }
 
@@ -3336,6 +3454,8 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         SELECTION_KINDS,
       );
       if (!selectionKind.ok) return selectionKind;
+      const forceDeepExplain = validateOptionalBoolean(raw.forceDeepExplain, 'forceDeepExplain');
+      if (!forceDeepExplain.ok) return forceDeepExplain;
       return ok({
         kind: 'SENTENCE_DISSECT',
         sentence: sentence.value,
@@ -3344,6 +3464,9 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         sourceTitle: sourceTitle.value,
         ...(autoSave.value !== undefined ? { autoSave: autoSave.value } : {}),
         ...(selectionKind.value !== undefined ? { selectionKind: selectionKind.value } : {}),
+        ...(forceDeepExplain.value !== undefined
+          ? { forceDeepExplain: forceDeepExplain.value }
+          : {}),
       });
     }
 
@@ -3574,6 +3697,13 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
       );
       if (!articleDomain.ok) return articleDomain;
 
+      const navigationGeneration = validateOptionalFiniteNumber(
+        raw.navigationGeneration,
+        'navigationGeneration',
+        { integer: true, min: 0 },
+      );
+      if (!navigationGeneration.ok) return navigationGeneration;
+
       return ok({
         kind: 'TRANSLATE_BATCH',
         texts: texts.value,
@@ -3596,6 +3726,9 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         ...(glossaryRevision.value !== undefined ? { glossaryRevision: glossaryRevision.value } : {}),
         ...(inferredTermSnapshot !== undefined ? { inferredTermSnapshot } : {}),
         ...(articleDomain.value !== undefined ? { articleDomain: articleDomain.value } : {}),
+        ...(navigationGeneration.value !== undefined
+          ? { navigationGeneration: navigationGeneration.value }
+          : {}),
       });
     }
 
@@ -4281,7 +4414,7 @@ function validateUserGlossaryEntryForBackup(
   const scope = validateEnum(raw.scope, `${field}.scope`, GLOSSARY_SCOPES);
   if (!scope.ok) return scope;
   const scopeKeyRaw = validateString(raw.scopeKey, `${field}.scopeKey`, {
-    maxLen: MAX_URL_CHARS,
+    maxLen: scope.value === 'article' ? MAX_DERIVED_SOURCE_ID_CHARS : MAX_URL_CHARS,
   });
   if (!scopeKeyRaw.ok) return scopeKeyRaw;
 
@@ -4343,7 +4476,7 @@ function validateTranslationRevisionForBackup(
   });
   if (!id.ok) return id;
   const pageUrlRaw = validateString(raw.pageUrl, `${field}.pageUrl`, {
-    maxLen: MAX_URL_CHARS,
+    maxLen: MAX_DERIVED_SOURCE_ID_CHARS,
   });
   if (!pageUrlRaw.ok) return pageUrlRaw;
   const { url: pageUrl, sanitized } = sanitizeSourceUrlWithCounter(pageUrlRaw.value);

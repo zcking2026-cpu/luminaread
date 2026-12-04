@@ -240,8 +240,17 @@ export interface BlockFeedbackTarget {
   currentTranslation: string;
   originalTranslation: string;
   style: TranslationStyle;
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
   qualityStatus?: string;
   existingRevision?: TranslationRevisionRecord | null;
+}
+
+export interface RebindTranslationRevisionInput {
+  sourceRevisionId: string;
+  pageUrl: string;
+  style: TranslationStyle;
+  targetDescriptor: BlockOccurrenceDescriptor;
 }
 
 export type UnappliedRevisionReason =

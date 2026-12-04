@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   admitBillableSend,
+  createAttemptLifecycle,
   createBudgetAttemptId,
   getBudgetStatusSnapshot,
   getLocalDayKey,
@@ -9,11 +10,15 @@ import {
   resolveTaskMaxOutputTokens,
   settleBillableSend,
 } from '../../src/background/budget-guard';
+import { persistUsage } from '../../src/background/usage-accounting';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
 import { resetDnrStateForTest } from '../../src/background/dnr';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
 import { createLlmClient } from '../../src/llm/client';
+import { resetStreamOptionsDowngradeCacheForTest } from '../../src/llm/adapters/openai-compatible';
+import { LlmError } from '../../src/llm/types';
+import { AppError } from '../../src/shared/errors';
 import {
   DEFAULT_COST_BUDGET_CONFIG,
   MAX_BUDGET_WARN_RATIO,
@@ -43,6 +48,8 @@ import {
 } from '../../src/storage/settings-store';
 import {
   getGlobalUsageSummary,
+  getPageUsageSummary,
+  recordUsageAndSettleBudgetAttempt,
   reserveBudgetAttempt,
   settleBudgetAttempt,
 } from '../../src/storage/usage-repo';
@@ -133,6 +140,7 @@ describe('budget-guard atomic reservations, reconciliation, and policy enforceme
   let storageMap: Record<string, unknown>;
 
   beforeEach(async () => {
+    resetStreamOptionsDowngradeCacheForTest();
     await resetDbForTest();
     await resetSettingsStoreForTest();
     await resetTrustStateForTest();
@@ -170,6 +178,7 @@ describe('budget-guard atomic reservations, reconciliation, and policy enforceme
   });
 
   afterEach(async () => {
+    resetStreamOptionsDowngradeCacheForTest();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     await resetTrustStateForTest();
@@ -919,5 +928,472 @@ describe('budget-guard atomic reservations, reconciliation, and policy enforceme
     );
     expect(snapAfter401.activeReservationCount).toBe(0);
     expect(snapAfter401.dailySpentTokens).toBe(0);
+  });
+
+  it('charges conservative Math.max(reserved, actual) to hard-budget counters on unknownOutcome while keeping observed partial usage in display rollups (A1 F-001 / A2 F-003)', async () => {
+    const pageUrl = 'https://example.com/unknown-outcome-conservative';
+    const beforeMidnight = new Date(2026, 11, 4, 23, 59, 50).getTime();
+    const afterMidnight = new Date(2026, 11, 5, 0, 0, 10).getTime();
+    const config = makeConfig({
+      dailyLimitTokens: 250,
+      perPageLimitTokens: 250,
+      dailyLimitUsd: 0.05,
+      perPageLimitUsd: 0.05,
+      hardBlockOnExceed: true,
+    });
+
+    // 1. Direct settleBudgetAttempt across midnight with unknownOutcome: true charges Math.max(reserved, actual) to original dayKey
+    const r1 = await reserveBudgetAttempt({
+      attemptId: 'unk-direct-1',
+      config,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl,
+      reservedTokens: 200,
+      reservedUsd: 0.04,
+      pricingStatus: 'priced',
+      now: beforeMidnight,
+    });
+    expect(r1.allowed).toBe(true);
+
+    const settled1 = await settleBudgetAttempt({
+      attemptId: 'unk-direct-1',
+      actualTokens: 45,
+      actualCostUsd: 0.001,
+      unknownOutcome: true,
+      now: afterMidnight,
+    });
+    expect(settled1).toMatchObject({
+      settled: true,
+      dayKey: getLocalDayKey(beforeMidnight),
+      resetEpoch: 0,
+    });
+
+    const snapBefore = await getBudgetStatusSnapshot(config, pageUrl, 'priced', beforeMidnight);
+    expect(snapBefore.dailySpentTokens).toBe(200);
+    expect(snapBefore.dailySpentUsd).toBeCloseTo(0.04, 10);
+    expect(snapBefore.pageSpentTokens).toBe(200);
+    expect(snapBefore.pageSpentUsd).toBeCloseTo(0.04, 10);
+
+    // Hard budget blocks another 60-token request on beforeMidnight (200 + 60 > 250)
+    const blockedAfterUnknown = await reserveBudgetAttempt({
+      attemptId: 'unk-blocked-next',
+      config,
+      kind: 'QUICK_TRANSLATE',
+      pageUrl,
+      reservedTokens: 60,
+      reservedUsd: 0.005,
+      pricingStatus: 'priced',
+      now: beforeMidnight,
+    });
+    expect(blockedAfterUnknown).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'daily_tokens_exceeded',
+    });
+
+    // 2. When actual > reserved on unknownOutcome: true, Math.max(reserved, actual) uses actual
+    await resetBudgetCounter('all');
+    const r2 = await reserveBudgetAttempt({
+      attemptId: 'unk-actual-higher',
+      config: makeConfig({ dailyLimitTokens: 1000, dailyLimitUsd: 1.0 }),
+      kind: 'TRANSLATE_BATCH',
+      pageUrl,
+      reservedTokens: 100,
+      reservedUsd: 0.01,
+      pricingStatus: 'priced',
+    });
+    expect(r2.allowed).toBe(true);
+    await settleBudgetAttempt({
+      attemptId: 'unk-actual-higher',
+      actualTokens: 180,
+      actualCostUsd: 0.025,
+      unknownOutcome: true,
+    });
+    const snapHigher = await getBudgetStatusSnapshot(
+      makeConfig({ dailyLimitTokens: 1000, dailyLimitUsd: 1.0 }),
+      pageUrl,
+      'priced',
+    );
+    expect(snapHigher.dailySpentTokens).toBe(180);
+    expect(snapHigher.dailySpentUsd).toBeCloseTo(0.025, 10);
+
+    // 3. persistUsage -> recordUsageAndSettleBudgetAttempt stores partial observed usage in display logs/rollups
+    //    while charging Math.max(reserved, actual) in hard-budget counters
+    await resetBudgetCounter('all');
+    const provider = makeCloudPricedProvider();
+    const partialPage = 'https://example.com/unknown-partial-display';
+    const admitted = await admitBillableSend({
+      config,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: partialPage,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 64,
+    });
+    expect(admitted.allowed).toBe(true);
+    if (!admitted.allowed) return;
+
+    expect(admitted.reservedTokens).toBeGreaterThan(60);
+    expect(admitted.reservedUsd).toBeGreaterThan(0.0005);
+
+    const persisted = await persistUsage({
+      pageUrl: partialPage,
+      pageTitle: 'Unknown Partial',
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      usage: {
+        promptTokens: 30,
+        completionTokens: 0,
+        totalTokens: 30,
+        source: 'estimated',
+        unknownOutcome: true,
+      },
+      partialOrFailed: true,
+      attemptId: admitted.attemptId,
+    });
+    expect(persisted.persisted).toBe(true);
+
+    // Display rollups keep observed partial tokens (30) and observed cost
+    const pageSummary = await getPageUsageSummary(partialPage);
+    expect(pageSummary.totalTokens).toBe(30);
+    expect(pageSummary.unknownOutcomeCount).toBe(1);
+    expect(pageSummary.estimatedCostUsd).toBeCloseTo(persisted.entry.estimatedCostUsd, 10);
+    expect(pageSummary.estimatedCostUsd).toBeLessThan(admitted.reservedUsd);
+
+    // Hard budget retains conservative reservedTokens & reservedUsd
+    const snapDisplayVsHard = await getBudgetStatusSnapshot(config, partialPage, 'priced');
+    expect(snapDisplayVsHard.dailySpentTokens).toBe(admitted.reservedTokens);
+    expect(snapDisplayVsHard.dailySpentUsd).toBeCloseTo(admitted.reservedUsd, 10);
+    expect(snapDisplayVsHard.pageSpentTokens).toBe(admitted.reservedTokens);
+    expect(snapDisplayVsHard.pageSpentUsd).toBeCloseTo(admitted.reservedUsd, 10);
+    expect(snapDisplayVsHard.activeReservationCount).toBe(0);
+  });
+
+  it('deduplicates recordUsageAndSettleBudgetAttempt atomically with orphan expiry in all orderings (A2 F-004)', async () => {
+    const db = await getDb();
+    const config = makeConfig({ dailyLimitTokens: 10_000, dailyLimitUsd: 10 });
+    const t0 = 1_700_100_000_000;
+
+    // Order A: Normal completion first, then orphan expiry -> exactly 1 usageLog and 1 budget charge
+    const pageA = 'https://example.com/dedup-order-a';
+    const rA = await reserveBudgetAttempt({
+      attemptId: 'dedup-att-a',
+      config,
+      kind: 'QUICK_TRANSLATE',
+      pageUrl: pageA,
+      reservedTokens: 400,
+      reservedUsd: 0.04,
+      pricingStatus: 'priced',
+      now: t0,
+    });
+    expect(rA.allowed).toBe(true);
+
+    const resA = await recordUsageAndSettleBudgetAttempt({
+      pageUrl: pageA,
+      pageTitle: 'Order A',
+      model: 'gpt-4o',
+      kind: 'QUICK_TRANSLATE',
+      promptTokens: 100,
+      completionTokens: 50,
+      totalTokens: 150,
+      usageSource: 'api',
+      estimatedCostUsd: 0.0015,
+      pricingStatus: 'priced',
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+      budgetAttemptId: 'dedup-att-a',
+      now: t0 + 1_000,
+    });
+    expect(resA.settled).toBe(true);
+    expect(resA.deduplicated).toBe(false);
+
+    const expiredA = await reconcileExpiredBudgetAttempts(t0 + BUDGET_RESERVATION_TTL_MS);
+    expect(expiredA).toBe(0);
+
+    const logsA = (await db.getAll('usageLogs')).filter((l) => l.attemptId === 'dedup-att-a');
+    expect(logsA).toHaveLength(1);
+    expect(logsA[0].totalTokens).toBe(150);
+    expect((await getPageUsageSummary(pageA)).requestCount).toBe(1);
+    expect((await getPageUsageSummary(pageA)).totalTokens).toBe(150);
+    const snapA = await getBudgetStatusSnapshot(config, pageA, 'priced', t0 + 1_000);
+    expect(snapA.pageSpentTokens).toBe(150);
+    expect(snapA.pageSpentUsd).toBeCloseTo(0.0015, 10);
+
+    // Order B: Orphan expiry first, then late completion -> exactly 1 usageLog and 1 budget charge
+    const pageB = 'https://example.com/dedup-order-b';
+    const rB = await reserveBudgetAttempt({
+      attemptId: 'dedup-att-b',
+      config,
+      kind: 'QUICK_TRANSLATE',
+      pageUrl: pageB,
+      reservedTokens: 400,
+      reservedUsd: 0.04,
+      pricingStatus: 'priced',
+      now: t0,
+    });
+    expect(rB.allowed).toBe(true);
+
+    const expiredB = await reconcileExpiredBudgetAttempts(t0 + BUDGET_RESERVATION_TTL_MS);
+    expect(expiredB).toBe(1);
+
+    const resB = await recordUsageAndSettleBudgetAttempt({
+      pageUrl: pageB,
+      pageTitle: 'Order B',
+      model: 'gpt-4o',
+      kind: 'QUICK_TRANSLATE',
+      promptTokens: 100,
+      completionTokens: 50,
+      totalTokens: 150,
+      usageSource: 'api',
+      estimatedCostUsd: 0.0015,
+      pricingStatus: 'priced',
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+      budgetAttemptId: 'dedup-att-b',
+      now: t0 + BUDGET_RESERVATION_TTL_MS + 100,
+    });
+    expect(resB.settled).toBe(false);
+    expect(resB.deduplicated).toBe(true);
+
+    const logsB = (await db.getAll('usageLogs')).filter((l) => l.attemptId === 'dedup-att-b');
+    expect(logsB).toHaveLength(1);
+    expect(logsB[0].totalTokens).toBe(400);
+    expect(logsB[0].unknownOutcome).toBe(true);
+    expect((await getPageUsageSummary(pageB)).requestCount).toBe(1);
+    expect((await getPageUsageSummary(pageB)).totalTokens).toBe(400);
+    const snapB = await getBudgetStatusSnapshot(config, pageB, 'priced', t0);
+    expect(snapB.pageSpentTokens).toBe(400);
+    expect(snapB.pageSpentUsd).toBeCloseTo(0.04, 10);
+
+    // Order C: Concurrent race via Promise.all -> exactly 1 usageLog and 1 budget charge
+    const pageC = 'https://example.com/dedup-race-c';
+    const rC = await reserveBudgetAttempt({
+      attemptId: 'dedup-att-c',
+      config,
+      kind: 'QUICK_TRANSLATE',
+      pageUrl: pageC,
+      reservedTokens: 300,
+      reservedUsd: 0.03,
+      pricingStatus: 'priced',
+      now: t0,
+    });
+    expect(rC.allowed).toBe(true);
+
+    await Promise.all([
+      recordUsageAndSettleBudgetAttempt({
+        pageUrl: pageC,
+        pageTitle: 'Race C',
+        model: 'gpt-4o',
+        kind: 'QUICK_TRANSLATE',
+        promptTokens: 120,
+        completionTokens: 80,
+        totalTokens: 200,
+        usageSource: 'api',
+        estimatedCostUsd: 0.002,
+        pricingStatus: 'priced',
+        cacheHitCount: 0,
+        savedEstimatedTokens: 0,
+        budgetAttemptId: 'dedup-att-c',
+        now: t0 + BUDGET_RESERVATION_TTL_MS,
+      }),
+      reconcileExpiredBudgetAttempts(t0 + BUDGET_RESERVATION_TTL_MS),
+    ]);
+
+    const logsC = (await db.getAll('usageLogs')).filter((l) => l.attemptId === 'dedup-att-c');
+    expect(logsC).toHaveLength(1);
+    expect((await getPageUsageSummary(pageC)).requestCount).toBe(1);
+    const snapC = await getBudgetStatusSnapshot(config, pageC, 'priced', t0);
+    expect(snapC.pageSpentTokens).toBe(logsC[0].totalTokens);
+    expect(snapC.activeReservationCount).toBe(0);
+  });
+
+  it('createAttemptLifecycle settles prior attempt at 0, checks pre-retry guards, mints distinct nextAttemptId, and enforces retry budget across 429 & stream_options fallback (A1 F-002 / A2 F-002)', async () => {
+    const provider = makeCloudPricedProvider();
+    const pageUrl = 'https://example.com/lifecycle-retry';
+    const config = makeConfig({
+      dailyLimitTokens: 120,
+      hardBlockOnExceed: true,
+    });
+    const messages = [{ role: 'user' as const, content: 'Hello' }];
+
+    // 1. 429 retry through createLlmClient settles initial attempt at 0, mints distinct nextAttemptId, preserves parentOperationId
+    const initialDecision = await admitBillableSend({
+      config,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      messages,
+      requestedMaxTokens: 16,
+    });
+    expect(initialDecision.allowed).toBe(true);
+    if (!initialDecision.allowed) return;
+
+    const parentOperationId = initialDecision.attemptId;
+    const preRetrySpy = vi.fn();
+    const lifecycle = createAttemptLifecycle({
+      initialAttemptId: initialDecision.attemptId,
+      parentOperationId,
+      provider,
+      messages,
+      maxOutputTokens: 16,
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      customModelPricing: {},
+      budgetConfig: config,
+      checkPreRetry: preRetrySpy,
+    });
+
+    const fetchRetry = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('rate limited', { status: 429, headers: { 'Retry-After': '0' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Recovered' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchRetry);
+
+    const res = await createLlmClient(provider).chatWithUsage(messages, {
+      maxTokens: 16,
+      attemptLifecycle: lifecycle,
+    });
+    expect(res.text).toBe('Recovered');
+    expect(preRetrySpy).toHaveBeenCalledTimes(1);
+
+    const finalAttemptId = lifecycle.getActiveAttemptId();
+    expect(finalAttemptId).not.toBe(initialDecision.attemptId);
+
+    const persisted = await persistUsage({
+      pageUrl,
+      pageTitle: 'Retry Test',
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      usage: res.usage,
+      attemptId: finalAttemptId,
+      parentOperationId,
+      isRetry: true,
+      retryAttempt: 1,
+    });
+    expect(persisted.persisted).toBe(true);
+    expect(persisted.entry.attemptId).toBe(finalAttemptId);
+    expect(persisted.entry.parentOperationId).toBe(parentOperationId);
+
+    const snapAfter429 = await getBudgetStatusSnapshot(config, pageUrl, 'priced');
+    expect(snapAfter429.dailySpentTokens).toBe(20);
+    expect(snapAfter429.activeReservationCount).toBe(0);
+
+    // 2. stream_options 422 fallback aborts cleanly BEFORE issuing second POST when concurrent spend exhausts budget
+    await resetBudgetCounter('all');
+    const fallbackDecision = await admitBillableSend({
+      config,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      messages,
+      requestedMaxTokens: 16,
+    });
+    expect(fallbackDecision.allowed).toBe(true);
+    if (!fallbackDecision.allowed) return;
+
+    const fallbackLifecycle = createAttemptLifecycle({
+      initialAttemptId: fallbackDecision.attemptId,
+      parentOperationId: fallbackDecision.attemptId,
+      provider,
+      messages,
+      maxOutputTokens: 16,
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      customModelPricing: {},
+      budgetConfig: config,
+    });
+
+    const fetchFallbackBlocked = vi.fn().mockImplementation(async () => {
+      // Simulate concurrent spend consuming budget while first POST is in-flight
+      const concurrent = await reserveBudgetAttempt({
+        attemptId: 'concurrent-burn',
+        config: makeConfig({ dailyLimitTokens: 1000 }),
+        kind: 'QUICK_TRANSLATE',
+        pageUrl,
+        reservedTokens: 80,
+        reservedUsd: 0.001,
+        pricingStatus: 'priced',
+      });
+      if (concurrent.allowed) {
+        await settleBudgetAttempt({
+          attemptId: 'concurrent-burn',
+          actualTokens: 80,
+          actualCostUsd: 0.001,
+        });
+      }
+      return new Response('unknown parameter: stream_options', { status: 422 });
+    });
+    vi.stubGlobal('fetch', fetchFallbackBlocked);
+
+    await expect(
+      createLlmClient(provider).streamChatWithUsage(messages, {
+        maxTokens: 16,
+        attemptLifecycle: fallbackLifecycle,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof AppError && err.code === 'BUDGET_EXCEEDED',
+    );
+    // Fallback POST must NEVER be sent
+    expect(fetchFallbackBlocked).toHaveBeenCalledTimes(1);
+
+    const snapAfterBlockedFallback = await getBudgetStatusSnapshot(config, pageUrl, 'priced');
+    expect(snapAfterBlockedFallback.activeReservationCount).toBe(0);
+    expect(snapAfterBlockedFallback.dailySpentTokens).toBe(80);
+
+    // 3. Aborted signal in checkPreRetry/signal throws LlmError('ABORTED') and settles prior attempt at 0
+    const abortCtrl = new AbortController();
+    const abortedAdmit = await admitBillableSend({
+      config: makeConfig({ dailyLimitTokens: 10_000 }),
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      messages,
+      requestedMaxTokens: 16,
+    });
+    expect(abortedAdmit.allowed).toBe(true);
+    if (!abortedAdmit.allowed) return;
+
+    const abortedLifecycle = createAttemptLifecycle({
+      initialAttemptId: abortedAdmit.attemptId,
+      parentOperationId: abortedAdmit.attemptId,
+      provider,
+      messages,
+      maxOutputTokens: 16,
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      budgetConfig: makeConfig({ dailyLimitTokens: 10_000 }),
+      signal: abortCtrl.signal,
+    });
+    abortCtrl.abort();
+
+    await expect(
+      abortedLifecycle.beforeRetrySend({
+        priorAttemptId: abortedAdmit.attemptId,
+        reason: 'rate_limit_429',
+        retryIndex: 1,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof LlmError && err.code === 'ABORTED');
+    const snapAfterAbortedLifecycle = await getBudgetStatusSnapshot(
+      makeConfig({ dailyLimitTokens: 10_000 }),
+      pageUrl,
+      'priced',
+    );
+    expect(snapAfterAbortedLifecycle.activeReservationCount).toBe(0);
   });
 });

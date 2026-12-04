@@ -1,3 +1,4 @@
+import type { TranslationStyle } from '../../shared/types/settings';
 import { normalizePageUrl } from '../../shared/utils/url';
 import {
   syncImmediatePrecedingBlockFreshness,
@@ -27,9 +28,33 @@ import {
   setTrackedSource,
   TEXT_UPDATE_DEBOUNCE_MS,
   TRANSLATING_PLACEHOLDER,
+  type CachedTranslationEntry,
+  type RenderTranslationState,
   type TranslatorBatchConfig,
   type TranslatorRuntimeState,
 } from './types';
+
+type CachedEntryWithProvenance = CachedTranslationEntry & {
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
+};
+
+function buildCachedRenderState(cached: CachedEntryWithProvenance): RenderTranslationState & {
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
+} {
+  return {
+    loading: false,
+    streaming: false,
+    isError: false,
+    enableHighlights: cached.markupFormat === 'v1-hl',
+    acceptanceTier: cached.acceptanceTier,
+    qualityStatus: cached.qualityStatus,
+    conciseFallback: cached.conciseFallback,
+    ...(cached.effectiveStyle ? { effectiveStyle: cached.effectiveStyle } : {}),
+    ...(cached.providerFingerprint ? { providerFingerprint: cached.providerFingerprint } : {}),
+  };
+}
 
 export interface ViewportSchedulerDeps {
   readonly state: TranslatorRuntimeState;
@@ -362,10 +387,20 @@ export class ViewportScheduler {
   }
 
   private handleSlotChange(slot: HTMLSlotElement, shadowRoot: ShadowRoot): void {
-    const { state } = this.deps;
+    const { state, renderer } = this.deps;
     if (state.mode === 'off') return;
 
     this.pruneDisconnectedBlocks();
+
+    for (const sourceEl of Array.from(renderer.getRenderedBlocks().keys())) {
+      if (
+        sourceEl.getRootNode() === shadowRoot ||
+        sourceEl.parentElement === shadowRoot.host ||
+        isComposedDescendant(shadowRoot.host, sourceEl)
+      ) {
+        renderer.syncMirroredSlotAttribute(sourceEl);
+      }
+    }
 
     for (const sourceEl of Array.from(state.sourceTextByElement.keys())) {
       if (sourceEl.getRootNode() === shadowRoot && sourceEl.contains(slot)) {
@@ -455,15 +490,7 @@ export class ViewportScheduler {
         renderer.renderTranslation(
           el,
           cached.text,
-          {
-            loading: false,
-            streaming: false,
-            isError: false,
-            enableHighlights: cached.markupFormat === 'v1-hl',
-            acceptanceTier: cached.acceptanceTier,
-            qualityStatus: cached.qualityStatus,
-            conciseFallback: cached.conciseFallback,
-          },
+          buildCachedRenderState(cached),
           state.mode,
         );
         this.clearBlockStaleFlag(el);
@@ -495,15 +522,7 @@ export class ViewportScheduler {
       renderer.renderTranslation(
         el,
         cached.text,
-        {
-          loading: false,
-          streaming: false,
-          isError: false,
-          enableHighlights: cached.markupFormat === 'v1-hl',
-          acceptanceTier: cached.acceptanceTier,
-          qualityStatus: cached.qualityStatus,
-          conciseFallback: cached.conciseFallback,
-        },
+        buildCachedRenderState(cached),
         state.mode,
       );
       this.clearBlockStaleFlag(el);
@@ -629,15 +648,7 @@ export class ViewportScheduler {
         renderer.renderTranslation(
           sourceEl,
           cached.text,
-          {
-            loading: false,
-            streaming: false,
-            isError: false,
-            enableHighlights: cached.markupFormat === 'v1-hl',
-            acceptanceTier: cached.acceptanceTier,
-            qualityStatus: cached.qualityStatus,
-            conciseFallback: cached.conciseFallback,
-          },
+          buildCachedRenderState(cached),
           state.mode,
         );
         this.clearBlockStaleFlag(sourceEl);
@@ -659,15 +670,7 @@ export class ViewportScheduler {
       renderer.renderTranslation(
         sourceEl,
         cached.text,
-        {
-          loading: false,
-          streaming: false,
-          isError: false,
-          enableHighlights: cached.markupFormat === 'v1-hl',
-          acceptanceTier: cached.acceptanceTier,
-          qualityStatus: cached.qualityStatus,
-          conciseFallback: cached.conciseFallback,
-        },
+        buildCachedRenderState(cached),
         state.mode,
       );
       this.clearBlockStaleFlag(sourceEl);
@@ -726,6 +729,7 @@ export class ViewportScheduler {
           const isDetailsOpenAttr = attrName === 'open';
           const isAriaExpandedAttr = attrName === 'aria-expanded';
           const isStyleOrClassAttr = attrName === 'style' || attrName === 'class';
+          const isSlotAttr = attrName === 'slot';
 
           // 1. Ancestor-to-descendant invalidation (plus aria-expanded sibling CSS invalidation)
           let didInvalidate = false;
@@ -748,6 +752,10 @@ export class ViewportScheduler {
             if (restoreStateChanged && state.restoreCacheOnly) {
               emitRestoreState();
             }
+          }
+
+          if (isSlotAttr && target instanceof HTMLElement && renderer.hasBlock(target)) {
+            renderer.syncMirroredSlotAttribute(target);
           }
 
           // 2. Route descendant control or inline hidden/visibility attribute mutations to tracked ancestor

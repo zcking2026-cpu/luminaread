@@ -7,10 +7,16 @@ import {
   buildSentencePuzzleMessages,
   buildWordContextMessages,
 } from '../../llm/prompts';
-import type { LlmFinishReason, RawUsage } from '../../llm/types';
+import type { LlmAttemptLifecycle, LlmFinishReason, RawUsage } from '../../llm/types';
+import type {
+  GlossaryDomain,
+  GlossaryScope,
+  UserGlossaryEntry,
+} from '../../shared/types/context';
 import type { ImitationRecord } from '../../shared/types/learning';
 import type {
   ArticleExcerptManifestItem,
+  ParsedWordPayload,
   RuntimeRequest,
   RuntimeResponse,
   StreamRequest,
@@ -20,6 +26,7 @@ import type {
 } from '../../shared/types/messages';
 import type { PublicSettings } from '../../shared/types/settings';
 import type { SentencePuzzle } from '../../shared/types/puzzle';
+import { normalizeGlossaryTerm } from '../../shared/utils/glossary';
 import {
   MAX_META_JSON_CHARS,
   parseFollowUpMeta,
@@ -29,9 +36,11 @@ import {
   parseWordAnalysis,
   splitStreamProseAndMeta,
 } from '../../shared/utils/stream-parser';
+import { normalizeLemma } from '../../shared/utils/text';
 import { MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS } from '../../shared/validation/limits';
 import { sanitizeBoundedProse } from '../../shared/validation/llm-output-schemas';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
+import { listUserGlossaryEntries } from '../../storage/glossary-repo';
 import { saveSentenceImitation, saveSentencePuzzle } from '../../storage/learning-repo';
 import { appendSentenceFollowUp, upsertSentence } from '../../storage/sentence-repo';
 import { loadPublicSettings } from '../../storage/settings-store';
@@ -201,6 +210,119 @@ function isTruncatedFinish(reason: LlmFinishReason): boolean {
   return reason !== 'stop';
 }
 
+type AdmittedBudgetWithLifecycle = {
+  attemptId: string;
+  maxOutputTokens: number;
+  attemptLifecycle?: LlmAttemptLifecycle;
+};
+
+function getAdmittedAttemptLifecycle(
+  admitted: AdmittedBudgetWithLifecycle,
+): LlmAttemptLifecycle | undefined {
+  return admitted.attemptLifecycle;
+}
+
+const GLOSSARY_SCOPE_RANK: Readonly<Record<GlossaryScope, number>> = {
+  article: 3,
+  site: 2,
+  global: 1,
+};
+
+const GLOSSARY_SCOPE_LABELS: Readonly<Record<GlossaryScope, string>> = {
+  article: '文章级',
+  site: '站点级',
+  global: '全局',
+};
+
+const GLOSSARY_DOMAIN_LABELS: Readonly<Record<GlossaryDomain, string>> = {
+  general: '通用',
+  cybersecurity: '网络安全',
+  ai_ml: '人工智能与机器学习',
+  systems_engineering: '系统工程',
+  academic: '学术研究',
+  legal_policy: '法律与合规',
+};
+
+function selectExactConfirmedGlossaryMatch(
+  rawWord: string,
+  entries: readonly UserGlossaryEntry[],
+): UserGlossaryEntry | null {
+  const glossaryTarget = normalizeGlossaryTerm(rawWord);
+  const lemmaTarget = normalizeLemma(rawWord);
+  if (!glossaryTarget && !lemmaTarget) return null;
+
+  const ranked: Array<{ entry: UserGlossaryEntry; exactMatch: boolean }> = [];
+  for (const entry of entries) {
+    if (entry.confirmed !== true) continue;
+    const entryNorm = normalizeGlossaryTerm(entry.normalizedSourceTerm || entry.sourceTerm);
+    const exactMatch =
+      glossaryTarget.length > 0 &&
+      (entry.normalizedSourceTerm === glossaryTarget || entryNorm === glossaryTarget);
+    const lemmaMatch =
+      !exactMatch &&
+      lemmaTarget.length > 0 &&
+      (entry.normalizedSourceTerm === lemmaTarget ||
+        normalizeLemma(entry.sourceTerm) === lemmaTarget);
+    if (exactMatch || lemmaMatch) {
+      ranked.push({ entry, exactMatch });
+    }
+  }
+  if (ranked.length === 0) return null;
+
+  ranked.sort((a, b) => {
+    if (a.exactMatch !== b.exactMatch) {
+      return a.exactMatch ? -1 : 1;
+    }
+    const scopeDiff = GLOSSARY_SCOPE_RANK[b.entry.scope] - GLOSSARY_SCOPE_RANK[a.entry.scope];
+    if (scopeDiff !== 0) return scopeDiff;
+    if (b.entry.updatedAt !== a.entry.updatedAt) {
+      return b.entry.updatedAt - a.entry.updatedAt;
+    }
+    return a.entry.id < b.entry.id ? -1 : a.entry.id > b.entry.id ? 1 : 0;
+  });
+
+  return ranked[0].entry;
+}
+
+function buildLocalGlossaryWordResponse(
+  rawWord: string,
+  entry: UserGlossaryEntry,
+): { prose: string; structuredWord: ParsedWordPayload } {
+  const scopeLabel = GLOSSARY_SCOPE_LABELS[entry.scope];
+  const domainLabel = GLOSSARY_DOMAIN_LABELS[entry.domain];
+  const lines = [`本地确认术语（${scopeLabel} · ${domainLabel}）：${entry.targetTranslation}`];
+  if (entry.alternatives.length > 0) {
+    lines.push(`可选译法：${entry.alternatives.join('、')}`);
+  }
+  if (entry.notes) {
+    lines.push(`说明：${entry.notes}`);
+  }
+  const prose = lines.join('\n');
+  const cleanWord = rawWord.trim();
+  const inflections =
+    cleanWord && cleanWord !== entry.sourceTerm
+      ? [entry.sourceTerm, cleanWord]
+      : [entry.sourceTerm];
+  const nuanceParts = [`来源：${scopeLabel}已确认术语 · ${domainLabel}`];
+  if (entry.notes) {
+    nuanceParts.unshift(entry.notes);
+  }
+
+  return {
+    prose,
+    structuredWord: {
+      lemma: entry.normalizedSourceTerm || normalizeLemma(entry.sourceTerm) || entry.sourceTerm,
+      displayWord: entry.sourceTerm,
+      inflections,
+      partOfSpeech: `术语（${domainLabel}）`,
+      contextMeaning: entry.targetTranslation,
+      nuanceNote: nuanceParts.join('；'),
+      otherSenses: [...entry.alternatives],
+      distractors: [],
+    },
+  };
+}
+
 function createSplitProseEmitter(safePost: StreamSessionContext['safePost']): (chunk: string) => void {
   let rawAccumulated = '';
   let lastEmittedProse = '';
@@ -235,6 +357,41 @@ export async function handleStudyStream(
         pageTitle: req.sourceTitle,
       });
 
+      if (req.selectionKind === 'concept' && !req.forceDeepExplain) {
+        const terminologyRoute = routeModelForTask(pub, 'terminology_lookup');
+        if (terminologyRoute.localFirst) {
+          const entries = await listUserGlossaryEntries({ pageUrl: pageUrl || undefined });
+          if (session.abortEarly()) return;
+          if (ctx.kind === 'content') {
+            const stale = await requireContentDocCurrent(ctx);
+            if (session.abortEarly()) return;
+            if (stale && !stale.ok) {
+              session.emitTerminal({
+                type: 'ERROR',
+                code: stale.code ?? 'STALE_DOCUMENT',
+                error: stale.error,
+              });
+              return;
+            }
+          }
+          const localMatch = selectExactConfirmedGlossaryMatch(req.word, entries);
+          if (localMatch) {
+            const { prose, structuredWord } = buildLocalGlossaryWordResponse(req.word, localMatch);
+            session.safePost({ type: 'DELTA', prose });
+            if (session.abortEarly()) return;
+            session.emitTerminal({
+              type: 'DONE',
+              payload: {
+                fullProse: prose,
+                structuredWord,
+                localGlossaryMatch: true,
+              },
+            });
+            return;
+          }
+        }
+      }
+
       const route = routeModelForTask(pub, 'complex_understanding');
       const primaryProvider = await session.resolveLiveProvider(route.slot);
       if (!primaryProvider) return;
@@ -261,6 +418,7 @@ export async function handleStudyStream(
       });
       if (!admitted) return;
 
+      const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
       const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
@@ -268,6 +426,7 @@ export async function handleStudyStream(
         signal,
         temperature: 0.3,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -289,7 +448,7 @@ export async function handleStudyStream(
         kind: 'WORD_LOOKUP',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: admitted.attemptId,
+        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
         ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -400,6 +559,7 @@ export async function handleStudyStream(
       });
       if (!admitted) return;
 
+      const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
       const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
@@ -407,6 +567,7 @@ export async function handleStudyStream(
         signal,
         temperature: 0.3,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -427,7 +588,7 @@ export async function handleStudyStream(
         kind: 'SENTENCE_DISSECT',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: admitted.attemptId,
+        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
         ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -492,11 +653,13 @@ export async function handleStudyStream(
     }
 
     case 'FOLLOW_UP': {
+      const isFreeMode = req.mode === 'free';
       if (
         ctx.kind === 'content' &&
-        (req.excerptManifest !== undefined || req.expectedPageUrl !== undefined)
+        (isFreeMode || req.excerptManifest !== undefined || req.expectedPageUrl !== undefined)
       ) {
-        const binding = await verifyContentPageBinding(ctx, req.expectedPageUrl ?? req.sourceUrl);
+        const expectedUrl = isFreeMode ? req.expectedPageUrl : (req.expectedPageUrl ?? req.sourceUrl);
+        const binding = await verifyContentPageBinding(ctx, expectedUrl);
         if (session.abortEarly()) return;
         if (!binding.ok) {
           session.emitTerminal({
@@ -526,14 +689,16 @@ export async function handleStudyStream(
 
       const messages = buildFollowUpMessages({
         mode: req.mode,
-        targetText: req.targetText,
-        paragraph: req.paragraph,
+        targetText: isFreeMode ? '' : req.targetText,
+        paragraph: isFreeMode ? '' : req.paragraph,
         sourceTitle: req.sourceTitle,
         history: req.history,
         question: req.question,
         ...(req.excerptManifest !== undefined ? { excerptManifest: req.excerptManifest } : {}),
         ...(req.outlineHeadings !== undefined ? { outlineHeadings: req.outlineHeadings } : {}),
-        ...(req.selectionKind !== undefined ? { selectionKind: req.selectionKind } : {}),
+        ...(!isFreeMode && req.selectionKind !== undefined
+          ? { selectionKind: req.selectionKind }
+          : {}),
       });
       const admitted = await session.admitBudget({
         config: pub.budgetConfig,
@@ -545,6 +710,7 @@ export async function handleStudyStream(
       });
       if (!admitted) return;
 
+      const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
       const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
@@ -552,6 +718,7 @@ export async function handleStudyStream(
         signal,
         temperature: 0.4,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -573,7 +740,7 @@ export async function handleStudyStream(
         kind: 'FOLLOW_UP',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: admitted.attemptId,
+        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -647,6 +814,7 @@ export async function handleStudyStream(
       });
       if (!admitted) return;
 
+      const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
       const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
@@ -654,6 +822,7 @@ export async function handleStudyStream(
         signal,
         temperature: 0.25,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -676,7 +845,7 @@ export async function handleStudyStream(
         kind: 'SUMMARIZE_ARTICLE',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: admitted.attemptId,
+        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -729,6 +898,7 @@ export async function handleStudyStream(
       });
       if (!admitted) return;
 
+      const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
       const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
@@ -736,6 +906,7 @@ export async function handleStudyStream(
         signal,
         temperature: 0.45,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -743,6 +914,7 @@ export async function handleStudyStream(
           finishReason = r;
         },
       });
+      const activePuzzleAttemptId = attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId;
       const puzzle = parseSentencePuzzle(raw, req.sentence.id);
       if (!puzzle) {
         const persisted = await persistUsage({
@@ -753,7 +925,7 @@ export async function handleStudyStream(
           kind: 'GENERATE_PUZZLE',
           usage,
           usageBreakdown: extractUsageBreakdown(rawUsage),
-          attemptId: admitted.attemptId,
+          attemptId: activePuzzleAttemptId,
           partialOrFailed: true,
         });
         const persistedInfo = session.setSettledUsage(persisted);
@@ -777,7 +949,7 @@ export async function handleStudyStream(
         kind: 'GENERATE_PUZZLE',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: admitted.attemptId,
+        attemptId: activePuzzleAttemptId,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedInfo = session.setSettledUsage(persisted);
@@ -830,6 +1002,7 @@ export async function handleStudyStream(
       });
       if (!admitted) return;
 
+      const attemptLifecycle = getAdmittedAttemptLifecycle(admitted);
       const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
@@ -837,6 +1010,7 @@ export async function handleStudyStream(
         signal,
         temperature: 0.4,
         maxTokens: admitted.maxOutputTokens,
+        ...(attemptLifecycle ? { attemptLifecycle } : {}),
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -858,7 +1032,7 @@ export async function handleStudyStream(
         kind: 'IMITATION_FEEDBACK',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: admitted.attemptId,
+        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedInfo = session.setSettledUsage(persisted);

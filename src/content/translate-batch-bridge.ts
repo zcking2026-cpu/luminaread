@@ -1,6 +1,19 @@
 import { openBgStream } from '../shared/messaging';
 import type { BatchProgressEventMeta } from '../shared/types/messages';
-import type { BatchUsageCallbackPayload, BilingualTranslatorOptions } from './bilingual-translator';
+import type {
+  BatchTranslateOptions,
+  BatchTranslateReturn,
+  BatchUsageCallbackPayload,
+  BilingualTranslatorOptions,
+} from './bilingual-translator';
+
+type BridgeBatchTranslateOptions = BatchTranslateOptions & {
+  navigationGeneration?: number;
+};
+
+type BridgeBatchTranslateReturn = Exclude<BatchTranslateReturn, string[]> & {
+  providerFingerprints?: Array<string | undefined>;
+};
 
 export interface TranslateBatchBridgeOptions {
   onBatchSettled?: (info: BatchUsageCallbackPayload) => void;
@@ -18,8 +31,8 @@ export function createTranslateBatchStreamBridge(
     bridgeOptions.getPageUrl ??
     (() => (typeof window !== 'undefined' ? window.location.href : ''));
 
-  return (texts, pageTitle, signal, onProgress, options) =>
-    new Promise((resolve, reject) => {
+  return (texts, pageTitle, signal, onProgress, options?: BridgeBatchTranslateOptions) =>
+    new Promise<BridgeBatchTranslateReturn>((resolve, reject) => {
       if (signal.aborted) {
         reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
         return;
@@ -65,6 +78,9 @@ export function createTranslateBatchStreamBridge(
           ...(options?.articleDomain !== undefined
             ? { articleDomain: options.articleDomain }
             : {}),
+          ...(options?.navigationGeneration !== undefined
+            ? { navigationGeneration: options.navigationGeneration }
+            : {}),
         },
         {
           onDelta() {},
@@ -86,6 +102,10 @@ export function createTranslateBatchStreamBridge(
             }
             if (ev.effectiveStyle !== undefined) {
               meta.effectiveStyle = ev.effectiveStyle;
+              hasMeta = true;
+            }
+            if (ev.providerFingerprint !== undefined) {
+              meta.providerFingerprint = ev.providerFingerprint;
               hasMeta = true;
             }
             if (ev.conciseFallback !== undefined) {
@@ -127,6 +147,13 @@ export function createTranslateBatchStreamBridge(
                 ? {
                     effectiveStyles: payload.translationEffectiveStyles.map(
                       (style) => style ?? undefined,
+                    ),
+                  }
+                : {}),
+              ...(payload.translationProviderFingerprints
+                ? {
+                    providerFingerprints: payload.translationProviderFingerprints.map(
+                      (fp) => fp ?? undefined,
                     ),
                   }
                 : {}),

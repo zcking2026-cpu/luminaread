@@ -94,4 +94,48 @@ describe('selection extractor', () => {
     expect(mixedSnap?.text).not.toContain('已收到');
     expect(mixedSnap?.paragraph).toBe('Firewall log received.');
   });
+
+  it('excludes stylesheet-hidden (.css-hidden { display: none }), closed details/dialog, and control text in live partial ranges and paragraphs without sel.toString() fallback (A3 F-003)', () => {
+    document.body.innerHTML = `
+      <style>
+        .css-hidden { display: none; }
+        .css-vis-hidden { visibility: hidden; }
+      </style>
+      <div id="css-p">Alpha prefix <span class="css-hidden">SECRET_CSS_DISPLAY</span> middle <span class="css-vis-hidden">SECRET_CSS_VIS</span> <details><summary>SummaryCue</summary><span>ClosedDetailsSecret</span></details> <dialog>ClosedDialogSecret</dialog> <button type="button">CopyBtn</button> beta suffix.</div>
+    `;
+
+    const p = document.getElementById('css-p')!;
+    const firstText = p.firstChild as Text;
+    const lastText = p.lastChild as Text;
+
+    // Partial start/end offsets across hidden stylesheet spans & controls
+    const range = document.createRange();
+    range.setStart(firstText, firstText.data.indexOf('prefix'));
+    range.setEnd(lastText, lastText.data.indexOf('beta') + 'beta'.length);
+    range.getBoundingClientRect = () =>
+      ({ top: 20, left: 20, bottom: 40, right: 200, width: 180, height: 20 } as DOMRect);
+
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    const snap = captureSelectionSnapshot(document);
+    expect(snap).not.toBeNull();
+    expect(snap?.text).toBe('prefix middle SummaryCue beta');
+    expect(snap?.text).not.toContain('SECRET_CSS_DISPLAY');
+    expect(snap?.text).not.toContain('SECRET_CSS_VIS');
+    expect(snap?.text).not.toContain('ClosedDetailsSecret');
+    expect(snap?.text).not.toContain('ClosedDialogSecret');
+    expect(snap?.text).not.toContain('CopyBtn');
+    expect(snap?.paragraph).toBe('Alpha prefix middle SummaryCue beta suffix.');
+    expect(snap?.paragraph).not.toContain('SECRET_CSS_DISPLAY');
+
+    // Selection wholly inside stylesheet-hidden span MUST return null (never fall back to sel.toString())
+    const hiddenSpan = p.querySelector('.css-hidden')!;
+    const hiddenRange = document.createRange();
+    hiddenRange.selectNodeContents(hiddenSpan);
+    sel.removeAllRanges();
+    sel.addRange(hiddenRange);
+    expect(captureSelectionSnapshot(document)).toBeNull();
+  });
 });

@@ -24,6 +24,8 @@ export const MAX_CACHE_ONLY_PAGE_ROLLUPS = 2000;
 const GLOBAL_ROLLUP_KEY = '__global__';
 const BUDGET_META_KEY = 'budgetMeta';
 const BUDGET_ATTEMPT_PREFIX = 'budgetAttempt:';
+const SETTLED_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SETTLED_BUDGET_TOMBSTONES = 200;
 
 type UsageRollupsTxStore = IDBPObjectStore<
   LuminaSchema,
@@ -380,6 +382,136 @@ async function persistUsageEntryInTx(
   }
 }
 
+export type RecordUsageAndSettleInput = Omit<UsageLogEntry, 'id' | 'createdAt'> & {
+  id?: string;
+  createdAt?: number;
+  budgetAttemptId?: string;
+  now?: number;
+};
+
+export interface RecordUsageAndSettleResult {
+  entry: UsageLogEntry;
+  settled: boolean;
+  deduplicated: boolean;
+}
+
+function getSafeNonNegativeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.round(value))
+    : 0;
+}
+
+function getSafeNonNegativeNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+async function applyBudgetSettlementTx(
+  rollupStore: UsageRollupsTxStore,
+  rec: UsageRollupRecord,
+  params: {
+    actualTokens: number;
+    actualCostUsd: number;
+    unknownOutcome: boolean;
+    now: number;
+  },
+): Promise<{ dayKey: string; resetEpoch: number; pageUrl: string }> {
+  const { now, unknownOutcome } = params;
+  await rollupStore.put({
+    ...rec,
+    budgetSettled: true,
+    budgetExpiresAt: Math.max(rec.budgetExpiresAt ?? 0, now + SETTLED_TOMBSTONE_TTL_MS),
+    lastUpdatedAt: now,
+  });
+
+  const dayKey = rec.budgetDayKey || getLocalDayKey(rec.budgetCreatedAt ?? now);
+  const resetEpoch = rec.budgetResetEpoch ?? 0;
+  const pageUrl = rec.budgetPageUrl ?? '';
+  const safeTokens = getSafeNonNegativeInt(params.actualTokens);
+  const safeUsd = getSafeNonNegativeNumber(params.actualCostUsd);
+  const reservedTokens = getSafeNonNegativeInt(rec.budgetReservedTokens);
+  const reservedUsd = getSafeNonNegativeNumber(rec.budgetReservedUsd);
+
+  const hardBudgetTokens = unknownOutcome ? Math.max(reservedTokens, safeTokens) : safeTokens;
+  const hardBudgetUsd = unknownOutcome ? Math.max(reservedUsd, safeUsd) : safeUsd;
+
+  if (hardBudgetTokens > 0 || hardBudgetUsd > 0 || unknownOutcome) {
+    await incrementBudgetCounterTx(rollupStore, {
+      key: makeBudgetDayKey(dayKey, resetEpoch),
+      scope: 'budget_day',
+      dayKey,
+      resetEpoch,
+      pageUrl: '',
+      tokens: hardBudgetTokens,
+      usd: hardBudgetUsd,
+      unknownOutcome,
+      now,
+    });
+
+    if (pageUrl !== '') {
+      await incrementBudgetCounterTx(rollupStore, {
+        key: makeBudgetPageKey(pageUrl, resetEpoch),
+        scope: 'budget_page',
+        dayKey: '',
+        resetEpoch,
+        pageUrl,
+        tokens: hardBudgetTokens,
+        usd: hardBudgetUsd,
+        unknownOutcome,
+        now,
+      });
+    }
+  }
+
+  return { dayKey, resetEpoch, pageUrl };
+}
+
+export async function recordUsageAndSettleBudgetAttempt(
+  input: RecordUsageAndSettleInput,
+  options?: { maxLogEntries?: number; maxCacheOnlyPages?: number; now?: number },
+): Promise<RecordUsageAndSettleResult> {
+  const maxLogEntries = Math.max(0, options?.maxLogEntries ?? MAX_USAGE_LOG_ENTRIES);
+  const maxCacheOnlyPages = Math.max(
+    0,
+    options?.maxCacheOnlyPages ?? MAX_CACHE_ONLY_PAGE_ROLLUPS,
+  );
+  const attemptId = (input.budgetAttemptId ?? input.attemptId)?.trim() || undefined;
+  const entry = buildSanitizedUsageLogEntry({
+    ...input,
+    ...(attemptId !== undefined ? { attemptId } : {}),
+  });
+  const now = input.now ?? options?.now ?? entry.createdAt;
+
+  const db = await getDb();
+  const tx = db.transaction(['usageLogs', 'usageRollups'], 'readwrite');
+  const logStore = tx.objectStore('usageLogs');
+  const rollupStore = tx.objectStore('usageRollups');
+
+  let attemptRec: UsageRollupRecord | undefined;
+  if (attemptId) {
+    attemptRec = await rollupStore.get(makeBudgetAttemptKey(attemptId));
+    if (attemptRec && attemptRec.scope === 'budget_attempt' && attemptRec.budgetSettled) {
+      await tx.done;
+      return { entry, settled: false, deduplicated: true };
+    }
+  }
+
+  await persistUsageEntryInTx(logStore, rollupStore, entry, maxLogEntries, maxCacheOnlyPages);
+
+  if (attemptRec && attemptRec.scope === 'budget_attempt') {
+    await applyBudgetSettlementTx(rollupStore, attemptRec, {
+      actualTokens: entry.totalTokens,
+      actualCostUsd: entry.estimatedCostUsd,
+      unknownOutcome: Boolean(entry.unknownOutcome),
+      now,
+    });
+    await tx.done;
+    return { entry, settled: true, deduplicated: false };
+  }
+
+  await tx.done;
+  return { entry, settled: false, deduplicated: false };
+}
+
 export async function recordUsageEvent(
   input: Omit<UsageLogEntry, 'id' | 'createdAt'> & { id?: string; createdAt?: number },
   options?: { maxLogEntries?: number; maxCacheOnlyPages?: number },
@@ -493,87 +625,81 @@ export async function reconcileExpiredBudgetAttemptsTx(
   logStore: UsageLogsTxStore | null,
   now: number = Date.now(),
 ): Promise<number> {
-  let reconciledCount = 0;
+  const expiredRecords: UsageRollupRecord[] = [];
+  const settledTombstones: Array<{ key: string; lastUpdatedAt: number; expiresAt: number }> = [];
   let cursor = await rollupStore.openCursor(getBudgetAttemptKeyRange());
   while (cursor) {
     const rec = cursor.value;
-    if (
-      rec.scope === 'budget_attempt' &&
-      !rec.budgetSettled &&
-      typeof rec.budgetExpiresAt === 'number' &&
-      now >= rec.budgetExpiresAt
-    ) {
-      await cursor.delete();
-      reconciledCount += 1;
-
-      const dayKey = rec.budgetDayKey || getLocalDayKey(rec.budgetCreatedAt ?? now);
-      const resetEpoch = rec.budgetResetEpoch ?? 0;
-      const pageUrl = rec.budgetPageUrl ?? '';
-      const reservedTokens =
-        typeof rec.budgetReservedTokens === 'number' && Number.isFinite(rec.budgetReservedTokens)
-          ? Math.max(0, rec.budgetReservedTokens)
-          : 0;
-      const reservedUsd =
-        typeof rec.budgetReservedUsd === 'number' && Number.isFinite(rec.budgetReservedUsd)
-          ? Math.max(0, rec.budgetReservedUsd)
-          : 0;
-
-      await incrementBudgetCounterTx(rollupStore, {
-        key: makeBudgetDayKey(dayKey, resetEpoch),
-        scope: 'budget_day',
-        dayKey,
-        resetEpoch,
-        pageUrl: '',
-        tokens: reservedTokens,
-        usd: reservedUsd,
-        unknownOutcome: true,
-        now,
-      });
-
-      if (pageUrl !== '') {
-        await incrementBudgetCounterTx(rollupStore, {
-          key: makeBudgetPageKey(pageUrl, resetEpoch),
-          scope: 'budget_page',
-          dayKey: '',
-          resetEpoch,
-          pageUrl,
-          tokens: reservedTokens,
-          usd: reservedUsd,
-          unknownOutcome: true,
-          now,
+    if (rec.scope === 'budget_attempt') {
+      if (rec.budgetSettled) {
+        settledTombstones.push({
+          key: rec.key,
+          lastUpdatedAt: rec.lastUpdatedAt,
+          expiresAt: typeof rec.budgetExpiresAt === 'number' ? rec.budgetExpiresAt : 0,
         });
-      }
-
-      if (logStore && (reservedTokens > 0 || reservedUsd > 0)) {
-        const orphanEntry = buildSanitizedUsageLogEntry({
-          pageUrl,
-          pageTitle: '',
-          model: '',
-          kind: rec.budgetKind ?? 'TRANSLATE_BATCH',
-          promptTokens: reservedTokens,
-          completionTokens: 0,
-          totalTokens: reservedTokens,
-          usageSource: 'estimated',
-          estimatedCostUsd: reservedUsd,
-          pricingStatus: rec.budgetPricingStatus ?? 'unpriced',
-          cacheHitCount: 0,
-          savedEstimatedTokens: 0,
-          partialOrFailed: true,
-          unknownOutcome: true,
-          ...(rec.budgetAttemptId ? { attemptId: rec.budgetAttemptId } : {}),
-          createdAt: now,
-        });
-        await persistUsageEntryInTx(
-          logStore,
-          rollupStore,
-          orphanEntry,
-          MAX_USAGE_LOG_ENTRIES,
-          MAX_CACHE_ONLY_PAGE_ROLLUPS,
-        );
+      } else if (typeof rec.budgetExpiresAt === 'number' && now >= rec.budgetExpiresAt) {
+        expiredRecords.push(rec);
       }
     }
     cursor = await cursor.continue();
   }
+
+  let reconciledCount = 0;
+  for (const rec of expiredRecords) {
+    const reservedTokens = getSafeNonNegativeInt(rec.budgetReservedTokens);
+    const reservedUsd = getSafeNonNegativeNumber(rec.budgetReservedUsd);
+    const pageUrl = rec.budgetPageUrl ?? '';
+
+    await applyBudgetSettlementTx(rollupStore, rec, {
+      actualTokens: reservedTokens,
+      actualCostUsd: reservedUsd,
+      unknownOutcome: true,
+      now,
+    });
+    reconciledCount += 1;
+
+    if (logStore && (reservedTokens > 0 || reservedUsd > 0)) {
+      const orphanEntry = buildSanitizedUsageLogEntry({
+        pageUrl,
+        pageTitle: '',
+        model: '',
+        kind: rec.budgetKind ?? 'TRANSLATE_BATCH',
+        promptTokens: reservedTokens,
+        completionTokens: 0,
+        totalTokens: reservedTokens,
+        usageSource: 'estimated',
+        estimatedCostUsd: reservedUsd,
+        pricingStatus: rec.budgetPricingStatus ?? 'unpriced',
+        cacheHitCount: 0,
+        savedEstimatedTokens: 0,
+        partialOrFailed: true,
+        unknownOutcome: true,
+        ...(rec.budgetAttemptId ? { attemptId: rec.budgetAttemptId } : {}),
+        createdAt: now,
+      });
+      await persistUsageEntryInTx(
+        logStore,
+        rollupStore,
+        orphanEntry,
+        MAX_USAGE_LOG_ENTRIES,
+        MAX_CACHE_ONLY_PAGE_ROLLUPS,
+      );
+    }
+  }
+
+  const totalSettled = settledTombstones.length + reconciledCount;
+  if (totalSettled > MAX_SETTLED_BUDGET_TOMBSTONES) {
+    const expiredTombstones = settledTombstones
+      .filter((t) => now >= t.expiresAt)
+      .sort((a, b) => a.lastUpdatedAt - b.lastUpdatedAt);
+    let excess = totalSettled - MAX_SETTLED_BUDGET_TOMBSTONES;
+    for (const tombstone of expiredTombstones) {
+      if (excess <= 0) break;
+      await rollupStore.delete(tombstone.key);
+      excess -= 1;
+    }
+  }
+
   return reconciledCount;
 }
 
@@ -982,44 +1108,12 @@ export async function settleBudgetAttempt(
     return { settled: false };
   }
 
-  await rollupStore.delete(key);
-
-  const dayKey = rec.budgetDayKey || getLocalDayKey(rec.budgetCreatedAt ?? now);
-  const resetEpoch = rec.budgetResetEpoch ?? 0;
-  const pageUrl = rec.budgetPageUrl ?? '';
-  const safeTokens = Number.isFinite(params.actualTokens)
-    ? Math.max(0, Math.round(params.actualTokens))
-    : 0;
-  const safeUsd = Number.isFinite(params.actualCostUsd) ? Math.max(0, params.actualCostUsd) : 0;
-  const unknownOutcome = Boolean(params.unknownOutcome);
-
-  if (safeTokens > 0 || safeUsd > 0 || unknownOutcome) {
-    await incrementBudgetCounterTx(rollupStore, {
-      key: makeBudgetDayKey(dayKey, resetEpoch),
-      scope: 'budget_day',
-      dayKey,
-      resetEpoch,
-      pageUrl: '',
-      tokens: safeTokens,
-      usd: safeUsd,
-      unknownOutcome,
-      now,
-    });
-
-    if (pageUrl !== '') {
-      await incrementBudgetCounterTx(rollupStore, {
-        key: makeBudgetPageKey(pageUrl, resetEpoch),
-        scope: 'budget_page',
-        dayKey: '',
-        resetEpoch,
-        pageUrl,
-        tokens: safeTokens,
-        usd: safeUsd,
-        unknownOutcome,
-        now,
-      });
-    }
-  }
+  const { dayKey, resetEpoch, pageUrl } = await applyBudgetSettlementTx(rollupStore, rec, {
+    actualTokens: params.actualTokens,
+    actualCostUsd: params.actualCostUsd,
+    unknownOutcome: Boolean(params.unknownOutcome),
+    now,
+  });
 
   await tx.done;
   return { settled: true, dayKey, resetEpoch, pageUrl };

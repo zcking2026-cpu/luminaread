@@ -1,5 +1,10 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { resolveModelCapabilities } from '../../src/llm/capabilities';
+import { createLlmClient } from '../../src/llm/client';
+import {
+  openAiCompatibleAdapter,
+  resetStreamOptionsDowngradeCacheForTest,
+} from '../../src/llm/adapters/openai-compatible';
 import { readSseStream, type SseFrame } from '../../src/llm/sse-reader';
 import {
   classifyAttemptFailure,
@@ -11,7 +16,13 @@ import {
   runWithResilience,
   type AttemptOutcomeClass,
 } from '../../src/llm/resilience';
-import { createHttpStatusError, LlmError } from '../../src/llm/types';
+import {
+  createHttpStatusError,
+  LlmError,
+  type LlmAttemptLifecycle,
+} from '../../src/llm/types';
+import { AppError } from '../../src/shared/errors';
+import type { ProviderConfig } from '../../src/shared/types/settings';
 import { BUILTIN_MODEL_PRICING, calculateUsageCostUsd } from '../../src/shared/utils/pricing';
 import type { ModelPrice } from '../../src/shared/types/pricing';
 
@@ -916,5 +927,191 @@ describe('calculateUsageCostUsd with TokenUsageBreakdown', () => {
     // Omitting breakdown preserves exact legacy calculation
     const legacyCost = calculateUsageCostUsd(2_000, 1_000, price);
     expect(legacyCost).toBeCloseTo((2_000 * 3.0 + 1_000 * 15.0) / 1_000_000, 10);
+  });
+});
+
+describe('per-send attemptLifecycle integration across resilience and OpenAI stream_options fallback (A1 F-002 / A2 F-002)', () => {
+  const openAiProvider: ProviderConfig = {
+    id: 'openai',
+    name: 'OpenAI',
+    type: 'openai-compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-test',
+    model: 'gpt-4o-mini',
+    stripOriginHeader: false,
+  };
+
+  beforeEach(() => {
+    resetStreamOptionsDowngradeCacheForTest();
+  });
+
+  afterEach(() => {
+    resetStreamOptionsDowngradeCacheForTest();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('awaits attemptLifecycle.beforeRetrySend before each 429/503 retry and never calls it on unknown_outcome (INV-6)', async () => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    let activeId = 'attempt-0';
+    let counter = 0;
+
+    const lifecycle: LlmAttemptLifecycle = {
+      getActiveAttemptId: () => activeId,
+      beforeRetrySend: vi.fn(async ({ priorAttemptId, reason, retryIndex }) => {
+        events.push(`beforeRetry:${priorAttemptId}:${reason}:${retryIndex}`);
+        counter += 1;
+        activeId = `attempt-${counter}`;
+        return { nextAttemptId: activeId };
+      }),
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        events.push(`fetch:${activeId}`);
+        return new Response('rate limit', { status: 429, headers: { 'Retry-After': '0' } });
+      })
+      .mockImplementationOnce(async () => {
+        events.push(`fetch:${activeId}`);
+        return new Response('overloaded', { status: 503 });
+      })
+      .mockImplementationOnce(async () => {
+        events.push(`fetch:${activeId}`);
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const promise = createLlmClient(openAiProvider).chatWithUsage(
+      [{ role: 'user', content: 'Hi' }],
+      { attemptLifecycle: lifecycle },
+    );
+
+    // Advance past 503 exponential backoff (baseBackoffMs * 2^1 = 800ms)
+    await vi.advanceTimersByTimeAsync(1_000);
+    const res = await promise;
+    expect(res.text).toBe('OK');
+    expect(lifecycle.getActiveAttemptId()).toBe('attempt-2');
+    expect(events).toEqual([
+      'fetch:attempt-0',
+      'beforeRetry:attempt-0:rate_limit_429:1',
+      'fetch:attempt-1',
+      'beforeRetry:attempt-1:service_unavailable_503:2',
+      'fetch:attempt-2',
+    ]);
+
+    // INV-6: 504 unknown_outcome never retries and never invokes beforeRetrySend
+    const beforeRetrySpy = vi.fn();
+    const unkLifecycle: LlmAttemptLifecycle = {
+      getActiveAttemptId: () => 'unk-0',
+      beforeRetrySend: beforeRetrySpy,
+    };
+    fetchMock.mockResolvedValueOnce(new Response('gateway timeout', { status: 504 }));
+    await expect(
+      createLlmClient(openAiProvider).chatWithUsage([{ role: 'user', content: 'Hi' }], {
+        attemptLifecycle: unkLifecycle,
+      }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_ERROR', unknownOutcome: true });
+    expect(beforeRetrySpy).not.toHaveBeenCalled();
+  });
+
+  it('awaits attemptLifecycle.beforeRetrySend before OpenAI 400/422 stream_options fallback and aborts without second POST on pre-retry error', async () => {
+    const events: string[] = [];
+    let activeId = 'so-0';
+    const lifecycle: LlmAttemptLifecycle = {
+      getActiveAttemptId: () => activeId,
+      beforeRetrySend: vi.fn(async ({ priorAttemptId, reason, retryIndex }) => {
+        events.push(`beforeRetry:${priorAttemptId}:${reason}:${retryIndex}`);
+        activeId = 'so-1';
+        return { nextAttemptId: activeId };
+      }),
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        events.push(`fetch:${activeId}`);
+        return new Response('unknown parameter: stream_options', { status: 400 });
+      })
+      .mockImplementationOnce(async () => {
+        events.push(`fetch:${activeId}`);
+        return makeChunkedSseResponse([
+          'data: {"choices":[{"delta":{"content":"Fallback OK"},"finish_reason":"stop"}]}\n\n',
+          'data: [DONE]\n\n',
+        ]);
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const streamRes = await createLlmClient(openAiProvider).streamChatWithUsage(
+      [{ role: 'user', content: 'Hello' }],
+      { attemptLifecycle: lifecycle },
+    );
+    expect(streamRes.text).toBe('Fallback OK');
+    expect(lifecycle.getActiveAttemptId()).toBe('so-1');
+    expect(events).toEqual([
+      'fetch:so-0',
+      'beforeRetry:so-0:stream_options_fallback:1',
+      'fetch:so-1',
+    ]);
+
+    // If beforeRetrySend throws BUDGET_EXCEEDED on 422 fallback, second POST must NOT run and code is preserved
+    resetStreamOptionsDowngradeCacheForTest();
+    const budgetRejectLifecycle: LlmAttemptLifecycle = {
+      getActiveAttemptId: () => 'so-reject-0',
+      beforeRetrySend: vi.fn(async () => {
+        throw new AppError('BUDGET_EXCEEDED', '预算不足');
+      }),
+    };
+    const fetchRejectMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('unsupported parameter: stream_options', { status: 422 }));
+    vi.stubGlobal('fetch', fetchRejectMock);
+
+    await expect(
+      createLlmClient(openAiProvider).streamChatWithUsage([{ role: 'user', content: 'Hello' }], {
+        attemptLifecycle: budgetRejectLifecycle,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof AppError && err.code === 'BUDGET_EXCEEDED',
+    );
+    expect(fetchRejectMock).toHaveBeenCalledTimes(1);
+
+    // Direct adapter invocation also invokes beforeRetrySend with reason 'stream_options_fallback'
+    resetStreamOptionsDowngradeCacheForTest();
+    const directLifecycle: LlmAttemptLifecycle = {
+      getActiveAttemptId: () => 'direct-0',
+      beforeRetrySend: vi.fn(async () => ({ nextAttemptId: 'direct-1' })),
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response('unknown parameter: stream_options', { status: 400 }))
+        .mockResolvedValueOnce(
+          makeChunkedSseResponse([
+            'data: {"choices":[{"delta":{"content":"Direct OK"},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ]),
+        ),
+    );
+    const directText = await openAiCompatibleAdapter.streamChat(
+      openAiProvider,
+      [{ role: 'user', content: 'Hi' }],
+      { attemptLifecycle: directLifecycle },
+    );
+    expect(directText).toBe('Direct OK');
+    expect(directLifecycle.beforeRetrySend).toHaveBeenCalledWith({
+      priorAttemptId: 'direct-0',
+      reason: 'stream_options_fallback',
+      retryIndex: 1,
+    });
   });
 });

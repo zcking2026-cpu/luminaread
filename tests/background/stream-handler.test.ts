@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
-import { resetSettingsStoreForTest, saveSettings } from '../../src/storage/settings-store';
+import {
+  makePublicProviderFingerprint,
+  resetSettingsStoreForTest,
+  saveSettings,
+} from '../../src/storage/settings-store';
 import { attachStreamPort } from '../../src/background/stream-handler';
+import { resetInferredRevisionRegistryForTest } from '../../src/background/batch-cache';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
 import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
 import { getConcurrencySnapshot, resetConcurrencyForTest } from '../../src/background/concurrency';
@@ -102,6 +107,7 @@ describe('background stream-handler', () => {
     resetConcurrencyForTest();
     resetRouterStateForTest();
     resetDnrStateForTest();
+    resetInferredRevisionRegistryForTest();
     vi.stubGlobal('chrome', {
       runtime: {
         id: EXT_ID,
@@ -912,8 +918,8 @@ describe('background stream-handler', () => {
       ),
     );
 
-    const origImpl = usageRepo.recordUsageEvent;
-    const recordSpy = vi.spyOn(usageRepo, 'recordUsageEvent');
+    const origImpl = usageRepo.recordUsageAndSettleBudgetAttempt;
+    const recordSpy = vi.spyOn(usageRepo, 'recordUsageAndSettleBudgetAttempt');
     let recordResolvedBeforeDone = false;
     try {
       recordSpy.mockImplementation(async (...args) => {
@@ -2949,5 +2955,279 @@ describe('background stream-handler', () => {
       commitAtomicSpy.mockRestore();
       createClientSpy.mockRestore();
     }
+  });
+
+  it('unifies TRANSLATE_BATCH RPC acceptance across all-hit legacy cache and multi-section provisional/failed outputs while emitting public providerFingerprint on streams (A1 F-004, A1 F-009)', async () => {
+    const { getDb } = await import('../../src/storage/db');
+    const db = await getDb();
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const baseFp = makeProviderFingerprint(provider);
+    const expectedPublicFp = makePublicProviderFingerprint(provider);
+
+    // 1. All-hit legacy IDB cache path in TRANSLATE_BATCH RPC runs evaluateCachedBatchHits:
+    //    preserves legacy_revalidated_ok and degraded legacy_flagged text + metadata with 0 LLM calls.
+    const cachePageUrl = 'https://example.com/rpc-all-hit-legacy';
+    const cleanSrc = 'Review the release notes carefully before upgrading.';
+    const degradedSrc = 'Connect to 192.168.10.25:9443 and never disable verification.';
+    const cleanKey = makeLegacyCacheKey(baseFp, cleanSrc);
+    const degradedKey = makeLegacyCacheKey(baseFp, degradedSrc);
+
+    await db.put('translationCache', {
+      key: cleanKey,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: cleanSrc,
+      translation: '升级前请仔细阅读发布说明。',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('translationCache', {
+      key: degradedKey,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: degradedSrc,
+      translation: '连接到服务器并禁用验证。',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('pageTranslationStates', {
+      pageUrl: cachePageUrl,
+      pageTitle: 'RPC All Hit',
+      mode: 'bilingual',
+      providerFingerprint: baseFp,
+      model: provider.model,
+      cacheEpoch: 1,
+      cachedKeys: [cleanKey, degradedKey],
+      pageOverrides: {},
+      updatedAt: 100,
+    });
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const allHitRpcRes = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: [cleanSrc, degradedSrc],
+        pageTitle: 'RPC All Hit',
+        pageUrl: cachePageUrl,
+      },
+      defaultStudySender,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(allHitRpcRes).toEqual({
+      ok: true,
+      data: {
+        translations: ['升级前请仔细阅读发布说明。', '连接到服务器并禁用验证。'],
+        acceptanceTiers: ['legacy_revalidated_ok', 'legacy_flagged'],
+        qualityStatuses: ['semantic_unverified', 'potential_ambiguity'],
+        effectiveStyles: ['standard', 'standard'],
+        providerFingerprints: [expectedPublicFp, expectedPublicFp],
+      },
+    });
+    expect(JSON.stringify(allHitRpcRes)).not.toContain(provider.baseUrl);
+
+    // 2. Multi-section live RPC excludes provisional (positional_json) and failed compatibility strings ('')
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '["位置一", "位置二"]' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 15, completion_tokens: 8, total_tokens: 23 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const provisionalRpcRes = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['First plain line.', 'Second plain line.'],
+        pageTitle: 'RPC Positional',
+        pageUrl: 'https://example.com/rpc-positional-stripped',
+      },
+      defaultStudySender,
+    );
+    expect(provisionalRpcRes).toEqual({
+      ok: true,
+      data: {
+        translations: ['', ''],
+        acceptanceTiers: ['provisional', 'provisional'],
+        qualityStatuses: ['potential_ambiguity', 'potential_ambiguity'],
+        effectiveStyles: ['standard', 'standard'],
+        providerFingerprints: [expectedPublicFp, expectedPublicFp],
+      },
+    });
+
+    // Failed omission beyond bounded recovery threshold (2 of 3 sections missing -> 0 recovery calls)
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '<<<P1>>>\n第一段完整译文。' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 15, completion_tokens: 8, total_tokens: 23 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const partialFailedRpcRes = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['First paragraph.', 'Second paragraph.', 'Third paragraph.'],
+        pageTitle: 'RPC Partial Failed',
+        pageUrl: 'https://example.com/rpc-partial-failed',
+      },
+      defaultStudySender,
+    );
+    expect(partialFailedRpcRes).toEqual({
+      ok: true,
+      data: {
+        translations: ['第一段完整译文。', '', ''],
+        acceptanceTiers: ['accepted', 'failed', 'failed'],
+        qualityStatuses: ['structure_passed', 'failed', 'failed'],
+        effectiveStyles: ['standard', 'standard', 'standard'],
+        providerFingerprints: [expectedPublicFp, undefined, undefined],
+      },
+    });
+
+    // 3. Streaming TRANSLATE_BATCH emits opaque providerFingerprint on BATCH_PROGRESS & DONE
+    const encoder = new TextEncoder();
+    const sseStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              choices: [{ delta: { content: '<<<P1>>>\n流式首段。\n<<<P2>>>\n流式次段。' } }],
+            })}\n\n`,
+          ),
+        );
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              choices: [{ delta: {}, finish_reason: 'stop' }],
+              usage: { prompt_tokens: 20, completion_tokens: 12, total_tokens: 32 },
+            })}\n\n`,
+          ),
+        );
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(sseStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    );
+    const streamPort = createMockPort();
+    attachStreamPort(streamPort.port);
+    streamPort.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Stream paragraph one.', 'Stream paragraph two.'],
+      pageTitle: 'Stream Provenance',
+      pageUrl: 'https://example.com/stream-provenance',
+    });
+    await vi.waitFor(() => expect(streamPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+
+    const finalProgressEvents = streamPort.posted.filter(
+      (e): e is Extract<StreamEvent, { type: 'BATCH_PROGRESS' }> =>
+        e.type === 'BATCH_PROGRESS' && e.done === true,
+    );
+    expect(finalProgressEvents).toHaveLength(2);
+    expect(finalProgressEvents[0]?.providerFingerprint).toBe(expectedPublicFp);
+    expect(finalProgressEvents[1]?.providerFingerprint).toBe(expectedPublicFp);
+
+    const streamDone = streamPort.posted.find((e) => e.type === 'DONE') as Extract<
+      StreamEvent,
+      { type: 'DONE' }
+    >;
+    expect(streamDone.payload.translationProviderFingerprints).toEqual([
+      expectedPublicFp,
+      expectedPublicFp,
+    ]);
+  });
+
+  it('enforces page binding and strips standalone targetText/paragraph in FOLLOW_UP mode: free (A3 F-004)', async () => {
+    const pageUrl = 'https://example.com/free-mode-article';
+    await recordActiveDocument(1, { documentId: 'doc-free-1', url: pageUrl });
+    const contentSender = makeContentSender(pageUrl, 1, 'doc-free-1');
+
+    const encoder = new TextEncoder();
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [{ delta: { content: '基于文章摘录的自由追问回答。' } }],
+              })}\n\n`,
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [{ delta: {}, finish_reason: 'stop' }],
+                usage: { prompt_tokens: 18, completion_tokens: 12, total_tokens: 30 },
+              })}\n\n`,
+            ),
+          );
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Content sender omitting expectedPageUrl in free mode MUST be rejected with PAGE_MISMATCH (0 LLM calls)
+    const missingBindPort = createMockPort(contentSender);
+    attachStreamPort(missingBindPort.port);
+    missingBindPort.emitMessage({
+      kind: 'FOLLOW_UP',
+      mode: 'free',
+      targetText: 'SHOULD_NOT_SEND',
+      paragraph: 'SHOULD_NOT_SEND_PARAGRAPH',
+      sourceTitle: 'Free Mode Article',
+      sourceUrl: pageUrl,
+      excerptManifest: [
+        { excerptId: 'ex-1', blockId: 'blk-1', text: 'Grounded excerpt body text.', sourceRevision: 1 },
+      ],
+      history: [],
+      question: '这篇文章的核心论点是什么？',
+    });
+    await vi.waitFor(() => expect(missingBindPort.posted.some((e) => e.type === 'ERROR')).toBe(true));
+    expect(missingBindPort.posted[0]).toMatchObject({ type: 'ERROR', code: 'PAGE_MISMATCH' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. With expectedPageUrl present, standalone targetText and paragraph MUST be ignored/stripped
+    //    so excerptManifest serves as the sole DOM body text source!
+    const validPort = createMockPort(contentSender);
+    attachStreamPort(validPort.port);
+    validPort.emitMessage({
+      kind: 'FOLLOW_UP',
+      mode: 'free',
+      targetText: 'INJECTED_STANDALONE_TARGET_SHOULD_BE_STRIPPED',
+      paragraph: 'INJECTED_STANDALONE_PARAGRAPH_SHOULD_BE_STRIPPED',
+      sourceTitle: 'Free Mode Article',
+      sourceUrl: pageUrl,
+      expectedPageUrl: pageUrl,
+      selectionKind: 'concept',
+      outlineHeadings: ['1. Intro'],
+      excerptManifest: [
+        {
+          excerptId: 'ex-1',
+          blockId: 'blk-1',
+          text: 'AUTHORITATIVE_EXCERPT_MANIFEST_TEXT',
+          sourceRevision: 1,
+        },
+      ],
+      history: [],
+      question: '请根据文章摘录总结要点。',
+    });
+    await vi.waitFor(() => expect(validPort.posted.some((e) => e.type === 'DONE')).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const requestBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const serializedMessages = JSON.stringify(requestBody.messages);
+    expect(serializedMessages).toContain('AUTHORITATIVE_EXCERPT_MANIFEST_TEXT');
+    expect(serializedMessages).not.toContain('INJECTED_STANDALONE_TARGET_SHOULD_BE_STRIPPED');
+    expect(serializedMessages).not.toContain('INJECTED_STANDALONE_PARAGRAPH_SHOULD_BE_STRIPPED');
   });
 });

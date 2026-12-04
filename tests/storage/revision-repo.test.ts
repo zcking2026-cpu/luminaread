@@ -22,6 +22,7 @@ import {
   listAllRevisions,
   listErrorReports,
   listPageRevisions,
+  rebindTranslationRevision,
   upsertTranslationRevision,
 } from '../../src/storage/revision-repo';
 import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
@@ -245,6 +246,200 @@ describe('revision-repo (IDB v5 translationRevisions & translationErrorReports)'
     expect(await deleteErrorReport(r1.id)).toBe(false);
     expect(await listErrorReports()).toHaveLength(1);
   });
+
+  it('A2 F-005: sanitized export redacts private/LAN/IP hosts, scrubs model & qualityStatus, preserves valid fp:<hex> and redacts invalid providerFingerprint', async () => {
+    const validFp32 = 'fp:0123456789abcdef0123456789abcdef';
+    const validFp16 = 'fp:abcdef0123456789';
+
+    const lanReport = await createErrorReport(
+      {
+        pageUrl: 'http://192.168.1.50/secret?token=abc',
+        pageTitle: 'LAN Console',
+        style: 'standard',
+        category: 'semantic_mistranslation',
+        sourceText: 'Restart gateway.',
+        translatedText: '重启网关。',
+        model: 'custom-gpt-sk-live1234567890abcd-192.168.1.50',
+        providerFingerprint: validFp32,
+        qualityStatus: 'status-for-ops@corp.example-Bearer eyJhbGciOiJIUzI1NiJ9',
+      },
+      7000,
+    );
+
+    const loopbackReport = await createErrorReport(
+      {
+        pageUrl: 'http://127.0.0.1:8080/a',
+        pageTitle: 'Local Dev',
+        style: 'concise',
+        category: 'fact_or_number_loss',
+        sourceText: 'Check local server.',
+        translatedText: '检查本地服务。',
+        model: 'local-10.0.0.5',
+        providerFingerprint: 'fp:secret-token',
+        qualityStatus: 'legacy_172.16.0.9',
+      },
+      7100,
+    );
+
+    const ipv6Report = await createErrorReport(
+      {
+        pageUrl: 'http://[::1]:3000/private',
+        pageTitle: 'IPv6 Loopback',
+        style: 'standard',
+        category: 'omission_or_truncation',
+        sourceText: 'Check IPv6.',
+        translatedText: '检查 IPv6。',
+        model: 'gpt-4o-mini',
+        providerFingerprint: validFp16,
+      },
+      7200,
+    );
+
+    const metadataReport = await createErrorReport(
+      {
+        pageUrl: 'http://169.254.169.254/latest/meta-data',
+        pageTitle: 'Metadata',
+        style: 'standard',
+        category: 'omission_or_truncation',
+        sourceText: 'Metadata probe.',
+        translatedText: '元数据探测。',
+        model: 'gpt-4o-mini',
+        providerFingerprint: 'openai-compatible|http://192.168.1.50/v1|gpt-4o-mini',
+      },
+      7300,
+    );
+
+    const bundle = await exportErrorReports(true, 8000);
+    const byId = new Map(bundle.reports.map((r) => [r.id, r]));
+
+    const cleanLan = byId.get(lanReport.id)!;
+    expect(cleanLan.pageUrl).toBe('[private-host]/[redacted]');
+    expect(cleanLan.pageUrl).not.toContain('192.168.1.50');
+    expect(cleanLan.model).not.toContain('sk-live1234567890abcd');
+    expect(cleanLan.model).not.toContain('192.168.1.50');
+    expect(cleanLan.model).toContain('[SECRET]');
+    expect(cleanLan.model).toContain('[IP]');
+    expect(cleanLan.qualityStatus).not.toContain('ops@corp.example');
+    expect(cleanLan.qualityStatus).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(cleanLan.qualityStatus).toContain('[EMAIL]');
+    expect(cleanLan.qualityStatus).toContain('[SECRET]');
+    expect(cleanLan.providerFingerprint).toBe(validFp32);
+
+    const cleanLoopback = byId.get(loopbackReport.id)!;
+    expect(cleanLoopback.pageUrl).toBe('[private-host]/[redacted]');
+    expect(cleanLoopback.pageUrl).not.toContain('127.0.0.1');
+    expect(cleanLoopback.pageUrl).not.toContain('8080');
+    expect(cleanLoopback.model).toContain('[IP]');
+    expect(cleanLoopback.model).not.toContain('10.0.0.5');
+    expect(cleanLoopback.qualityStatus).toContain('[IP]');
+    expect(cleanLoopback.qualityStatus).not.toContain('172.16.0.9');
+    expect(cleanLoopback.providerFingerprint).toBe('[redacted-fp]');
+
+    const cleanIpv6 = byId.get(ipv6Report.id)!;
+    expect(cleanIpv6.pageUrl).toBe('[private-host]/[redacted]');
+    expect(cleanIpv6.providerFingerprint).toBe(validFp16);
+
+    const cleanMeta = byId.get(metadataReport.id)!;
+    expect(cleanMeta.pageUrl).toBe('[private-host]/[redacted]');
+    expect(cleanMeta.providerFingerprint).toBe('[redacted-fp]');
+  });
+
+  it('A3 F-007: rebindTranslationRevision moves a revision atomically and rejects occupied destination with CONFLICT leaving both untouched', async () => {
+    const pageUrl = 'https://docs.example.com/rebind-article';
+    const [blkA, blkB, blkC] = buildOccurrenceDescriptors([
+      { id: 'a', sectionPath: 'Sec', tagName: 'p', sourceText: 'First paragraph text.' },
+      { id: 'b', sectionPath: 'Sec', tagName: 'p', sourceText: 'Second paragraph text.' },
+      { id: 'c', sectionPath: 'Sec', tagName: 'p', sourceText: 'Third paragraph text.' },
+    ]);
+
+    const revA = await upsertTranslationRevision(
+      {
+        pageUrl,
+        style: 'standard',
+        ...blkA.descriptor,
+        originalTranslation: '第一段原译文。',
+        revisedTranslation: '第一段人工修订。',
+        note: '保留备注',
+      },
+      1000,
+    );
+
+    const revB = await upsertTranslationRevision(
+      {
+        pageUrl,
+        style: 'standard',
+        ...blkB.descriptor,
+        originalTranslation: '第二段原译文。',
+        revisedTranslation: '第二段既有修订。',
+      },
+      1500,
+    );
+
+    // 1. Rebinding revA onto occupied blkB -> CONFLICT, leaving BOTH revA and revB untouched
+    const conflictRes = await rebindTranslationRevision(
+      {
+        sourceRevisionId: revA.id,
+        pageUrl,
+        style: 'standard',
+        targetDescriptor: blkB.descriptor,
+      },
+      2000,
+    );
+    expect(conflictRes).toMatchObject({ ok: false, code: 'CONFLICT' });
+    expect(await getTranslationRevisionById(revA.id)).toEqual(revA);
+    expect(await getTranslationRevisionById(revB.id)).toEqual(revB);
+
+    // 2. Cross-page rebind -> FORBIDDEN
+    const crossPageRes = await rebindTranslationRevision(
+      {
+        sourceRevisionId: revA.id,
+        pageUrl: 'https://other.example.com/foreign',
+        style: 'standard',
+        targetDescriptor: blkC.descriptor,
+      },
+      2100,
+    );
+    expect(crossPageRes).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+    expect(await getTranslationRevisionById(revA.id)).toEqual(revA);
+
+    // 3. Missing source -> NOT_FOUND
+    const missingRes = await rebindTranslationRevision(
+      {
+        sourceRevisionId: 'rev:missing',
+        pageUrl,
+        style: 'standard',
+        targetDescriptor: blkC.descriptor,
+      },
+      2200,
+    );
+    expect(missingRes).toMatchObject({ ok: false, code: 'NOT_FOUND' });
+
+    // 4. Rebinding revA onto unoccupied blkC -> atomic move (old deleted, new created, revisedTranslation/note/createdAt preserved)
+    const okRes = await rebindTranslationRevision(
+      {
+        sourceRevisionId: revA.id,
+        pageUrl,
+        style: 'standard',
+        targetDescriptor: blkC.descriptor,
+      },
+      3000,
+    );
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.record.id).not.toBe(revA.id);
+      expect(okRes.record.occurrenceKey).toBe(blkC.descriptor.occurrenceKey);
+      expect(okRes.record.anchorContextHash).toBe(blkC.descriptor.anchorContextHash);
+      expect(okRes.record.sourceText).toBe(blkC.descriptor.sourceText);
+      expect(okRes.record.originalTranslation).toBe('第一段原译文。');
+      expect(okRes.record.revisedTranslation).toBe('第一段人工修订。');
+      expect(okRes.record.note).toBe('保留备注');
+      expect(okRes.record.createdAt).toBe(1000);
+      expect(okRes.record.updatedAt).toBe(3000);
+      expect(await getTranslationRevisionById(revA.id)).toBeNull();
+      expect(await getTranslationRevisionById(okRes.record.id)).toEqual(okRes.record);
+    }
+    expect(await listPageRevisions(pageUrl)).toHaveLength(2);
+  });
 });
 
 describe('feedback-service security boundaries via handleRuntimeMessage (router.ts)', () => {
@@ -361,6 +556,125 @@ describe('feedback-service security boundaries via handleRuntimeMessage (router.
       contentA,
     );
     expect(ownDelete).toEqual({ ok: true, data: true });
+  });
+
+  it('enforces page scope & conflict atomicity on REBIND_TRANSLATION_REVISION RPC', async () => {
+    const contentA = makeContentSender('https://docs.example.com/article', 10, 'doc-a');
+    const [b0, b1, b2] = buildOccurrenceDescriptors([
+      { id: 'b0', sectionPath: 'Guide', tagName: 'p', sourceText: 'Paragraph one.' },
+      { id: 'b1', sectionPath: 'Guide', tagName: 'p', sourceText: 'Paragraph two.' },
+      { id: 'b2', sectionPath: 'Guide', tagName: 'p', sourceText: 'Paragraph three.' },
+    ]);
+
+    const saved0 = await handleRuntimeMessage(
+      {
+        type: 'UPSERT_TRANSLATION_REVISION',
+        input: {
+          pageUrl: 'https://docs.example.com/article',
+          style: 'standard',
+          ...b0.descriptor,
+          originalTranslation: '第一段原译。',
+          revisedTranslation: '第一段人工修订。',
+        },
+      },
+      contentA,
+    );
+    expect(saved0.ok).toBe(true);
+    const rev0 = (saved0 as { ok: true; data: TranslationRevisionRecord }).data;
+
+    const saved1 = await handleRuntimeMessage(
+      {
+        type: 'UPSERT_TRANSLATION_REVISION',
+        input: {
+          pageUrl: 'https://docs.example.com/article',
+          style: 'standard',
+          ...b1.descriptor,
+          originalTranslation: '第二段原译。',
+          revisedTranslation: '第二段人工修订。',
+        },
+      },
+      contentA,
+    );
+    expect(saved1.ok).toBe(true);
+
+    // Seed a foreign revision from study surface
+    const foreignSaved = await handleRuntimeMessage(
+      {
+        type: 'UPSERT_TRANSLATION_REVISION',
+        input: makeSampleRevisionInput({ pageUrl: 'https://foreign.example.com/secret' }),
+      },
+      studySender,
+    );
+    const foreignRev = (foreignSaved as { ok: true; data: TranslationRevisionRecord }).data;
+
+    // Cross-page pageUrl -> FORBIDDEN
+    expect(
+      await handleRuntimeMessage(
+        {
+          type: 'REBIND_TRANSLATION_REVISION',
+          input: {
+            sourceRevisionId: rev0.id,
+            pageUrl: 'https://evil.example.com/other',
+            style: 'standard',
+            targetDescriptor: b2.descriptor,
+          },
+        },
+        contentA,
+      ),
+    ).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // Own pageUrl but foreign sourceRevisionId -> FORBIDDEN
+    expect(
+      await handleRuntimeMessage(
+        {
+          type: 'REBIND_TRANSLATION_REVISION',
+          input: {
+            sourceRevisionId: foreignRev.id,
+            pageUrl: 'https://docs.example.com/article',
+            style: 'standard',
+            targetDescriptor: b2.descriptor,
+          },
+        },
+        contentA,
+      ),
+    ).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    // Rebind onto occupied b1 -> CONFLICT
+    expect(
+      await handleRuntimeMessage(
+        {
+          type: 'REBIND_TRANSLATION_REVISION',
+          input: {
+            sourceRevisionId: rev0.id,
+            pageUrl: 'https://docs.example.com/article',
+            style: 'standard',
+            targetDescriptor: b1.descriptor,
+          },
+        },
+        contentA,
+      ),
+    ).toMatchObject({ ok: false, code: 'CONFLICT' });
+
+    // Rebind onto free b2 -> succeeds atomically
+    const rebound = await handleRuntimeMessage(
+      {
+        type: 'REBIND_TRANSLATION_REVISION',
+        input: {
+          sourceRevisionId: rev0.id,
+          pageUrl: 'https://docs.example.com/article',
+          style: 'standard',
+          targetDescriptor: b2.descriptor,
+        },
+      },
+      contentA,
+    );
+    expect(rebound.ok).toBe(true);
+    if (rebound.ok) {
+      const rec = rebound.data as TranslationRevisionRecord;
+      expect(rec.occurrenceKey).toBe(b2.descriptor.occurrenceKey);
+      expect(rec.revisedTranslation).toBe('第一段人工修订。');
+    }
+    expect(await getTranslationRevisionById(rev0.id)).toBeNull();
   });
 
   it('blocks untrusted/content scripts from LIST_ERROR_REPORTS, DELETE_ERROR_REPORT, and EXPORT_ERROR_REPORTS while allowing scoped CREATE_ERROR_REPORT', async () => {
@@ -523,6 +837,82 @@ describe('feedback-service security boundaries via handleRuntimeMessage (router.
         outlineHeadings: ['x'.repeat(161)],
         history: [],
         question: 'Heading too long',
+      }).ok,
+    ).toBe(false);
+
+    // REBIND_TRANSLATION_REVISION schema validation
+    const [targetItem] = buildOccurrenceDescriptors([
+      { id: 't0', sectionPath: 'Sec', tagName: 'p', sourceText: 'Rebind target.' },
+    ]);
+    expect(
+      validateRuntimeRequest({
+        type: 'REBIND_TRANSLATION_REVISION',
+        input: {
+          sourceRevisionId: 'rev:abc',
+          pageUrl: 'https://docs.example.com/article',
+          style: 'standard',
+          targetDescriptor: targetItem.descriptor,
+        },
+      }).ok,
+    ).toBe(true);
+    expect(
+      validateRuntimeRequest({
+        type: 'REBIND_TRANSLATION_REVISION',
+        input: {
+          sourceRevisionId: 'rev:abc',
+          pageUrl: 'https://docs.example.com/article',
+          style: 'standard',
+          targetDescriptor: {
+            ...targetItem.descriptor,
+            duplicateOccurrenceIndex: 1,
+            duplicateGroupSize: 1,
+          },
+        },
+      }).ok,
+    ).toBe(false);
+
+    // WORD_LOOKUP forceDeepExplain & TRANSLATE_BATCH navigationGeneration
+    const wordLookupValid = validateStreamRequest({
+      kind: 'WORD_LOOKUP',
+      word: 'idempotent',
+      sentence: 'This call is idempotent.',
+      paragraph: 'This call is idempotent.',
+      sourceUrl: 'https://docs.example.com/a',
+      sourceTitle: 'Docs',
+      forceDeepExplain: true,
+    });
+    expect(wordLookupValid.ok).toBe(true);
+    if (wordLookupValid.ok && wordLookupValid.value.kind === 'WORD_LOOKUP') {
+      expect(wordLookupValid.value.forceDeepExplain).toBe(true);
+    }
+    expect(
+      validateStreamRequest({
+        kind: 'WORD_LOOKUP',
+        word: 'idempotent',
+        sentence: 'This call is idempotent.',
+        paragraph: 'This call is idempotent.',
+        sourceUrl: 'https://docs.example.com/a',
+        sourceTitle: 'Docs',
+        forceDeepExplain: 'yes',
+      }).ok,
+    ).toBe(false);
+
+    const batchValid = validateStreamRequest({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Hello world.'],
+      pageTitle: 'Docs',
+      navigationGeneration: 4,
+    });
+    expect(batchValid.ok).toBe(true);
+    if (batchValid.ok && batchValid.value.kind === 'TRANSLATE_BATCH') {
+      expect(batchValid.value.navigationGeneration).toBe(4);
+    }
+    expect(
+      validateStreamRequest({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Hello world.'],
+        pageTitle: 'Docs',
+        navigationGeneration: -1,
       }).ok,
     ).toBe(false);
   });

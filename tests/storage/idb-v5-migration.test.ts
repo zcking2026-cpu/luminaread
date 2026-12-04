@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deleteDB, openDB, unwrap, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
   TranslationErrorReportRecord,
@@ -669,11 +669,123 @@ describe('IndexedDB v1/v2/v3/v4 -> v5 pure incremental upgrade & F-013 forward-f
     expect(indexedSentByDedupe).toEqual([sentItem]);
   });
 
-  it('F-013 forward-fix hotfix drill: keeps DB_VERSION = 5 with zero downgrade failure and preserves all v1-v5 records across hotfix reopen', async () => {
-    const db = await getDb();
-    expect(db.version).toBe(5);
+  it('F-013 / A2 F-007 production forward-fix drill: upgrades populated v4 -> v5 via getDb(), writes v5 records, reopens via fresh production getDb() with v5 features disabled, and preserves legacy CRUD + v5 readability', async () => {
+    await deleteDB(DB_NAME);
+    const v4 = await openDB<LegacyV4Schema>(DB_NAME, 4, {
+      upgrade(db) {
+        createLegacyStores(unwrap(db), 4);
+      },
+    });
 
-    const w = makeWord('w-hotfix', 'durable');
+    const drillUrl = 'https://docs.example.com/forward-fix-drill';
+    const legacyWord = makeWord('w-drill-v4', 'durable');
+    const legacySentence = makeSentence('s-drill-v4');
+    const legacyCacheEntry: TranslationCacheEntry = {
+      key: 'openai-compatible|https://api.example.com/v1|gpt-4o-mini:17:deadbeef',
+      model: 'gpt-4o-mini',
+      providerFingerprint: 'openai-compatible|https://api.example.com/v1|gpt-4o-mini',
+      sourceText: 'Durable v4 cache.',
+      translation: '持久化的 v4 缓存。',
+      createdAt: 1_700_000_000_000,
+      lastUsedAt: 1_700_000_010_000,
+    };
+    const legacyMeta: CacheMetaRecord = {
+      id: 'singleton',
+      nextEpoch: 4,
+      globalClearVersion: 1,
+      activeProfileFingerprint: 'openai-compatible|https://api.example.com/v1|gpt-4o-mini',
+      activeProfileGeneration: 2,
+    };
+    const legacyWordItem: LearningItem = {
+      id: makeWordSenseItemId(legacyWord.id, legacyWord.senses[0].senseId),
+      kind: 'word_sense',
+      wordId: legacyWord.id,
+      senseId: legacyWord.senses[0].senseId,
+      senseOrder: 0,
+      lemma: legacyWord.lemma,
+      displayWord: legacyWord.displayWord,
+      inflections: legacyWord.inflections,
+      wordMuted: false,
+      wordCreatedAt: legacyWord.createdAt,
+      wordUpdatedAt: legacyWord.updatedAt,
+      sourceId: legacyWord.senses[0].sourceUrl,
+      rawSourceUrl: legacyWord.senses[0].sourceUrl,
+      sourceTitle: legacyWord.senses[0].sourceTitle,
+      dedupeKey: makeWordSenseDedupeKey(
+        legacyWord.lemma,
+        legacyWord.senses[0].sourceUrl,
+        legacyWord.senses[0].originalSentence,
+      ),
+      payload: {
+        kind: 'word_sense',
+        wordForm: legacyWord.senses[0].wordForm,
+        contextMeaning: legacyWord.senses[0].contextMeaning,
+        nuanceNote: legacyWord.senses[0].nuanceNote,
+        otherSenses: [],
+        distractors: legacyWord.senses[0].distractors,
+        originalSentence: legacyWord.senses[0].originalSentence,
+        surroundingParagraph: legacyWord.senses[0].surroundingParagraph,
+        followUpHistory: [],
+      },
+      fsrs: createInitialFsrsCard(1_700_000_000_000),
+      masteryLevel: 1,
+      dueAt: 1_700_086_400_000,
+      muted: false,
+      reviewCount: 2,
+      createdAt: legacyWord.createdAt,
+      updatedAt: legacyWord.updatedAt,
+    };
+    const legacySentItem: LearningItem = {
+      id: makeSentenceItemId(legacySentence.id),
+      kind: 'sentence',
+      sentenceId: legacySentence.id,
+      sourceId: legacySentence.sourceUrl,
+      rawSourceUrl: legacySentence.sourceUrl,
+      sourceTitle: legacySentence.sourceTitle,
+      dedupeKey: makeSentenceDedupeKey(legacySentence.sourceUrl, legacySentence.sentence),
+      payload: {
+        kind: 'sentence',
+        sentence: legacySentence.sentence,
+        translation: legacySentence.translation,
+        surroundingParagraph: legacySentence.surroundingParagraph,
+        dissection: legacySentence.dissection,
+        extensions: legacySentence.extensions,
+        followUpHistory: [],
+      },
+      fsrs: createInitialFsrsCard(1_700_000_000_000),
+      masteryLevel: 2,
+      dueAt: 1_700_172_800_000,
+      muted: false,
+      reviewCount: 1,
+      createdAt: legacySentence.createdAt,
+      updatedAt: legacySentence.updatedAt,
+    };
+    const legacySource: LearningSource = {
+      id: legacyWord.senses[0].sourceUrl,
+      normalizedUrl: legacyWord.senses[0].sourceUrl,
+      title: 'Migration Drill',
+      itemCount: 2,
+      createdAt: legacyWord.createdAt,
+      updatedAt: legacyWord.updatedAt,
+    };
+
+    await v4.put('words', legacyWord);
+    await v4.put('sentences', legacySentence);
+    await v4.put('learningItems', legacyWordItem);
+    await v4.put('learningItems', legacySentItem);
+    await v4.put('learningSources', legacySource);
+    await v4.put('translationCache', legacyCacheEntry);
+    await v4.put('cacheMeta', legacyMeta);
+    v4.close();
+
+    // Step 2: Upgrade populated v4 database to v5 via production getDb()
+    const upgradedDb = await getDb();
+    expect(upgradedDb.version).toBe(5);
+    expect(await upgradedDb.get('words', legacyWord.id)).toEqual(legacyWord);
+    expect(await upgradedDb.get('sentences', legacySentence.id)).toEqual(legacySentence);
+    expect(await upgradedDb.get('translationCache', legacyCacheEntry.key)).toEqual(legacyCacheEntry);
+
+    // Step 3: Write v5 records (userGlossary, translationRevisions, translationErrorReports)
     const glossaryEntry: UserGlossaryEntry = {
       id: 'g-hotfix-1',
       sourceTerm: 'Idempotency',
@@ -690,9 +802,9 @@ describe('IndexedDB v1/v2/v3/v4 -> v5 pure incremental upgrade & F-013 forward-f
     };
     const revision: TranslationRevisionRecord = {
       id: 'rev-hotfix-1',
-      pageUrl: 'https://docs.example.com/hotfix',
+      pageUrl: drillUrl,
       style: 'standard',
-      occurrenceKey: 'occ-hf',
+      occurrenceKey: 'sec-hf:p:src-hf:0',
       sectionPathHash: 'sec-hf',
       tagName: 'p',
       sourceHash: 'src-hf',
@@ -708,46 +820,166 @@ describe('IndexedDB v1/v2/v3/v4 -> v5 pure incremental upgrade & F-013 forward-f
     };
     const errorReport: TranslationErrorReportRecord = {
       id: 'err-hotfix-1',
-      pageUrl: 'https://docs.example.com/hotfix',
-      pageTitle: 'Hotfix',
+      pageUrl: drillUrl,
+      pageTitle: 'Hotfix Drill',
       style: 'standard',
       category: 'omission_or_truncation',
       sourceText: 'Retry safely',
       translatedText: '重试',
       model: 'gpt-4o-mini',
-      providerFingerprint: 'openai-compatible|https://api.example.com/v1|gpt-4o-mini',
+      providerFingerprint: 'fp:0123456789abcdef0123456789abcdef',
       createdAt: 1_700_000_000_000,
     };
-    const meta: CacheMetaRecord = {
-      id: 'singleton',
-      nextEpoch: 3,
-      globalClearVersion: 0,
-      glossaryRevision: 7,
-    };
+    await upgradedDb.put('userGlossary', glossaryEntry);
+    await upgradedDb.put('translationRevisions', revision);
+    await upgradedDb.put('translationErrorReports', errorReport);
 
-    await db.put('words', w);
-    await db.put('cacheMeta', meta);
-    await db.put('userGlossary', glossaryEntry);
-    await db.put('translationRevisions', revision);
-    await db.put('translationErrorReports', errorReport);
-    db.close();
+    // Step 4: Close & reopen the SAME upgraded database via fresh production getDb()
+    // under a v5 feature-disabled runtime configuration
+    upgradedDb.close();
+    vi.resetModules();
 
-    // Simulate a forward-fix hotfix build reopening the same database at DB_VERSION = 5
-    // without touching or downgrading the schema version.
-    const hotfixDb = await openDB<LuminaSchema>(DB_NAME, DB_VERSION, {
-      upgrade() {
-        throw new Error('Forward-fix hotfix at same DB_VERSION must not trigger downgrade or upgrade');
+    const storageMap: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: storageMap[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageMap, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete storageMap[key];
+          }),
+        },
+      },
+      runtime: {
+        id: 'forward-fix-drill-ext',
+        getURL: (p: string) => `chrome-extension://forward-fix-drill-ext/${p}`,
       },
     });
+
+    let freshDbMod: typeof import('../../src/storage/db') | null = null;
     try {
-      expect(hotfixDb.version).toBe(5);
-      expect(await hotfixDb.get('words', w.id)).toEqual(w);
-      expect(await hotfixDb.get('cacheMeta', 'singleton')).toEqual(meta);
-      expect(await hotfixDb.get('userGlossary', glossaryEntry.id)).toEqual(glossaryEntry);
-      expect(await hotfixDb.get('translationRevisions', revision.id)).toEqual(revision);
-      expect(await hotfixDb.get('translationErrorReports', errorReport.id)).toEqual(errorReport);
+      freshDbMod = await import('../../src/storage/db');
+      const settingsMod = await import('../../src/storage/settings-store');
+      const wordRepoMod = await import('../../src/storage/word-repo');
+      const sentenceRepoMod = await import('../../src/storage/sentence-repo');
+      const pageStateRepoMod = await import('../../src/storage/page-state-repo');
+      const glossaryRepoMod = await import('../../src/storage/glossary-repo');
+      const revisionRepoMod = await import('../../src/storage/revision-repo');
+
+      await settingsMod.saveSettings({
+        persistScopedPreferences: false,
+        proactiveAssistEnabled: false,
+        budgetConfig: { enabled: false },
+      });
+      const disabledRuntimeSettings = await settingsMod.loadPublicSettings();
+      expect(disabledRuntimeSettings.persistScopedPreferences).toBe(false);
+      expect(disabledRuntimeSettings.proactiveAssistEnabled).toBe(false);
+      expect(disabledRuntimeSettings.budgetConfig.enabled).toBe(false);
+
+      // Confirm scoped preference persistence stays disabled under forward-fix config
+      const afterScopedAttempt = await settingsMod.setScopedPreference({
+        scope: 'article',
+        scopeKey: drillUrl,
+        translationStyle: 'concise',
+      });
+      expect(afterScopedAttempt.articlePreferences).toEqual({});
+
+      const reopenedDb = await freshDbMod.getDb();
+      expect(reopenedDb.version).toBe(5);
+
+      // Step 5a: Legacy word CRUD works cleanly on reopened DB
+      const wordsBefore = await wordRepoMod.listWords();
+      expect(wordsBefore.some((w) => w.lemma === 'durable')).toBe(true);
+      const addedWord = await wordRepoMod.upsertWordSense({
+        lemma: 'resilient',
+        displayWord: 'resilient',
+        wordForm: 'resilient',
+        inflections: ['resilient'],
+        contextMeaning: '有韧性的',
+        nuanceNote: '故障后快速恢复',
+        otherSenses: [],
+        distractors: [],
+        originalSentence: 'Resilient systems survive hotfixes.',
+        surroundingParagraph: 'Resilient systems survive hotfixes cleanly.',
+        sourceUrl: drillUrl,
+        sourceTitle: 'Hotfix Drill',
+      });
+      expect((await wordRepoMod.getWordByLemma('resilient'))?.id).toBe(addedWord.word.id);
+      await wordRepoMod.setWordMuted(addedWord.word.id, true);
+      expect((await wordRepoMod.getWordByLemma('resilient'))?.muted).toBe(true);
+      await wordRepoMod.deleteWord(addedWord.word.id);
+      expect(await wordRepoMod.getWordByLemma('resilient')).toBeUndefined();
+
+      // Step 5b: Legacy sentence CRUD works cleanly on reopened DB
+      const sentencesBefore = await sentenceRepoMod.listSentences();
+      expect(sentencesBefore.some((s) => s.id === legacySentence.id)).toBe(true);
+      const addedSent = await sentenceRepoMod.upsertSentence({
+        sentence: 'Forward-fix deployments avoid schema downgrades.',
+        translation: '前向修复部署避免了模式降级。',
+        surroundingParagraph: 'Forward-fix deployments avoid schema downgrades safely.',
+        sourceUrl: drillUrl,
+        sourceTitle: 'Hotfix Drill',
+        dissection: { coreTrunk: 'deployments avoid downgrades', clauses: [], grammarPoints: [] },
+        extensions: { patterns: [], examples: [] },
+      });
+      expect((await sentenceRepoMod.getSentenceById(addedSent.entry.id))?.sentence).toBe(
+        'Forward-fix deployments avoid schema downgrades.',
+      );
+      await sentenceRepoMod.setSentenceState(addedSent.entry.id, { userNote: 'hotfix-verified' });
+      expect((await sentenceRepoMod.getSentenceById(addedSent.entry.id))?.userNote).toBe(
+        'hotfix-verified',
+      );
+      await sentenceRepoMod.deleteSentence(addedSent.entry.id);
+      expect(await sentenceRepoMod.getSentenceById(addedSent.entry.id)).toBeUndefined();
+
+      // Step 5c: Legacy translation cache & page state CRUD works cleanly on reopened DB
+      expect(await reopenedDb.get('translationCache', legacyCacheEntry.key)).toEqual(
+        legacyCacheEntry,
+      );
+      const newCacheEntry: TranslationCacheEntry = {
+        key: 'openai-compatible|https://api.example.com/v1|gpt-4o-mini:21:cafebabe',
+        model: 'gpt-4o-mini',
+        providerFingerprint: 'openai-compatible|https://api.example.com/v1|gpt-4o-mini',
+        sourceText: 'Forward-fix cache ok.',
+        translation: '前向修复缓存正常。',
+        createdAt: 1_700_000_020_000,
+        lastUsedAt: 1_700_000_020_000,
+      };
+      await reopenedDb.put('translationCache', newCacheEntry);
+      expect(await reopenedDb.get('translationCache', newCacheEntry.key)).toEqual(newCacheEntry);
+      await reopenedDb.delete('translationCache', newCacheEntry.key);
+      expect(await reopenedDb.get('translationCache', newCacheEntry.key)).toBeUndefined();
+
+      await pageStateRepoMod.savePageTranslationState({
+        pageUrl: drillUrl,
+        pageTitle: 'Hotfix Drill',
+        mode: 'bilingual',
+        provider: {
+          type: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+          model: 'gpt-4o-mini',
+          translationStyle: 'standard',
+        },
+      });
+      const savedPageState = await pageStateRepoMod.getPageTranslationState(drillUrl, {
+        type: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'gpt-4o-mini',
+        translationStyle: 'standard',
+      });
+      expect(savedPageState?.mode).toBe('bilingual');
+
+      // Step 5d: All v5 records remain safely readable without error
+      expect(await glossaryRepoMod.listUserGlossaryEntries()).toEqual([glossaryEntry]);
+      expect(await revisionRepoMod.listAllRevisions()).toEqual([revision]);
+      expect(await revisionRepoMod.listErrorReports()).toEqual([errorReport]);
     } finally {
-      hotfixDb.close();
+      if (freshDbMod) {
+        await freshDbMod.resetDbForTest();
+      }
+      vi.unstubAllGlobals();
     }
   });
 });

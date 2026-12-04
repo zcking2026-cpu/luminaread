@@ -1,0 +1,58 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "virtual-aria-grid",
+  "siteName": "10. Virtual / Infinite Scroll List + ARIA Grid with row recycling",
+  "observedUrlPattern": "https://console.example.org/clusters/<clusterId>/telemetry",
+  "layoutSignature": "main#virt-main (h1 + div#aria-grid[role='grid'] > [role='row'] > [role='columnheader'|'gridcell'] + div#virt-list virtualized viewport) with row recycling",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<main id=\"virt-main\"><h1 id=\"virt-h1\">Telemetry Cluster Overview</h1><div role=\"grid\" id=\"aria-grid\"><div role=\"row\"><div role=\"columnheader\" id=\"grid-col-1\">Cluster Service</div><div role=\"columnheader\" id=\"grid-col-2\">Operational Status</div></div><div role=\"row\"><div role=\"gridcell\" id=\"grid-cell-1\">Ingestion Worker Pool</div><div role=\"gridcell\" id=\"grid-cell-2\">Healthy across primary zones</div></div><div role=\"row\"><div role=\"gridcell\" id=\"grid-cell-3\">Running</div><div role=\"gridcell\" id=\"grid-cell-num\">42.5%</div><div role=\"gridcell\" id=\"grid-cell-acronym\">HTTP</div></div></div><div id=\"virt-list\"><article id=\"virt-item-1\"><p id=\"virt-p1\">Virtual scroll item one tracks distributed queue lag metrics across shards.</p></article><article id=\"virt-item-2\"><p id=\"virt-p2\">Virtual scroll item two monitors memory pool compaction ratios cleanly.</p></article></div></main>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "virt-h1",
+      "grid-col-1",
+      "grid-col-2",
+      "grid-cell-1",
+      "grid-cell-2",
+      "grid-cell-3",
+      "virt-p1",
+      "virt-p2"
+    ],
+    "restorableEligibleIds": [
+      "virt-h1",
+      "grid-col-1",
+      "grid-col-2",
+      "grid-cell-1",
+      "grid-cell-2",
+      "grid-cell-3",
+      "virt-p1",
+      "virt-p2"
+    ],
+    "protectedIds": [
+      "grid-cell-num",
+      "grid-cell-acronym"
+    ],
+    "protectedSentinels": [
+      "42.5%"
+    ]
+  },
+  "postInitialMutation": {
+    "removeElementIds": [
+      "virt-item-1"
+    ],
+    "removedEligibleIds": [
+      "virt-p1"
+    ],
+    "appendItems": [
+      {
+        "parentId": "virt-list",
+        "html": "<article id=\"virt-item-3\"><p id=\"virt-p3\">Newly scrolled virtual item three renders cluster telemetry summaries lazily.</p></article><article id=\"virt-item-4\"><p id=\"virt-p4\">Infinite scroll item four confirms dynamic append and recycle leave zero orphans.</p></article>",
+        "addedEligibleIds": [
+          "virt-p3",
+          "virt-p4"
+        ]
+      }
+    ]
+  }
+}

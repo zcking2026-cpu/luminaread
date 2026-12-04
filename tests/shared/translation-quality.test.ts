@@ -245,9 +245,11 @@ describe('translation-quality acceptance, permissions, and Tier 1 benchmark', ()
             );
           }
 
+          const expectedStatus =
+            passage.terminology.length > 0 ? 'terminology_passed' : 'facts_passed';
           expect(result.accepted, `${passage.id}:${candidate.label}`).toBe(true);
           expect(result.tier, `${passage.id}:${candidate.label}`).toBe('accepted');
-          expect(result.status, `${passage.id}:${candidate.label}`).toBe('semantic_unverified');
+          expect(result.status, `${passage.id}:${candidate.label}`).toBe(expectedStatus);
           expect(result.issues, `${passage.id}:${candidate.label}`).toEqual([]);
           expect(result.conciseFallbackRecommended, `${passage.id}:${candidate.label}`).toBe(
             false,
@@ -601,6 +603,100 @@ describe('translation-quality acceptance, permissions, and Tier 1 benchmark', ()
       expect(result.status).toBe('failed');
       expect(result.issues[0]?.code).toBe('EMPTY_TRANSLATION');
       expect(result.permissions).toEqual(getAcceptancePermissions('failed'));
+    });
+  });
+
+  describe('7. A3 F-005 exact rule-pass status emission matrix (checks.semanticVerified always false)', () => {
+    it('emits terminology_passed, facts_passed, structure_passed, and completeness_passed according to highest verified check', () => {
+      // 1. terminology_passed: confirmed term matched & verified
+      const termRes = evaluateSectionAcceptance({
+        sourceText: 'Zero Trust isolates lateral movement across internal services.',
+        translationText: '零信任可隔离内部服务间的横向移动。',
+        expectedCount: 2,
+        alignmentSource: 'section_marker',
+        confirmedTerms: [{ sourceTerm: 'Zero Trust', targetTranslation: '零信任' }],
+      });
+      expect(termRes.tier).toBe('accepted');
+      expect(termRes.status).toBe('terminology_passed');
+      expect(termRes.checks.terminology).toBe(true);
+      expect(termRes.checks.semanticVerified).toBe(false);
+
+      // 2. facts_passed: extractable fact anchors present & verified (no confirmed terms)
+      const factsRes = evaluateSectionAcceptance({
+        sourceText: 'Keep port 443 open on 10.0.0.5 with TLS v1.3.',
+        translationText: '在 10.0.0.5 上开启端口 443 并启用 TLS v1.3。',
+        expectedCount: 2,
+        alignmentSource: 'section_marker',
+      });
+      expect(factsRes.tier).toBe('accepted');
+      expect(factsRes.status).toBe('facts_passed');
+      expect(factsRes.checks.facts).toBe(true);
+      expect(factsRes.checks.semanticVerified).toBe(false);
+
+      // 3. structure_passed: multi-section authoritative alignment on plain prose without fact anchors or matched confirmed terms
+      const structRes = evaluateSectionAcceptance({
+        sourceText: 'Modern browsers isolate tabs into separate operating system processes.',
+        translationText: '现代浏览器会将不同标签页隔离到独立的操作系统进程中。',
+        expectedCount: 3,
+        alignmentSource: 'section_marker',
+        confirmedTerms: [{ sourceTerm: 'Unmatched Term', targetTranslation: '未命中术语' }],
+      });
+      expect(structRes.tier).toBe('accepted');
+      expect(structRes.status).toBe('structure_passed');
+      expect(structRes.checks.structure).toBe(true);
+      expect(structRes.checks.alignmentAuthoritative).toBe(true);
+      expect(structRes.checks.semanticVerified).toBe(false);
+
+      // 4. completeness_passed: single-section plain prose with no fact anchors or matched confirmed terms
+      const completeRes = evaluateSectionAcceptance({
+        sourceText: 'Calm typography makes dense documentation easier to scan.',
+        translationText: '克制的排版能让密集文档更易于浏览。',
+        expectedCount: 1,
+        alignmentSource: 'single_item',
+      });
+      expect(completeRes.tier).toBe('accepted');
+      expect(completeRes.status).toBe('completeness_passed');
+      expect(completeRes.checks.completeness).toBe(true);
+      expect(completeRes.checks.semanticVerified).toBe(false);
+
+      // 5. Non-accepted / special statuses remain unchanged with semanticVerified === false
+      const legacyOk = evaluateSectionAcceptance({
+        sourceText: 'Calm typography makes dense documentation easier to scan.',
+        translationText: '克制的排版能让密集文档更易于浏览。',
+        alignmentSource: 'legacy_cache',
+        isLegacyCacheRead: true,
+      });
+      expect(legacyOk.tier).toBe('legacy_revalidated_ok');
+      expect(legacyOk.status).toBe('semantic_unverified');
+      expect(legacyOk.checks.semanticVerified).toBe(false);
+
+      const warningRes = evaluateSectionAcceptance({
+        sourceText: 'Calm typography makes dense documentation easier to scan.',
+        translationText: '克制的排版能让[[hl]]密集文档更易于浏览。',
+        alignmentSource: 'section_marker',
+      });
+      expect(warningRes.tier).toBe('accepted');
+      expect(warningRes.status).toBe('potential_ambiguity');
+      expect(warningRes.checks.semanticVerified).toBe(false);
+
+      const failedRes = evaluateSectionAcceptance({
+        sourceText: 'Keep port 443 open.',
+        translationText: '保持端口开放。',
+        alignmentSource: 'section_marker',
+      });
+      expect(failedRes.tier).toBe('failed');
+      expect(failedRes.status).toBe('failed');
+      expect(failedRes.checks.semanticVerified).toBe(false);
+
+      const revisedRes = evaluateSectionAcceptance({
+        sourceText: 'Keep port 443 open.',
+        translationText: '人工校对译文。',
+        alignmentSource: 'user_revision',
+        isUserRevised: true,
+      });
+      expect(revisedRes.tier).toBe('accepted');
+      expect(revisedRes.status).toBe('user_revised');
+      expect(revisedRes.checks.semanticVerified).toBe(false);
     });
   });
 });

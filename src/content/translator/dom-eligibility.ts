@@ -152,6 +152,7 @@ function isExcludedElementDirect(el: Element): boolean {
   if (
     cl.length > 0 &&
     (cl.contains('lr-bilingual-block') ||
+      cl.contains('lr-root') ||
       cl.contains('katex') ||
       cl.contains('MathJax') ||
       cl.contains('mwe-math-element'))
@@ -752,6 +753,32 @@ export function isElementHidden(el: Element): boolean {
   return isElementHiddenInternal(el);
 }
 
+function isSlotTargetChainHidden(
+  slot: HTMLSlotElement,
+  stopAtHost: Element | null,
+  targetNode?: Node,
+): boolean {
+  const allowVisOverride = targetNode instanceof Element && hasInlineVisibilityVisible(targetNode);
+  let cur: Element | null = slot;
+  let sawVisHidden = false;
+
+  while (cur && cur !== stopAtHost) {
+    if (isLocalLightSlotHidden(cur)) {
+      return true;
+    }
+    const own = getOwnAncestorVisibilityState(cur);
+    if (own === 'hard_hidden') {
+      return true;
+    }
+    if (own === 'vis_hidden') {
+      sawVisHidden = true;
+    }
+    cur = getComposedParentElement(cur);
+  }
+
+  return sawVisHidden && !allowVisOverride;
+}
+
 function isHiddenSubtreeElement(el: Element): boolean {
   if (
     el.hasAttribute('hidden') ||
@@ -759,7 +786,14 @@ function isHiddenSubtreeElement(el: Element): boolean {
   ) {
     return true;
   }
-  if (isCollapsedDetailsChild(el) || hasInlineCssHidden(el)) {
+  if (isCollapsedDetailsChild(el) || isClosedDialogElement(el) || hasInlineCssHidden(el)) {
+    return true;
+  }
+  if (isLocalLightSlotHidden(el)) {
+    return true;
+  }
+  const assignedSlot = getAssignedSlot(el);
+  if (assignedSlot && isSlotTargetChainHidden(assignedSlot, el.parentElement, el)) {
     return true;
   }
   return hasComputedCssHiddenSelf(el, true);
@@ -786,12 +820,21 @@ function isClosedDetailsRoot(node: Node): boolean {
   );
 }
 
+function isTextNodeVisibleInSubtree(root: Node, textNode: Node): boolean {
+  if (isClosedDetailsRoot(root)) return false;
+  if (root instanceof Element && root.shadowRoot && root.shadowRoot.mode === 'open') {
+    const slot = getAssignedSlot(textNode);
+    if (!slot) return false;
+    return !isSlotTargetChainHidden(slot, root, textNode);
+  }
+  return true;
+}
+
 function collectTextFromChildren(
   root: Node,
   excludeButtons: boolean,
   preserveBr: boolean,
 ): string {
-  const closedDetails = isClosedDetailsRoot(root);
   let text = '';
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
@@ -811,7 +854,7 @@ function collectTextFromChildren(
         continue;
       }
       text += collectTextFromChildren(node, excludeButtons, preserveBr);
-    } else if (node.nodeType === Node.TEXT_NODE && !closedDetails) {
+    } else if (node.nodeType === Node.TEXT_NODE && isTextNodeVisibleInSubtree(root, node)) {
       text += node.textContent ?? '';
     }
   }
@@ -842,7 +885,6 @@ function collectFormattedChildren(
   preserveLineBreaks: boolean,
   legacyMode: boolean,
 ): string {
-  const closedDetails = isClosedDetailsRoot(root);
   let out = '';
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
@@ -879,7 +921,7 @@ function collectFormattedChildren(
         continue;
       }
       out += collectFormattedChildren(node, plainLength, inBold, preserveLineBreaks, legacyMode);
-    } else if (node.nodeType === Node.TEXT_NODE && !closedDetails) {
+    } else if (node.nodeType === Node.TEXT_NODE && isTextNodeVisibleInSubtree(root, node)) {
       out += node.textContent ?? '';
     }
   }
@@ -1066,7 +1108,6 @@ function isTableCellElement(
 }
 
 function collectNonCodeText(root: Node): string {
-  const closedDetails = isClosedDetailsRoot(root);
   let out = '';
   for (const node of Array.from(root.childNodes)) {
     if (node instanceof Element) {
@@ -1082,7 +1123,7 @@ function collectNonCodeText(root: Node): string {
         continue;
       }
       out += collectNonCodeText(node);
-    } else if (node.nodeType === Node.TEXT_NODE && !closedDetails) {
+    } else if (node.nodeType === Node.TEXT_NODE && isTextNodeVisibleInSubtree(root, node)) {
       out += node.textContent ?? '';
     }
   }

@@ -59,6 +59,10 @@ export interface CacheEpochSnapshot {
   startProfileGeneration: number;
   startProviderConfigGeneration?: number;
   startPreferenceGeneration?: number;
+  startStyleScope?: 'article' | 'site' | 'global';
+  startScopedStyle?: TranslationStyle;
+  startScopedUpdatedAt?: number;
+  staleRevisionObserved?: boolean;
   existingProviderFingerprint: string | null;
 }
 
@@ -926,6 +930,7 @@ export async function commitBatchTranslationsAtomic(params: {
   startPageEpoch: number | null;
   startStyleEpoch?: number | null;
   startProfileGeneration?: number;
+  expectedProviderConfigGeneration?: number;
   startProviderFingerprint?: string | null;
   startGlossaryRevision?: number;
   reconcileGlossaryFence?: boolean;
@@ -967,6 +972,15 @@ export async function commitBatchTranslationsAtomic(params: {
   }
 
   if (
+    params.expectedProviderConfigGeneration !== undefined &&
+    meta.activeProviderConfigGeneration !== undefined &&
+    meta.activeProviderConfigGeneration !== params.expectedProviderConfigGeneration
+  ) {
+    await tx.done;
+    return { committed: false, cachedKeysCount: 0 };
+  }
+
+  if (
     params.startProfileGeneration !== undefined &&
     meta.activeProfileGeneration !== undefined &&
     meta.activeProfileGeneration !== params.startProfileGeneration
@@ -975,7 +989,10 @@ export async function commitBatchTranslationsAtomic(params: {
     return { committed: false, cachedKeysCount: 0 };
   }
 
-  if (meta.activeProfileFingerprint && meta.activeProfileFingerprint !== profileFp) {
+  if (
+    meta.activeProfileFingerprint &&
+    parseStyleFromProfileFingerprint(meta.activeProfileFingerprint).baseFp !== baseFp
+  ) {
     await tx.done;
     return { committed: false, cachedKeysCount: 0 };
   }

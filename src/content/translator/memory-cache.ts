@@ -18,12 +18,16 @@ import {
 } from './types';
 
 export const MAX_MEMORY_CACHE_ENTRIES = 600;
-const MAX_EVICTION_HISTORY = 32;
 
 export interface MemoryCacheGlossaryOptions {
   glossarySig?: string;
   glossaryRevision?: number;
   inferredRevision?: number;
+}
+
+export interface MemoryCacheSetEntry extends CachedTranslationEntry {
+  capturedGlossaryRevision?: number;
+  capturedInferredRevision?: number;
 }
 
 /**
@@ -88,7 +92,6 @@ export class TranslationMemoryCache {
   private glossaryRevision = 0;
   private inferredRevision = 0;
   private userGlossaryEntries: UserGlossaryEntry[] = [];
-  private evictedTermsByRevision: Array<{ revision: number; terms: string[] }> = [];
 
   constructor(maxEntries: number = MAX_MEMORY_CACHE_ENTRIES) {
     this.maxEntries = Math.max(1, Math.floor(maxEntries));
@@ -138,7 +141,7 @@ export class TranslationMemoryCache {
     }).glossarySig;
   }
 
-  private evictMatchingEntries(revision: number, terms: readonly string[]): void {
+  private evictMatchingEntries(terms: readonly string[]): void {
     const cleaned = terms.map((t) => t.trim()).filter(Boolean);
     if (cleaned.length === 0) return;
     for (const [key, entry] of Array.from(this.cache.entries())) {
@@ -146,13 +149,6 @@ export class TranslationMemoryCache {
       if (source && cleaned.some((term) => matchGlossaryTermInText(term, source))) {
         this.cache.delete(key);
       }
-    }
-    this.evictedTermsByRevision.push({ revision, terms: cleaned });
-    if (this.evictedTermsByRevision.length > MAX_EVICTION_HISTORY) {
-      this.evictedTermsByRevision.splice(
-        0,
-        this.evictedTermsByRevision.length - MAX_EVICTION_HISTORY,
-      );
     }
   }
 
@@ -162,7 +158,7 @@ export class TranslationMemoryCache {
     }
     if (snapshot.glossaryRevision > this.glossaryRevision) {
       const changedTerms = collectChangedGlossaryTerms(this.userGlossaryEntries, snapshot.entries);
-      this.evictMatchingEntries(snapshot.glossaryRevision, changedTerms);
+      this.evictMatchingEntries(changedTerms);
       this.glossaryRevision = snapshot.glossaryRevision;
     }
     this.userGlossaryEntries = [...snapshot.entries];
@@ -173,7 +169,7 @@ export class TranslationMemoryCache {
       return;
     }
     this.glossaryRevision = glossaryRevision;
-    this.evictMatchingEntries(glossaryRevision, affectedTerms);
+    this.evictMatchingEntries(affectedTerms);
   }
 
   get(
@@ -182,54 +178,66 @@ export class TranslationMemoryCache {
     translationStyle: TranslationStyle,
     glossaryOptions?: MemoryCacheGlossaryOptions,
   ): CachedTranslationEntry | undefined {
+    const expectedGlossarySig = glossaryOptions?.glossarySig?.trim() ?? '';
     const key = makeMemoryCacheKey(
       formattedText,
       translationStyle === 'standard' ? legacyIdentity : undefined,
-      glossaryOptions?.glossarySig,
+      expectedGlossarySig,
     );
     const entry = this.cache.get(key);
-    if (entry !== undefined) {
-      this.cache.delete(key);
-      this.cache.set(key, entry);
+    if (entry === undefined) {
+      return undefined;
     }
+    if (
+      entry.glossaryRevision !== this.glossaryRevision ||
+      entry.inferredRevision !== this.inferredRevision ||
+      (entry.glossarySig ?? '') !== expectedGlossarySig
+    ) {
+      this.cache.delete(key);
+      return undefined;
+    }
+    this.cache.delete(key);
+    this.cache.set(key, entry);
     return entry;
   }
 
   /**
-   * Stores a translation entry when `expectedGeneration` matches the active epoch and any
-   * concurrent glossary update did not invalidate a term present in `formattedText`.
+   * Stores a translation entry when `expectedGeneration`, `glossaryRevision`, and
+   * `inferredRevision` match the active tab document epoch and revisions.
    */
   set(
     formattedText: string,
     legacyIdentity: string | undefined,
     translationStyle: TranslationStyle,
-    entry: CachedTranslationEntry,
+    entry: MemoryCacheSetEntry,
     expectedGeneration?: number,
     glossaryOptions?: MemoryCacheGlossaryOptions,
   ): boolean {
     if (expectedGeneration !== undefined && expectedGeneration !== this.cacheGeneration) {
       return false;
     }
-    const effectiveSourceText = entry.sourceText ?? formattedText;
-    const capturedGlossaryRev = glossaryOptions?.glossaryRevision ?? entry.glossaryRevision;
-    if (capturedGlossaryRev !== undefined && capturedGlossaryRev < this.glossaryRevision) {
-      for (const record of this.evictedTermsByRevision) {
-        if (
-          record.revision > capturedGlossaryRev &&
-          record.terms.some((term) => matchGlossaryTermInText(term, effectiveSourceText))
-        ) {
-          return false;
-        }
-      }
-      if (
-        this.evictedTermsByRevision.length >= MAX_EVICTION_HISTORY &&
-        capturedGlossaryRev < this.evictedTermsByRevision[0].revision - 1
-      ) {
-        return false;
-      }
+    const capturedGlossaryRev =
+      entry.capturedGlossaryRevision ??
+      glossaryOptions?.glossaryRevision ??
+      entry.glossaryRevision;
+    if (capturedGlossaryRev !== undefined && capturedGlossaryRev !== this.glossaryRevision) {
+      return false;
+    }
+    const capturedInferredRev =
+      entry.capturedInferredRevision ??
+      glossaryOptions?.inferredRevision ??
+      entry.inferredRevision;
+    if (capturedInferredRev !== undefined && capturedInferredRev !== this.inferredRevision) {
+      return false;
     }
 
-    const effectiveGlossarySig = glossaryOptions?.glossarySig ?? entry.glossarySig;
+    const effectiveSourceText = entry.sourceText ?? formattedText;
+    const effectiveGlossarySig = (glossaryOptions?.glossarySig ?? entry.glossarySig)?.trim() ?? '';
+    const {
+      capturedGlossaryRevision: _ignoredCapturedGlossaryRev,
+      capturedInferredRevision: _ignoredCapturedInferredRev,
+      ...restEntry
+    } = entry;
     const key = makeMemoryCacheKey(
       formattedText,
       translationStyle === 'standard' ? legacyIdentity : undefined,
@@ -237,13 +245,11 @@ export class TranslationMemoryCache {
     );
     this.cache.delete(key);
     this.cache.set(key, {
-      ...entry,
+      ...restEntry,
       sourceText: effectiveSourceText,
+      glossaryRevision: capturedGlossaryRev ?? this.glossaryRevision,
+      inferredRevision: capturedInferredRev ?? this.inferredRevision,
       ...(effectiveGlossarySig ? { glossarySig: effectiveGlossarySig } : {}),
-      ...(capturedGlossaryRev !== undefined ? { glossaryRevision: capturedGlossaryRev } : {}),
-      ...(glossaryOptions?.inferredRevision !== undefined
-        ? { inferredRevision: glossaryOptions.inferredRevision }
-        : {}),
     });
     while (this.cache.size > this.maxEntries) {
       const oldestKey = this.cache.keys().next().value;

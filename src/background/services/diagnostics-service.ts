@@ -5,7 +5,12 @@ import type { RuntimeRequest, RuntimeResponse } from '../../shared/types/message
 import type { ProviderConfig, PublicSettings } from '../../shared/types/settings';
 import { LLM_DIAGNOSTIC_TIMEOUT_MS } from '../../shared/validation/limits';
 import { loadPublicSettings, resolveDiagnosticProviderConfig } from '../../storage/settings-store';
-import { admitBillableSend, settleBillableSend } from '../budget-guard';
+import {
+  admitBillableSend,
+  assertProviderOriginPermitted,
+  createAttemptLifecycle,
+  settleBillableSend,
+} from '../budget-guard';
 import { ensureDnrReady, withTemporaryOriginStripRule } from '../dnr';
 import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from '../tasks/task-manager';
 import {
@@ -115,9 +120,32 @@ export async function handleDiagnosticsMessage(
           };
         }
 
+        const diagnosticDeadlineAtMs = Date.now() + LLM_DIAGNOSTIC_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS;
+        const attemptLifecycle = createAttemptLifecycle({
+          initialAttemptId: decision.attemptId,
+          parentOperationId: decision.attemptId,
+          provider,
+          messages: [{ role: 'user', content: 'Reply with OK.' }],
+          maxOutputTokens: 16,
+          kind: 'TEST_CONNECTION',
+          pageUrl: '',
+          customModelPricing: pub.customModelPricing,
+          budgetConfig: pub.budgetConfig,
+          signal,
+          checkPreRetry: async () => {
+            if (signal.aborted) {
+              throw new LlmError('ABORTED', '连接诊断任务已取消。');
+            }
+            if (Date.now() >= diagnosticDeadlineAtMs) {
+              throw new LlmError('TIMEOUT', '连接诊断任务执行超时，请稍后重试。');
+            }
+            await assertProviderOriginPermitted(provider.baseUrl);
+          },
+        });
+
         let attemptSettled = false;
         try {
-          const res = await client.testConnection(signal);
+          const res = await client.testConnection(signal, { attemptLifecycle });
           await persistUsage({
             pageUrl: '',
             pageTitle: '连接测试',
@@ -126,7 +154,7 @@ export async function handleDiagnosticsMessage(
             kind: 'TEST_CONNECTION',
             usage: res.usage,
             ...(res.usageBreakdown ? { usageBreakdown: res.usageBreakdown } : {}),
-            attemptId: decision.attemptId,
+            attemptId: attemptLifecycle.getActiveAttemptId(),
           });
           attemptSettled = true;
           return {
@@ -149,7 +177,7 @@ export async function handleDiagnosticsMessage(
               usage: err.partialUsage,
               ...(err.usageBreakdown ? { usageBreakdown: err.usageBreakdown } : {}),
               partialOrFailed: true,
-              attemptId: decision.attemptId,
+              attemptId: attemptLifecycle.getActiveAttemptId(),
             });
             attemptSettled = true;
           }
@@ -157,9 +185,10 @@ export async function handleDiagnosticsMessage(
         } finally {
           if (!attemptSettled) {
             await settleBillableSend({
-              attemptId: decision.attemptId,
+              attemptId: attemptLifecycle.getActiveAttemptId(),
               actualTokens: 0,
               actualCostUsd: 0,
+              unknownOutcome: false,
             }).catch(() => {});
           }
         }

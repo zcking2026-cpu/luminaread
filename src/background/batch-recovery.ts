@@ -2,6 +2,7 @@ import { createLlmClient, extractUsageBreakdown } from '../llm/client';
 import { buildSectionedBatchMessages } from '../llm/prompts';
 import {
   LlmError,
+  type LlmAttemptLifecycle,
   type LlmFinishReason,
   type RawUsage,
   type TokenUsage,
@@ -38,6 +39,8 @@ import { loadPublicSettings, resolveRuntimeProviderConfig } from '../storage/set
 import { buildEffectiveBatchContext } from './batch-context';
 import {
   admitBillableSend,
+  assertProviderOriginPermitted,
+  createAttemptLifecycle,
   createBudgetAttemptId,
   resolveTaskMaxOutputTokens,
   settleBillableSend,
@@ -317,7 +320,7 @@ export async function executeBoundedRecoveryAttempt(
     effectiveContextBefore,
   );
 
-  const attemptId = createBudgetAttemptId();
+  const initialAttemptId = createBudgetAttemptId();
   const maxOutputTokens = resolveTaskMaxOutputTokens('TRANSLATE_BATCH', params.recoveryProvider);
   const decision = await admitBillableSend({
     config: params.budgetConfig,
@@ -327,13 +330,16 @@ export async function executeBoundedRecoveryAttempt(
     pageUrl: params.pageUrl,
     messages,
     requestedMaxTokens: maxOutputTokens,
-    attemptId,
+    attemptId: initialAttemptId,
   });
 
   if (!decision.allowed) {
     return { attempted: false, recoveredOutcomes: {} };
   }
 
+  let attemptLifecycle: LlmAttemptLifecycle | undefined;
+  const getActiveAttemptId = (): string =>
+    attemptLifecycle?.getActiveAttemptId() ?? initialAttemptId;
   let attemptSettled = false;
   let capturedTaskId: string | undefined;
 
@@ -341,9 +347,10 @@ export async function executeBoundedRecoveryAttempt(
     if (attemptSettled) return;
     attemptSettled = true;
     await settleBillableSend({
-      attemptId,
+      attemptId: getActiveAttemptId(),
       actualTokens: 0,
       actualCostUsd: 0,
+      unknownOutcome: false,
     }).catch(() => {});
   };
 
@@ -368,6 +375,32 @@ export async function executeBoundedRecoveryAttempt(
     } else {
       params.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
+
+    attemptLifecycle = createAttemptLifecycle({
+      initialAttemptId,
+      parentOperationId: params.parentOperationId ?? initialAttemptId,
+      provider: params.recoveryProvider,
+      messages,
+      maxOutputTokens,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl: params.pageUrl,
+      customModelPricing: params.customPricing,
+      budgetConfig: params.budgetConfig,
+      signal: recoveryController.signal,
+      checkPreRetry: async () => {
+        const remMs = budgetCapMs - Math.max(0, Date.now() - params.startedAtMs);
+        if (remMs <= 0) {
+          throw new LlmError('TIMEOUT', '恢复任务超时，请稍后重试。');
+        }
+        if (params.signal.aborted || recoveryController.signal.aborted) {
+          throw new LlmError('ABORTED', '恢复任务已取消。');
+        }
+        if (!(await params.ensureCurrent())) {
+          throw new AppError('STALE_DOCUMENT', '当前页面文档已过期，请刷新页面后重试。');
+        }
+        await assertProviderOriginPermitted(params.recoveryProvider.baseUrl);
+      },
+    });
 
     let taskResult: {
       raw: string;
@@ -409,6 +442,7 @@ export async function executeBoundedRecoveryAttempt(
             temperature: 0.2,
             maxTokens: maxOutputTokens,
             signal: task.signal,
+            attemptLifecycle,
             onUsage: (u) => {
               capturedRawUsage = u;
             },
@@ -466,7 +500,7 @@ export async function executeBoundedRecoveryAttempt(
       ...(taskResult.usageBreakdown ? { usageBreakdown: taskResult.usageBreakdown } : {}),
       cacheHitCount: 0,
       savedEstimatedTokens: 0,
-      attemptId,
+      attemptId: getActiveAttemptId(),
       ...(params.parentOperationId ? { parentOperationId: params.parentOperationId } : {}),
       taskId: taskResult.taskId,
       isRetry: true,
@@ -509,7 +543,7 @@ export async function executeBoundedRecoveryAttempt(
         cacheHitCount: 0,
         savedEstimatedTokens: 0,
         partialOrFailed: true,
-        attemptId,
+        attemptId: getActiveAttemptId(),
         ...(params.parentOperationId ? { parentOperationId: params.parentOperationId } : {}),
         ...(capturedTaskId ? { taskId: capturedTaskId } : {}),
         isRetry: true,

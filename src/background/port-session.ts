@@ -1,4 +1,6 @@
 import { LlmError } from '../llm/types';
+import { AppError } from '../shared/errors';
+import type { LlmAttemptLifecycle } from '../shared/types/llm';
 import type { StreamEvent, StreamRequest } from '../shared/types/messages';
 import type { ProviderConfig, Settings } from '../shared/types/settings';
 import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
@@ -13,11 +15,17 @@ import type {
 } from './services/page-scope';
 import {
   admitBillableSend,
+  assertProviderOriginPermitted,
+  createAttemptLifecycle,
   resolveTaskMaxOutputTokens,
   settleBillableSend,
 } from './budget-guard';
 import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from './tasks/task-manager';
-import { classifySender, resolveAuthoritativePageUrl } from './trust';
+import {
+  classifySender,
+  isDocumentCurrentForTab,
+  resolveAuthoritativePageUrl,
+} from './trust';
 import { persistUsage, ZERO_API_USAGE } from './usage-accounting';
 
 const TASK_CANCELLED_MESSAGE = '当前任务因权限变更或标签页状态变化已取消。';
@@ -129,6 +137,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
     const signal = currentController.signal;
 
     void (async () => {
+      const streamDeadlineMs = LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS;
       const reqState: {
         activeKind: UsageRequestKind;
         activeProvider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'> | null;
@@ -138,6 +147,8 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         activeCacheHitCount: number;
         activeSavedEstimatedTokens: number;
         activeAttemptId: string | null;
+        activeAttemptLifecycle: LlmAttemptLifecycle | null;
+        deadlineAtMs: number;
         settledUsage: { entry: UsageLogEntry; persisted: boolean } | null;
         mySlotRelease: (() => void) | null;
         terminalEmitted: boolean;
@@ -150,6 +161,8 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         activeCacheHitCount: 0,
         activeSavedEstimatedTokens: 0,
         activeAttemptId: null,
+        activeAttemptLifecycle: null,
+        deadlineAtMs: Date.now() + streamDeadlineMs,
         settledUsage: null,
         mySlotRelease: null,
         terminalEmitted: false,
@@ -161,7 +174,6 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         safePost(event);
       };
 
-      const streamDeadlineMs = LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS;
       let preSlotTimeoutId: ReturnType<typeof setTimeout> | undefined;
       const clearPreSlotTimeout = (): void => {
         if (preSlotTimeoutId !== undefined) {
@@ -250,6 +262,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         }
         acquiredRelease = acquired.task.release;
         reqState.mySlotRelease = acquired.task.release;
+        reqState.deadlineAtMs = Date.now() + streamDeadlineMs;
         if (activeRequestState?.token === myRequestToken) {
           slotRelease = acquired.task.release;
         }
@@ -281,19 +294,26 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
       };
 
       const releaseUnsettledBudget = async (): Promise<void> => {
-        const attemptId = reqState.activeAttemptId;
+        const attemptId =
+          reqState.activeAttemptLifecycle?.getActiveAttemptId() ?? reqState.activeAttemptId;
         if (!attemptId) return;
+        reqState.activeAttemptLifecycle = null;
         reqState.activeAttemptId = null;
         await settleBillableSend({
           attemptId,
           actualTokens: 0,
           actualCostUsd: 0,
+          unknownOutcome: false,
         }).catch(() => {});
       };
 
       const admitBudget = async (
         params: AdmitStreamBudgetParams,
-      ): Promise<{ attemptId: string; maxOutputTokens: number } | null> => {
+      ): Promise<{
+        attemptId: string;
+        maxOutputTokens: number;
+        attemptLifecycle: LlmAttemptLifecycle;
+      } | null> => {
         if (abortEarly()) return null;
         await releaseUnsettledBudget();
         const maxOutputTokens = resolveTaskMaxOutputTokens(
@@ -311,6 +331,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
               attemptId: decision.attemptId,
               actualTokens: 0,
               actualCostUsd: 0,
+              unknownOutcome: false,
             }).catch(() => {});
           }
           return null;
@@ -323,10 +344,39 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
           });
           return null;
         }
+        const attemptLifecycle = createAttemptLifecycle({
+          initialAttemptId: decision.attemptId,
+          parentOperationId: decision.attemptId,
+          provider: params.provider,
+          messages: params.messages,
+          maxOutputTokens,
+          kind: params.kind,
+          pageUrl: params.pageUrl,
+          customModelPricing: params.customPricing,
+          budgetConfig: params.config,
+          signal,
+          checkPreRetry: async () => {
+            if (disconnected || myRequestState.callerCancelled || signal.aborted) {
+              throw new LlmError('ABORTED', '请求已取消。');
+            }
+            if (Date.now() >= reqState.deadlineAtMs) {
+              throw new LlmError('TIMEOUT', '后台任务执行超时，请稍后重试。');
+            }
+            if (
+              ctx.kind === 'content' &&
+              !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))
+            ) {
+              throw new AppError('STALE_DOCUMENT', '当前页面文档已过期，请刷新页面后重试。');
+            }
+            await assertProviderOriginPermitted(params.provider.baseUrl);
+          },
+        });
         reqState.activeAttemptId = decision.attemptId;
+        reqState.activeAttemptLifecycle = attemptLifecycle;
         return {
           attemptId: decision.attemptId,
           maxOutputTokens,
+          attemptLifecycle,
         };
       };
 
@@ -347,6 +397,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         persisted: boolean;
       }): UsageSettledInfo => {
         reqState.settledUsage = settled;
+        reqState.activeAttemptLifecycle = null;
         reqState.activeAttemptId = null;
         return { usage: settled.entry, usagePersisted: settled.persisted };
       };
@@ -374,10 +425,12 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
       } catch (err) {
         let errorUsage: UsageLogEntry | undefined = reqState.settledUsage?.entry;
         let errorUsagePersisted: boolean | undefined = reqState.settledUsage?.persisted;
-        const unsettledAttemptId = reqState.activeAttemptId;
+        const unsettledAttemptId =
+          reqState.activeAttemptLifecycle?.getActiveAttemptId() ?? reqState.activeAttemptId;
 
         if (!reqState.settledUsage && reqState.activeProvider) {
           if (err instanceof LlmError && err.partialUsage) {
+            reqState.activeAttemptLifecycle = null;
             reqState.activeAttemptId = null;
             const persisted = await persistUsage({
               pageUrl: reqState.activePageUrl,
@@ -395,6 +448,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
             errorUsage = persisted.entry;
             errorUsagePersisted = persisted.persisted;
           } else if (reqState.activeCacheHitCount > 0) {
+            reqState.activeAttemptLifecycle = null;
             reqState.activeAttemptId = null;
             const persisted = await persistUsage({
               pageUrl: reqState.activePageUrl,

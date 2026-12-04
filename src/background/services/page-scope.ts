@@ -7,7 +7,7 @@ import type { UsageLogEntry, UsageRequestKind } from '../../shared/types/usage';
 import { normalizePageUrl } from '../../shared/utils/url';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
 import {
-  isDocumentCurrentForTab,
+  ensureContentDocumentCurrent,
   issueFollowUpWriteToken,
   issueUndoToken,
   type SenderContext,
@@ -93,7 +93,7 @@ export function isTrustedSender(ctx: SenderContext): ctx is TrustedSenderContext
 export async function requireContentDocCurrent(
   ctx: AuthorizedSenderContext,
 ): Promise<RuntimeResponse | null> {
-  if (ctx.kind === 'content' && !(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
+  if (ctx.kind === 'content' && !(await ensureContentDocumentCurrent(ctx))) {
     return STALE_DOCUMENT_RESPONSE;
   }
   return null;
@@ -157,7 +157,7 @@ export async function resolveScopedReadPageUrl(
   | { ok: false; code: 'STALE_DOCUMENT' | 'PAGE_MISMATCH'; error: string }
 > {
   if (ctx.kind === 'content') {
-    if (!(await isDocumentCurrentForTab(ctx.tabId, ctx.documentId))) {
+    if (!(await ensureContentDocumentCurrent(ctx))) {
       return {
         ok: false,
         code: 'STALE_DOCUMENT',

@@ -1,5 +1,6 @@
 import { AppError } from '../shared/errors';
 import type {
+  LlmAttemptLifecycle,
   LlmChatResult,
   LlmErrorCode,
   LlmFinishReason,
@@ -19,6 +20,7 @@ import {
 } from '../shared/utils/pricing';
 
 export type {
+  LlmAttemptLifecycle,
   LlmChatResult,
   LlmErrorCode,
   LlmFinishReason,
@@ -104,6 +106,8 @@ export interface StreamOptions {
   retryBudgetMs?: number;
   idempotencyKey?: string;
   capabilities?: LlmModelCapabilities;
+  attemptLifecycle?: LlmAttemptLifecycle;
+  getRetryIndex?: () => number;
   consumeFallbackAttempt?: () => boolean;
   onStreamOptionsDowngraded?: () => void;
   onDelta?: (delta: string) => void;
@@ -172,6 +176,7 @@ export interface LlmProviderAdapter {
 export type LlmAdapter = LlmProviderAdapter;
 
 const transportDisconnectErrors = new WeakSet<object>();
+const preRetryRejectionErrors = new WeakSet<object>();
 
 export function markTransportDisconnectError(err: unknown): void {
   if (typeof err === 'object' && err !== null) {
@@ -181,6 +186,16 @@ export function markTransportDisconnectError(err: unknown): void {
 
 export function isTransportDisconnectError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && transportDisconnectErrors.has(err);
+}
+
+export function markPreRetryRejectionError(err: unknown): void {
+  if (typeof err === 'object' && err !== null) {
+    preRetryRejectionErrors.add(err);
+  }
+}
+
+export function isPreRetryRejectionError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && preRetryRejectionErrors.has(err);
 }
 
 const NETWORK_ERROR_MESSAGE_RE =

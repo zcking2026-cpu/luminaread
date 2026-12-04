@@ -8,7 +8,7 @@ import {
   handleTranslateBatchStream,
 } from './services/translation-service';
 import {
-  isDocumentCurrentForTab,
+  ensureContentDocumentCurrent,
   verifyContentPageBinding,
   verifyFollowUpWriteToken,
 } from './trust';
@@ -53,7 +53,7 @@ async function dispatchStreamRequest(
       }
       contentBoundBatchUrl = binding.pageUrl;
     } else {
-      const docCurrent = await isDocumentCurrentForTab(ctx.tabId, ctx.documentId);
+      const docCurrent = await ensureContentDocumentCurrent(ctx);
       if (session.abortEarly()) return;
       if (!docCurrent) {
         session.emitTerminal({

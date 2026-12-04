@@ -12,6 +12,7 @@ import { buildArticleStructureSnapshot } from './translator/article-structure';
 import {
   collectReadableBlocks,
   extractSourceText,
+  isElementHidden,
   isEligibleReadableElement,
 } from './translator/dom-eligibility';
 
@@ -51,10 +52,11 @@ const BLOCK_TAGS = new Set([
 ]);
 
 const FORM_CONTROL_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'OPTION']);
+const IGNORED_RANGE_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT']);
 
 function isHiddenOrFormElement(el: Element): boolean {
   const tag = el.tagName.toUpperCase();
-  if (FORM_CONTROL_TAGS.has(tag)) {
+  if (FORM_CONTROL_TAGS.has(tag) || IGNORED_RANGE_TAGS.has(tag)) {
     return true;
   }
   if (el.hasAttribute('hidden')) {
@@ -78,10 +80,10 @@ function isHiddenOrFormElement(el: Element): boolean {
 
 function isExcludedElement(el: Element | null): boolean {
   if (!el) return false;
-  if (el.closest('#luminaread-root, .lr-bilingual-block')) return true;
+  if (el.closest('#luminaread-root, .lr-root, .lr-bilingual-block')) return true;
   if (
     el.closest(
-      'input, textarea, select, button, option, [contenteditable]:not([contenteditable="false"])',
+      'input, textarea, select, button, option, script, style, noscript, [contenteditable]:not([contenteditable="false"])',
     )
   ) {
     return true;
@@ -96,36 +98,138 @@ function isExcludedElement(el: Element | null): boolean {
   return false;
 }
 
+function isDirectTextNodeUnrendered(parentNode: Node | null, textNode: Node): boolean {
+  if (!(parentNode instanceof Element)) return false;
+  const tag = parentNode.tagName.toUpperCase();
+  if (tag === 'DETAILS' && !parentNode.hasAttribute('open')) {
+    return true;
+  }
+  if (parentNode.shadowRoot && parentNode.shadowRoot.mode === 'open') {
+    const slot = (textNode as Text).assignedSlot ?? null;
+    if (!slot || isElementHidden(slot)) {
+      return true;
+    }
+  }
+  if (tag === 'SLOT') {
+    const slotEl = parentNode as HTMLSlotElement;
+    if (
+      typeof slotEl.assignedNodes === 'function' &&
+      slotEl.assignedNodes({ flatten: true }).some((n) => n.parentNode !== slotEl)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLiveTextNodeExcludedOrHidden(textNode: Text): boolean {
+  let parentEl: Element | null = textNode.parentElement;
+  if (!parentEl && typeof ShadowRoot !== 'undefined' && textNode.parentNode instanceof ShadowRoot) {
+    parentEl = textNode.parentNode.host;
+  }
+  if (!parentEl) return true;
+  if (isExcludedElement(parentEl) || isElementHidden(parentEl)) {
+    return true;
+  }
+  return isDirectTextNodeUnrendered(textNode.parentNode, textNode);
+}
+
 function collectCleanBlockText(root: Node): string {
   let out = '';
   for (const child of Array.from(root.childNodes)) {
     if (child instanceof Element) {
+      const tag = child.tagName.toUpperCase();
       if (
         child.classList.contains('lr-bilingual-block') ||
         child.id === 'luminaread-root' ||
-        isHiddenOrFormElement(child)
+        isHiddenOrFormElement(child) ||
+        isElementHidden(child)
       ) {
         continue;
       }
-      if (child.tagName.toUpperCase() === 'BR') {
+      if (tag === 'BR') {
         out += ' ';
         continue;
       }
       out += collectCleanBlockText(child);
     } else if (child.nodeType === Node.TEXT_NODE) {
+      if (isDirectTextNodeUnrendered(root, child)) {
+        continue;
+      }
       out += child.textContent ?? '';
     }
   }
   return out;
 }
 
-function extractCleanRangeText(range: Range, fallbackSelectionText: string): string {
-  if (typeof range.cloneContents === 'function') {
-    const frag = range.cloneContents();
-    if (frag && frag.childNodes.length > 0) {
-      const cleaned = collectCleanBlockText(frag).replace(/\s+/g, ' ').trim();
-      return cleaned;
+function extractLiveRangeText(range: Range, doc: Document): string {
+  if (
+    range.startContainer === range.endContainer &&
+    range.startContainer.nodeType === Node.TEXT_NODE
+  ) {
+    const textNode = range.startContainer as Text;
+    if (isLiveTextNodeExcludedOrHidden(textNode)) {
+      return '';
     }
+    const raw = textNode.data ?? '';
+    const start = Math.max(0, Math.min(raw.length, range.startOffset));
+    const end = Math.max(start, Math.min(raw.length, range.endOffset));
+    return raw.slice(start, end).replace(/\s+/g, ' ').trim();
+  }
+
+  const walker = doc.createTreeWalker(
+    range.commonAncestorContainer,
+    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+  );
+  let out = '';
+  let node = walker.nextNode();
+  while (node) {
+    if (node instanceof Element) {
+      if (typeof range.intersectsNode !== 'function' || range.intersectsNode(node)) {
+        const tag = node.tagName.toUpperCase();
+        if (!isExcludedElement(node) && !isElementHidden(node)) {
+          if (tag === 'BR' || (BLOCK_TAGS.has(tag) && out.length > 0 && !/\s$/.test(out))) {
+            out += ' ';
+          }
+        }
+      }
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      if (typeof range.intersectsNode !== 'function' || range.intersectsNode(node)) {
+        const textNode = node as Text;
+        if (!isLiveTextNodeExcludedOrHidden(textNode)) {
+          const raw = textNode.data ?? '';
+          const start =
+            textNode === range.startContainer
+              ? Math.max(0, Math.min(raw.length, range.startOffset))
+              : 0;
+          const end =
+            textNode === range.endContainer
+              ? Math.max(start, Math.min(raw.length, range.endOffset))
+              : raw.length;
+          if (end > start) {
+            out += raw.slice(start, end);
+          }
+        }
+      }
+    }
+    node = walker.nextNode();
+  }
+
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function extractCleanRangeText(
+  range: Range,
+  fallbackSelectionText: string,
+  doc: Document,
+): string {
+  if (
+    range.startContainer &&
+    range.endContainer &&
+    typeof range.startOffset === 'number' &&
+    typeof range.endOffset === 'number'
+  ) {
+    return extractLiveRangeText(range, doc);
   }
   return fallbackSelectionText.replace(/\s+/g, ' ').trim();
 }
@@ -170,9 +274,11 @@ export function captureSelectionSnapshot(doc: Document = document): SelectionSna
     range.commonAncestorContainer instanceof Element
       ? range.commonAncestorContainer
       : range.commonAncestorContainer.parentElement;
-  if (isExcludedElement(commonEl)) return null;
+  if (isExcludedElement(commonEl) || (commonEl !== null && isElementHidden(commonEl))) {
+    return null;
+  }
 
-  const text = extractCleanRangeText(range, sel.toString());
+  const text = extractCleanRangeText(range, sel.toString(), doc);
   if (!text) return null;
 
   const block = findEnclosingBlock(range.commonAncestorContainer);

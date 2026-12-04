@@ -45,12 +45,49 @@ import {
   TRANSLATING_PLACEHOLDER,
   type BatchProgressCallback,
   type BatchTranslateOptions,
+  type BatchTranslateReturn,
   type BatchUsageCallbackPayload,
+  type CachedTranslationEntry,
   type ForcedRetranslateIntent,
+  type RenderTranslationState,
   type SourceSnapshot,
   type TranslatorBatchConfig,
   type TranslatorRuntimeState,
 } from './types';
+
+type BatchTranslateOptionsWithNav = BatchTranslateOptions & {
+  navigationGeneration?: number;
+};
+
+type BatchTranslateResultWithProvenance = Exclude<BatchTranslateReturn, string[]> & {
+  providerFingerprints?: Array<string | undefined>;
+};
+
+type RenderTranslationStateWithProvenance = RenderTranslationState & {
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
+};
+
+type CachedEntryWithProvenance = CachedTranslationEntry & {
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
+};
+
+function buildCachedRenderState(
+  cached: CachedEntryWithProvenance,
+): RenderTranslationStateWithProvenance {
+  return {
+    loading: false,
+    streaming: false,
+    isError: false,
+    enableHighlights: cached.markupFormat === 'v1-hl',
+    acceptanceTier: cached.acceptanceTier,
+    qualityStatus: cached.qualityStatus,
+    conciseFallback: cached.conciseFallback,
+    ...(cached.effectiveStyle ? { effectiveStyle: cached.effectiveStyle } : {}),
+    ...(cached.providerFingerprint ? { providerFingerprint: cached.providerFingerprint } : {}),
+  };
+}
 
 export interface BatchExecutorDeps {
   readonly state: TranslatorRuntimeState;
@@ -201,7 +238,7 @@ interface BatchRunContext {
   readonly inferredTermSnapshot: InferredTermSnapshot;
   readonly articleDomain: GlossaryDomain;
   readonly itemGlossarySigs: string[];
-  readonly requestOptions: BatchTranslateOptions;
+  readonly requestOptions: BatchTranslateOptionsWithNav;
   hadError: boolean;
 }
 
@@ -245,8 +282,14 @@ function buildDoneMeta(
   status: TranslationQualityStatus | undefined,
   effectiveStyle: TranslationStyle | undefined,
   requestedStyle: TranslationStyle,
+  providerFingerprint?: string,
 ): BatchProgressEventMeta | undefined {
-  if (tier === undefined && status === undefined && effectiveStyle === undefined) {
+  if (
+    tier === undefined &&
+    status === undefined &&
+    effectiveStyle === undefined &&
+    providerFingerprint === undefined
+  ) {
     return undefined;
   }
   const conciseFallback = effectiveStyle === 'standard' && requestedStyle === 'concise';
@@ -255,7 +298,28 @@ function buildDoneMeta(
     ...(tier === 'provisional' ? { provisional: true } : {}),
     ...(status !== undefined ? { qualityStatus: status } : {}),
     ...(effectiveStyle !== undefined ? { effectiveStyle } : {}),
+    ...(providerFingerprint !== undefined ? { providerFingerprint } : {}),
     ...(conciseFallback ? { conciseFallback: true } : {}),
+  };
+}
+
+function resolveAggregateProvenance(
+  metas: ReadonlyArray<BatchProgressEventMeta | undefined>,
+): { effectiveStyle?: TranslationStyle; providerFingerprint?: string } {
+  const styles = new Set<TranslationStyle>();
+  const fps = new Set<string>();
+  for (const meta of metas) {
+    if (meta?.effectiveStyle) styles.add(meta.effectiveStyle);
+    const fp = meta?.providerFingerprint?.trim();
+    if (fp) fps.add(fp);
+  }
+  return {
+    ...(styles.size === 1
+      ? { effectiveStyle: Array.from(styles)[0] }
+      : styles.has('standard')
+        ? { effectiveStyle: 'standard' as const }
+        : {}),
+    ...(fps.size === 1 ? { providerFingerprint: Array.from(fps)[0] } : {}),
   };
 }
 
@@ -469,13 +533,14 @@ export class BatchExecutor {
     ctx: BatchRunContext,
     callTexts: string[],
     onProgress: BatchProgressCallback,
-    callOptions: BatchTranslateOptions,
+    callOptions: BatchTranslateOptionsWithNav,
   ): Promise<{
     translations: string[];
     markupFormats?: Array<TranslationMarkupFormat | undefined>;
     acceptanceTiers?: Array<AcceptanceTier | undefined>;
     qualityStatuses?: Array<TranslationQualityStatus | undefined>;
     effectiveStyles?: Array<TranslationStyle | undefined>;
+    providerFingerprints?: Array<string | undefined>;
   }> {
     const { config } = this.deps;
     const rawResult = config.translateBatchStream
@@ -487,15 +552,64 @@ export class BatchExecutor {
           callOptions,
         )
       : await config.translateBatch!(callTexts, ctx.capturedTitle, ctx.signal, callOptions);
-    return Array.isArray(rawResult)
-      ? { translations: rawResult, markupFormats: undefined }
-      : {
-          translations: rawResult.translations,
-          markupFormats: rawResult.markupFormats,
-          acceptanceTiers: rawResult.acceptanceTiers,
-          qualityStatuses: rawResult.qualityStatuses,
-          effectiveStyles: rawResult.effectiveStyles,
-        };
+    if (Array.isArray(rawResult)) {
+      return { translations: rawResult, markupFormats: undefined };
+    }
+    const typedResult = rawResult as BatchTranslateResultWithProvenance;
+    return {
+      translations: typedResult.translations,
+      markupFormats: typedResult.markupFormats,
+      acceptanceTiers: typedResult.acceptanceTiers,
+      qualityStatuses: typedResult.qualityStatuses,
+      effectiveStyles: typedResult.effectiveStyles,
+      providerFingerprints: typedResult.providerFingerprints,
+    };
+  }
+
+  private syncCompletedBlockProvenance(
+    ctx: BatchRunContext,
+    idx: number,
+    meta?: BatchProgressEventMeta,
+  ): void {
+    const effectiveStyle = meta?.effectiveStyle;
+    const providerFingerprint = meta?.providerFingerprint?.trim() || undefined;
+    if (!effectiveStyle && !providerFingerprint) return;
+
+    const el = ctx.batch[idx];
+    if (el && el.isConnected) {
+      this.deps.renderer.updateBlockProvenance(el, effectiveStyle, providerFingerprint);
+    }
+
+    const { memoryCache, state } = this.deps;
+    if (ctx.batchCacheGen !== memoryCache.getGeneration()) return;
+    const existing = memoryCache.get(
+      ctx.texts[idx],
+      ctx.legacyIdentities[idx],
+      state.sessionTranslationStyle,
+      { glossarySig: ctx.itemGlossarySigs[idx] },
+    ) as CachedEntryWithProvenance | undefined;
+    if (!existing) return;
+
+    const nextStyle = effectiveStyle ?? existing.effectiveStyle;
+    const nextFp = providerFingerprint ?? existing.providerFingerprint;
+    if (nextStyle === existing.effectiveStyle && nextFp === existing.providerFingerprint) return;
+
+    memoryCache.set(
+      ctx.texts[idx],
+      ctx.legacyIdentities[idx],
+      state.sessionTranslationStyle,
+      {
+        ...existing,
+        ...(nextStyle ? { effectiveStyle: nextStyle } : {}),
+        ...(nextFp ? { providerFingerprint: nextFp } : {}),
+      } as CachedEntryWithProvenance,
+      ctx.batchCacheGen,
+      {
+        glossarySig: ctx.itemGlossarySigs[idx],
+        glossaryRevision: ctx.capturedGlossaryRevision,
+        inferredRevision: ctx.capturedInferredRevision,
+      },
+    );
   }
 
   private finalizeBlock(
@@ -640,6 +754,10 @@ export class BatchExecutor {
       return false;
     }
 
+    const resolvedEffectiveStyle =
+      opts?.meta?.effectiveStyle ?? (decision.conciseFallback ? 'standard' : undefined);
+    const resolvedProviderFingerprint = opts?.meta?.providerFingerprint?.trim() || undefined;
+
     if (decision.provisional) {
       ctx.completedIndices.delete(idx);
       if (opts?.fromDone) {
@@ -665,9 +783,11 @@ export class BatchExecutor {
           acceptanceTier: 'provisional',
           qualityStatus: decision.status,
           conciseFallback: decision.conciseFallback,
+          ...(resolvedEffectiveStyle ? { effectiveStyle: resolvedEffectiveStyle } : {}),
+          ...(resolvedProviderFingerprint ? { providerFingerprint: resolvedProviderFingerprint } : {}),
           retryable: true,
           onRetry: () => this.retryBlock(el),
-        },
+        } as RenderTranslationStateWithProvenance,
         state.mode,
       );
       return false;
@@ -688,7 +808,9 @@ export class BatchExecutor {
           acceptanceTier: decision.tier,
           qualityStatus: decision.status,
           conciseFallback: decision.conciseFallback,
-        },
+          ...(resolvedEffectiveStyle ? { effectiveStyle: resolvedEffectiveStyle } : {}),
+          ...(resolvedProviderFingerprint ? { providerFingerprint: resolvedProviderFingerprint } : {}),
+        } as CachedEntryWithProvenance,
         ctx.batchCacheGen,
         {
           glossarySig: ctx.itemGlossarySigs[idx],
@@ -727,9 +849,11 @@ export class BatchExecutor {
         acceptanceTier: decision.tier,
         qualityStatus: decision.status,
         conciseFallback: decision.conciseFallback,
+        ...(resolvedEffectiveStyle ? { effectiveStyle: resolvedEffectiveStyle } : {}),
+        ...(resolvedProviderFingerprint ? { providerFingerprint: resolvedProviderFingerprint } : {}),
         retryable: needsRetry,
         ...(needsRetry ? { onRetry: () => this.retryBlock(el) } : {}),
-      },
+      } as RenderTranslationStateWithProvenance,
       state.mode,
     );
     return restoreChanged;
@@ -779,7 +903,7 @@ export class BatchExecutor {
         ? subIndices.map((idx) => ctx.legacyTexts![idx])
         : undefined;
       const hasSubLegacy = Boolean(subLegacy && subLegacy.some((t) => t !== undefined));
-      const subOptions: BatchTranslateOptions = {
+      const subOptions: BatchTranslateOptionsWithNav = {
         cacheOnly: true,
         pageUrl: ctx.capturedPageUrl,
         ...(ctx.resolvedExpectedPageUrl !== undefined
@@ -790,6 +914,7 @@ export class BatchExecutor {
         glossaryRevision: ctx.capturedGlossaryRevision,
         inferredTermSnapshot: ctx.inferredTermSnapshot,
         articleDomain: ctx.articleDomain,
+        navigationGeneration: ctx.gen,
       };
 
       try {
@@ -799,6 +924,7 @@ export class BatchExecutor {
           acceptanceTiers: subAcceptanceTiers,
           qualityStatuses: subQualityStatuses,
           effectiveStyles: subEffectiveStyles,
+          providerFingerprints: subProviderFingerprints,
         } = await this.invokeProvider(
           ctx,
           subTexts,
@@ -834,8 +960,12 @@ export class BatchExecutor {
             subQualityStatuses?.[subIdx],
             subEffectiveStyles?.[subIdx],
             ctx.effectiveStyle,
+            subProviderFingerprints?.[subIdx],
           );
-          if (ctx.completedIndices.has(origIdx) && !isDemotionMeta(doneMeta)) return;
+          if (ctx.completedIndices.has(origIdx) && !isDemotionMeta(doneMeta)) {
+            this.syncCompletedBlockProvenance(ctx, origIdx, doneMeta);
+            return;
+          }
           const translated = translations[subIdx] ?? '';
           if (translated.trim().length === 0 && !opts.acceptEmptyWhen(origIdx) && !isDemotionMeta(doneMeta)) {
             return;
@@ -922,15 +1052,7 @@ export class BatchExecutor {
         renderer.renderTranslation(
           el,
           cached.text,
-          {
-            loading: false,
-            streaming: false,
-            isError: false,
-            enableHighlights: cached.markupFormat === 'v1-hl',
-            acceptanceTier: cached.acceptanceTier,
-            qualityStatus: cached.qualityStatus,
-            conciseFallback: cached.conciseFallback,
-          },
+          buildCachedRenderState(cached),
           state.mode,
         );
         const renderedBlock = renderer.getBlock(el);
@@ -1047,7 +1169,7 @@ export class BatchExecutor {
     ctx: BatchRunContext,
     contextBefore: string | undefined,
     legacyTexts: Array<string | undefined> | undefined,
-  ): BatchTranslateOptions {
+  ): BatchTranslateOptionsWithNav {
     const hasLegacy = Boolean(legacyTexts && legacyTexts.some((t) => t !== undefined));
     return {
       ...(ctx.isBypass ? { bypassCache: true } : {}),
@@ -1067,6 +1189,7 @@ export class BatchExecutor {
       glossaryRevision: ctx.capturedGlossaryRevision,
       inferredTermSnapshot: ctx.inferredTermSnapshot,
       articleDomain: ctx.articleDomain,
+      navigationGeneration: ctx.gen,
     };
   }
 
@@ -1075,7 +1198,7 @@ export class BatchExecutor {
 
     let survivingIndices: number[];
     let callTexts: string[];
-    let callOptions: BatchTranslateOptions;
+    let callOptions: BatchTranslateOptionsWithNav;
 
     if (ctx.isCacheOnly) {
       survivingIndices = ctx.batch.map((_el, idx) => idx);
@@ -1110,6 +1233,7 @@ export class BatchExecutor {
       acceptanceTiers: batchAcceptanceTiers,
       qualityStatuses: batchQualityStatuses,
       effectiveStyles: batchEffectiveStyles,
+      providerFingerprints: batchProviderFingerprints,
     } = await this.invokeProvider(
       ctx,
       callTexts,
@@ -1149,8 +1273,10 @@ export class BatchExecutor {
         batchQualityStatuses?.[subIdx],
         batchEffectiveStyles?.[subIdx],
         ctx.effectiveStyle,
+        batchProviderFingerprints?.[subIdx],
       );
       if (ctx.completedIndices.has(origIdx) && !isDemotionMeta(doneMeta)) {
+        this.syncCompletedBlockProvenance(ctx, origIdx, doneMeta);
         return;
       }
       const resolvedFormat = resolveArrayMarkupFormat(batchMarkupFormats, subIdx);
@@ -1207,17 +1333,20 @@ export class BatchExecutor {
       });
     }
 
+    const splitProvenance = resolveAggregateProvenance(splitState.metas);
     let aggregateMeta: BatchProgressEventMeta;
     if (chunkDecisions.some((d) => d.provisional)) {
       aggregateMeta = {
         provisional: true,
         acceptanceTier: 'provisional',
         qualityStatus: 'potential_ambiguity',
+        ...splitProvenance,
       };
     } else if (chunkDecisions.some((d) => d.tier === 'legacy_flagged')) {
       aggregateMeta = {
         acceptanceTier: 'legacy_flagged',
         qualityStatus: 'potential_ambiguity',
+        ...splitProvenance,
       };
     } else if (chunkDecisions.some((d) => d.tier === 'legacy_revalidated_ok')) {
       aggregateMeta = {
@@ -1225,6 +1354,7 @@ export class BatchExecutor {
         qualityStatus: chunkDecisions.some((d) => d.status === 'potential_ambiguity')
           ? 'potential_ambiguity'
           : 'semantic_unverified',
+        ...splitProvenance,
       };
     } else {
       aggregateMeta = {
@@ -1232,6 +1362,7 @@ export class BatchExecutor {
         qualityStatus: chunkDecisions.some((d) => d.status === 'potential_ambiguity')
           ? 'potential_ambiguity'
           : 'semantic_unverified',
+        ...splitProvenance,
       };
     }
 
@@ -1293,7 +1424,7 @@ export class BatchExecutor {
     for (const subBatch of chunkSubBatches) {
       if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
       const subTexts = subBatch.map((w) => w.text);
-      const subOptions: BatchTranslateOptions = {
+      const subOptions: BatchTranslateOptionsWithNav = {
         cacheOnly: true,
         pageUrl: ctx.capturedPageUrl,
         ...(ctx.resolvedExpectedPageUrl !== undefined
@@ -1303,6 +1434,7 @@ export class BatchExecutor {
         glossaryRevision: ctx.capturedGlossaryRevision,
         inferredTermSnapshot: ctx.inferredTermSnapshot,
         articleDomain: ctx.articleDomain,
+        navigationGeneration: ctx.gen,
       };
 
       const {
@@ -1311,6 +1443,7 @@ export class BatchExecutor {
         acceptanceTiers: subAcceptanceTiers,
         qualityStatuses: subQualityStatuses,
         effectiveStyles: subEffectiveStyles,
+        providerFingerprints: subProviderFingerprints,
       } = await this.invokeProvider(
         ctx,
         subTexts,
@@ -1347,6 +1480,7 @@ export class BatchExecutor {
           subQualityStatuses?.[subIdx],
           subEffectiveStyles?.[subIdx],
           ctx.effectiveStyle,
+          subProviderFingerprints?.[subIdx],
         );
         if (!splitState || (splitState.done[item.chunkIdx] && !isDemotionMeta(doneMeta))) return;
         splitState.results[item.chunkIdx] = (translations[subIdx] ?? '').trim();
@@ -1425,6 +1559,7 @@ export class BatchExecutor {
         blockState.chunks.every(
           (_, i) => blockState.accepted[i] && blockState.results[i].trim().length > 0,
         );
+      const splitProvenance = resolveAggregateProvenance(blockState.metas);
       if (!allAccepted) {
         this.saveSplitRepairState(ctx, blockState);
         const hasHardFailure = blockState.chunks.some(
@@ -1452,6 +1587,7 @@ export class BatchExecutor {
               provisional: true,
               acceptanceTier: 'provisional',
               qualityStatus: 'potential_ambiguity',
+              ...splitProvenance,
             },
             fromDone: true,
           },
@@ -1479,6 +1615,7 @@ export class BatchExecutor {
           meta: {
             acceptanceTier: 'accepted',
             qualityStatus: 'semantic_unverified',
+            ...splitProvenance,
             ...(anyConciseFallback ? { conciseFallback: true } : {}),
           },
           fromDone: true,
@@ -1663,6 +1800,7 @@ export class BatchExecutor {
         acceptanceTiers: subAcceptanceTiers,
         qualityStatuses: subQualityStatuses,
         effectiveStyles: subEffectiveStyles,
+        providerFingerprints: subProviderFingerprints,
       } = providerResult;
 
       const touchedSplitStates = new Set<SplitBlockState>();
@@ -1676,9 +1814,34 @@ export class BatchExecutor {
           subQualityStatuses?.[subIdx],
           subEffectiveStyles?.[subIdx],
           ctx.effectiveStyle,
+          subProviderFingerprints?.[subIdx],
         );
         const demoteDone = isDemotionMeta(doneMeta);
-        if (!blockState || (blockState.done[item.chunkIdx] && !demoteDone)) return;
+        if (!blockState) return;
+        if (blockState.done[item.chunkIdx] && !demoteDone) {
+          if (blockState.isSplit) {
+            const prevMeta = blockState.metas[item.chunkIdx];
+            if (doneMeta && (doneMeta.effectiveStyle || doneMeta.providerFingerprint)) {
+              blockState.metas[item.chunkIdx] = {
+                ...(prevMeta ?? {}),
+                ...(doneMeta.effectiveStyle ? { effectiveStyle: doneMeta.effectiveStyle } : {}),
+                ...(doneMeta.providerFingerprint
+                  ? { providerFingerprint: doneMeta.providerFingerprint }
+                  : {}),
+              };
+            }
+            if (blockState.doneCount >= blockState.chunks.length) {
+              this.syncCompletedBlockProvenance(
+                ctx,
+                item.origIdx,
+                resolveAggregateProvenance(blockState.metas),
+              );
+            }
+          } else {
+            this.syncCompletedBlockProvenance(ctx, item.origIdx, doneMeta);
+          }
+          return;
+        }
         const resolvedFormat = resolveArrayMarkupFormat(subMarkupFormats, subIdx);
         const translated = (translations[subIdx] ?? '').trim();
         blockState.results[item.chunkIdx] = translated;
@@ -1994,15 +2157,7 @@ export class BatchExecutor {
         renderer.renderTranslation(
           el,
           cachedLatest.text,
-          {
-            loading: false,
-            streaming: false,
-            isError: false,
-            enableHighlights: cachedLatest.markupFormat === 'v1-hl',
-            acceptanceTier: cachedLatest.acceptanceTier,
-            qualityStatus: cachedLatest.qualityStatus,
-            conciseFallback: cachedLatest.conciseFallback,
-          },
+          buildCachedRenderState(cachedLatest),
           state.mode,
         );
       } else if (state.restoreCacheOnly) {
@@ -2057,7 +2212,7 @@ export class BatchExecutor {
       memoryCache.resolveGlossarySig(t, capturedPageUrl, effectiveStyle, articleDomain),
     );
 
-    const requestOptions: BatchTranslateOptions = {
+    const requestOptions: BatchTranslateOptionsWithNav = {
       ...(isCacheOnly ? { cacheOnly: true } : {}),
       ...(isBypass ? { bypassCache: true } : {}),
       pageUrl: capturedPageUrl,
@@ -2075,6 +2230,7 @@ export class BatchExecutor {
       glossaryRevision: capturedGlossaryRevision,
       inferredTermSnapshot,
       articleDomain,
+      navigationGeneration: gen,
     };
 
     return {

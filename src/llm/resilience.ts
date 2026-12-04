@@ -1,4 +1,8 @@
-import { LlmError } from './types';
+import {
+  isPreRetryRejectionError,
+  LlmError,
+  type LlmAttemptLifecycle,
+} from './types';
 
 export const DEFAULT_LLM_MAX_RETRIES = 2;
 export const DEFAULT_LLM_RETRY_BUDGET_MS = 8_000;
@@ -86,6 +90,9 @@ export function classifyAttemptFailure(params: {
   if (params.responseAccepted) {
     return 'confirmed_accepted';
   }
+  if (isPreRetryRejectionError(params.error)) {
+    return 'confirmed_unexecuted';
+  }
   if (params.abortedByCaller) {
     if (params.requestDispatched && !params.providerConfirmedTerminal) {
       return 'unknown_outcome';
@@ -135,6 +142,7 @@ export function canSafelyAutoRetry(params: {
   abortedByCaller: boolean;
 }): boolean {
   if (params.abortedByCaller || isAbortError(params.error)) return false;
+  if (isPreRetryRejectionError(params.error)) return false;
   if (params.outcome !== 'confirmed_unexecuted') return false;
 
   if (params.status === 429 || params.status === 503) {
@@ -185,6 +193,7 @@ export interface AttemptContext {
   markProviderTerminalConfirmed: () => void;
   didConnectTimeout: () => boolean;
   consumeRetryAttempt: () => boolean;
+  getRetriesUsed: () => number;
 }
 
 export interface RunWithResilienceOptions<T> {
@@ -195,6 +204,13 @@ export interface RunWithResilienceOptions<T> {
   retryBudgetMs?: number;
   baseBackoffMs?: number;
   isIdempotentMethod: boolean;
+  attemptLifecycle?: LlmAttemptLifecycle;
+  onBeforeRetry?: (info: {
+    retryIndex: number;
+    reason: string;
+    error: unknown;
+    outcome: AttemptOutcomeClass;
+  }) => Promise<void> | void;
   execute: (ctx: AttemptContext) => Promise<T>;
   onAttemptFailure?: (info: {
     attempt: number;
@@ -202,6 +218,15 @@ export interface RunWithResilienceOptions<T> {
     outcome: AttemptOutcomeClass;
     willRetry: boolean;
   }) => void;
+}
+
+function resolveRetryReason(status: number | undefined, error: unknown, timedOut: boolean): string {
+  if (status === 429) return 'rate_limit_429';
+  if (status === 503) return 'service_unavailable_503';
+  if (isConfirmedPreSendNetworkError(error)) return 'pre_send_network_error';
+  if (typeof status === 'number') return `http_${status}`;
+  if (timedOut) return 'timeout';
+  return 'retry';
 }
 
 export interface ResilientFailure {
@@ -325,6 +350,7 @@ export async function runWithResilience<T>(
           },
           didConnectTimeout: () => connectTimedOut,
           consumeRetryAttempt,
+          getRetriesUsed: () => retriesUsed,
         });
       } catch (err) {
         clearConnectTimer();
@@ -371,6 +397,31 @@ export async function runWithResilience<T>(
             retriesUsed += 1;
             backoffSpentMs += desiredDelay;
             await sleepWithAbort(desiredDelay, totalController.signal);
+            const reason = resolveRetryReason(status, err, timedOut);
+            if (options.attemptLifecycle) {
+              await options.attemptLifecycle.beforeRetrySend({
+                priorAttemptId: options.attemptLifecycle.getActiveAttemptId(),
+                reason,
+                retryIndex: retriesUsed,
+              });
+            }
+            if (options.onBeforeRetry) {
+              await options.onBeforeRetry({
+                retryIndex: retriesUsed,
+                reason,
+                error: err,
+                outcome,
+              });
+            }
+            if (totalController.signal.aborted) {
+              const abortReason = totalController.signal.reason;
+              if (abortReason instanceof LlmError) {
+                throw abortReason;
+              }
+              throw new LlmError('ABORTED', '请求已取消。', undefined, undefined, {
+                cause: abortReason,
+              });
+            }
             continue;
           }
         }

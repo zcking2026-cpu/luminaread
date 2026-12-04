@@ -490,7 +490,7 @@ describe('batch-recovery & unified acceptance pipeline', () => {
     expect(done.payload.translations).toEqual(['仅第一段成功译文。', '', '']);
     expect(done.payload.translationAcceptanceTiers).toEqual(['accepted', 'failed', 'failed']);
     expect(done.payload.translationQualityStatuses).toEqual([
-      'semantic_unverified',
+      'structure_passed',
       'failed',
       'failed',
     ]);
@@ -794,7 +794,7 @@ describe('batch-recovery & unified acceptance pipeline', () => {
     expect(done.payload.translationAcceptanceTiers).toEqual(['provisional', 'accepted']);
     expect(done.payload.translationQualityStatuses).toEqual([
       'potential_ambiguity',
-      'semantic_unverified',
+      'structure_passed',
     ]);
 
     const cached = await getPageScopedCachedTranslations({
@@ -1119,9 +1119,13 @@ describe('batch-recovery & unified acceptance pipeline', () => {
       defaultStudySender,
     );
 
-    expect(rpcRes).toEqual({
+    expect(rpcRes).toMatchObject({
       ok: true,
-      data: ['RPC第一段译文。', 'RPC第二段恢复译文。'],
+      data: {
+        translations: ['RPC第一段译文。', 'RPC第二段恢复译文。'],
+        acceptanceTiers: ['accepted', 'accepted'],
+        qualityStatuses: ['structure_passed', 'completeness_passed'],
+      },
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -1148,7 +1152,14 @@ describe('batch-recovery & unified acceptance pipeline', () => {
       },
       defaultStudySender,
     );
-    expect(posRes).toEqual({ ok: true, data: ['位置1', '位置2'] });
+    expect(posRes).toMatchObject({
+      ok: true,
+      data: {
+        translations: ['', ''],
+        acceptanceTiers: ['provisional', 'provisional'],
+        qualityStatuses: ['potential_ambiguity', 'potential_ambiguity'],
+      },
+    });
     const cachedPos = await getPageScopedCachedTranslations({
       pageUrl: posUrl,
       provider: DEFAULT_SETTINGS.primaryProvider,

@@ -81,6 +81,9 @@ export class BilingualTranslator {
       onRenderedTranslation: (sourceEl, text, renderState) => {
         this.revisionManager.handleElementRendered(sourceEl, text, renderState);
       },
+      onProvenanceUpdated: (sourceEl, effectiveStyle, providerFingerprint) => {
+        this.revisionManager.updateOriginalProvenance(sourceEl, effectiveStyle, providerFingerprint);
+      },
       onRequestBlockRevision: (sourceEl) => {
         this.revisionManager.requestBlockRevision(sourceEl);
       },
@@ -332,6 +335,13 @@ export class BilingualTranslator {
     targetOccurrenceKey: string,
   ): TranslationRevisionRecord | null {
     return this.revisionManager.rebindUnappliedRevision(revisionId, targetOccurrenceKey);
+  }
+
+  applyCommittedRebind(
+    sourceRevisionId: string,
+    committed: TranslationRevisionRecord,
+  ): boolean {
+    return this.revisionManager.applyCommittedRebind(sourceRevisionId, committed);
   }
 
   getUnappliedRevisions(): UnappliedRevisionEntry[] {

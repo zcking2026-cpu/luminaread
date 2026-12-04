@@ -100,7 +100,10 @@ chrome.permissions?.onRemoved?.addListener((perms) => {
 chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
     defaultTaskManager.cancelTabTasks(tabId);
-    void markTabNavigated(tabId).catch(() => {});
+    void markTabNavigated(
+      tabId,
+      typeof changeInfo.url === 'string' ? { nextUrl: changeInfo.url } : undefined,
+    ).catch(() => {});
   }
 });
 

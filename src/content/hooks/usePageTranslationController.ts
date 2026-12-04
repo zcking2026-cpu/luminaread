@@ -780,31 +780,42 @@ export function usePageTranslationController({
       revisionId: string,
       targetOccurrenceKey: string,
     ): Promise<TranslationRevisionRecord | null> => {
-      const rebound = translator.rebindUnappliedRevision?.(revisionId, targetOccurrenceKey) ?? null;
-      if (!rebound) return null;
+      const liveDescriptors = translator.getLiveBlockDescriptors?.() ?? [];
+      const targetDescriptor = liveDescriptors.find(
+        (desc) => desc.occurrenceKey === targetOccurrenceKey,
+      );
+      if (!targetDescriptor) {
+        return null;
+      }
+
+      const unappliedPool = translator.getUnappliedRevisions?.() ?? unappliedRevisions;
+      const sourceEntry = unappliedPool.find((entry) => entry.revision.id === revisionId);
+      const style = sourceEntry?.revision.style ?? settingsRef.current.translationStyle;
+      const pageUrl =
+        sourceEntry?.revision.pageUrl ||
+        activePageUrlRef.current ||
+        normalizePageUrl(window.location.href);
+      const startGen = pageGenerationRef.current;
+      const startUrl = activePageUrlRef.current;
+
       const persisted = await sendBgMessage<TranslationRevisionRecord>({
-        type: 'UPSERT_TRANSLATION_REVISION',
+        type: 'REBIND_TRANSLATION_REVISION',
         input: {
-          pageUrl: rebound.pageUrl || activePageUrlRef.current,
-          style: rebound.style,
-          occurrenceKey: rebound.occurrenceKey,
-          sectionPathHash: rebound.sectionPathHash,
-          tagName: rebound.tagName,
-          sourceHash: rebound.sourceHash,
-          duplicateOccurrenceIndex: rebound.duplicateOccurrenceIndex,
-          duplicateGroupSize: rebound.duplicateGroupSize,
-          sourceRevision: rebound.sourceRevision,
-          anchorContextHash: rebound.anchorContextHash,
-          sourceText: rebound.sourceText,
-          originalTranslation: rebound.originalTranslation,
-          revisedTranslation: rebound.revisedTranslation,
-          ...(rebound.note ? { note: rebound.note } : {}),
+          sourceRevisionId: revisionId,
+          pageUrl,
+          style,
+          targetDescriptor,
         },
       });
-      if (persisted.id && persisted.id !== revisionId) {
-        void sendBgMessage({ type: 'DELETE_TRANSLATION_REVISION', id: revisionId }).catch(() => {});
+      if (
+        !mountedRef.current ||
+        pageGenerationRef.current !== startGen ||
+        normalizePageUrl(window.location.href) !== startUrl
+      ) {
+        return null;
       }
-      translator.applyRevisionUpdate?.(persisted);
+
+      translator.applyCommittedRebind?.(revisionId, persisted);
       const nextUnapplied = translator.getUnappliedRevisions?.();
       if (Array.isArray(nextUnapplied)) {
         setUnappliedRevisions(nextUnapplied);
@@ -813,7 +824,7 @@ export function usePageTranslationController({
       }
       return persisted;
     },
-    [activePageUrlRef, translator],
+    [activePageUrlRef, mountedRef, pageGenerationRef, settingsRef, translator, unappliedRevisions],
   );
 
   const handleSubmitErrorReport = useCallback(

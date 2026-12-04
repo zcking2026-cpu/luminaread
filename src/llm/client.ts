@@ -1,3 +1,4 @@
+import { AppError } from '../shared/errors';
 import type { ProviderConfig } from '../shared/types/settings';
 import { estimateMessagesTokens } from '../shared/utils/pricing';
 import {
@@ -17,6 +18,7 @@ import {
 import {
   LlmError,
   normalizeLlmUsage,
+  type LlmAttemptLifecycle,
   type LlmChatResult,
   type LlmFinishReason,
   type LlmMessage,
@@ -189,6 +191,7 @@ export function createLlmClient(config: ProviderConfig) {
         maxRetries: options.maxRetries,
         retryBudgetMs: options.retryBudgetMs,
         isIdempotentMethod: false,
+        attemptLifecycle: options.attemptLifecycle,
         execute: async (attemptCtx) => {
           accumulatedText = '';
           accumulatedThinking = '';
@@ -240,6 +243,7 @@ export function createLlmClient(config: ProviderConfig) {
               idleTimeoutMs,
               capabilities: requestCapabilities,
               consumeFallbackAttempt: attemptCtx.consumeRetryAttempt,
+              getRetryIndex: attemptCtx.getRetriesUsed,
               onStreamOptionsDowngraded: handleStreamOptionsDowngraded,
               onRequestDispatched: handleRequestDispatched,
               onResponseAccepted: handleResponseAccepted,
@@ -272,6 +276,7 @@ export function createLlmClient(config: ProviderConfig) {
             idleTimeoutMs,
             capabilities: requestCapabilities,
             consumeFallbackAttempt: attemptCtx.consumeRetryAttempt,
+            getRetryIndex: attemptCtx.getRetriesUsed,
             onStreamOptionsDowngraded: handleStreamOptionsDowngraded,
             onRequestDispatched: handleRequestDispatched,
             onResponseAccepted: handleResponseAccepted,
@@ -319,6 +324,15 @@ export function createLlmClient(config: ProviderConfig) {
       const responseAccepted = resilient ? resilient.responseAccepted : false;
       const providerConfirmedTerminal = resilient ? resilient.providerConfirmedTerminal : false;
       const outcome = resilient ? resilient.outcome : 'confirmed_unexecuted';
+
+      if (
+        rawErr instanceof AppError &&
+        !(rawErr instanceof LlmError) &&
+        outcome === 'confirmed_unexecuted' &&
+        !responseAccepted
+      ) {
+        throw rawErr;
+      }
 
       const classified = adapter.classifyError(rawErr, config, timedOut);
 
@@ -480,6 +494,7 @@ export function createLlmClient(config: ProviderConfig) {
 
   async function testConnection(
     signal?: AbortSignal,
+    options?: { attemptLifecycle?: LlmAttemptLifecycle },
   ): Promise<{
     ok: true;
     latencyMs: number;
@@ -494,6 +509,7 @@ export function createLlmClient(config: ProviderConfig) {
       maxTokens: 16,
       timeoutMs: LLM_DIAGNOSTIC_TIMEOUT_MS,
       maxRetries: 0,
+      ...(options?.attemptLifecycle ? { attemptLifecycle: options.attemptLifecycle } : {}),
     });
     return {
       ok: true,

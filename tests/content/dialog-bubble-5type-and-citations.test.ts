@@ -339,6 +339,7 @@ describe('Batch 4.1 / 4.2 / 4.3 — 5-type selection, cross-section citations & 
       currentTranslation: existingRevision.revisedTranslation,
       originalTranslation: existingRevision.originalTranslation,
       style: 'standard',
+      providerFingerprint: 'fp:abc',
       qualityStatus: 'degraded',
       existingRevision,
     };
@@ -445,5 +446,145 @@ describe('Batch 4.1 / 4.2 / 4.3 — 5-type selection, cross-section citations & 
       qualityStatus: 'degraded',
     });
     expect(screen.getByText(/已保存至本地错误反馈记录/)).toBeInTheDocument();
+  });
+
+  it('BlockFeedbackModal uses block effectiveStyle & providerFingerprint, maps unavailable provider to unknown, and surfaces rebind CONFLICT errors cleanly (A1 F-009, A3 F-007)', async () => {
+    const descriptor: BlockOccurrenceDescriptor = {
+      occurrenceKey: 'occ_prov',
+      sectionPathHash: 'sec_prov',
+      tagName: 'P',
+      sourceHash: 'src_prov',
+      duplicateOccurrenceIndex: 0,
+      duplicateGroupSize: 1,
+      sourceRevision: 99,
+      anchorContextHash: 'ctx_prov',
+      sourceText: 'Block provenance verification paragraph.',
+    };
+    const unappliedEntries: UnappliedRevisionEntry[] = [
+      {
+        revision: {
+          id: 'rev_orphan_conflict',
+          pageUrl: 'https://example.com/security',
+          style: 'standard',
+          ...descriptor,
+          occurrenceKey: 'occ_old_conflict',
+          originalTranslation: '旧原文。',
+          revisedTranslation: '待重挂修订。',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+        reason: 'not_found',
+      },
+    ];
+    const onSubmitErrorReport = vi.fn().mockResolvedValue(undefined);
+    const conflictErr = Object.assign(new Error('目标段落已存在人工修订，无法覆盖。'), {
+      code: 'CONFLICT',
+    });
+    const onRebindUnappliedRevision = vi.fn().mockRejectedValue(conflictErr);
+
+    // 1. Block with resolved effectiveStyle: 'standard' (concise fallback) and fast providerFingerprint
+    const { rerender } = render(
+      React.createElement(BlockFeedbackModal, {
+        mode: 'error_report',
+        target: {
+          descriptor,
+          currentTranslation: '块级溯源译文。',
+          originalTranslation: '块级溯源译文。',
+          style: 'concise',
+          effectiveStyle: 'standard',
+          providerFingerprint: 'fp:fast-provider-9',
+          qualityStatus: 'completeness_passed',
+        },
+        pageUrl: 'https://example.com/security',
+        pageTitle: 'Security Guide',
+        activeModelLabel: 'gpt-4o',
+        activeProviderFingerprint: 'fp:primary-provider-1',
+        unappliedRevisions: [],
+        liveDescriptors: [descriptor],
+        onClose: vi.fn(),
+        onSaveRevision: vi.fn(),
+        onDeleteRevision: vi.fn(),
+        onRebindUnappliedRevision,
+        onSubmitErrorReport,
+      }),
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '提交本地反馈' }));
+    });
+    expect(onSubmitErrorReport).toHaveBeenLastCalledWith({
+      pageUrl: 'https://example.com/security',
+      pageTitle: 'Security Guide',
+      style: 'standard',
+      category: 'semantic_mistranslation',
+      sourceText: descriptor.sourceText,
+      translatedText: '块级溯源译文。',
+      model: 'unknown',
+      providerFingerprint: 'fp:fast-provider-9',
+      qualityStatus: 'completeness_passed',
+    });
+
+    // 2. Block WITHOUT providerFingerprint -> submits explicit 'unknown' instead of active primary fp
+    rerender(
+      React.createElement(BlockFeedbackModal, {
+        mode: 'error_report',
+        target: {
+          descriptor,
+          currentTranslation: '无溯源译文。',
+          originalTranslation: '无溯源译文。',
+          style: 'concise',
+          qualityStatus: 'semantic_unverified',
+        },
+        pageUrl: 'https://example.com/security',
+        pageTitle: 'Security Guide',
+        activeModelLabel: 'gpt-4o',
+        activeProviderFingerprint: 'fp:primary-provider-1',
+        unappliedRevisions: [],
+        liveDescriptors: [descriptor],
+        onClose: vi.fn(),
+        onSaveRevision: vi.fn(),
+        onDeleteRevision: vi.fn(),
+        onRebindUnappliedRevision,
+        onSubmitErrorReport,
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '提交本地反馈' }));
+    });
+    expect(onSubmitErrorReport).toHaveBeenLastCalledWith({
+      pageUrl: 'https://example.com/security',
+      pageTitle: 'Security Guide',
+      style: 'concise',
+      category: 'semantic_mistranslation',
+      sourceText: descriptor.sourceText,
+      translatedText: '无溯源译文。',
+      model: 'unknown',
+      providerFingerprint: 'unknown',
+      qualityStatus: 'semantic_unverified',
+    });
+
+    // 3. Rebind CONFLICT surfaces error message cleanly and keeps unapplied revision visible
+    rerender(
+      React.createElement(BlockFeedbackModal, {
+        mode: 'revision',
+        target: null,
+        pageUrl: 'https://example.com/security',
+        pageTitle: 'Security Guide',
+        activeModelLabel: 'gpt-4o',
+        activeProviderFingerprint: 'fp:primary-provider-1',
+        unappliedRevisions: unappliedEntries,
+        liveDescriptors: [descriptor],
+        onClose: vi.fn(),
+        onSaveRevision: vi.fn(),
+        onDeleteRevision: vi.fn(),
+        onRebindUnappliedRevision,
+        onSubmitErrorReport,
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重挂到此段' }));
+    });
+    expect(screen.getByText('目标段落已存在人工修订，无法覆盖。')).toBeInTheDocument();
+    expect(screen.getByText('未自动重挂的历史修订 (1)')).toBeInTheDocument();
   });
 });

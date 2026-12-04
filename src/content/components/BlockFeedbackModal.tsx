@@ -153,6 +153,7 @@ export function BlockFeedbackModal({
 
     setSubmitting(true);
     setErrorMessage(null);
+    setSubmittedNotice(null);
     try {
       const trimmedNote = note.trim();
       await onSaveRevision({
@@ -199,6 +200,7 @@ export function BlockFeedbackModal({
     if (!targetOccurrenceKey) return;
     setSubmitting(true);
     setErrorMessage(null);
+    setSubmittedNotice(null);
     try {
       const rebound = await onRebindUnappliedRevision(revisionId, targetOccurrenceKey);
       if (rebound) {
@@ -207,7 +209,16 @@ export function BlockFeedbackModal({
         setErrorMessage('未能重挂该历史修订，请确认目标段落仍存在于当前页面。');
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error && err.message ? err.message : '重挂历史修订失败。');
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      const msg = err instanceof Error && err.message.trim() ? err.message.trim() : '';
+      if (code === 'CONFLICT') {
+        setErrorMessage(msg || '目标段落已存在人工修订，无法覆盖重挂。');
+      } else {
+        setErrorMessage(msg || '重挂历史修订失败。');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -234,18 +245,24 @@ export function BlockFeedbackModal({
     setErrorMessage(null);
     try {
       const trimmedExpected = expectedCorrection.trim();
+      const resolvedStyle = target.effectiveStyle ?? target.style;
+      const targetFp = target.providerFingerprint?.trim() ?? '';
+      const activeFp = activeProviderFingerprint.trim();
+      const resolvedProviderFingerprint = targetFp || 'unknown';
+      const resolvedModel =
+        targetFp && targetFp === activeFp && activeModelLabel.trim()
+          ? activeModelLabel.trim()
+          : 'unknown';
       await onSubmitErrorReport({
         pageUrl,
         pageTitle: pageTitle.slice(0, MAX_PAGE_TITLE_CHARS),
-        style: target.style,
+        style: resolvedStyle,
         category,
         sourceText: target.descriptor.sourceText,
         translatedText: target.currentTranslation,
         ...(trimmedExpected ? { expectedCorrection: trimmedExpected } : {}),
-        ...(activeModelLabel.trim() ? { model: activeModelLabel.trim() } : {}),
-        ...(activeProviderFingerprint.trim()
-          ? { providerFingerprint: activeProviderFingerprint.trim() }
-          : {}),
+        model: resolvedModel,
+        providerFingerprint: resolvedProviderFingerprint,
         ...(target.qualityStatus ? { qualityStatus: target.qualityStatus } : {}),
       });
       setSubmittedNotice('已保存至本地错误反馈记录，可在安静书房的错误反馈页查看或手动脱敏导出。');
@@ -272,7 +289,11 @@ export function BlockFeedbackModal({
           <span>{isRevisionMode ? '编辑本段译文修订' : '本地错误反馈'}</span>
         </span>
         <div className="lr-header-actions">
-          {target && <span className="lr-tag">风格：{target.style}</span>}
+          {target && (
+            <span className="lr-tag">
+              风格：{isRevisionMode ? target.style : (target.effectiveStyle ?? target.style)}
+            </span>
+          )}
           <button
             type="button"
             className="lr-icon-btn"

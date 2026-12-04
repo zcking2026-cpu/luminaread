@@ -14,6 +14,15 @@ const ts = requireFromRoot('typescript');
 const CORPUS_PATH = path.join(ROOT_DIR, 'benchmarks', 'translation-quality', 'corpus.json');
 const REPORT_PATH = path.join(ROOT_DIR, 'docs', 'upgrade', 'TRANSLATION_QUALITY_BENCHMARK.md');
 const INLINE_MARKUP_TS_PATH = path.join(ROOT_DIR, 'src', 'shared', 'utils', 'inline-markup.ts');
+const TEXT_UTILS_TS_PATH = path.join(ROOT_DIR, 'src', 'shared', 'utils', 'text.ts');
+const LLM_SCHEMAS_TS_PATH = path.join(
+  ROOT_DIR,
+  'src',
+  'shared',
+  'validation',
+  'llm-output-schemas.ts',
+);
+const STREAM_PARSER_TS_PATH = path.join(ROOT_DIR, 'src', 'shared', 'utils', 'stream-parser.ts');
 const TRANSLATION_QUALITY_TS_PATH = path.join(
   ROOT_DIR,
   'src',
@@ -24,6 +33,61 @@ const TRANSLATION_QUALITY_TS_PATH = path.join(
 
 const FP_MAX_RATE = 0.02;
 const LIVE_CONCISE_FALLBACK_MAX_RATE = 0.1;
+const LIVE_KEY_FACT_RETENTION_MIN_RATE = 0.995;
+const LIVE_HOLDOUT_BATCH_SIZE = 3;
+
+export const REQUIRED_DEFECT_CLASSES = Object.freeze([
+  'missing_section',
+  'truncated_unclosed',
+  'late_duplicate_conflict',
+  'positional_json_multi',
+  'line_split_multi',
+  'untranslated_echo',
+  'code_span_mutated',
+  'command_dropped',
+  'url_dropped',
+  'ip_dropped',
+  'port_dropped',
+  'date_dropped',
+  'version_dropped',
+  'number_dropped',
+  'list_count_mismatch',
+  'negation_dropped',
+  'conditional_dropped',
+  'terminology_violation',
+  'unbalanced_highlight',
+]);
+
+export const REQUIRED_ACCEPTED_ENCODINGS = Object.freeze([
+  'section_marker',
+  'keyed_json',
+  'numbered_list',
+]);
+
+export const REQUIRED_STRUCTURAL_ENCODINGS = Object.freeze([
+  'section_marker',
+  'keyed_json',
+  'numbered_list',
+  'positional_json',
+  'line_split',
+]);
+
+export const REQUIRED_STRUCTURAL_SCENARIOS = Object.freeze([
+  'clean_accepted',
+  'missing_section',
+  'duplicate_conflict',
+  'out_of_range_or_merge_split',
+  'swapped_or_invalid_id',
+  'truncated_unclosed',
+  'positional_json_downgrade',
+  'line_split_downgrade',
+]);
+
+const AUTHORITATIVE_MULTI_ENCODINGS = new Set([
+  'section_marker',
+  'keyed_json',
+  'numbered_list',
+]);
 
 const STRUCTURAL_ALIGNMENT_CLASSES = new Set([
   'missing_section',
@@ -70,6 +134,161 @@ export const CORPUS_ISSUE_CODE_MAP = Object.freeze({
   terminology_violation: ['TERMINOLOGY_VIOLATION'],
   unbalanced_highlight: ['UNBALANCED_HIGHLIGHT_MARKUP'],
 });
+
+const MODEL_FAMILY_PATTERNS = Object.freeze([
+  { family: 'openai', regex: /^(?:gpt[-_.]|o[134](?:[-_.]|$)|chatgpt[-_.]|text-davinci)/i },
+  { family: 'anthropic', regex: /^claude(?:[-_.]|$)/i },
+  { family: 'google', regex: /^(?:gemini|gemma|palm)(?:[-_.]|$)/i },
+  { family: 'deepseek', regex: /^deepseek(?:[-_.]|$)/i },
+  { family: 'alibaba_qwen', regex: /^(?:qwen|qwq)(?:[-_.\d]|$)/i },
+  { family: 'meta_llama', regex: /^(?:meta-)?llama(?:[-_.\d]|$)/i },
+  { family: 'mistral', regex: /^(?:mistral|mixtral|codestral|pixtral|ministral)(?:[-_.]|$)/i },
+  { family: 'xai', regex: /^grok(?:[-_.]|$)/i },
+  { family: 'zhipu_glm', regex: /^(?:glm|chatglm)(?:[-_.\d]|$)/i },
+  { family: 'moonshot_kimi', regex: /^(?:kimi|moonshot)(?:[-_.]|$)/i },
+  { family: 'bytedance_doubao', regex: /^(?:doubao|skylark)(?:[-_.]|$)/i },
+  { family: 'minimax', regex: /^(?:minimax|abab)(?:[-_.\d]|$)/i },
+  { family: 'cohere', regex: /^command(?:[-_.]|$)/i },
+  { family: 'baichuan', regex: /^baichuan(?:[-_.\d]|$)/i },
+  { family: 'yi', regex: /^yi[-_.]/i },
+]);
+
+export function detectModelFamily(modelName) {
+  if (typeof modelName !== 'string') return 'unknown';
+  const trimmed = modelName.trim();
+  if (!trimmed) return 'unknown';
+
+  const segments = trimmed.split('/').filter(Boolean);
+  const candidateToken = (segments[segments.length - 1] ?? trimmed)
+    .replace(/:.*$/, '')
+    .trim();
+
+  for (const { family, regex } of MODEL_FAMILY_PATTERNS) {
+    if (regex.test(candidateToken)) {
+      return family;
+    }
+  }
+  return 'unknown';
+}
+
+export function validateJudgeSectionVerdict(rawParsed, expectedFactCount, expectedRelationCount) {
+  if (
+    !rawParsed ||
+    typeof rawParsed !== 'object' ||
+    Array.isArray(rawParsed)
+  ) {
+    return { valid: false, error: 'Judge payload must be a JSON object.' };
+  }
+
+  if (!Array.isArray(rawParsed.factVerdicts)) {
+    return { valid: false, error: 'Judge payload missing array field factVerdicts.' };
+  }
+  if (rawParsed.factVerdicts.length !== expectedFactCount) {
+    return {
+      valid: false,
+      error: `Judge factVerdicts length (${rawParsed.factVerdicts.length}) !== expected keyFacts count (${expectedFactCount}).`,
+    };
+  }
+
+  const seenFactIndices = new Set();
+  let retainedCount = 0;
+  for (let i = 0; i < rawParsed.factVerdicts.length; i += 1) {
+    const item = rawParsed.factVerdicts[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { valid: false, error: `factVerdicts[${i}] must be an object.` };
+    }
+    if (
+      typeof item.factIndex !== 'number' ||
+      !Number.isInteger(item.factIndex) ||
+      item.factIndex < 0 ||
+      item.factIndex >= expectedFactCount
+    ) {
+      return { valid: false, error: `factVerdicts[${i}].factIndex out of range.` };
+    }
+    if (seenFactIndices.has(item.factIndex)) {
+      return { valid: false, error: `Duplicate factIndex ${item.factIndex} in factVerdicts.` };
+    }
+    if (typeof item.retained !== 'boolean') {
+      return { valid: false, error: `factVerdicts[${i}].retained must be boolean.` };
+    }
+    seenFactIndices.add(item.factIndex);
+    if (item.retained) retainedCount += 1;
+  }
+
+  if (typeof rawParsed.negationConditionalAccurate !== 'boolean') {
+    return { valid: false, error: 'negationConditionalAccurate must be boolean.' };
+  }
+
+  if (typeof rawParsed.semanticAlignedWithSourceId !== 'boolean') {
+    return { valid: false, error: 'semanticAlignedWithSourceId must be boolean.' };
+  }
+
+  let relationErrors = 0;
+  if (expectedRelationCount > 0) {
+    if (!Array.isArray(rawParsed.negationConditionalVerdicts)) {
+      return {
+        valid: false,
+        error: 'Judge payload missing negationConditionalVerdicts array for passage with relations.',
+      };
+    }
+    if (rawParsed.negationConditionalVerdicts.length !== expectedRelationCount) {
+      return {
+        valid: false,
+        error: `negationConditionalVerdicts length (${rawParsed.negationConditionalVerdicts.length}) !== expected relations (${expectedRelationCount}).`,
+      };
+    }
+    const seenRelIndices = new Set();
+    for (let i = 0; i < rawParsed.negationConditionalVerdicts.length; i += 1) {
+      const item = rawParsed.negationConditionalVerdicts[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return { valid: false, error: `negationConditionalVerdicts[${i}] must be an object.` };
+      }
+      if (
+        typeof item.relationIndex !== 'number' ||
+        !Number.isInteger(item.relationIndex) ||
+        item.relationIndex < 0 ||
+        item.relationIndex >= expectedRelationCount
+      ) {
+        return {
+          valid: false,
+          error: `negationConditionalVerdicts[${i}].relationIndex out of range.`,
+        };
+      }
+      if (seenRelIndices.has(item.relationIndex)) {
+        return {
+          valid: false,
+          error: `Duplicate relationIndex ${item.relationIndex} in negationConditionalVerdicts.`,
+        };
+      }
+      if (typeof item.accurate !== 'boolean') {
+        return {
+          valid: false,
+          error: `negationConditionalVerdicts[${i}].accurate must be boolean.`,
+        };
+      }
+      seenRelIndices.add(item.relationIndex);
+      if (!item.accurate) relationErrors += 1;
+    }
+    const derivedAllAccurate = relationErrors === 0;
+    if (derivedAllAccurate !== rawParsed.negationConditionalAccurate) {
+      return {
+        valid: false,
+        error: `Inconsistent negationConditionalAccurate (${rawParsed.negationConditionalAccurate}) vs per-relation verdicts (${relationErrors} errors).`,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    factsRetained: retainedCount,
+    factsTotal: expectedFactCount,
+    relationErrors,
+    relationsTotal: expectedRelationCount,
+    negationConditionalAccurate: rawParsed.negationConditionalAccurate,
+    semanticAlignedWithSourceId: rawParsed.semanticAlignedWithSourceId,
+    notes: typeof rawParsed.notes === 'string' ? rawParsed.notes : '',
+  };
+}
 
 function parseCliArgs(argv) {
   let mode = 'deterministic';
@@ -122,34 +341,47 @@ async function withQualityModules(callback) {
       moduleResolution: ts.ModuleResolutionKind.Bundler,
     };
 
-    const inlineSrc = fs.readFileSync(INLINE_MARKUP_TS_PATH, 'utf8');
-    const tqSrc = fs.readFileSync(TRANSLATION_QUALITY_TS_PATH, 'utf8');
-
     fs.mkdirSync(path.join(tmpDir, 'types'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'utils'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'validation'), { recursive: true });
 
-    fs.writeFileSync(path.join(tmpDir, 'types', 'quality.mjs'), 'export {};\n', 'utf8');
+    for (const typeStub of ['quality', 'messages', 'models', 'puzzle']) {
+      fs.writeFileSync(path.join(tmpDir, 'types', `${typeStub}.mjs`), 'export {};\n', 'utf8');
+    }
 
-    const inlineJs = rewriteRelativeTsImportsToMjs(
-      ts.transpileModule(inlineSrc, { compilerOptions, fileName: 'inline-markup.ts' }).outputText,
+    const transpileTo = (srcAbsPath, relOutPath) => {
+      const src = fs.readFileSync(srcAbsPath, 'utf8');
+      const transpiled = rewriteRelativeTsImportsToMjs(
+        ts.transpileModule(src, {
+          compilerOptions,
+          fileName: path.basename(srcAbsPath),
+        }).outputText,
+      );
+      const outAbsPath = path.join(tmpDir, relOutPath);
+      fs.writeFileSync(outAbsPath, transpiled, 'utf8');
+      return outAbsPath;
+    };
+
+    const inlineOutPath = transpileTo(INLINE_MARKUP_TS_PATH, path.join('utils', 'inline-markup.mjs'));
+    transpileTo(TEXT_UTILS_TS_PATH, path.join('utils', 'text.mjs'));
+    transpileTo(LLM_SCHEMAS_TS_PATH, path.join('validation', 'llm-output-schemas.mjs'));
+    const streamParserOutPath = transpileTo(
+      STREAM_PARSER_TS_PATH,
+      path.join('utils', 'stream-parser.mjs'),
     );
-    const tqJs = rewriteRelativeTsImportsToMjs(
-      ts.transpileModule(tqSrc, { compilerOptions, fileName: 'translation-quality.ts' }).outputText,
+    const tqOutPath = transpileTo(
+      TRANSLATION_QUALITY_TS_PATH,
+      path.join('validation', 'translation-quality.mjs'),
     );
-
-    const inlineOutPath = path.join(tmpDir, 'utils', 'inline-markup.mjs');
-    const tqOutPath = path.join(tmpDir, 'validation', 'translation-quality.mjs');
-
-    fs.writeFileSync(inlineOutPath, inlineJs, 'utf8');
-    fs.writeFileSync(tqOutPath, tqJs, 'utf8');
 
     const inlineMarkupMod = await import(pathToFileURL(inlineOutPath).href);
+    const streamParserMod = await import(pathToFileURL(streamParserOutPath).href);
     const translationQualityMod = await import(pathToFileURL(tqOutPath).href);
 
     return await callback({
       ...translationQualityMod,
       ...inlineMarkupMod,
+      ...streamParserMod,
     });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -190,7 +422,10 @@ function splitParagraphsForBatchCheck(defectCase) {
   if (defectCase.lateDuplicateConflict) {
     return {
       sources,
-      translations: ['市政交通机构在 14 个城市替换了 420 辆柴油公交车。', '电力公司仍需升级场站变压器以平抑峰值电网需求。'],
+      translations: [
+        '市政交通机构在 14 个城市替换了 420 辆柴油公交车。',
+        '电力公司仍需升级场站变压器以平抑峰值电网需求。',
+      ],
       lateDuplicateIndices: new Set([0]),
     };
   }
@@ -202,6 +437,295 @@ function getRecallThreshold(defectClass) {
   if (STRUCTURAL_ALIGNMENT_CLASSES.has(defectClass)) return 1.0;
   if (FACT_LOGIC_TERM_CLASSES.has(defectClass)) return 0.99;
   return 1.0;
+}
+
+function splitIntoDeterministicChunks(raw, chunkSize = 17) {
+  const chunks = [];
+  for (let offset = 0; offset < raw.length; offset += chunkSize) {
+    chunks.push(raw.slice(offset, offset + chunkSize));
+  }
+  return chunks.length > 0 ? chunks : [''];
+}
+
+function runSingleProductionParserPath(testCase, mode, tq) {
+  const expectedCount = testCase.sources.length;
+  let parsedEntries;
+  let lateDuplicateIndices = new Set();
+
+  if (mode === 'stream_parser') {
+    const parser = new tq.SectionedTranslationStreamParser(expectedCount);
+    const chunks =
+      Array.isArray(testCase.chunks) && testCase.chunks.length > 0
+        ? testCase.chunks
+        : splitIntoDeterministicChunks(testCase.rawOutput, 17);
+    for (const chunk of chunks) {
+      parser.push(chunk);
+    }
+    parsedEntries = parser.finalizeDetailed({ truncated: Boolean(testCase.truncated) });
+    lateDuplicateIndices = new Set(parser.getConflictedIndices());
+  } else if (testCase.encoding === 'section_marker') {
+    parsedEntries = tq.finalizeSectionedTranslationDetailed(testCase.rawOutput, expectedCount);
+    for (const [key, entry] of Object.entries(parsedEntries)) {
+      if (entry?.lateDuplicateConflict) {
+        lateDuplicateIndices.add(Number(key));
+      }
+    }
+  } else {
+    parsedEntries = tq.parseBatchTranslationsDetailed(testCase.rawOutput, expectedCount);
+  }
+
+  const parsedAlignmentSources = new Set(
+    Object.values(parsedEntries)
+      .map((entry) => entry?.alignmentSource)
+      .filter(Boolean),
+  );
+  const observedParsedAlignmentSource =
+    parsedAlignmentSources.size === 1
+      ? Array.from(parsedAlignmentSources)[0]
+      : parsedAlignmentSources.size === 0
+        ? null
+        : Array.from(parsedAlignmentSources).join(',');
+
+  const sectionResults = [];
+  const emittedIssueCodes = new Set();
+  const translationsForBatch = [];
+
+  for (let i = 0; i < expectedCount; i += 1) {
+    const entry = parsedEntries[i];
+    translationsForBatch.push(entry?.text ?? '');
+    const evalRes = tq.evaluateSectionAcceptance({
+      sourceText: testCase.sources[i],
+      translationText: entry?.text ?? '',
+      expectedCount,
+      style: 'standard',
+      ...(entry ? { alignmentSource: entry.alignmentSource } : {}),
+      ...(entry?.lateDuplicateConflict ? { lateDuplicateConflict: true } : {}),
+      isTruncatedUnclosed: !entry && Boolean(testCase.truncated),
+    });
+
+    for (const issue of evalRes.issues) {
+      emittedIssueCodes.add(issue.code);
+    }
+    sectionResults.push({
+      index: i,
+      alignmentSource: entry?.alignmentSource ?? null,
+      accepted: evalRes.accepted,
+      tier: evalRes.tier,
+      status: evalRes.status,
+      semanticVerified: evalRes.checks.semanticVerified,
+      permissions: evalRes.permissions,
+      issues: evalRes.issues.map((issue) => `${issue.code}:${issue.severity}`),
+    });
+  }
+
+  const batchAlignmentSource =
+    typeof observedParsedAlignmentSource === 'string' && !observedParsedAlignmentSource.includes(',')
+      ? observedParsedAlignmentSource
+      : 'section_marker';
+  const batchRes = tq.detectBatchStructuralIssues({
+    sources: testCase.sources,
+    translations: translationsForBatch,
+    alignmentSource: batchAlignmentSource,
+    ...(lateDuplicateIndices.size > 0 ? { lateDuplicateIndices } : {}),
+  });
+
+  const failures = [];
+  const exp = testCase.expected;
+
+  if (observedParsedAlignmentSource !== exp.parsedAlignmentSource) {
+    failures.push(
+      `parsedAlignmentSource mismatch (${mode}): expected ${String(exp.parsedAlignmentSource)}, got ${String(observedParsedAlignmentSource)}`,
+    );
+  }
+
+  const observedTiers = sectionResults.map((s) => s.tier);
+  if (JSON.stringify(observedTiers) !== JSON.stringify(exp.sectionTiers)) {
+    failures.push(
+      `sectionTiers mismatch (${mode}): expected ${JSON.stringify(exp.sectionTiers)}, got ${JSON.stringify(observedTiers)}`,
+    );
+  }
+
+  const allAcceptedObserved = sectionResults.every(
+    (s) => s.accepted && s.tier === 'accepted' && s.issues.length === 0,
+  );
+  if (allAcceptedObserved !== exp.allAccepted) {
+    failures.push(
+      `allAccepted mismatch (${mode}): expected ${String(exp.allAccepted)}, got ${String(allAcceptedObserved)}`,
+    );
+  }
+
+  if (sectionResults.some((s) => s.semanticVerified !== false)) {
+    failures.push(`semanticVerified invariant violated (${mode})`);
+  }
+
+  if (
+    testCase.scenario === 'positional_json_downgrade' ||
+    testCase.scenario === 'line_split_downgrade'
+  ) {
+    for (const sec of sectionResults) {
+      if (
+        sec.tier !== 'provisional' ||
+        sec.accepted !== false ||
+        sec.permissions.canFinalizeDom !== false ||
+        sec.permissions.canWriteIdbCache !== false
+      ) {
+        failures.push(`Unverified positional section #${sec.index} was not downgraded cleanly (${mode})`);
+      }
+    }
+  }
+
+  for (const requiredCode of exp.expectedIssueCodes) {
+    if (!emittedIssueCodes.has(requiredCode)) {
+      failures.push(
+        `Missing expected issue code '${requiredCode}' (${mode}); observed [${Array.from(emittedIssueCodes).join(', ')}]`,
+      );
+    }
+  }
+
+  if (batchRes.hasBlockingMismatch !== exp.batchBlockingMismatch) {
+    failures.push(
+      `batchBlockingMismatch mismatch (${mode}): expected ${String(exp.batchBlockingMismatch)}, got ${String(batchRes.hasBlockingMismatch)}`,
+    );
+  }
+
+  if (exp.suspectedSwapOrDuplicate === true && batchRes.suspectedSwapOrDuplicateIndices.length === 0) {
+    failures.push(`Expected suspectedSwapOrDuplicateIndices to be non-empty (${mode})`);
+  }
+
+  return {
+    mode,
+    passed: failures.length === 0,
+    observedParsedAlignmentSource,
+    observedTiers,
+    emittedIssueCodes: Array.from(emittedIssueCodes),
+    batchBlockingMismatch: batchRes.hasBlockingMismatch,
+    suspectedSwapOrDuplicateIndices: batchRes.suspectedSwapOrDuplicateIndices,
+    failures,
+  };
+}
+
+function evaluateStructuralEncodingMatrix(corpus, tq) {
+  const cases = Array.isArray(corpus.structuralEncodingCases)
+    ? corpus.structuralEncodingCases
+    : [];
+
+  const presentEncodings = new Set();
+  const cleanAcceptedEncodings = new Set();
+  const presentScenarios = new Set();
+  const caseResults = [];
+  let cleanAcceptedSectionsEvaluated = 0;
+  let cleanAcceptedFalsePositives = 0;
+
+  for (const testCase of cases) {
+    presentEncodings.add(testCase.encoding);
+    presentScenarios.add(testCase.scenario);
+    if (testCase.scenario === 'clean_accepted') {
+      cleanAcceptedEncodings.add(testCase.encoding);
+    }
+
+    const modesToRun =
+      testCase.parserPath === 'both'
+        ? ['stream_parser', 'batch_detailed']
+        : [testCase.parserPath];
+
+    const pathRuns = modesToRun.map((mode) =>
+      runSingleProductionParserPath(testCase, mode, tq),
+    );
+    const passed = pathRuns.every((run) => run.passed);
+
+    if (testCase.scenario === 'clean_accepted') {
+      for (const run of pathRuns) {
+        cleanAcceptedSectionsEvaluated += testCase.sources.length;
+        if (!run.passed) {
+          cleanAcceptedFalsePositives += 1;
+        }
+      }
+    }
+
+    caseResults.push({
+      id: testCase.id,
+      encoding: testCase.encoding,
+      scenario: testCase.scenario,
+      parserPathsExecuted: modesToRun,
+      passed,
+      observedParsedAlignmentSource: pathRuns[0]?.observedParsedAlignmentSource ?? null,
+      observedTiers: pathRuns[0]?.observedTiers ?? [],
+      emittedIssueCodes: Array.from(
+        new Set(pathRuns.flatMap((run) => run.emittedIssueCodes)),
+      ),
+      failures: pathRuns.flatMap((run) => run.failures),
+    });
+  }
+
+  const missingEncodings = REQUIRED_STRUCTURAL_ENCODINGS.filter(
+    (enc) => !presentEncodings.has(enc),
+  );
+  const missingCleanAcceptedEncodings = REQUIRED_ACCEPTED_ENCODINGS.filter(
+    (enc) => !cleanAcceptedEncodings.has(enc),
+  );
+  const missingScenarios = REQUIRED_STRUCTURAL_SCENARIOS.filter(
+    (scenario) => !presentScenarios.has(scenario),
+  );
+
+  const passedCases = caseResults.filter((c) => c.passed).length;
+  const passed =
+    cases.length > 0 &&
+    passedCases === cases.length &&
+    missingEncodings.length === 0 &&
+    missingCleanAcceptedEncodings.length === 0 &&
+    missingScenarios.length === 0 &&
+    cleanAcceptedFalsePositives === 0;
+
+  return {
+    passed,
+    totalCases: cases.length,
+    passedCases,
+    cleanAcceptedSectionsEvaluated,
+    cleanAcceptedFalsePositives,
+    requiredEncodingsComplete: missingEncodings.length === 0,
+    missingEncodings,
+    requiredCleanAcceptedComplete: missingCleanAcceptedEncodings.length === 0,
+    missingCleanAcceptedEncodings,
+    requiredScenariosComplete: missingScenarios.length === 0,
+    missingScenarios,
+    cases: caseResults,
+  };
+}
+
+function validateHoldoutPartitionIntegrity(corpus) {
+  const tier1Ids = new Set([
+    ...(corpus.passages ?? []).map((p) => p.id),
+    ...(corpus.conciseBenchmarkPassages ?? []).map((p) => p.id),
+  ]);
+  const holdoutPassages = Array.isArray(corpus.holdoutPassages) ? corpus.holdoutPassages : [];
+  const overlappingIds = holdoutPassages
+    .map((p) => p.id)
+    .filter((id) => tier1Ids.has(id));
+  const invalidSchemaIds = holdoutPassages
+    .filter(
+      (p) =>
+        !p ||
+        typeof p.id !== 'string' ||
+        typeof p.source !== 'string' ||
+        !Array.isArray(p.keyFacts) ||
+        p.keyFacts.length === 0 ||
+        !Array.isArray(p.negationConditionalRelations) ||
+        !Array.isArray(p.terminology) ||
+        typeof p.factDensityException !== 'boolean',
+    )
+    .map((p) => p?.id ?? 'unknown');
+
+  return {
+    count: holdoutPassages.length,
+    disjointFromTier1: overlappingIds.length === 0,
+    overlappingIds,
+    validSchema: invalidSchemaIds.length === 0,
+    invalidSchemaIds,
+    passed:
+      holdoutPassages.length >= 6 &&
+      overlappingIds.length === 0 &&
+      invalidSchemaIds.length === 0,
+  };
 }
 
 function evaluateDeterministicTier1(corpus, tq) {
@@ -291,7 +815,7 @@ function evaluateDeterministicTier1(corpus, tq) {
     });
   }
 
-  // 3. Synthetic defect cases (per-class recall + concise fallback verification)
+  // 3. Synthetic defect cases (per-class recall + required class completeness + concise fallback)
   const classBuckets = new Map();
   const caseResults = [];
   let conciseFallbackMatches = 0;
@@ -378,6 +902,10 @@ function evaluateDeterministicTier1(corpus, tq) {
     });
   }
 
+  const missingDefectClasses = REQUIRED_DEFECT_CLASSES.filter(
+    (cls) => !classBuckets.has(cls) || (classBuckets.get(cls)?.total ?? 0) === 0,
+  );
+
   const perClassRecall = [];
   let perClassFailedCount = 0;
 
@@ -401,11 +929,20 @@ function evaluateDeterministicTier1(corpus, tq) {
   const detectedDefects = caseResults.filter((c) => c.detected).length;
   const allConciseFallbackMatched = caseResults.every((c) => c.conciseFallbackMatched);
 
+  // 4. Production-parser structural encoding matrix (A1 F-006)
+  const structuralEncodingMatrix = evaluateStructuralEncodingMatrix(corpus, tq);
+
+  // 5. Tier 2 holdout partition structural integrity (disjoint from Tier 1)
+  const holdoutIntegrity = validateHoldoutPartitionIntegrity(corpus);
+
   const tier1Passed =
     falsePositivePassed &&
     compressionFailures === 0 &&
     perClassFailedCount === 0 &&
-    allConciseFallbackMatched;
+    missingDefectClasses.length === 0 &&
+    allConciseFallbackMatched &&
+    structuralEncodingMatrix.passed &&
+    holdoutIntegrity.passed;
 
   return {
     passed: tier1Passed,
@@ -418,6 +955,9 @@ function evaluateDeterministicTier1(corpus, tq) {
       totalValidTranslations: totalValidEvaluated,
       syntheticDefectCases: totalDefects,
       defectClasses: perClassRecall.length,
+      requiredDefectClasses: REQUIRED_DEFECT_CLASSES.length,
+      structuralEncodingCases: structuralEncodingMatrix.totalCases,
+      holdoutPassages: holdoutIntegrity.count,
     },
     falsePositive: {
       falsePositives: falsePositiveCount,
@@ -431,14 +971,21 @@ function evaluateDeterministicTier1(corpus, tq) {
     defectRecall: {
       totalDetected: detectedDefects,
       totalCases: totalDefects,
-      aggregateRecall: Number((detectedDefects / totalDefects).toFixed(4)),
+      aggregateRecall: Number((totalDefects > 0 ? detectedDefects / totalDefects : 0).toFixed(4)),
       conciseFallbackMatches,
       conciseFallbackTotal,
       allFallbackFlagsMatched: allConciseFallbackMatched,
+      requiredClassesComplete: missingDefectClasses.length === 0,
+      missingDefectClasses,
       perClass: perClassRecall,
       cases: caseResults,
-      passed: perClassFailedCount === 0 && allConciseFallbackMatched,
+      passed:
+        perClassFailedCount === 0 &&
+        missingDefectClasses.length === 0 &&
+        allConciseFallbackMatched,
     },
+    structuralEncodingMatrix,
+    holdoutIntegrity,
     conciseCompression: {
       totalPassages: compressionResults.length,
       failures: compressionFailures,
@@ -456,7 +1003,7 @@ function buildChatCompletionsUrl(baseUrl) {
   return `${trimmed}/chat/completions`;
 }
 
-async function callChatCompletion({ baseUrl, apiKey, model, systemPrompt, userPrompt }) {
+async function callChatCompletion({ baseUrl, apiKey, model, systemPrompt, userPrompt, temperature = 0.2 }) {
   const endpoint = buildChatCompletionsUrl(baseUrl);
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey && apiKey.trim()) {
@@ -468,7 +1015,7 @@ async function callChatCompletion({ baseUrl, apiKey, model, systemPrompt, userPr
     headers,
     body: JSON.stringify({
       model,
-      temperature: 0.2,
+      temperature,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
@@ -489,27 +1036,155 @@ async function callChatCompletion({ baseUrl, apiKey, model, systemPrompt, userPr
   return content.trim();
 }
 
-function buildTranslationPrompt(passage, style) {
+function buildSectionedBatchPrompt(batchPassages, style) {
+  const termPairs = [];
+  const seenTerms = new Set();
+  for (const passage of batchPassages) {
+    for (const term of passage.terminology ?? []) {
+      const key = `${term.sourceTerm}=>${term.targetTranslation}`;
+      if (!seenTerms.has(key)) {
+        seenTerms.add(key);
+        termPairs.push(`${term.sourceTerm} -> ${term.targetTranslation}`);
+      }
+    }
+  }
   const termsInstruction =
-    passage.terminology && passage.terminology.length > 0
-      ? `\nConfirmed terminology (must follow): ${passage.terminology
-          .map((t) => `${t.sourceTerm} -> ${t.targetTranslation}`)
-          .join('; ')}`
-      : '';
+    termPairs.length > 0 ? `\nConfirmed terminology (must follow): ${termPairs.join('; ')}` : '';
+
+  const sectionedSource = batchPassages
+    .map((passage, idx) => `<<<P${idx + 1}>>>\n${passage.source}`)
+    .join('\n\n');
+
+  const formatInstruction =
+    'OUTPUT FORMAT: Output ONLY each exact <<<Pk>>> delimiter on its own line (<<<P1>>> through <<<P' +
+    String(batchPassages.length) +
+    '>>>) followed immediately by its Simplified Chinese translation. Do not skip, merge, reorder, or duplicate any section ID, and output zero commentary.';
 
   if (style === 'concise') {
     return {
       systemPrompt:
-        'You are a precision English-to-Simplified-Chinese translator. Produce a concise, plain-language translation (~50%-70% length of standard translation when prose permits) while strictly preserving 100% of numbers, percentages, dates, URLs, IP addresses, ports, software versions, inline code/commands, list item count, negations, conditionals, and confirmed terminology. Return only the Chinese translation.',
-      userPrompt: `Translate concisely into Simplified Chinese:${termsInstruction}\n\n${passage.source}`,
+        'You are a precision English-to-Simplified-Chinese translator. Produce concise, plain-language translations (~50%-70% length of standard translation when prose permits, preserving full density for commands/logs/advisories) while strictly preserving 100% of numbers, percentages, dates, URLs, IP addresses, ports, software versions, inline code/commands, list item count, negations, conditionals, and confirmed terminology. ' +
+        formatInstruction,
+      userPrompt: `Translate every section concisely into Simplified Chinese:${termsInstruction}\n\n${sectionedSource}`,
     };
   }
 
   return {
     systemPrompt:
-      'You are a precision English-to-Simplified-Chinese translator. Translate faithfully and completely into natural Simplified Chinese while strictly preserving 100% of numbers, percentages, dates, URLs, IP addresses, ports, software versions, inline code/commands, list item count, negations, conditionals, and confirmed terminology. Return only the Chinese translation.',
-    userPrompt: `Translate into Simplified Chinese:${termsInstruction}\n\n${passage.source}`,
+      'You are a precision English-to-Simplified-Chinese translator. Translate every section faithfully and completely into natural Simplified Chinese while strictly preserving 100% of numbers, percentages, dates, URLs, IP addresses, ports, software versions, inline code/commands, list item count, negations, conditionals, and confirmed terminology. ' +
+      formatInstruction,
+    userPrompt: `Translate every section into Simplified Chinese:${termsInstruction}\n\n${sectionedSource}`,
   };
+}
+
+function buildJudgePrompt(passage, style, candidateText) {
+  return {
+    systemPrompt:
+      'You are an independent bilingual translation quality auditor. Return ONLY a strict JSON object with this exact schema and no markdown fences or extra keys: ' +
+      '{"factVerdicts":[{"factIndex":0,"retained":true,"reason":"short"}],' +
+      '"negationConditionalVerdicts":[{"relationIndex":0,"accurate":true,"reason":"short"}],' +
+      '"negationConditionalAccurate":true,' +
+      '"semanticAlignedWithSourceId":true,' +
+      '"notes":"short"}. ' +
+      'Every fact in keyFacts MUST have an explicit boolean retained verdict with its exact 0-based factIndex. ' +
+      'Every relation in negationConditionalRelations MUST have an explicit boolean accurate verdict with its exact 0-based relationIndex, and negationConditionalAccurate MUST equal whether ALL relations are accurate. ' +
+      'semanticAlignedWithSourceId MUST be true ONLY if the Chinese translation actually translates this exact source passage (not a swapped/shifted section).',
+    userPrompt: JSON.stringify({
+      passageId: passage.id,
+      style,
+      source: passage.source,
+      keyFacts: passage.keyFacts,
+      negationConditionalRelations: passage.negationConditionalRelations,
+      terminology: passage.terminology,
+      candidateTranslation: candidateText,
+    }),
+  };
+}
+
+function createEmptyStyleMetrics() {
+  return {
+    passagesTotal: 0,
+    deterministicAccepted: 0,
+    validIdSectionsTotal: 0,
+    factsRetained: 0,
+    factsTotal: 0,
+    scopeErrors: 0,
+    relationsTotal: 0,
+    negationConditionalPassagesAccurate: 0,
+    misalignedValidIdSections: 0,
+    invalidJudgeResponses: 0,
+  };
+}
+
+function finalizeStyleMetrics(metrics, judgeEligible) {
+  const validJudgeComplete = judgeEligible && metrics.invalidJudgeResponses === 0;
+  const keyFactRetentionRate =
+    validJudgeComplete && metrics.factsTotal > 0
+      ? Number((metrics.factsRetained / metrics.factsTotal).toFixed(4))
+      : 'UNVERIFIED';
+  const negationConditionalScopeErrorRate =
+    validJudgeComplete && metrics.relationsTotal > 0
+      ? Number((metrics.scopeErrors / metrics.relationsTotal).toFixed(4))
+      : 'UNVERIFIED';
+  const idValidSemanticMisalignmentRate =
+    validJudgeComplete && metrics.validIdSectionsTotal > 0
+      ? Number((metrics.misalignedValidIdSections / metrics.validIdSectionsTotal).toFixed(4))
+      : 'UNVERIFIED';
+
+  return {
+    passagesTotal: metrics.passagesTotal,
+    deterministicAccepted: metrics.deterministicAccepted,
+    deterministicAcceptanceRate:
+      metrics.passagesTotal > 0
+        ? Number((metrics.deterministicAccepted / metrics.passagesTotal).toFixed(4))
+        : 0,
+    validIdSectionsTotal: metrics.validIdSectionsTotal,
+    keyFactRetention: {
+      retained: validJudgeComplete ? metrics.factsRetained : null,
+      total: metrics.factsTotal,
+      rate: keyFactRetentionRate,
+      targetMinRate: LIVE_KEY_FACT_RETENTION_MIN_RATE,
+      status:
+        validJudgeComplete && typeof keyFactRetentionRate === 'number'
+          ? keyFactRetentionRate >= LIVE_KEY_FACT_RETENTION_MIN_RATE
+            ? 'PASS'
+            : 'FAIL'
+          : 'UNVERIFIED',
+    },
+    negationConditionalScope: {
+      scopeErrors: validJudgeComplete ? metrics.scopeErrors : null,
+      relationsTotal: metrics.relationsTotal,
+      errorRate: negationConditionalScopeErrorRate,
+      accuratePassages: validJudgeComplete ? metrics.negationConditionalPassagesAccurate : null,
+      passagesTotal: metrics.passagesTotal,
+      status:
+        validJudgeComplete && typeof negationConditionalScopeErrorRate === 'number'
+          ? negationConditionalScopeErrorRate === 0
+            ? 'PASS'
+            : 'FAIL'
+          : 'UNVERIFIED',
+    },
+    idValidSemanticMisalignment: {
+      misalignedSections: validJudgeComplete ? metrics.misalignedValidIdSections : null,
+      validIdSectionsTotal: metrics.validIdSectionsTotal,
+      rate: idValidSemanticMisalignmentRate,
+      status:
+        validJudgeComplete && typeof idValidSemanticMisalignmentRate === 'number'
+          ? idValidSemanticMisalignmentRate === 0
+            ? 'PASS'
+            : 'FAIL'
+          : 'UNVERIFIED',
+    },
+    invalidJudgeResponses: metrics.invalidJudgeResponses,
+  };
+}
+
+function parseProductionMultiSectionOutput(rawOutput, expectedCount, tq) {
+  const parser = new tq.SectionedTranslationStreamParser(expectedCount);
+  parser.push(rawOutput);
+  const parsedEntries = parser.finalizeDetailed({ truncated: false });
+  const lateDuplicateIndices = new Set(parser.getConflictedIndices());
+  return { parsedEntries, lateDuplicateIndices };
 }
 
 async function evaluateLiveTier2(corpus, tq) {
@@ -528,130 +1203,309 @@ async function evaluateLiveTier2(corpus, tq) {
     throw err;
   }
 
-  const allPassages = [...corpus.passages, ...corpus.conciseBenchmarkPassages];
-  const hasJudge = Boolean(judgeBaseUrl && judgeModel);
-  const perPassage = [];
-
-  let standardAccepted = 0;
-  let conciseAccepted = 0;
-  let conciseFallbacks = 0;
-  let compressionFailures = 0;
-  let judgeFactRetainedCount = 0;
-  let judgeSemanticPassedCount = 0;
-
-  for (const passage of allPassages) {
-    const stdPrompts = buildTranslationPrompt(passage, 'standard');
-    const conPrompts = buildTranslationPrompt(passage, 'concise');
-
-    const standardOutput = await callChatCompletion({
-      baseUrl: benchBaseUrl,
-      apiKey: benchApiKey,
-      model: benchModel,
-      ...stdPrompts,
-    });
-    const conciseOutput = await callChatCompletion({
-      baseUrl: benchBaseUrl,
-      apiKey: benchApiKey,
-      model: benchModel,
-      ...conPrompts,
-    });
-
-    const stdEval = tq.evaluateSectionAcceptance({
-      sourceText: passage.source,
-      translationText: standardOutput,
-      style: 'standard',
-      alignmentSource: 'section_marker',
-      confirmedTerms: passage.terminology,
-    });
-    const conEval = tq.evaluateSectionAcceptance({
-      sourceText: passage.source,
-      translationText: conciseOutput,
-      style: 'concise',
-      alignmentSource: 'section_marker',
-      confirmedTerms: passage.terminology,
-    });
-
-    if (stdEval.accepted) standardAccepted += 1;
-    if (conEval.accepted) conciseAccepted += 1;
-    if (conEval.conciseFallbackRecommended) conciseFallbacks += 1;
-
-    const stdVisible = tq.stripSafeInlineMarkup(standardOutput, { enableHighlights: true }).length;
-    const conVisible = tq.stripSafeInlineMarkup(conciseOutput, { enableHighlights: true }).length;
-    const ratio = stdVisible > 0 ? conVisible / stdVisible : 1;
-    const compressionOk = ratio <= passage.maxConciseCompressionRatio;
-    if (!compressionOk) compressionFailures += 1;
-
-    let judgeResult = null;
-    if (hasJudge) {
-      const judgeRaw = await callChatCompletion({
-        baseUrl: judgeBaseUrl,
-        apiKey: judgeApiKey,
-        model: judgeModel,
-        systemPrompt:
-          'You are an independent bilingual translation evaluator. Respond with compact JSON only: {"semanticAccurate": boolean, "allKeyFactsRetained": boolean, "negationConditionalAccurate": boolean, "notes": string}.',
-        userPrompt: JSON.stringify({
-          source: passage.source,
-          keyFacts: passage.keyFacts,
-          negations: passage.negations,
-          conditionals: passage.conditionals,
-          standardOutput,
-          conciseOutput,
-        }),
-      });
-      try {
-        const cleaned = judgeRaw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-        judgeResult = JSON.parse(cleaned);
-        if (judgeResult?.allKeyFactsRetained) judgeFactRetainedCount += 1;
-        if (judgeResult?.semanticAccurate) judgeSemanticPassedCount += 1;
-      } catch {
-        judgeResult = { parseError: true, raw: judgeRaw.slice(0, 200) };
-      }
-    }
-
-    perPassage.push({
-      id: passage.id,
-      allowHighFactDensityException: Boolean(passage.allowHighFactDensityException),
-      standardAccepted: stdEval.accepted,
-      standardIssues: stdEval.issues.map((i) => `${i.code}:${i.severity}`),
-      conciseAccepted: conEval.accepted,
-      conciseFallbackRecommended: conEval.conciseFallbackRecommended,
-      conciseIssues: conEval.issues.map((i) => `${i.code}:${i.severity}`),
-      compressionRatio: Number(ratio.toFixed(4)),
-      maxAllowedRatio: passage.maxConciseCompressionRatio,
-      compressionPassed: compressionOk,
-      judgeResult,
-    });
+  const holdoutIntegrity = validateHoldoutPartitionIntegrity(corpus);
+  if (!holdoutIntegrity.passed) {
+    throw new Error(
+      `Holdout partition integrity failed: ${JSON.stringify(holdoutIntegrity)}`,
+    );
   }
 
-  const total = allPassages.length;
+  const holdoutPassages = corpus.holdoutPassages;
+  const candidateFamily = detectModelFamily(benchModel);
+  const hasJudgeCreds = Boolean(judgeBaseUrl && judgeModel);
+  const judgeFamily = hasJudgeCreds ? detectModelFamily(judgeModel) : 'unknown';
+
+  let unverifiedReason = null;
+  if (!hasJudgeCreds) {
+    unverifiedReason =
+      'Missing independent judge credentials (LUMINAREAD_JUDGE_BASE_URL / LUMINAREAD_JUDGE_MODEL).';
+  } else if (candidateFamily === 'unknown' || judgeFamily === 'unknown') {
+    unverifiedReason = `Unknown model family prevents verifying cross-family judge independence (candidate='${benchModel}' -> ${candidateFamily}, judge='${judgeModel}' -> ${judgeFamily}).`;
+  } else if (candidateFamily === judgeFamily) {
+    unverifiedReason = `Candidate model ('${benchModel}') and judge model ('${judgeModel}') belong to the same model family ('${candidateFamily}'); independent cross-family verification requires distinct known model families.`;
+  }
+
+  const differentFamilyJudgeEligible = unverifiedReason === null;
+
+  const sharedCandidateConfig = {
+    baseUrl: benchBaseUrl,
+    apiKey: benchApiKey,
+    model: benchModel,
+    temperature: 0.2,
+  };
+
+  const styleMetrics = {
+    standard: createEmptyStyleMetrics(),
+    concise: createEmptyStyleMetrics(),
+  };
+
+  const perPassage = [];
+  let conciseFallbacks = 0;
+  let compressionFailures = 0;
+  const batchStructuralIssues = [];
+
+  for (let start = 0; start < holdoutPassages.length; start += LIVE_HOLDOUT_BATCH_SIZE) {
+    const batchPassages = holdoutPassages.slice(start, start + LIVE_HOLDOUT_BATCH_SIZE);
+    const batchSources = batchPassages.map((p) => p.source);
+
+    const stdPrompt = buildSectionedBatchPrompt(batchPassages, 'standard');
+    const conPrompt = buildSectionedBatchPrompt(batchPassages, 'concise');
+
+    const stdRaw = await callChatCompletion({
+      ...sharedCandidateConfig,
+      ...stdPrompt,
+    });
+    const conRaw = await callChatCompletion({
+      ...sharedCandidateConfig,
+      ...conPrompt,
+    });
+
+    const stdParsed = parseProductionMultiSectionOutput(stdRaw, batchPassages.length, tq);
+    const conParsed = parseProductionMultiSectionOutput(conRaw, batchPassages.length, tq);
+
+    for (const [styleName, parsedBundle] of [
+      ['standard', stdParsed],
+      ['concise', conParsed],
+    ]) {
+      const firstEntry = Object.values(parsedBundle.parsedEntries)[0];
+      const batchRes = tq.detectBatchStructuralIssues({
+        sources: batchSources,
+        translations: batchPassages.map((_, idx) => parsedBundle.parsedEntries[idx]?.text ?? ''),
+        alignmentSource: firstEntry?.alignmentSource ?? 'section_marker',
+        ...(parsedBundle.lateDuplicateIndices.size > 0
+          ? { lateDuplicateIndices: parsedBundle.lateDuplicateIndices }
+          : {}),
+      });
+      batchStructuralIssues.push({
+        batchStart: start,
+        style: styleName,
+        hasBlockingMismatch: batchRes.hasBlockingMismatch,
+        missingIndices: batchRes.missingIndices,
+        duplicateConflictedIndices: batchRes.duplicateConflictedIndices,
+        suspectedSwapOrDuplicateIndices: batchRes.suspectedSwapOrDuplicateIndices,
+      });
+    }
+
+    for (let idx = 0; idx < batchPassages.length; idx += 1) {
+      const passage = batchPassages[idx];
+      const stdEntry = stdParsed.parsedEntries[idx];
+      const conEntry = conParsed.parsedEntries[idx];
+
+      const stdEval = tq.evaluateSectionAcceptance({
+        sourceText: passage.source,
+        translationText: stdEntry?.text ?? '',
+        expectedCount: batchPassages.length,
+        style: 'standard',
+        ...(stdEntry ? { alignmentSource: stdEntry.alignmentSource } : {}),
+        ...(stdEntry?.lateDuplicateConflict ? { lateDuplicateConflict: true } : {}),
+        confirmedTerms: passage.terminology,
+      });
+      const conEval = tq.evaluateSectionAcceptance({
+        sourceText: passage.source,
+        translationText: conEntry?.text ?? '',
+        expectedCount: batchPassages.length,
+        style: 'concise',
+        ...(conEntry ? { alignmentSource: conEntry.alignmentSource } : {}),
+        ...(conEntry?.lateDuplicateConflict ? { lateDuplicateConflict: true } : {}),
+        confirmedTerms: passage.terminology,
+      });
+
+      const stdValidId = Boolean(
+        stdEntry &&
+          AUTHORITATIVE_MULTI_ENCODINGS.has(stdEntry.alignmentSource) &&
+          !stdEntry.lateDuplicateConflict,
+      );
+      const conValidId = Boolean(
+        conEntry &&
+          AUTHORITATIVE_MULTI_ENCODINGS.has(conEntry.alignmentSource) &&
+          !conEntry.lateDuplicateConflict,
+      );
+
+      styleMetrics.standard.passagesTotal += 1;
+      styleMetrics.concise.passagesTotal += 1;
+      styleMetrics.standard.factsTotal += passage.keyFacts.length;
+      styleMetrics.concise.factsTotal += passage.keyFacts.length;
+      styleMetrics.standard.relationsTotal += passage.negationConditionalRelations.length;
+      styleMetrics.concise.relationsTotal += passage.negationConditionalRelations.length;
+
+      if (stdEval.accepted) styleMetrics.standard.deterministicAccepted += 1;
+      if (conEval.accepted) styleMetrics.concise.deterministicAccepted += 1;
+      if (stdValidId) styleMetrics.standard.validIdSectionsTotal += 1;
+      if (conValidId) styleMetrics.concise.validIdSectionsTotal += 1;
+      if (conEval.conciseFallbackRecommended) conciseFallbacks += 1;
+
+      const stdVisible = tq.stripSafeInlineMarkup(stdEntry?.text ?? '', {
+        enableHighlights: true,
+      }).length;
+      const conVisible = tq.stripSafeInlineMarkup(conEntry?.text ?? '', {
+        enableHighlights: true,
+      }).length;
+      const ratio = stdVisible > 0 ? conVisible / stdVisible : 1;
+      const maxAllowedRatio =
+        passage.maxConciseCompressionRatio ?? (passage.factDensityException ? 0.95 : 0.7);
+      const compressionOk = stdVisible > 0 && conVisible > 0 && ratio <= maxAllowedRatio;
+      if (!compressionOk) compressionFailures += 1;
+
+      const judgeVerdicts = { standard: null, concise: null };
+      if (differentFamilyJudgeEligible) {
+        for (const [styleName, entry, isValidId] of [
+          ['standard', stdEntry, stdValidId],
+          ['concise', conEntry, conValidId],
+        ]) {
+          const judgePrompt = buildJudgePrompt(passage, styleName, entry?.text ?? '');
+          const judgeRaw = await callChatCompletion({
+            baseUrl: judgeBaseUrl,
+            apiKey: judgeApiKey,
+            model: judgeModel,
+            temperature: 0,
+            ...judgePrompt,
+          });
+          let parsedJson = null;
+          let parseErr = null;
+          try {
+            const cleaned = judgeRaw
+              .replace(/^```(?:json)?\s*/i, '')
+              .replace(/\s*```$/i, '')
+              .trim();
+            parsedJson = JSON.parse(cleaned);
+          } catch (err) {
+            parseErr = err instanceof Error ? err.message : String(err);
+          }
+
+          if (parseErr) {
+            styleMetrics[styleName].invalidJudgeResponses += 1;
+            judgeVerdicts[styleName] = { valid: false, error: `JSON parse error: ${parseErr}` };
+            continue;
+          }
+
+          const validated = validateJudgeSectionVerdict(
+            parsedJson,
+            passage.keyFacts.length,
+            passage.negationConditionalRelations.length,
+          );
+          judgeVerdicts[styleName] = validated;
+          if (!validated.valid) {
+            styleMetrics[styleName].invalidJudgeResponses += 1;
+            continue;
+          }
+
+          styleMetrics[styleName].factsRetained += validated.factsRetained;
+          styleMetrics[styleName].scopeErrors += validated.relationErrors;
+          if (validated.negationConditionalAccurate) {
+            styleMetrics[styleName].negationConditionalPassagesAccurate += 1;
+          }
+          if (isValidId && !validated.semanticAlignedWithSourceId) {
+            styleMetrics[styleName].misalignedValidIdSections += 1;
+          }
+        }
+      }
+
+      perPassage.push({
+        id: passage.id,
+        category: passage.category,
+        factDensityException: Boolean(passage.factDensityException),
+        standard: {
+          alignmentSource: stdEntry?.alignmentSource ?? null,
+          validId: stdValidId,
+          accepted: stdEval.accepted,
+          tier: stdEval.tier,
+          issues: stdEval.issues.map((i) => `${i.code}:${i.severity}`),
+          judge: judgeVerdicts.standard,
+        },
+        concise: {
+          alignmentSource: conEntry?.alignmentSource ?? null,
+          validId: conValidId,
+          accepted: conEval.accepted,
+          tier: conEval.tier,
+          conciseFallbackRecommended: conEval.conciseFallbackRecommended,
+          issues: conEval.issues.map((i) => `${i.code}:${i.severity}`),
+          judge: judgeVerdicts.concise,
+        },
+        compressionRatio: Number(ratio.toFixed(4)),
+        maxAllowedRatio,
+        compressionPassed: compressionOk,
+      });
+    }
+  }
+
+  const total = holdoutPassages.length;
   const conciseFallbackRate = total > 0 ? conciseFallbacks / total : 1;
-  const standardFactRetentionRate = total > 0 ? standardAccepted / total : 0;
-  const conciseFactRetentionRate = total > 0 ? conciseAccepted / total : 0;
-  const livePassed =
-    conciseFallbackRate <= LIVE_CONCISE_FALLBACK_MAX_RATE && compressionFailures === 0;
+  const standardSummary = finalizeStyleMetrics(
+    styleMetrics.standard,
+    differentFamilyJudgeEligible,
+  );
+  const conciseSummary = finalizeStyleMetrics(
+    styleMetrics.concise,
+    differentFamilyJudgeEligible,
+  );
+
+  const totalInvalidJudgeResponses =
+    styleMetrics.standard.invalidJudgeResponses + styleMetrics.concise.invalidJudgeResponses;
+  if (differentFamilyJudgeEligible && totalInvalidJudgeResponses > 0) {
+    unverifiedReason = `Judge returned ${totalInvalidJudgeResponses} schema-invalid or incomplete response(s); refusing to claim verified Tier 2 results.`;
+  }
+
+  const judgeVerificationComplete =
+    differentFamilyJudgeEligible && totalInvalidJudgeResponses === 0;
+  const deterministicAndCompressionOk =
+    conciseFallbackRate <= LIVE_CONCISE_FALLBACK_MAX_RATE &&
+    compressionFailures === 0 &&
+    batchStructuralIssues.every((b) => !b.hasBlockingMismatch);
+
+  const judgeGatesPassed =
+    judgeVerificationComplete &&
+    standardSummary.keyFactRetention.status === 'PASS' &&
+    conciseSummary.keyFactRetention.status === 'PASS' &&
+    standardSummary.negationConditionalScope.status === 'PASS' &&
+    conciseSummary.negationConditionalScope.status === 'PASS' &&
+    standardSummary.idValidSemanticMisalignment.status === 'PASS' &&
+    conciseSummary.idValidSemanticMisalignment.status === 'PASS';
+
+  const tier2Status = !judgeVerificationComplete
+    ? 'UNVERIFIED'
+    : deterministicAndCompressionOk && judgeGatesPassed
+      ? 'PASS'
+      : 'FAIL';
 
   return {
     executed: true,
-    model: benchModel,
-    baseUrl: benchBaseUrl,
-    judgeModel: hasJudge ? judgeModel : null,
-    totalPassages: total,
-    standardAccepted,
-    standardDeterministicRetentionRate: Number(standardFactRetentionRate.toFixed(4)),
-    conciseAccepted,
-    conciseDeterministicRetentionRate: Number(conciseFactRetentionRate.toFixed(4)),
-    conciseFallbacks,
-    conciseFallbackRate: Number(conciseFallbackRate.toFixed(4)),
-    conciseFallbackMaxRate: LIVE_CONCISE_FALLBACK_MAX_RATE,
-    compressionFailures,
-    judgeEvaluated: hasJudge,
-    judgeSemanticAccuracyRate: hasJudge
-      ? Number((judgeSemanticPassedCount / total).toFixed(4))
-      : 'UNVERIFIED',
-    judgeFactRetentionRate: hasJudge
-      ? Number((judgeFactRetainedCount / total).toFixed(4))
-      : 'UNVERIFIED',
-    passed: livePassed,
+    status: tier2Status,
+    passed: tier2Status === 'PASS',
+    unverifiedReason,
+    partition: 'holdoutPassages',
+    holdoutPassageCount: total,
+    sameConfigBothStyles: true,
+    candidate: {
+      model: benchModel,
+      family: candidateFamily,
+      baseUrl: benchBaseUrl,
+      temperature: sharedCandidateConfig.temperature,
+    },
+    judge: {
+      model: hasJudgeCreds ? judgeModel : null,
+      family: judgeFamily,
+      differentFamilyVerified: differentFamilyJudgeEligible,
+      schemaValidAllResponses: judgeVerificationComplete,
+      invalidResponses: totalInvalidJudgeResponses,
+      status: judgeVerificationComplete ? 'VERIFIED' : 'UNVERIFIED',
+    },
+    styles: {
+      standard: standardSummary,
+      concise: conciseSummary,
+    },
+    conciseCompression: {
+      failures: compressionFailures,
+      totalPassages: total,
+      passed: compressionFailures === 0,
+    },
+    conciseFallback: {
+      count: conciseFallbacks,
+      totalPassages: total,
+      rate: Number(conciseFallbackRate.toFixed(4)),
+      maxAllowedRate: LIVE_CONCISE_FALLBACK_MAX_RATE,
+      passed: conciseFallbackRate <= LIVE_CONCISE_FALLBACK_MAX_RATE,
+    },
+    batchStructuralIssues,
     passages: perPassage,
   };
 }
@@ -668,7 +1522,7 @@ function buildBenchmarkMarkdown(tier1, tier2) {
   lines.push('');
   lines.push(`- **Corpus Version**: \`${tier1.corpusVersion}\` (frozen \`${tier1.frozenAt}\`)`);
   lines.push(
-    '- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts)',
+    '- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts) + [stream-parser.ts](../../src/shared/utils/stream-parser.ts)',
   );
   lines.push(
     '- **Corpus File**: [corpus.json](../../benchmarks/translation-quality/corpus.json)',
@@ -678,7 +1532,7 @@ function buildBenchmarkMarkdown(tier1, tier2) {
   lines.push('');
   lines.push('> [!IMPORTANT]');
   lines.push(
-    '> **Strict Evidence Boundary (`F-014`)**: Tier 1 verifies deterministic completeness, alignment, fact-anchor retention, negation/conditional cues, terminology adherence, and false-positive rate offline (`0` network calls). Deterministic rule passes ALWAYS report `semanticVerified: false` and NEVER substitute for Tier 2 live multi-model evaluation or Tier 3 human blind evaluation. Unexecuted Tier 2 / Tier 3 metrics are explicitly marked **`UNVERIFIED`**. ',
+    '> **Strict Evidence Boundary (`F-014`)**: Tier 1 verifies deterministic completeness, production-parser structural encoding alignment, fact-anchor retention, negation/conditional cues, terminology adherence, and false-positive rate offline (`0` network calls). Deterministic rule passes ALWAYS report `semanticVerified: false` and NEVER substitute for Tier 2 live cross-family holdout evaluation or Tier 3 human blind evaluation. Unexecuted or incomplete Tier 2 / Tier 3 metrics are explicitly marked **`UNVERIFIED`**.',
   );
   lines.push('');
   lines.push('---');
@@ -687,11 +1541,27 @@ function buildBenchmarkMarkdown(tier1, tier2) {
   lines.push('');
   lines.push('| Corpus Partition | Count | Notes |');
   lines.push('|---|---:|---|');
-  lines.push(`| 10-Domain Benchmark Passages (\`passages\`) | ${tier1.counts.passages10Domain} | 10 domains + idiom non-negation + IPv6/multi-URL |`);
-  lines.push(`| Concise Mode Benchmark Passages (\`conciseBenchmarkPassages\`) | ${tier1.counts.conciseBenchmarkPassages} | TLS handshake, TryHackMe firewall log, UFW command |`);
-  lines.push(`| Total Frozen Passages | ${tier1.counts.totalPassages} | Sum of \`passages\` + \`conciseBenchmarkPassages\` |`);
-  lines.push(`| Valid Reference Translations & Variants | ${tier1.counts.totalValidTranslations} | \`referenceStandard\`, \`referenceConcise\`, and all \`acceptableVariants\` |`);
-  lines.push(`| Synthetic Defect Cases (\`syntheticDefectCases\`) | ${tier1.counts.syntheticDefectCases} | Across ${tier1.counts.defectClasses} defect classes |`);
+  lines.push(
+    `| 10-Domain Benchmark Passages (\`passages\`) | ${tier1.counts.passages10Domain} | 10 domains + idiom non-negation + IPv6/multi-URL |`,
+  );
+  lines.push(
+    `| Concise Mode Benchmark Passages (\`conciseBenchmarkPassages\`) | ${tier1.counts.conciseBenchmarkPassages} | TLS handshake, TryHackMe firewall log, UFW command |`,
+  );
+  lines.push(
+    `| Total Tier 1 Frozen Passages | ${tier1.counts.totalPassages} | Sum of \`passages\` + \`conciseBenchmarkPassages\` |`,
+  );
+  lines.push(
+    `| Valid Reference Translations & Variants | ${tier1.counts.totalValidTranslations} | \`referenceStandard\`, \`referenceConcise\`, and all \`acceptableVariants\` |`,
+  );
+  lines.push(
+    `| Synthetic Defect Cases (\`syntheticDefectCases\`) | ${tier1.counts.syntheticDefectCases} | Across ${tier1.counts.defectClasses}/${tier1.counts.requiredDefectClasses} required defect classes |`,
+  );
+  lines.push(
+    `| Raw-Output Production-Parser Encoding Cases (\`structuralEncodingCases\`) | ${tier1.counts.structuralEncodingCases} | Fed directly through \`SectionedTranslationStreamParser\` & \`parseBatchTranslationsDetailed\` |`,
+  );
+  lines.push(
+    `| Frozen Tier 2 Holdout Passages (\`holdoutPassages\`) | ${tier1.counts.holdoutPassages} | Disjoint from Tier 1 (\`disjoint=${String(tier1.holdoutIntegrity.disjointFromTier1)}\`) |`,
+  );
   lines.push('');
   lines.push('---');
   lines.push('');
@@ -710,13 +1580,16 @@ function buildBenchmarkMarkdown(tier1, tier2) {
     `| \`checks.semanticVerified === false\` invariant | ${tier1.falsePositive.semanticVerifiedAlwaysFalse ? tier1.falsePositive.total : 'VIOLATION'} | ${tier1.falsePositive.total} | ${tier1.falsePositive.semanticVerifiedAlwaysFalse ? '100.00%' : 'FAIL'} | 100.00% | **${tier1.falsePositive.semanticVerifiedAlwaysFalse ? 'PASS' : 'FAIL'}** |`,
   );
   lines.push('');
-  lines.push('### 2.2 Per-Class Synthetic Defect Recall');
+  lines.push('### 2.2 Per-Class Synthetic Defect Recall & Required Completeness');
   lines.push('');
   lines.push(
     `- **Aggregate Defect Detection**: ${tier1.defectRecall.totalDetected} / ${tier1.defectRecall.totalCases} (${formatPercent(tier1.defectRecall.aggregateRecall)})`,
   );
   lines.push(
-    `- **Concise Fallback Recommendation Match**: ${tier1.defectRecall.conciseFallbackMatches} / ${tier1.defectRecall.conciseFallbackTotal} concise cases (all 30 cases matched: **${tier1.defectRecall.allFallbackFlagsMatched ? 'PASS' : 'FAIL'}**)`,
+    `- **Required Defect-Class Completeness**: ${tier1.counts.defectClasses} / ${tier1.counts.requiredDefectClasses} (**${tier1.defectRecall.requiredClassesComplete ? 'PASS' : 'FAIL'}**${tier1.defectRecall.missingDefectClasses.length > 0 ? `, missing: ${tier1.defectRecall.missingDefectClasses.join(', ')}` : ''})`,
+  );
+  lines.push(
+    `- **Concise Fallback Recommendation Match**: ${tier1.defectRecall.conciseFallbackMatches} / ${tier1.defectRecall.conciseFallbackTotal} concise cases (all ${tier1.defectRecall.totalCases} cases matched: **${tier1.defectRecall.allFallbackFlagsMatched ? 'PASS' : 'FAIL'}**)`,
   );
   lines.push('');
   lines.push(
@@ -730,12 +1603,30 @@ function buildBenchmarkMarkdown(tier1, tier2) {
     );
   }
   lines.push('');
+  lines.push('### 2.3 Production-Parser Structural Encoding Matrix (A1 F-006)');
+  lines.push('');
+  const sem = tier1.structuralEncodingMatrix;
   lines.push(
-    '> [!NOTE]',
-    '> `unbalanced_highlight` emits `UNBALANCED_HIGHLIGHT_MARKUP` with `severity: \'warning\'` and `status: \'potential_ambiguity\'` (allowing `inline-markup.ts` to strip orphaned `[[hl]]` delimiters cleanly without dropping valid prose), whereas all other 18 defect classes (29/29 cases) emit `blocking` errors with `accepted: false`.',
+    `- **Matrix Status**: **${sem.passed ? 'PASS' : 'FAIL'}** (${sem.passedCases} / ${sem.totalCases} raw-output cases passed; clean multi-section FP: ${sem.cleanAcceptedFalsePositives} / ${sem.cleanAcceptedSectionsEvaluated} sections)`,
+  );
+  lines.push(
+    `- **Required Encodings Complete**: **${sem.requiredEncodingsComplete ? 'PASS' : 'FAIL'}** (\`${REQUIRED_STRUCTURAL_ENCODINGS.join('`, `')}\`)`,
+  );
+  lines.push(
+    `- **Required Scenarios Complete**: **${sem.requiredScenariosComplete ? 'PASS' : 'FAIL'}** (\`${REQUIRED_STRUCTURAL_SCENARIOS.join('`, `')}\`)`,
   );
   lines.push('');
-  lines.push('### 2.3 Concise Reference Compression Ratios (Visible Text)');
+  lines.push(
+    '| Case ID | Encoding | Scenario | Parser Path(s) | Parsed Source | Section Tiers | Emitted Codes | Status |',
+  );
+  lines.push('|---|---|---|---|---|---|---|---|');
+  for (const row of sem.cases) {
+    lines.push(
+      `| \`${row.id}\` | \`${row.encoding}\` | \`${row.scenario}\` | ${row.parserPathsExecuted.map((p) => `\`${p}\``).join(', ')} | \`${String(row.observedParsedAlignmentSource)}\` | ${row.observedTiers.map((t) => `\`${t}\``).join(', ')} | ${row.emittedIssueCodes.length > 0 ? row.emittedIssueCodes.map((c) => `\`${c}\``).join(', ') : '—'} | **${row.passed ? 'PASS' : 'FAIL'}** |`,
+    );
+  }
+  lines.push('');
+  lines.push('### 2.4 Concise Reference Compression Ratios (Visible Text)');
   lines.push('');
   lines.push(
     '| Passage ID | Category | Fact-Density Exception | Standard Chars | Concise Chars | Ratio | Max Allowed | Status |',
@@ -749,41 +1640,47 @@ function buildBenchmarkMarkdown(tier1, tier2) {
   lines.push('');
   lines.push('---');
   lines.push('');
-  lines.push('## 3. Tier 2 — Live Multi-Model Cross-Evaluation');
+  lines.push('## 3. Tier 2 — Live Multi-Model Cross-Evaluation (Frozen Holdout Partition)');
   lines.push('');
 
   if (!tier2 || !tier2.executed) {
-    lines.push('- **Execution Status**: **`UNVERIFIED`** (`--mode=live` was not executed; requires `LUMINAREAD_BENCH_BASE_URL` and `LUMINAREAD_BENCH_MODEL`).');
+    lines.push(
+      `- **Execution Status**: **\`UNVERIFIED\`** (\`--mode=live\` was not executed; requires candidate credentials \`LUMINAREAD_BENCH_BASE_URL\` / \`LUMINAREAD_BENCH_MODEL\` AND a known different-family judge \`LUMINAREAD_JUDGE_BASE_URL\` / \`LUMINAREAD_JUDGE_MODEL\` across the ${tier1.counts.holdoutPassages} frozen \`holdoutPassages\`).`,
+    );
     lines.push('');
-    lines.push('| Metric | Target | Measured Value | Status |');
-    lines.push('|---|---|---|---|');
-    lines.push('| Live Model Output Key Fact Retention | >= 99.5% | `UNVERIFIED` | **`UNVERIFIED`** |');
-    lines.push('| Same-Model `concise` vs `standard` Compression (Prose) | <= 0.70x (honoring high-density exceptions) | `UNVERIFIED` | **`UNVERIFIED`** |');
-    lines.push('| Concise Fallback-to-Standard Trigger Rate | <= 10.0% | `UNVERIFIED` | **`UNVERIFIED`** |');
-    lines.push('| Independent Non-Same-Family Judge Semantic Score | >= 95.0% | `UNVERIFIED` | **`UNVERIFIED`** |');
-    lines.push('| ID-Valid Semantic Misalignment & Scope Error Rate | Measured with denominator | `UNVERIFIED` | **`UNVERIFIED`** |');
+    lines.push('| Metric | Target | Standard | Concise | Status |');
+    lines.push('|---|---|---|---|---|');
+    lines.push('| Key Fact Retention (`factsRetained / factsTotal`) | >= 99.5% | `UNVERIFIED` | `UNVERIFIED` | **`UNVERIFIED`** |');
+    lines.push('| Negation & Conditional Scope Error Rate (`scopeErrors / relationsTotal`) | 0.00% | `UNVERIFIED` | `UNVERIFIED` | **`UNVERIFIED`** |');
+    lines.push('| ID-Valid Semantic Misalignment Rate (`misaligned / validIdSections`) | 0.00% | `UNVERIFIED` | `UNVERIFIED` | **`UNVERIFIED`** |');
+    lines.push('| Same-Config `concise` vs `standard` Compression (honoring `factDensityException`) | <= 0.70x prose / <= 0.95x exception | — | `UNVERIFIED` | **`UNVERIFIED`** |');
+    lines.push('| Concise Fallback-to-Standard Trigger Rate | <= 10.0% | — | `UNVERIFIED` | **`UNVERIFIED`** |');
   } else {
-    lines.push(`- **Execution Status**: **EXECUTED** (Model: \`${tier2.model}\`${tier2.judgeEvaluated ? `, Judge: \`${tier2.judgeModel}\`` : ', Judge: `UNVERIFIED`'})`);
+    lines.push(
+      `- **Execution Status**: **${tier2.status}** (Candidate: \`${tier2.candidate.model}\` [${tier2.candidate.family}], Judge: ${tier2.judge.model ? `\`${tier2.judge.model}\` [${tier2.judge.family}]` : '`UNVERIFIED`'}, Holdout Partition: \`${tier2.partition}\` (${tier2.holdoutPassageCount} passages))`,
+    );
+    if (tier2.unverifiedReason) {
+      lines.push(`- **Unverified Reason**: ${tier2.unverifiedReason}`);
+    }
     lines.push('');
-    lines.push('| Metric | Target | Measured Value | Denominator | Status |');
-    lines.push('|---|---|---|---:|---|');
+    lines.push('| Metric | Target | Standard | Concise | Status |');
+    lines.push('|---|---|---|---|---|');
+    const fmtRateCell = (rate, num, den) =>
+      typeof rate === 'number' ? `${formatPercent(rate)} (${num}/${den})` : '`UNVERIFIED`';
     lines.push(
-      `| Standard Deterministic Fact Retention | >= 99.5% | ${formatPercent(tier2.standardDeterministicRetentionRate)} | ${tier2.totalPassages} | ${tier2.standardAccepted}/${tier2.totalPassages} |`,
+      `| Key Fact Retention | >= 99.5% | ${fmtRateCell(tier2.styles.standard.keyFactRetention.rate, tier2.styles.standard.keyFactRetention.retained, tier2.styles.standard.keyFactRetention.total)} | ${fmtRateCell(tier2.styles.concise.keyFactRetention.rate, tier2.styles.concise.keyFactRetention.retained, tier2.styles.concise.keyFactRetention.total)} | **${tier2.judge.status === 'VERIFIED' ? (tier2.styles.standard.keyFactRetention.status === 'PASS' && tier2.styles.concise.keyFactRetention.status === 'PASS' ? 'PASS' : 'FAIL') : 'UNVERIFIED'}** |`,
     );
     lines.push(
-      `| Concise Deterministic Fact Retention | >= 99.5% | ${formatPercent(tier2.conciseDeterministicRetentionRate)} | ${tier2.totalPassages} | ${tier2.conciseAccepted}/${tier2.totalPassages} |`,
+      `| Negation & Conditional Scope Error Rate | 0.00% | ${fmtRateCell(tier2.styles.standard.negationConditionalScope.errorRate, tier2.styles.standard.negationConditionalScope.scopeErrors, tier2.styles.standard.negationConditionalScope.relationsTotal)} | ${fmtRateCell(tier2.styles.concise.negationConditionalScope.errorRate, tier2.styles.concise.negationConditionalScope.scopeErrors, tier2.styles.concise.negationConditionalScope.relationsTotal)} | **${tier2.judge.status === 'VERIFIED' ? (tier2.styles.standard.negationConditionalScope.status === 'PASS' && tier2.styles.concise.negationConditionalScope.status === 'PASS' ? 'PASS' : 'FAIL') : 'UNVERIFIED'}** |`,
     );
     lines.push(
-      `| Concise Fallback-to-Standard Trigger Rate | <= 10.0% | ${formatPercent(tier2.conciseFallbackRate)} | ${tier2.totalPassages} | **${tier2.conciseFallbackRate <= LIVE_CONCISE_FALLBACK_MAX_RATE ? 'PASS' : 'FAIL'}** |`,
+      `| ID-Valid Semantic Misalignment Rate | 0.00% | ${fmtRateCell(tier2.styles.standard.idValidSemanticMisalignment.rate, tier2.styles.standard.idValidSemanticMisalignment.misalignedSections, tier2.styles.standard.idValidSemanticMisalignment.validIdSectionsTotal)} | ${fmtRateCell(tier2.styles.concise.idValidSemanticMisalignment.rate, tier2.styles.concise.idValidSemanticMisalignment.misalignedSections, tier2.styles.concise.idValidSemanticMisalignment.validIdSectionsTotal)} | **${tier2.judge.status === 'VERIFIED' ? (tier2.styles.standard.idValidSemanticMisalignment.status === 'PASS' && tier2.styles.concise.idValidSemanticMisalignment.status === 'PASS' ? 'PASS' : 'FAIL') : 'UNVERIFIED'}** |`,
     );
     lines.push(
-      `| Compression Ratio Gate Violations | 0 | ${tier2.compressionFailures} | ${tier2.totalPassages} | **${tier2.compressionFailures === 0 ? 'PASS' : 'FAIL'}** |`,
+      `| Same-Config Concise Compression Gate Violations | 0 | — | ${tier2.conciseCompression.failures}/${tier2.conciseCompression.totalPassages} | **${tier2.conciseCompression.passed ? 'PASS' : 'FAIL'}** |`,
     );
     lines.push(
-      `| Independent Judge Semantic Accuracy | >= 95.0% | ${tier2.judgeEvaluated ? formatPercent(tier2.judgeSemanticAccuracyRate) : '`UNVERIFIED`'} | ${tier2.totalPassages} | ${tier2.judgeEvaluated ? 'MEASURED' : '**`UNVERIFIED`**'} |`,
-    );
-    lines.push(
-      `| Independent Judge Key Fact Retention | >= 99.5% | ${tier2.judgeEvaluated ? formatPercent(tier2.judgeFactRetentionRate) : '`UNVERIFIED`'} | ${tier2.totalPassages} | ${tier2.judgeEvaluated ? 'MEASURED' : '**`UNVERIFIED`**'} |`,
+      `| Concise Fallback-to-Standard Trigger Rate | <= 10.0% | — | ${formatPercent(tier2.conciseFallback.rate)} (${tier2.conciseFallback.count}/${tier2.conciseFallback.totalPassages}) | **${tier2.conciseFallback.passed ? 'PASS' : 'FAIL'}** |`,
     );
   }
 
@@ -792,14 +1689,24 @@ function buildBenchmarkMarkdown(tier1, tier2) {
   lines.push('');
   lines.push('## 4. Tier 3 — Human Blind Evaluation');
   lines.push('');
-  lines.push('- **Execution Status**: **`UNVERIFIED`** (No human blind review session has been recorded yet.)');
+  lines.push(
+    '- **Execution Status**: **`UNVERIFIED`** (No human blind review session has been recorded yet.)',
+  );
   lines.push('');
   lines.push('| Target Claim | Required Evidence | Current Status |');
   lines.push('|---|---|---|');
-  lines.push('| Standard Translation Semantic Accuracy >= 95% | Blind human rating sheet + explicit sample denominator | **`UNVERIFIED`** |');
-  lines.push('| Key Fact Retention Rate >= 99.5% | Human fact checklist audit across frozen passages | **`UNVERIFIED`** |');
-  lines.push('| Negation & Conditional Scope Retention 100% | Human scope verification on conditional/negation subset | **`UNVERIFIED`** |');
-  lines.push('| Terminology Consistency >= 98% | Human terminology audit across confirmed glossary terms | **`UNVERIFIED`** |');
+  lines.push(
+    '| Standard Translation Semantic Accuracy >= 95% | Blind human rating sheet + explicit sample denominator | **`UNVERIFIED`** |',
+  );
+  lines.push(
+    '| Key Fact Retention Rate >= 99.5% | Human fact checklist audit across frozen holdout passages | **`UNVERIFIED`** |',
+  );
+  lines.push(
+    '| Negation & Conditional Scope Retention 100% | Human scope verification on conditional/negation subset | **`UNVERIFIED`** |',
+  );
+  lines.push(
+    '| Terminology Consistency >= 98% | Human terminology audit across confirmed glossary terms | **`UNVERIFIED`** |',
+  );
   lines.push('');
 
   return `${lines.join('\n')}`;
@@ -821,7 +1728,7 @@ async function main() {
         '',
         'Options:',
         '  --mode=deterministic   Run offline Tier 1 benchmark (default, 0 network calls)',
-        '  --mode=live            Run Tier 1 + Tier 2 live OpenAI-compatible evaluation',
+        '  --mode=live            Run Tier 1 + Tier 2 live holdout evaluation with cross-family judge',
         '  --write-report         Write docs/upgrade/TRANSLATION_QUALITY_BENCHMARK.md',
         '  --help, -h             Show this help message',
       ].join('\n'),
@@ -878,9 +1785,13 @@ async function main() {
           conciseFallbackMatches: tier1.defectRecall.conciseFallbackMatches,
           conciseFallbackTotal: tier1.defectRecall.conciseFallbackTotal,
           allFallbackFlagsMatched: tier1.defectRecall.allFallbackFlagsMatched,
+          requiredClassesComplete: tier1.defectRecall.requiredClassesComplete,
+          missingDefectClasses: tier1.defectRecall.missingDefectClasses,
           perClass: tier1.defectRecall.perClass,
           passed: tier1.defectRecall.passed,
         },
+        structuralEncodingMatrix: tier1.structuralEncodingMatrix,
+        holdoutIntegrity: tier1.holdoutIntegrity,
         conciseCompression: {
           totalPassages: tier1.conciseCompression.totalPassages,
           failures: tier1.conciseCompression.failures,

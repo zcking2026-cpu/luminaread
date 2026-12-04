@@ -15,6 +15,7 @@ import {
   createHttpStatusError,
   dispatchPaidFetch,
   LlmError,
+  markPreRetryRejectionError,
   normalizeLlmUsage,
   type ClassifiedLlmError,
   type LlmAdapterChatResult,
@@ -842,6 +843,19 @@ export const openAiCompatibleAdapter = {
           res.status,
           retryAfterMs ?? undefined,
         );
+      }
+      if (options.attemptLifecycle) {
+        const retryIndex = options.getRetryIndex?.() ?? 1;
+        try {
+          await options.attemptLifecycle.beforeRetrySend({
+            priorAttemptId: options.attemptLifecycle.getActiveAttemptId(),
+            reason: 'stream_options_fallback',
+            retryIndex,
+          });
+        } catch (preRetryErr) {
+          markPreRetryRejectionError(preRetryErr);
+          throw preRetryErr;
+        }
       }
       options.onStreamOptionsDowngraded?.();
       res = await dispatchPaidFetch(

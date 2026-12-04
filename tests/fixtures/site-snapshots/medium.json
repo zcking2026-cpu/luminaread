@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "medium",
+  "siteName": "4. Medium long-form essay with blockquote & figure figcaption",
+  "observedUrlPattern": "https://medium.com/@<author>/<slug>",
+  "layoutSignature": "header.metabar + main > article.postArticle-content > section.section-content (h1/p/blockquote/figure>img+figcaption/p) + footer.metabar-footer",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<header class=\"metabar\" id=\"medium-header\"><p id=\"medium-header-p\">PROTECTED_MEDIUM_HEADER Publication navigation sign in get started</p></header><main><article class=\"postArticle-content\"><section class=\"section-content\"><h1 id=\"medium-h1\">Designing Calm Reading Interfaces</h1><p id=\"medium-p1\">Thoughtful typography and restrained visual hierarchy allow readers to focus deeply on complex long-form arguments.</p><blockquote id=\"medium-quote\">Good bilingual reading tools respect the original rhythm of the author without cluttering the viewport.</blockquote><figure id=\"medium-figure\"><img src=\"https://example.invalid/diagram.png\" alt=\"Layout rhythm diagram\" /><figcaption id=\"medium-figcaption\">Figure 1: Inline translation blocks align beneath each paragraph without shifting margins.</figcaption></figure><p id=\"medium-p2\">Readers switch smoothly between bilingual comparison and concise Chinese mode during extended study sessions.</p></section></article></main><footer class=\"metabar-footer\" id=\"medium-footer\"><p id=\"medium-footer-p\">PROTECTED_MEDIUM_FOOTER About publication terms privacy help</p></footer>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "medium-h1",
+      "medium-p1",
+      "medium-quote",
+      "medium-figcaption",
+      "medium-p2"
+    ],
+    "restorableEligibleIds": [
+      "medium-h1",
+      "medium-p1",
+      "medium-quote",
+      "medium-figcaption",
+      "medium-p2"
+    ],
+    "protectedIds": [
+      "medium-header",
+      "medium-header-p",
+      "medium-footer",
+      "medium-footer-p"
+    ],
+    "protectedSentinels": [
+      "PROTECTED_MEDIUM_HEADER",
+      "PROTECTED_MEDIUM_FOOTER"
+    ]
+  }
+}

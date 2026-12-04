@@ -1,5 +1,15 @@
 import { resolveModelCapabilities } from '../llm/capabilities';
-import type { CostBudgetConfig, ProviderConfig, Settings } from '../shared/types/settings';
+import { LlmError } from '../llm/types';
+import { AppError } from '../shared/errors';
+import type { LlmAttemptLifecycle, LlmMessage } from '../shared/types/llm';
+import type { ModelPrice } from '../shared/types/pricing';
+import {
+  DEFAULT_COST_BUDGET_CONFIG,
+  type CostBudgetConfig,
+  type ProviderConfig,
+  type Settings,
+} from '../shared/types/settings';
+import { validateLlmBaseUrl } from '../shared/validation/url-security';
 import type { BudgetAdmissionDecision, UsageRequestKind } from '../shared/types/usage';
 import {
   calculateWorstCaseUsageCostUsd,
@@ -114,4 +124,118 @@ export async function settleBillableSend(params: {
     actualCostUsd: params.actualCostUsd,
     unknownOutcome: params.unknownOutcome,
   });
+}
+
+function toAbortedLlmError(reason: unknown): LlmError {
+  if (reason instanceof LlmError) {
+    return reason;
+  }
+  return new LlmError('ABORTED', '请求已取消。', undefined, undefined, { cause: reason });
+}
+
+export async function assertProviderOriginPermitted(baseUrl: string): Promise<void> {
+  const urlCheck = validateLlmBaseUrl(baseUrl);
+  if (!urlCheck.ok) {
+    throw new LlmError('INVALID_URL', urlCheck.error);
+  }
+  if (typeof chrome === 'undefined' || typeof chrome.permissions?.contains !== 'function') {
+    return;
+  }
+  let granted = false;
+  try {
+    granted = await chrome.permissions.contains({ origins: [urlCheck.originPattern] });
+  } catch {
+    granted = false;
+  }
+  if (!granted) {
+    throw new LlmError(
+      'PERMISSION_DENIED',
+      '尚未授予该模型 API 域名的网络访问权限，请在设置页点击授权后重试。',
+    );
+  }
+}
+
+export interface CreateAttemptLifecycleOptions {
+  initialAttemptId: string;
+  parentOperationId: string;
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>;
+  messages: Array<LlmMessage | { content: string }>;
+  maxOutputTokens?: number;
+  kind: UsageRequestKind;
+  pageUrl: string;
+  customModelPricing?: Record<string, ModelPrice>;
+  budgetConfig?: CostBudgetConfig;
+  signal?: AbortSignal;
+  checkPreRetry?: () => Promise<void> | void;
+}
+
+export function createAttemptLifecycle(
+  options: CreateAttemptLifecycleOptions,
+): LlmAttemptLifecycle {
+  let activeAttemptId = options.initialAttemptId;
+
+  return {
+    getActiveAttemptId(): string {
+      return activeAttemptId;
+    },
+
+    async beforeRetrySend(info: {
+      priorAttemptId: string;
+      reason: string;
+      retryIndex: number;
+    }): Promise<{ nextAttemptId: string }> {
+      const attemptToSettle = info.priorAttemptId || activeAttemptId;
+      if (attemptToSettle) {
+        await settleBillableSend({
+          attemptId: attemptToSettle,
+          actualTokens: 0,
+          actualCostUsd: 0,
+          unknownOutcome: false,
+        });
+      }
+
+      if (options.signal?.aborted) {
+        throw toAbortedLlmError(options.signal.reason);
+      }
+
+      if (options.checkPreRetry) {
+        await options.checkPreRetry();
+      }
+
+      if (options.signal?.aborted) {
+        throw toAbortedLlmError(options.signal.reason);
+      }
+
+      const nextAttemptId = createBudgetAttemptId();
+      const decision = await admitBillableSend({
+        config: options.budgetConfig ?? DEFAULT_COST_BUDGET_CONFIG,
+        provider: options.provider,
+        customPricing: options.customModelPricing ?? {},
+        kind: options.kind,
+        pageUrl: options.pageUrl,
+        messages: options.messages,
+        requestedMaxTokens: options.maxOutputTokens,
+        attemptId: nextAttemptId,
+      });
+
+      if (options.signal?.aborted) {
+        if (decision.allowed) {
+          await settleBillableSend({
+            attemptId: nextAttemptId,
+            actualTokens: 0,
+            actualCostUsd: 0,
+            unknownOutcome: false,
+          }).catch(() => {});
+        }
+        throw toAbortedLlmError(options.signal.reason);
+      }
+
+      if (!decision.allowed) {
+        throw new AppError('BUDGET_EXCEEDED', decision.error);
+      }
+
+      activeAttemptId = nextAttemptId;
+      return { nextAttemptId };
+    },
+  };
 }

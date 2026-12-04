@@ -23,6 +23,18 @@ import type { DomRenderer } from './dom-renderer';
 import type { RenderTranslationState, TranslatorRuntimeState } from './types';
 
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const VALID_TRANSLATION_STYLES = new Set<TranslationStyle>(['standard', 'professional', 'concise']);
+
+function readValidTranslationStyle(raw: string | undefined): TranslationStyle | undefined {
+  return raw && VALID_TRANSLATION_STYLES.has(raw as TranslationStyle)
+    ? (raw as TranslationStyle)
+    : undefined;
+}
+
+type RenderTranslationStateWithProvenance = RenderTranslationState & {
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
+};
 
 interface SavedMachineState {
   text: string;
@@ -30,6 +42,8 @@ interface SavedMachineState {
   acceptanceTier?: AcceptanceTier;
   qualityStatus?: TranslationQualityStatus;
   conciseFallback?: boolean;
+  effectiveStyle?: TranslationStyle;
+  providerFingerprint?: string;
 }
 
 interface LiveOccurrenceItem {
@@ -187,6 +201,8 @@ export class RevisionManager {
           (block.dataset.lrQualityStatus as TranslationQualityStatus | undefined) ??
           'completeness_passed',
         conciseFallback: block.dataset.lrConciseFallback === 'true',
+        effectiveStyle: readValidTranslationStyle(block.dataset.lrEffectiveStyle),
+        providerFingerprint: block.dataset.lrProviderFingerprint?.trim() || undefined,
       });
       return;
     }
@@ -219,6 +235,13 @@ export class RevisionManager {
       return;
     }
 
+    const saved = this.originalStateByElement.get(el);
+    const effectiveStyle =
+      saved?.effectiveStyle ?? readValidTranslationStyle(existingBlock?.dataset.lrEffectiveStyle);
+    const providerFingerprint =
+      saved?.providerFingerprint ??
+      (existingBlock?.dataset.lrProviderFingerprint?.trim() || undefined);
+
     this.applyingRevisionOverlay = true;
     try {
       renderer.renderTranslation(
@@ -232,7 +255,9 @@ export class RevisionManager {
           provisional: false,
           acceptanceTier: 'accepted',
           qualityStatus: 'user_revised',
-        },
+          ...(effectiveStyle ? { effectiveStyle } : {}),
+          ...(providerFingerprint ? { providerFingerprint } : {}),
+        } as RenderTranslationStateWithProvenance,
         state.mode,
       );
     } finally {
@@ -245,8 +270,14 @@ export class RevisionManager {
     if (state.mode === 'off' || !el.isConnected) return;
 
     const saved = this.originalStateByElement.get(el);
+    const existingBlock = renderer.getBlock(el);
     const textToRender = saved?.text ?? fallbackText;
     if (textToRender === undefined) return;
+    const effectiveStyle =
+      saved?.effectiveStyle ?? readValidTranslationStyle(existingBlock?.dataset.lrEffectiveStyle);
+    const providerFingerprint =
+      saved?.providerFingerprint ??
+      (existingBlock?.dataset.lrProviderFingerprint?.trim() || undefined);
 
     this.applyingRevisionOverlay = true;
     try {
@@ -262,7 +293,9 @@ export class RevisionManager {
           acceptanceTier: saved?.acceptanceTier ?? 'accepted',
           qualityStatus: saved?.qualityStatus ?? 'completeness_passed',
           conciseFallback: saved?.conciseFallback ?? false,
-        },
+          ...(effectiveStyle ? { effectiveStyle } : {}),
+          ...(providerFingerprint ? { providerFingerprint } : {}),
+        } as RenderTranslationStateWithProvenance,
         state.mode,
       );
     } finally {
@@ -437,6 +470,68 @@ export class RevisionManager {
     return hadStored || hadApplied || hadUnapplied;
   }
 
+  applyCommittedRebind(
+    sourceRevisionId: string,
+    committed: TranslationRevisionRecord,
+  ): boolean {
+    const trimmedSourceId = sourceRevisionId.trim();
+    if (!trimmedSourceId) return false;
+    const nextCopy: TranslationRevisionRecord = { ...committed };
+
+    this.storedRevisions = this.storedRevisions.filter(
+      (r) => r.id !== trimmedSourceId && r.id !== nextCopy.id,
+    );
+    this.storedRevisions.push(nextCopy);
+
+    for (const el of Array.from(this.appliedElements)) {
+      const applied = this.appliedRevisionByElement.get(el);
+      const boundId = this.weakBoundRevisionByElement.get(el);
+      if (applied?.id === trimmedSourceId || boundId === trimmedSourceId) {
+        this.appliedElements.delete(el);
+        this.appliedRevisionByElement.delete(el);
+        this.weakBoundRevisionByElement.delete(el);
+      }
+    }
+
+    if (nextCopy.style !== this.getActiveStyle()) {
+      this.reconcileRevisions({ renderToLiveBlocks: false, restoreUnmatched: false });
+      return false;
+    }
+
+    const liveItems = this.collectLiveOccurrenceItems();
+    const liveById = new Map<string, LiveOccurrenceItem>();
+    const weakBoundMap = new Map<string, string>();
+    for (const item of liveItems) {
+      liveById.set(item.id, item);
+      const boundId = this.weakBoundRevisionByElement.get(item.el);
+      if (boundId) {
+        weakBoundMap.set(item.id, boundId);
+      }
+    }
+
+    const singleResult = resolveRevisionReattachment([nextCopy], liveItems, weakBoundMap);
+    let matchedEl: HTMLElement | null = null;
+    for (const [itemId] of singleResult.appliedByItemId.entries()) {
+      const item = liveById.get(itemId);
+      if (item) {
+        matchedEl = item.el;
+        break;
+      }
+    }
+
+    if (matchedEl) {
+      this.weakBoundRevisionByElement.set(matchedEl, nextCopy.id);
+      this.appliedRevisionByElement.set(matchedEl, nextCopy);
+      this.appliedElements.add(matchedEl);
+      if (this.deps.state.mode !== 'off') {
+        this.renderRevisionOnElement(matchedEl, nextCopy);
+      }
+    }
+
+    this.reconcileRevisions({ renderToLiveBlocks: true, restoreUnmatched: false });
+    return matchedEl !== null;
+  }
+
   rebindUnappliedRevision(
     revisionId: string,
     targetOccurrenceKey: string,
@@ -499,7 +594,7 @@ export class RevisionManager {
   handleElementRendered(
     sourceEl: HTMLElement,
     text: string,
-    renderState: RenderTranslationState,
+    renderState: RenderTranslationStateWithProvenance,
   ): void {
     if (this.applyingRevisionOverlay) return;
     if (renderState.loading || renderState.streaming || renderState.isError) return;
@@ -511,6 +606,10 @@ export class RevisionManager {
         acceptanceTier: renderState.acceptanceTier,
         qualityStatus: renderState.qualityStatus,
         conciseFallback: renderState.conciseFallback,
+        ...(renderState.effectiveStyle ? { effectiveStyle: renderState.effectiveStyle } : {}),
+        ...(renderState.providerFingerprint
+          ? { providerFingerprint: renderState.providerFingerprint }
+          : {}),
       });
     }
 
@@ -519,6 +618,22 @@ export class RevisionManager {
     }
 
     this.reconcileRevisions({ renderToLiveBlocks: true, restoreUnmatched: false });
+  }
+
+  updateOriginalProvenance(
+    sourceEl: HTMLElement,
+    effectiveStyle?: TranslationStyle,
+    providerFingerprint?: string,
+  ): void {
+    const saved = this.originalStateByElement.get(sourceEl);
+    if (!saved) return;
+    if (effectiveStyle) {
+      saved.effectiveStyle = effectiveStyle;
+    }
+    const trimmedFp = providerFingerprint?.trim();
+    if (trimmedFp) {
+      saved.providerFingerprint = trimmedFp;
+    }
   }
 
   handleDomMutated(): void {
@@ -562,12 +677,16 @@ export class RevisionManager {
       this.originalStateByElement.get(sourceEl)?.text ??
       existingRevision?.originalTranslation ??
       currentTranslation;
+    const effectiveStyle = readValidTranslationStyle(block?.dataset.lrEffectiveStyle);
+    const providerFingerprint = block?.dataset.lrProviderFingerprint?.trim() || undefined;
 
     return {
       descriptor,
       currentTranslation,
       originalTranslation,
       style: this.getActiveStyle(),
+      ...(effectiveStyle ? { effectiveStyle } : {}),
+      ...(providerFingerprint ? { providerFingerprint } : {}),
       ...(block?.dataset.lrQualityStatus
         ? { qualityStatus: block.dataset.lrQualityStatus }
         : {}),

@@ -9,6 +9,7 @@ import {
   getTranslationRevisionById,
   listErrorReports,
   listPageRevisions,
+  rebindTranslationRevision,
   upsertTranslationRevision,
 } from '../../storage/revision-repo';
 import {
@@ -29,6 +30,7 @@ export type FeedbackRuntimeRequest = Extract<
     type:
       | 'LIST_PAGE_REVISIONS'
       | 'UPSERT_TRANSLATION_REVISION'
+      | 'REBIND_TRANSLATION_REVISION'
       | 'DELETE_TRANSLATION_REVISION'
       | 'CREATE_ERROR_REPORT'
       | 'LIST_ERROR_REPORTS'
@@ -99,6 +101,21 @@ export async function handleFeedbackMessage(
         pageUrl: target.pageUrl,
       });
       return { ok: true, data: saved };
+    }
+
+    case 'REBIND_TRANSLATION_REVISION': {
+      const target = await resolveScopedWritePageUrlStrict(scope, message.input.pageUrl);
+      if (!target.ok) {
+        return target.response;
+      }
+      const rebound = await rebindTranslationRevision({
+        ...message.input,
+        pageUrl: target.pageUrl,
+      });
+      if (!rebound.ok) {
+        return { ok: false, code: rebound.code, error: rebound.error };
+      }
+      return { ok: true, data: rebound.record };
     }
 
     case 'DELETE_TRANSLATION_REVISION': {

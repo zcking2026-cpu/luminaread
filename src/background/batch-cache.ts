@@ -5,8 +5,10 @@ import type {
 } from '../shared/types/context';
 import type { ConfirmedTermExpectation } from '../shared/types/quality';
 import {
+  isValidTranslationStyle,
   normalizeTranslationStyle,
   type ProviderConfig,
+  type PublicSettings,
   type ResolvedTranslationIdentity,
   type TranslationMarkupFormat,
   type TranslationStyle,
@@ -24,7 +26,12 @@ import {
 } from '../shared/utils/url';
 import { getDb } from '../storage/db';
 import { getGlossarySnapshotForPage } from '../storage/glossary-repo';
-import { makePublicProviderFingerprint, runSerializedProfileOp } from '../storage/settings-store';
+import {
+  makePublicProviderFingerprint,
+  normalizeArticlePreferenceKey,
+  normalizeSitePreferenceKey,
+  runSerializedProfileOp,
+} from '../storage/settings-store';
 import {
   type CacheEpochSnapshot,
   type ProviderKeyInfo,
@@ -72,6 +79,114 @@ export interface PreparedBatchTranslation {
   articleDomain: GlossaryDomain;
   rejectedCode?: 'PAGE_MISMATCH' | 'PROFILE_MISMATCH';
   rejectedError?: string;
+}
+
+const MAX_INFERRED_REVISION_REGISTRY_ENTRIES = 1000;
+
+interface ObservedDocRevisions {
+  inferredRevision: number;
+  glossaryRevision: number;
+}
+
+const inferredRevisionRegistry = new Map<string, ObservedDocRevisions>();
+
+export function resetInferredRevisionRegistryForTest(): void {
+  inferredRevisionRegistry.clear();
+}
+
+function makeRevisionRegistryKey(
+  senderDocKey: string | undefined,
+  pageUrl: string,
+  navigationGeneration: number,
+): string {
+  const docKey = senderDocKey?.trim() || 'default';
+  const normUrl = pageUrl ? normalizePageUrl(pageUrl) : '';
+  const navGen =
+    Number.isInteger(navigationGeneration) && navigationGeneration >= 0
+      ? navigationGeneration
+      : 0;
+  return `${docKey}\0${normUrl}\0${navGen}`;
+}
+
+function getObservedDocRevisions(key: string): ObservedDocRevisions | undefined {
+  const existing = inferredRevisionRegistry.get(key);
+  if (!existing) return undefined;
+  inferredRevisionRegistry.delete(key);
+  inferredRevisionRegistry.set(key, existing);
+  return existing;
+}
+
+function recordObservedDocRevisions(
+  key: string,
+  next: ObservedDocRevisions,
+): ObservedDocRevisions {
+  const existing = inferredRevisionRegistry.get(key);
+  const merged: ObservedDocRevisions = {
+    inferredRevision: Math.max(existing?.inferredRevision ?? 0, next.inferredRevision),
+    glossaryRevision: Math.max(existing?.glossaryRevision ?? 0, next.glossaryRevision),
+  };
+  inferredRevisionRegistry.delete(key);
+  inferredRevisionRegistry.set(key, merged);
+  while (inferredRevisionRegistry.size > MAX_INFERRED_REVISION_REGISTRY_ENTRIES) {
+    const oldestKey = inferredRevisionRegistry.keys().next().value;
+    if (oldestKey === undefined) break;
+    inferredRevisionRegistry.delete(oldestKey);
+  }
+  return merged;
+}
+
+interface ResolvedPageStyleBinding {
+  style: TranslationStyle;
+  styleScope: 'article' | 'site' | 'global';
+  updatedAt: number;
+}
+
+function resolvePageStyleBinding(
+  settings: Pick<
+    PublicSettings,
+    | 'translationStyle'
+    | 'persistScopedPreferences'
+    | 'sitePreferences'
+    | 'articlePreferences'
+  >,
+  pageUrl?: string,
+): ResolvedPageStyleBinding {
+  const globalStyle = normalizeTranslationStyle(settings.translationStyle);
+  if (settings.persistScopedPreferences === false || !pageUrl) {
+    return { style: globalStyle, styleScope: 'global', updatedAt: 0 };
+  }
+  const articleKey = normalizeArticlePreferenceKey(pageUrl);
+  const articlePref = articleKey ? settings.articlePreferences?.[articleKey] : undefined;
+  if (articlePref && isValidTranslationStyle(articlePref.translationStyle)) {
+    return {
+      style: articlePref.translationStyle,
+      styleScope: 'article',
+      updatedAt: articlePref.updatedAt ?? 0,
+    };
+  }
+  const siteKey = normalizeSitePreferenceKey(pageUrl);
+  const sitePref = siteKey ? settings.sitePreferences?.[siteKey] : undefined;
+  if (sitePref && isValidTranslationStyle(sitePref.translationStyle)) {
+    return {
+      style: sitePref.translationStyle,
+      styleScope: 'site',
+      updatedAt: sitePref.updatedAt ?? 0,
+    };
+  }
+  return { style: globalStyle, styleScope: 'global', updatedAt: 0 };
+}
+
+function parseBaseFpFromProfileFingerprint(profileFp: string): string {
+  if (profileFp.startsWith('style:')) {
+    const sepIdx = profileFp.indexOf('|');
+    if (sepIdx > 'style:'.length) {
+      const candidate = profileFp.slice('style:'.length, sepIdx);
+      if (isValidTranslationStyle(candidate)) {
+        return profileFp.slice(sepIdx + 1);
+      }
+    }
+  }
+  return profileFp;
 }
 
 export function resolveHttpSiteOrigin(rawUrl: string | undefined): string | undefined {
@@ -172,6 +287,7 @@ export async function putProviderScopedCacheEntries(
   now: number = Date.now(),
   options?: {
     startProfileGeneration?: number;
+    expectedProviderConfigGeneration?: number;
     startGlossaryRevision?: number;
     markupFormat?: TranslationMarkupFormat;
   },
@@ -208,6 +324,15 @@ export async function putProviderScopedCacheEntries(
   }
 
   if (
+    options?.expectedProviderConfigGeneration !== undefined &&
+    meta?.activeProviderConfigGeneration !== undefined &&
+    meta.activeProviderConfigGeneration !== options.expectedProviderConfigGeneration
+  ) {
+    await tx.done;
+    return false;
+  }
+
+  if (
     options?.startProfileGeneration !== undefined &&
     meta?.activeProfileGeneration !== undefined &&
     meta.activeProfileGeneration !== options.startProfileGeneration
@@ -216,7 +341,10 @@ export async function putProviderScopedCacheEntries(
     return false;
   }
 
-  if (meta?.activeProfileFingerprint && meta.activeProfileFingerprint !== profileFp) {
+  if (
+    meta?.activeProfileFingerprint &&
+    parseBaseFpFromProfileFingerprint(meta.activeProfileFingerprint) !== baseFp
+  ) {
     await tx.done;
     return false;
   }
@@ -300,8 +428,11 @@ export async function prepareBatchTranslation(params: {
   expectedPageUrl?: string;
   expectedProviderFingerprint?: string;
   expectedProfileGeneration?: number;
+  glossaryRevision?: number;
   inferredTermSnapshot?: InferredTermSnapshot;
   articleDomain?: GlossaryDomain;
+  navigationGeneration?: number;
+  senderDocKey?: string;
   signal?: AbortSignal;
 }): Promise<PreparedBatchTranslation | null> {
   return runSerializedProfileOp(async () => {
@@ -310,8 +441,15 @@ export async function prepareBatchTranslation(params: {
     const reconciled = await reconcileActiveProfileMetaLocked().catch(() => null);
     if (params.signal?.aborted) return null;
 
+    const pageStyleBinding: ResolvedPageStyleBinding = reconciled
+      ? resolvePageStyleBinding(reconciled.settings, params.pageUrl)
+      : {
+          style: normalizeTranslationStyle(params.translationStyle),
+          styleScope: 'global',
+          updatedAt: 0,
+        };
     const resolvedStyle: TranslationStyle = normalizeTranslationStyle(
-      params.translationStyle ?? reconciled?.activeStyle,
+      params.translationStyle ?? pageStyleBinding.style,
     );
     const hasScopedIntent =
       params.expectedPageUrl !== undefined ||
@@ -361,7 +499,7 @@ export async function prepareBatchTranslation(params: {
 
       const styleMatches =
         params.translationStyle === undefined ||
-        params.translationStyle === reconciled.activeStyle;
+        params.translationStyle === pageStyleBinding.style;
       const publicFp = makePublicProviderFingerprint(reconciled.provider);
       const providerMatches =
         params.expectedProviderFingerprint === undefined ||
@@ -376,7 +514,7 @@ export async function prepareBatchTranslation(params: {
       }
     }
 
-    const epochSnap = await getCacheEpochSnapshot(params.pageUrl, resolvedStyle).catch(() => null);
+    const rawEpochSnap = await getCacheEpochSnapshot(params.pageUrl, resolvedStyle).catch(() => null);
     if (params.signal?.aborted) return null;
 
     const glossaryMeta = await resolveBatchGlossaryMetadata({
@@ -388,6 +526,40 @@ export async function prepareBatchTranslation(params: {
       articleDomain: params.articleDomain,
     });
     if (params.signal?.aborted) return null;
+
+    const navGen =
+      params.navigationGeneration ?? params.inferredTermSnapshot?.navigationGeneration ?? 0;
+    const revKey = makeRevisionRegistryKey(params.senderDocKey, params.pageUrl, navGen);
+    const prevObserved = getObservedDocRevisions(revKey);
+    const submittedInferredRev = params.inferredTermSnapshot?.inferredRevision;
+    const submittedGlossaryRev = params.glossaryRevision;
+    const staleRevisionObserved = Boolean(
+      prevObserved &&
+        ((submittedInferredRev !== undefined &&
+          submittedInferredRev < prevObserved.inferredRevision) ||
+          (submittedGlossaryRev !== undefined &&
+            submittedGlossaryRev < prevObserved.glossaryRevision)),
+    );
+    recordObservedDocRevisions(revKey, {
+      inferredRevision: submittedInferredRev ?? 0,
+      glossaryRevision: Math.max(glossaryMeta.glossaryRevision, submittedGlossaryRev ?? 0),
+    });
+
+    const epochSnap: CacheEpochSnapshot | null = rawEpochSnap
+      ? {
+          ...rawEpochSnap,
+          ...(reconciled
+            ? {
+                startProviderConfigGeneration: reconciled.activeProviderConfigGeneration,
+                startPreferenceGeneration: reconciled.activePreferenceGeneration,
+              }
+            : {}),
+          startStyleScope: pageStyleBinding.styleScope,
+          startScopedStyle: resolvedStyle,
+          startScopedUpdatedAt: pageStyleBinding.updatedAt,
+          ...(staleRevisionObserved ? { staleRevisionObserved: true } : {}),
+        }
+      : null;
 
     let cachedMap: Record<number, string> = {};
     let markupFormats: Record<number, TranslationMarkupFormat | undefined> = {};
@@ -497,31 +669,82 @@ export async function commitBatchCache(params: {
   bypassCache: boolean;
   epochSnap: CacheEpochSnapshot | null;
   startGlossaryRevision?: number;
+  clientGlossaryRevision?: number;
   inferredTermSnapshot?: InferredTermSnapshot;
   articleDomain?: GlossaryDomain;
-}): Promise<void> {
-  if (!params.epochSnap) {
-    return;
+  navigationGeneration?: number;
+  senderDocKey?: string;
+}): Promise<boolean> {
+  if (!params.epochSnap || params.epochSnap.staleRevisionObserved) {
+    return false;
   }
 
   const style: TranslationStyle = normalizeTranslationStyle(params.translationStyle);
-  const batchProfileFp = makeTranslationCacheProfile(params.provider, style);
+  const batchBaseFp = makeProviderFingerprint(params.provider);
   const providerWithStyle: ProviderKeyInfo = {
     ...params.provider,
     translationStyle: style,
   };
 
-  await runSerializedProfileOp(async () => {
+  return runSerializedProfileOp(async () => {
     const reconciled = await reconcileActiveProfileMetaLocked().catch(() => null);
     if (!reconciled) {
-      return;
+      return false;
+    }
+
+    if (reconciled.activeBaseFp !== batchBaseFp) {
+      return false;
     }
 
     if (
-      reconciled.activeProfileFp !== batchProfileFp ||
-      reconciled.activeProfileGeneration !== params.epochSnap!.startProfileGeneration
+      params.epochSnap!.startProviderConfigGeneration !== undefined &&
+      reconciled.activeProviderConfigGeneration !== params.epochSnap!.startProviderConfigGeneration
     ) {
-      return;
+      return false;
+    }
+
+    const currentBinding = resolvePageStyleBinding(reconciled.settings, params.pageUrl);
+    const startScope = params.epochSnap!.startStyleScope;
+    if (startScope === 'article' || startScope === 'site') {
+      if (
+        currentBinding.styleScope !== startScope ||
+        currentBinding.style !== style ||
+        (params.epochSnap!.startScopedUpdatedAt !== undefined &&
+          currentBinding.updatedAt !== params.epochSnap!.startScopedUpdatedAt)
+      ) {
+        return false;
+      }
+    } else {
+      if (startScope === 'global' && currentBinding.styleScope !== 'global') {
+        return false;
+      }
+      if (
+        reconciled.activeProfileGeneration !== params.epochSnap!.startProfileGeneration ||
+        reconciled.activeStyle !== style
+      ) {
+        return false;
+      }
+    }
+
+    const navGen =
+      params.navigationGeneration ?? params.inferredTermSnapshot?.navigationGeneration ?? 0;
+    const revKey = makeRevisionRegistryKey(params.senderDocKey, params.pageUrl, navGen);
+    const prevObserved = getObservedDocRevisions(revKey);
+    const submittedInferredRev = params.inferredTermSnapshot?.inferredRevision;
+    const submittedGlossaryRev = params.clientGlossaryRevision ?? params.startGlossaryRevision;
+    if (prevObserved) {
+      if (
+        submittedInferredRev !== undefined &&
+        submittedInferredRev < prevObserved.inferredRevision
+      ) {
+        return false;
+      }
+      if (
+        submittedGlossaryRev !== undefined &&
+        submittedGlossaryRev < prevObserved.glossaryRevision
+      ) {
+        return false;
+      }
     }
 
     let effectiveEntries = params.newEntries;
@@ -531,7 +754,7 @@ export async function commitBatchCache(params: {
         () => null,
       );
       if (!latestSnapshot) {
-        return;
+        return false;
       }
       if (latestSnapshot.glossaryRevision !== params.startGlossaryRevision) {
         const siteOrigin = resolveHttpSiteOrigin(params.pageUrl);
@@ -552,13 +775,20 @@ export async function commitBatchCache(params: {
         });
         effectiveGlossaryRevision = latestSnapshot.glossaryRevision;
         if (effectiveEntries.length === 0 && params.hitKeys.length === 0) {
-          return;
+          return false;
         }
       }
     }
 
+    recordObservedDocRevisions(revKey, {
+      inferredRevision: submittedInferredRev ?? 0,
+      glossaryRevision: Math.max(effectiveGlossaryRevision ?? 0, submittedGlossaryRev ?? 0),
+    });
+
+    const isGlobalScoped = startScope !== 'article' && startScope !== 'site';
+
     if (params.pageUrl) {
-      await commitBatchTranslationsAtomic({
+      const atomicRes = await commitBatchTranslationsAtomic({
         pageUrl: params.pageUrl,
         pageTitle: params.pageTitle,
         provider: providerWithStyle,
@@ -569,31 +799,49 @@ export async function commitBatchCache(params: {
         startNextEpoch: params.epochSnap!.startNextEpoch,
         startPageEpoch: params.epochSnap!.startPageEpoch,
         startStyleEpoch: params.epochSnap!.startStyleEpoch,
-        startProfileGeneration: params.epochSnap!.startProfileGeneration,
+        ...(isGlobalScoped
+          ? { startProfileGeneration: params.epochSnap!.startProfileGeneration }
+          : {}),
+        ...(params.epochSnap!.startProviderConfigGeneration !== undefined
+          ? {
+              expectedProviderConfigGeneration: params.epochSnap!.startProviderConfigGeneration,
+            }
+          : {}),
         startProviderFingerprint: params.epochSnap!.existingProviderFingerprint,
         ...(effectiveGlossaryRevision !== undefined
           ? { startGlossaryRevision: effectiveGlossaryRevision }
           : {}),
+        reconcileGlossaryFence:
+          effectiveGlossaryRevision !== undefined &&
+          effectiveGlossaryRevision !== params.startGlossaryRevision,
         markupFormat: 'v1-hl',
-      }).catch(() => {});
-      return;
+      }).catch(() => ({ committed: false, cachedKeysCount: 0 }));
+      return atomicRes.committed;
     }
 
     if (effectiveEntries.length > 0) {
-      await putProviderScopedCacheEntries(
+      return putProviderScopedCacheEntries(
         providerWithStyle,
         effectiveEntries,
         params.epochSnap!.startGlobalClearVersion,
         Date.now(),
         {
-          startProfileGeneration: params.epochSnap!.startProfileGeneration,
+          ...(isGlobalScoped
+            ? { startProfileGeneration: params.epochSnap!.startProfileGeneration }
+            : {}),
+          ...(params.epochSnap!.startProviderConfigGeneration !== undefined
+            ? {
+                expectedProviderConfigGeneration: params.epochSnap!.startProviderConfigGeneration,
+              }
+            : {}),
           ...(effectiveGlossaryRevision !== undefined
             ? { startGlossaryRevision: effectiveGlossaryRevision }
             : {}),
           markupFormat: 'v1-hl',
         },
-      ).catch(() => {});
+      ).catch(() => false);
     }
+    return false;
   });
 }
 

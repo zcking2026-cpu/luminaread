@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "1.0.0",
+  "siteId": "github",
+  "siteName": "1. GitHub README repository page",
+  "observedUrlPattern": "https://github.com/<owner>/<repo>#readme",
+  "layoutSignature": "header.AppHeader > nav + .pagehead-actions (Star/Fork buttons) + main#repo-content-turbo-frame > .repository-content > article.markdown-body (h1/p/h2/ul>li/.highlight>pre>code)",
+  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "frozenAt": "2026-12-04",
+  "bodyHtml": "<header class=\"AppHeader\" id=\"gh-header\"><nav id=\"gh-nav\" aria-label=\"Repository\"><a href=\"/acme/stream\">PROTECTED_GH_NAV Code Pull requests Issues Actions Security</a></nav></header><div class=\"pagehead-actions gh-actions\"><button id=\"gh-star-btn\" type=\"button\">PROTECTED_GH_STAR_BTN Star repository 12400</button><button id=\"gh-fork-btn\" type=\"button\">PROTECTED_GH_FORK_BTN Fork repository</button></div><main id=\"repo-content-turbo-frame\"><div class=\"repository-content\"><article class=\"markdown-body\"><h1 id=\"gh-h1\">Distributed Stream Runtime</h1><p id=\"gh-p1\">This library implements deterministic backpressure and bounded chunk streaming for browser extensions.</p><h2 id=\"gh-h2\">Architecture Guarantees</h2><ul><li id=\"gh-li1\">Zero innerHTML usage across every rendered bilingual translation block.</li><li id=\"gh-li2\">Incremental stream parsing bounds main thread execution below frame budgets.</li></ul><div class=\"highlight\"><pre id=\"gh-pre\"><code id=\"gh-code\">PROTECTED_GH_CODE const pipeline = createStreamPipeline({ maxConcurrent: 2, timeoutMs: 5000 });</code></pre></div><p id=\"gh-p2\">Configure explicit timeouts before enabling automatic batch recovery in production builds.</p></article></div></main>",
+  "shadowHosts": [],
+  "groundTruth": {
+    "expectedEligibleIds": [
+      "gh-h1",
+      "gh-p1",
+      "gh-h2",
+      "gh-li1",
+      "gh-li2",
+      "gh-p2"
+    ],
+    "restorableEligibleIds": [
+      "gh-h1",
+      "gh-p1",
+      "gh-h2",
+      "gh-li1",
+      "gh-li2",
+      "gh-p2"
+    ],
+    "protectedIds": [
+      "gh-header",
+      "gh-nav",
+      "gh-star-btn",
+      "gh-fork-btn",
+      "gh-pre",
+      "gh-code"
+    ],
+    "protectedSentinels": [
+      "PROTECTED_GH_NAV",
+      "PROTECTED_GH_STAR_BTN",
+      "PROTECTED_GH_FORK_BTN",
+      "PROTECTED_GH_CODE"
+    ]
+  }
+}

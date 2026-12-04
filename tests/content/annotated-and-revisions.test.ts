@@ -1,17 +1,24 @@
+import { createElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import {
   BilingualTranslator,
   type BatchProgressCallback,
   type BatchTranslateOptions,
 } from '../../src/content/bilingual-translator';
+import { ContentApp } from '../../src/content/components/ContentApp';
+import { DEFAULT_CONTENT_PUBLIC_SETTINGS } from '../../src/content/index';
+import { createTranslateBatchStreamBridge } from '../../src/content/translate-batch-bridge';
 import { QUALITY_STATUS_LABELS } from '../../src/content/translator/dom-renderer';
 import type {
   BlockFeedbackTarget,
   TranslationRevisionRecord,
   UnappliedRevisionEntry,
 } from '../../src/shared/types/context';
+import type { StreamEvent } from '../../src/shared/types/messages';
 import type { TranslationQualityStatus } from '../../src/shared/types/quality';
 import { buildRevisionId } from '../../src/shared/utils/revision-anchor';
+import { normalizePageUrl } from '../../src/shared/utils/url';
 
 interface MockObserver {
   callback: IntersectionObserverCallback;
@@ -279,6 +286,23 @@ describe('Phase 4 & 6: annotated mode, 8 quality statuses, hover pairing, Chines
       // Clean accepted / revised blocks MUST keep 100% pure textContent
       if (status !== 'failed' && status !== 'potential_ambiguity') {
         expect(block.textContent).toBe(`状态译文-${idx}`);
+      }
+
+      // Rule-pass statuses MUST render an independent semantic-unverified indicator (A3 F-005)
+      const unverified = block.querySelector<HTMLElement>('[data-lr-semantic-verified="false"]');
+      const isRulePass =
+        status === 'completeness_passed' ||
+        status === 'structure_passed' ||
+        status === 'facts_passed' ||
+        status === 'terminology_passed';
+      if (isRulePass) {
+        expect(unverified).not.toBeNull();
+        expect(unverified?.dataset.lrLabel).toBe('未语义核验');
+        expect(unverified?.title).toBe('规则已核验 · 未语义核验');
+        expect(unverified?.getAttribute('aria-label')).toBe('规则已核验 · 未语义核验');
+        expect(unverified?.textContent).toBe('');
+      } else {
+        expect(unverified).toBeNull();
       }
     });
   });
@@ -652,5 +676,379 @@ describe('Phase 4 & 6: annotated mode, 8 quality statuses, hover pairing, Chines
     expect(shadow.querySelectorAll('.lr-annotated-block')).toHaveLength(0);
     expect(shadow.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
     expect(shadow.querySelectorAll('style[data-lr-shadow-style="true"]')).toHaveLength(0);
+  });
+
+  it('tracks block effectiveStyle & providerFingerprint provenance from bridge/stream through revision overlay & feedback targets (A1 F-009)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="prov-1">First block receives fast-provider concise fallback provenance.</p>
+        <p id="prov-2">Second block has no provider fingerprint metadata available.</p>
+      </article>
+    `;
+
+    const postMessages: unknown[] = [];
+    const portListeners: Array<(msg: unknown) => void> = [];
+    const mockPort = {
+      name: 'luminaread-stream',
+      postMessage: vi.fn((req: unknown) => {
+        postMessages.push(req);
+        queueMicrotask(() => {
+          const prog: StreamEvent = {
+            type: 'BATCH_PROGRESS',
+            index: 0,
+            text: '第一段溯源译文。',
+            done: true,
+            markupFormat: 'v1-hl',
+            acceptanceTier: 'accepted',
+            qualityStatus: 'facts_passed',
+            effectiveStyle: 'standard',
+            providerFingerprint: 'fp:fast-model-1',
+            conciseFallback: true,
+          };
+          const doneEv: StreamEvent = {
+            type: 'DONE',
+            payload: {
+              fullProse: '',
+              translations: ['第一段溯源译文。', '第二段无溯源译文。'],
+              translationMarkupFormats: ['v1-hl', 'v1-hl'],
+              translationAcceptanceTiers: ['accepted', 'accepted'],
+              translationQualityStatuses: ['facts_passed', 'completeness_passed'],
+              translationEffectiveStyles: ['standard', undefined],
+              translationProviderFingerprints: ['fp:fast-model-1', undefined],
+            },
+          };
+          for (const fn of portListeners) {
+            fn(prog);
+            fn(doneEv);
+          }
+        });
+      }),
+      disconnect: vi.fn(),
+      onMessage: {
+        addListener: (fn: (msg: unknown) => void) => portListeners.push(fn),
+        removeListener: vi.fn(),
+      },
+      onDisconnect: {
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    };
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        connect: vi.fn(() => mockPort),
+        lastError: undefined,
+      },
+    });
+
+    const revisionTargets: BlockFeedbackTarget[] = [];
+    const errorTargets: BlockFeedbackTarget[] = [];
+    const translator = track(
+      new BilingualTranslator({
+        translateBatchStream: createTranslateBatchStreamBridge({
+          getPageUrl: () => 'https://example.com/provenance',
+        }),
+        style: 'subtle',
+        translationStyle: 'concise',
+        requireTrustedRetryEvents: false,
+        getPageUrl: () => 'https://example.com/provenance',
+        onRequestBlockRevision: (t) => revisionTargets.push(t),
+        onRequestBlockErrorReport: (t) => errorTargets.push(t),
+      }),
+    );
+
+    translator.setMode('bilingual');
+    triggerAllVisible(observers[observers.length - 1]);
+
+    const p1 = document.getElementById('prov-1')!;
+    const p2 = document.getElementById('prov-2')!;
+    await vi.waitFor(() => {
+      const b2 = p2.nextElementSibling as HTMLElement | null;
+      expect(b2?.dataset.lrLoading).toBe('false');
+    });
+
+    // Bridge forwarded navigationGeneration on TRANSLATE_BATCH
+    expect(postMessages[0]).toMatchObject({
+      kind: 'TRANSLATE_BATCH',
+      navigationGeneration: 1,
+      translationStyle: 'concise',
+    });
+
+    const block1 = p1.nextElementSibling as HTMLElement;
+    const block2 = p2.nextElementSibling as HTMLElement;
+    expect(block1.dataset.lrEffectiveStyle).toBe('standard');
+    expect(block1.dataset.lrProviderFingerprint).toBe('fp:fast-model-1');
+    expect(block2.dataset.lrEffectiveStyle).toBeUndefined();
+    expect(block2.dataset.lrProviderFingerprint).toBeUndefined();
+
+    // Feedback targets preserve resolved provenance (or explicit undefined when unavailable)
+    block1.querySelector<HTMLElement>('[data-lr-action="report-error"]')!.click();
+    block2.querySelector<HTMLElement>('[data-lr-action="report-error"]')!.click();
+    expect(errorTargets).toHaveLength(2);
+    expect(errorTargets[0].style).toBe('concise');
+    expect(errorTargets[0].effectiveStyle).toBe('standard');
+    expect(errorTargets[0].providerFingerprint).toBe('fp:fast-model-1');
+    expect(errorTargets[1].effectiveStyle).toBeUndefined();
+    expect(errorTargets[1].providerFingerprint).toBeUndefined();
+
+    // Provenance survives user revision overlay AND machine translation restore
+    const desc1 = translator.getLiveBlockDescriptors()[0];
+    const rev1: TranslationRevisionRecord = {
+      id: buildRevisionId('https://example.com/provenance', 'concise', desc1.occurrenceKey),
+      pageUrl: 'https://example.com/provenance',
+      style: 'concise',
+      ...desc1,
+      originalTranslation: '第一段溯源译文。',
+      revisedTranslation: '人工修订后仍保留溯源。',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    translator.applyRevisionUpdate(rev1);
+    expect(block1.dataset.lrProviderFingerprint).toBe('fp:fast-model-1');
+    expect(block1.dataset.lrEffectiveStyle).toBe('standard');
+    block1.querySelector<HTMLElement>('[data-lr-action="revise"]')!.click();
+    expect(revisionTargets[0].providerFingerprint).toBe('fp:fast-model-1');
+
+    translator.removeRevisionById(rev1.id);
+    expect(block1.dataset.lrProviderFingerprint).toBe('fp:fast-model-1');
+    expect(block1.dataset.lrEffectiveStyle).toBe('standard');
+  });
+
+  it('A3 F-007: manual rebind is commit-first, refuses CONFLICT without mutating live overlay, and applies committed rebind on success', async () => {
+    window.history.replaceState(null, '', '/rebind-commit-first');
+    const pageUrl = normalizePageUrl(window.location.href);
+    document.body.innerHTML = `
+      <article>
+        <p id="occ-target">Occupied paragraph already has an active user revision.</p>
+        <p id="free-target">Free target paragraph ready to accept manual rebind.</p>
+      </article>
+    `;
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _t: string,
+        _s: AbortSignal,
+        onProgress: BatchProgressCallback,
+      ) => {
+        const out = texts.map((t) =>
+          t.includes('Occupied') ? '已占用段落原机翻。' : '空闲段落原机翻。',
+        );
+        out.forEach((txt, i) =>
+          onProgress(i, txt, true, 'v1-hl', {
+            acceptanceTier: 'accepted',
+            qualityStatus: 'completeness_passed',
+          }),
+        );
+        return {
+          translations: out,
+          markupFormats: texts.map(() => 'v1-hl' as const),
+          acceptanceTiers: texts.map(() => 'accepted' as const),
+          qualityStatuses: texts.map(() => 'completeness_passed' as const),
+        };
+      },
+    );
+
+    const translator = track(
+      new BilingualTranslator({
+        translateBatchStream,
+        style: 'subtle',
+        translationStyle: 'standard',
+        getPageUrl: () => pageUrl,
+      }),
+    );
+
+    // Build real descriptors for occupied & free blocks, plus an orphaned unapplied revision
+    const liveDescs = translator.getLiveBlockDescriptors();
+    const occupiedDesc = liveDescs[0];
+    const freeDesc = liveDescs[1];
+
+    const occupiedRev: TranslationRevisionRecord = {
+      id: buildRevisionId(pageUrl, 'standard', occupiedDesc.occurrenceKey),
+      pageUrl,
+      style: 'standard',
+      ...occupiedDesc,
+      originalTranslation: '已占用段落原机翻。',
+      revisedTranslation: '已占用段落既有人工修订。',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const orphanRev: TranslationRevisionRecord = {
+      id: buildRevisionId(pageUrl, 'standard', 'sec_missing:p:deadbeef:0'),
+      pageUrl,
+      style: 'standard',
+      occurrenceKey: 'sec_missing:p:deadbeef:0',
+      sectionPathHash: 'sec_missing',
+      tagName: 'p',
+      sourceHash: 'deadbeef',
+      duplicateOccurrenceIndex: 0,
+      duplicateGroupSize: 1,
+      sourceRevision: 777,
+      anchorContextHash: 'ctx_missing',
+      sourceText: 'Deleted source paragraph text.',
+      originalTranslation: '被删段落原译文。',
+      revisedTranslation: '待重挂的人工修订译文。',
+      createdAt: 900,
+      updatedAt: 900,
+    };
+
+    let rebindAttempt = 0;
+    const sendMessageMock = vi.fn(async (req: { type: string; input?: unknown }) => {
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      if (req.type === 'GET_GLOSSARY_SNAPSHOT') {
+        return { ok: true, data: { glossaryRevision: 0, entries: [] } };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return {
+          ok: true,
+          data: {
+            pageUrl,
+            totalTokens: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            estimatedUsd: 0,
+            pricingStatus: 'unpriced',
+            requestCount: 0,
+          },
+        };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'LIST_PAGE_REVISIONS') return { ok: true, data: [occupiedRev, orphanRev] };
+      if (req.type === 'SAVE_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'REBIND_TRANSLATION_REVISION') {
+        rebindAttempt += 1;
+        if (rebindAttempt === 1) {
+          return {
+            ok: false,
+            error: '目标段落已存在人工修订，无法覆盖重挂。',
+            code: 'CONFLICT',
+          };
+        }
+        const committed: TranslationRevisionRecord = {
+          ...orphanRev,
+          id: buildRevisionId(pageUrl, 'standard', freeDesc.occurrenceKey),
+          ...freeDesc,
+          updatedAt: 2000,
+        };
+        return { ok: true, data: committed };
+      }
+      return { ok: true, data: null };
+    });
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: 'test-ext',
+        onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+        sendMessage: sendMessageMock,
+        connect: vi.fn(() => ({
+          onMessage: { addListener: vi.fn() },
+          onDisconnect: { addListener: vi.fn() },
+          postMessage: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+      },
+      storage: { onChanged: { addListener: vi.fn(), removeListener: vi.fn() } },
+    });
+
+    let cmdHandler: ((msg: unknown, cb: (r: unknown) => void) => void) | null = null;
+    let cbsRef: Parameters<NonNullable<Parameters<typeof ContentApp>[0]['registerTranslatorCallbacks']>>[0] | null = null;
+    const wiredTranslator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      translationStyle: 'standard',
+      getPageUrl: () => pageUrl,
+      onUnappliedRevisionsChange: (entries) => cbsRef?.onUnappliedRevisionsChange?.(entries),
+      onRequestBlockRevision: (t) => cbsRef?.onRequestBlockRevision?.(t),
+      onRequestBlockErrorReport: (t) => cbsRef?.onRequestBlockErrorReport?.(t),
+    });
+    activeTranslators.push(wiredTranslator);
+
+    const uiRoot = document.createElement('div');
+    uiRoot.id = 'luminaread-root';
+    document.body.appendChild(uiRoot);
+
+    await act(async () => {
+      render(
+        createElement(ContentApp, {
+          initialSettings: DEFAULT_CONTENT_PUBLIC_SETTINGS,
+          translator: wiredTranslator,
+          requireTrustedDockEvents: false,
+          registerCommandHandler: (h) => {
+            cmdHandler = h as unknown as (msg: unknown, cb: (r: unknown) => void) => void;
+            return () => {};
+          },
+          registerTranslatorCallbacks: (cbs) => {
+            cbsRef = cbs;
+            return () => {};
+          },
+          onRunWordScan: vi.fn().mockReturnValue(0),
+          onClearWordScan: vi.fn(),
+          onWordSolvedOnPage: vi.fn(),
+          registerMarkClickHandler: vi.fn(),
+        }),
+        { container: uiRoot },
+      );
+    });
+
+    await act(async () => {
+      cmdHandler?.({ type: 'SET_TRANSLATION_MODE', mode: 'bilingual' }, vi.fn());
+    });
+    triggerAllVisible(observers[observers.length - 1]);
+
+    const occEl = document.getElementById('occ-target')!;
+    const freeEl = document.getElementById('free-target')!;
+    await vi.waitFor(() => {
+      expect((occEl.nextElementSibling as HTMLElement | null)?.textContent).toBe(
+        '已占用段落既有人工修订。',
+      );
+      expect((freeEl.nextElementSibling as HTMLElement | null)?.textContent).toBe(
+        '空闲段落原机翻。',
+      );
+    });
+
+    // Open unapplied revisions modal via dock badge
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /未重挂修订/ }));
+    });
+
+    expect(screen.getByText('未自动重挂的历史修订 (1)')).toBeInTheDocument();
+
+    // 1. Rebind onto occupied block -> CONFLICT rejected, live DOM & unapplied revision untouched!
+    const selectEl = screen.getByLabelText('选择重挂目标段落');
+    fireEvent.change(selectEl, { target: { value: occupiedDesc.occurrenceKey } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重挂到此段' }));
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'REBIND_TRANSLATION_REVISION',
+      input: {
+        sourceRevisionId: orphanRev.id,
+        pageUrl,
+        style: 'standard',
+        targetDescriptor: occupiedDesc,
+      },
+    });
+    expect(screen.getByText('目标段落已存在人工修订，无法覆盖重挂。')).toBeInTheDocument();
+    expect((occEl.nextElementSibling as HTMLElement).textContent).toBe('已占用段落既有人工修订。');
+    expect((freeEl.nextElementSibling as HTMLElement).textContent).toBe('空闲段落原机翻。');
+    expect(wiredTranslator.getUnappliedRevisions()).toHaveLength(1);
+
+    // 2. Rebind onto free block -> succeeds and applies committed revision onto live DOM!
+    fireEvent.change(selectEl, { target: { value: freeDesc.occurrenceKey } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重挂到此段' }));
+    });
+
+    expect(screen.getByText('已将历史修订重新挂载到所选段落。')).toBeInTheDocument();
+    expect((freeEl.nextElementSibling as HTMLElement).textContent).toBe('待重挂的人工修订译文。');
+    expect((freeEl.nextElementSibling as HTMLElement).dataset.lrQualityStatus).toBe('user_revised');
+    expect(wiredTranslator.getUnappliedRevisions()).toHaveLength(0);
+    expect(sendMessageMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'UPSERT_TRANSLATION_REVISION' }),
+    );
   });
 });

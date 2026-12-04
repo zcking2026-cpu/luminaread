@@ -1830,6 +1830,22 @@ function isUntranslatedEcho(cleanSource: string, cleanTranslation: string): bool
   return normSource.length > 0 && normSource === normTrans;
 }
 
+function hasExtractableFactAnchors(anchors: TranslationFactAnchors): boolean {
+  return (
+    anchors.numbers.length > 0 ||
+    anchors.dates.length > 0 ||
+    anchors.ips.length > 0 ||
+    anchors.urls.length > 0 ||
+    anchors.ports.length > 0 ||
+    anchors.versions.length > 0 ||
+    anchors.codeSpans.length > 0 ||
+    anchors.cliFlags.length > 0 ||
+    anchors.listItemCount > 0 ||
+    anchors.hasStrongNegation ||
+    anchors.hasStrongConditional
+  );
+}
+
 function buildResult(params: {
   accepted: boolean;
   tier: AcceptanceTier;
@@ -1973,6 +1989,8 @@ export function evaluateSectionAcceptance(
       message: `Multi-section alignment '${alignmentSource}' lacks explicit section IDs.`,
     });
   }
+
+  let checkedConfirmedTermCount = 0;
 
   if (cleanTranslation && !isTruncatedUnclosed) {
     if (isUntranslatedEcho(cleanSource, cleanTranslation)) {
@@ -2133,6 +2151,7 @@ export function evaluateSectionAcceptance(
           'i',
         );
         if (!sourceTermRegex.test(sourceText)) continue;
+        checkedConfirmedTermCount += 1;
         if (!matchTerminologyInTranslation(cleanTranslation, term)) {
           issues.push({
             code: 'TERMINOLOGY_VIOLATION',
@@ -2194,10 +2213,23 @@ export function evaluateSectionAcceptance(
     });
   }
 
+  let acceptedStatus: TranslationQualityStatus;
+  if (hasWarning) {
+    acceptedStatus = 'potential_ambiguity';
+  } else if (checkedConfirmedTermCount > 0) {
+    acceptedStatus = 'terminology_passed';
+  } else if (hasExtractableFactAnchors(anchors)) {
+    acceptedStatus = 'facts_passed';
+  } else if (expectedCount > 1 && alignmentAuthoritative) {
+    acceptedStatus = 'structure_passed';
+  } else {
+    acceptedStatus = 'completeness_passed';
+  }
+
   return buildResult({
     accepted: true,
     tier: 'accepted',
-    status: hasWarning ? 'potential_ambiguity' : 'semantic_unverified',
+    status: acceptedStatus,
     issues,
     alignmentAuthoritative,
     style,
