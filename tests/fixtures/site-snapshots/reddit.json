@@ -1,13 +1,26 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "siteId": "reddit",
-  "siteName": "5. Reddit shreddit-app & shreddit-comment open Shadow DOM with named visible/hidden slots",
-  "observedUrlPattern": "https://www.reddit.com/r/<subreddit>/comments/<postId>/<slug>/",
-  "layoutSignature": "shreddit-app > main > section.comment-tree > shreddit-comment (open Shadow DOM: div.comment-body>slot[name='comment'], div.visible-slot-box>slot, div[hidden]>slot[name='collapsed'], faceplate-tracker>button)",
+  "siteName": "5. Reddit shreddit-app, shreddit-post & shreddit-comment open Shadow DOM with named visible/hidden slots",
+  "fixtureClass": "documented_site_reconstruction",
+  "referenceSource": "Public Reddit Shreddit Web Components DOM structure reference (https://www.reddit.com/r/webdev/comments/1k8x9a/browser_extension_shadow_dom/; shreddit-app, shreddit-post & shreddit-comment open Shadow DOM hosts with named visible/hidden slots and faceplate-tracker action bar buttons — reconstructed offline from documented public DOM conventions, not live-scraped).",
+  "observedUrlPattern": "https://www.reddit.com/r/webdev/comments/1k8x9a/browser_extension_shadow_dom/",
+  "layoutSignature": "shreddit-app > main > (shreddit-post[open Shadow DOM: slot[name='title']+slot[name='post-body']+action-bar buttons] + section.comment-tree > shreddit-comment[open Shadow DOM: slot[name='comment'], default slot, div[hidden]>slot[name='collapsed'], faceplate-tracker>button])",
+  "observedStructuralTraits": [
+    "shreddit-app container hosting shreddit-post and shreddit-comment open Shadow DOM custom elements",
+    "Named visible slots (slot[name='post-body'], slot[name='comment']) mirroring slot attributes in bilingual and Chinese-only modes",
+    "Hidden Shadow DOM slot wrapper div[hidden] > slot[name='collapsed'] protecting collapsed Light DOM content",
+    "Shadow DOM action bar buttons (shreddit-post upvote/share buttons and faceplate-tracker comment actions) protected"
+  ],
   "sanitizationMethod": "anonymized_structural_reconstruction",
   "frozenAt": "2026-12-04",
-  "bodyHtml": "<shreddit-app id=\"reddit-app\"><main><section class=\"comment-tree\"><h1 id=\"reddit-h1\">Browser Extension Architecture Discussion</h1><shreddit-comment id=\"reddit-comment-1\"><p id=\"reddit-light-comment\" slot=\"comment\">Light DOM comment projected into the named comment slot must stay visible in both bilingual and Chinese-only modes.</p><p id=\"reddit-light-visible\">Light DOM follow-up note projected into the default visible slot should be translated cleanly once.</p><p id=\"reddit-light-collapsed\" slot=\"collapsed\">PROTECTED_REDDIT_COLLAPSED_SLOT comment projected into hidden Shadow DOM slot must remain untranslated.</p></shreddit-comment></section></main></shreddit-app>",
+  "bodyHtml": "<shreddit-app id=\"reddit-app\"><main><shreddit-post id=\"reddit-post-1\"><h1 id=\"reddit-h1\" slot=\"title\">Browser Extension Architecture Discussion</h1><p id=\"reddit-post-body\" slot=\"post-body\">Shreddit post bodies projected into named open Shadow DOM slots must stay aligned and restorable across mode switches.</p></shreddit-post><section class=\"comment-tree\"><shreddit-comment id=\"reddit-comment-1\"><p id=\"reddit-light-comment\" slot=\"comment\">Light DOM comment projected into the named comment slot must stay visible in both bilingual and Chinese-only modes.</p><p id=\"reddit-light-visible\">Light DOM follow-up note projected into the default visible slot should be translated cleanly once.</p><p id=\"reddit-light-collapsed\" slot=\"collapsed\">PROTECTED_REDDIT_COLLAPSED_SLOT comment projected into hidden Shadow DOM slot must remain untranslated.</p></shreddit-comment></section></main></shreddit-app>",
   "shadowHosts": [
+    {
+      "hostId": "reddit-post-1",
+      "mode": "open",
+      "innerHtml": "<article class=\"post-shell\"><div class=\"post-title\"><slot name=\"title\"></slot></div><div class=\"post-body\"><slot name=\"post-body\"></slot></div><div class=\"post-action-bar\" id=\"reddit-post-actions\"><button id=\"reddit-upvote-btn\" type=\"button\">PROTECTED_REDDIT_POST_UPVOTE Upvote 812</button><button id=\"reddit-share-btn\" type=\"button\">PROTECTED_REDDIT_POST_SHARE Share</button></div></article>"
+    },
     {
       "hostId": "reddit-comment-1",
       "mode": "open",
@@ -17,26 +30,35 @@
   "groundTruth": {
     "expectedEligibleIds": [
       "reddit-h1",
+      "reddit-post-body",
       "reddit-shadow-p1",
       "reddit-light-comment",
       "reddit-light-visible"
     ],
     "restorableEligibleIds": [
       "reddit-h1",
+      "reddit-post-body",
       "reddit-shadow-p1",
       "reddit-light-comment",
       "reddit-light-visible"
     ],
     "protectedIds": [
+      "reddit-post-actions",
+      "reddit-upvote-btn",
+      "reddit-share-btn",
       "reddit-shadow-hidden-wrap",
       "reddit-shadow-btn",
       "reddit-light-collapsed"
     ],
     "protectedSentinels": [
+      "PROTECTED_REDDIT_POST_UPVOTE",
+      "PROTECTED_REDDIT_POST_SHARE",
       "PROTECTED_REDDIT_COLLAPSED_SLOT",
       "PROTECTED_REDDIT_SHADOW_BTN"
     ],
     "namedSlotEligibleIds": [
+      "reddit-h1",
+      "reddit-post-body",
       "reddit-light-comment"
     ]
   }

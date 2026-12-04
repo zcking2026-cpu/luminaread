@@ -1,12 +1,20 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "siteId": "medium",
-  "siteName": "4. Medium long-form essay with blockquote & figure figcaption",
-  "observedUrlPattern": "https://medium.com/@<author>/<slug>",
-  "layoutSignature": "header.metabar + main > article.postArticle-content > section.section-content (h1/p/blockquote/figure>img+figcaption/p) + footer.metabar-footer",
+  "siteName": "4. Medium long-form essay with sticky nav, clap/bookmark actions, blockquote & figure figcaption",
+  "fixtureClass": "documented_site_reconstruction",
+  "referenceSource": "Public Medium editorial article DOM structure reference (https://medium.com/design-systems/calm-reading-interfaces; sticky header.metabar navigation, clap/bookmark action buttons, article.postArticle-content prose, blockquote, figure/figcaption, and footer.metabar-footer — reconstructed offline from documented public DOM conventions, not live-scraped).",
+  "observedUrlPattern": "https://medium.com/design-systems/calm-reading-interfaces",
+  "layoutSignature": "header.metabar (sticky nav) + main > article.postArticle-content > section.section-content (h1/.post-actions clap+bookmark buttons/p/blockquote/figure>img+figcaption/p) + footer.metabar-footer",
+  "observedStructuralTraits": [
+    "Sticky header.metabar navigation bar and footer.metabar-footer protected",
+    "Clap and bookmark <button> controls inside .post-actions protected",
+    "main > article.postArticle-content > section.section-content editorial prose",
+    "<blockquote> pull-quote and <figure><img><figcaption> captioned diagram eligible and losslessly restored"
+  ],
   "sanitizationMethod": "anonymized_structural_reconstruction",
   "frozenAt": "2026-12-04",
-  "bodyHtml": "<header class=\"metabar\" id=\"medium-header\"><p id=\"medium-header-p\">PROTECTED_MEDIUM_HEADER Publication navigation sign in get started</p></header><main><article class=\"postArticle-content\"><section class=\"section-content\"><h1 id=\"medium-h1\">Designing Calm Reading Interfaces</h1><p id=\"medium-p1\">Thoughtful typography and restrained visual hierarchy allow readers to focus deeply on complex long-form arguments.</p><blockquote id=\"medium-quote\">Good bilingual reading tools respect the original rhythm of the author without cluttering the viewport.</blockquote><figure id=\"medium-figure\"><img src=\"https://example.invalid/diagram.png\" alt=\"Layout rhythm diagram\" /><figcaption id=\"medium-figcaption\">Figure 1: Inline translation blocks align beneath each paragraph without shifting margins.</figcaption></figure><p id=\"medium-p2\">Readers switch smoothly between bilingual comparison and concise Chinese mode during extended study sessions.</p></section></article></main><footer class=\"metabar-footer\" id=\"medium-footer\"><p id=\"medium-footer-p\">PROTECTED_MEDIUM_FOOTER About publication terms privacy help</p></footer>",
+  "bodyHtml": "<header class=\"metabar sticky-nav\" id=\"medium-header\"><p id=\"medium-header-p\">PROTECTED_MEDIUM_HEADER Publication navigation sign in get started</p></header><main><article class=\"postArticle-content\"><section class=\"section-content\"><h1 id=\"medium-h1\">Designing Calm Reading Interfaces</h1><div class=\"post-actions\" id=\"medium-actions\"><button id=\"medium-clap-btn\" type=\"button\">PROTECTED_MEDIUM_CLAP Clap 420</button><button id=\"medium-bookmark-btn\" type=\"button\">PROTECTED_MEDIUM_BOOKMARK Save story</button></div><p id=\"medium-p1\">Thoughtful typography and restrained visual hierarchy allow readers to focus deeply on complex long-form arguments.</p><blockquote id=\"medium-quote\">Good bilingual reading tools respect the original rhythm of the author without cluttering the viewport.</blockquote><figure id=\"medium-figure\"><img src=\"/assets/layout-rhythm-diagram.png\" alt=\"Layout rhythm diagram\" /><figcaption id=\"medium-figcaption\">Figure 1: Inline translation blocks align beneath each paragraph without shifting margins.</figcaption></figure><p id=\"medium-p2\">Readers switch smoothly between bilingual comparison and concise Chinese mode during extended study sessions.</p></section></article></main><footer class=\"metabar-footer\" id=\"medium-footer\"><p id=\"medium-footer-p\">PROTECTED_MEDIUM_FOOTER About publication terms privacy help</p></footer>",
   "shadowHosts": [],
   "groundTruth": {
     "expectedEligibleIds": [
@@ -26,11 +34,16 @@
     "protectedIds": [
       "medium-header",
       "medium-header-p",
+      "medium-actions",
+      "medium-clap-btn",
+      "medium-bookmark-btn",
       "medium-footer",
       "medium-footer-p"
     ],
     "protectedSentinels": [
       "PROTECTED_MEDIUM_HEADER",
+      "PROTECTED_MEDIUM_CLAP",
+      "PROTECTED_MEDIUM_BOOKMARK",
       "PROTECTED_MEDIUM_FOOTER"
     ]
   }

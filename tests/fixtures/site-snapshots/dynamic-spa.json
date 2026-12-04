@@ -1,10 +1,17 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "siteId": "dynamic-spa",
-  "siteName": "9. Dynamic SPA with appended feed posts, contenteditable composer & aria-hidden modal backdrop",
-  "observedUrlPattern": "https://app.example.org/workspace/<team>/feed",
+  "siteName": "9. Synthetic Dynamic SPA Feed Mutation, Contenteditable & ARIA-Hidden Stress Fixture",
+  "fixtureClass": "synthetic_stress_fixture",
+  "referenceSource": "Synthetic WHATWG HTML History API / SPA dynamic DOM mutation stress fixture (https://html.spec.whatwg.org/multipage/nav-history-apis.html) verifying MutationObserver late feed discovery alongside contenteditable and aria-hidden modal protection — not an observed third-party website.",
+  "observedUrlPattern": "synthetic://whatwg-html-history-spa-mutation",
   "layoutSignature": "main#spa-main (h1 + div#spa-feed[role='feed'] + div#spa-composer[contenteditable='true'] + div#spa-backdrop[aria-hidden='true']) with MutationObserver late feed append",
-  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "observedStructuralTraits": [
+    "div#spa-feed[role='feed'] dynamically appended paragraphs discovered via MutationObserver",
+    "div#spa-composer[contenteditable='true'] rich editor subtree strictly protected",
+    "div#spa-backdrop[aria-hidden='true'] background modal overlay strictly protected"
+  ],
+  "sanitizationMethod": "synthetic_spec_stress_fixture",
   "frozenAt": "2026-12-04",
   "bodyHtml": "<main id=\"spa-main\"><h1 id=\"spa-h1\">Engineering Activity Stream</h1><div id=\"spa-feed\" role=\"feed\"><p id=\"spa-p1\">Initial feed entry confirms successful rollout of zero-downtime schema migration.</p></div><div id=\"spa-composer\" contenteditable=\"true\"><p id=\"spa-composer-p\">PROTECTED_SPA_COMPOSER Drafting live reply inside rich contenteditable editor.</p></div><div id=\"spa-backdrop\" aria-hidden=\"true\"><p id=\"spa-backdrop-p\">PROTECTED_SPA_ARIA_HIDDEN Background modal overlay content.</p></div></main>",
   "shadowHosts": [],

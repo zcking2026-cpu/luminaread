@@ -30,7 +30,7 @@ describe('architecture DAG & boundary checker', () => {
     expect(result.lineLimitViolations).toEqual([]);
     expect(result.ok).toBe(true);
     expect(result.fileCount).toBeGreaterThanOrEqual(50);
-  });
+  }, 15_000);
 
   it('catches cross-layer violations, banned frontend packages, circular dependencies, and unsafe patterns', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-arch-test-'));

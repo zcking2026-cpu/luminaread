@@ -20,7 +20,11 @@ import {
 } from './translator/dom-eligibility';
 import { DomRenderer } from './translator/dom-renderer';
 import { TranslationMemoryCache } from './translator/memory-cache';
-import { RevisionManager } from './translator/revision-manager';
+import {
+  RevisionManager,
+  type CommittedRebindResult,
+  type ManualRebindCandidate,
+} from './translator/revision-manager';
 import {
   clearRenderedSource,
   clearTrackedSource,
@@ -45,7 +49,9 @@ export type {
   BatchTranslateReturn,
   BatchUsageCallbackPayload,
   BilingualTranslatorOptions,
+  CommittedRebindResult,
   ForcedRetranslateIntent,
+  ManualRebindCandidate,
 };
 
 /**
@@ -340,8 +346,9 @@ export class BilingualTranslator {
   applyCommittedRebind(
     sourceRevisionId: string,
     committed: TranslationRevisionRecord,
-  ): boolean {
-    return this.revisionManager.applyCommittedRebind(sourceRevisionId, committed);
+    targetElement?: Element | null,
+  ): CommittedRebindResult {
+    return this.revisionManager.applyCommittedRebind(sourceRevisionId, committed, targetElement);
   }
 
   getUnappliedRevisions(): UnappliedRevisionEntry[] {
@@ -350,6 +357,10 @@ export class BilingualTranslator {
 
   getLiveBlockDescriptors(): BlockOccurrenceDescriptor[] {
     return this.revisionManager.getLiveBlockDescriptors();
+  }
+
+  getManualRebindCandidates(): ManualRebindCandidate[] {
+    return this.revisionManager.getManualRebindCandidates();
   }
 
   retryElement(el: HTMLElement): void {

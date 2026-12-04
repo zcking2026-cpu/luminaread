@@ -66,8 +66,23 @@ const MAX_DOCK_TOP_RATIO = 0.9;
 const MAX_DOMAIN_LENGTH = 253;
 const MAX_SITE_PREFERENCES = 200;
 const MAX_ARTICLE_PREFERENCES = 300;
+const MAX_SITE_PREFERENCE_GENERATIONS = 400;
+const MAX_ARTICLE_PREFERENCE_GENERATIONS = 600;
+const MAX_SITE_KEY_LENGTH = 512;
 const MAX_ARTICLE_KEY_LENGTH = 2048;
 const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export const SCOPED_PREFERENCE_META_KEY = 'scoped_preferences';
+
+export interface ScopedPreferenceMetaRecord {
+  id: string;
+  nextEpoch: number;
+  globalClearVersion: number;
+  globalPreferenceGeneration: number;
+  scopedPreferenceClearEpoch: number;
+  sitePreferenceGenerations: Record<string, number>;
+  articlePreferenceGenerations: Record<string, number>;
+}
 
 const DEFAULT_FAST_PUBLIC_PROVIDER: PublicProviderConfig = {
   id: 'fast',
@@ -272,11 +287,63 @@ function isValidPreferredTranslationMode(value: unknown): value is PreferredPage
 }
 
 export function normalizeSitePreferenceKey(rawKey: string): string {
-  const host = extractHostnameForMatching(rawKey);
-  if (!host || host.length > MAX_DOMAIN_LENGTH || FORBIDDEN_RECORD_KEYS.has(host)) {
+  if (typeof rawKey !== 'string') return '';
+  const trimmed = rawKey.trim();
+  if (!trimmed) return '';
+
+  if (trimmed.includes('://')) {
+    const safeUrl = sanitizeHttpUrl(trimmed);
+    if (!safeUrl) return '';
+    try {
+      const parsed = new URL(safeUrl);
+      if (
+        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        parsed.origin === 'null'
+      ) {
+        return '';
+      }
+      const origin = parsed.origin.toLowerCase();
+      if (
+        !origin ||
+        origin.length > MAX_SITE_KEY_LENGTH ||
+        FORBIDDEN_RECORD_KEYS.has(origin) ||
+        FORBIDDEN_RECORD_KEYS.has(parsed.hostname.toLowerCase())
+      ) {
+        return '';
+      }
+      return origin;
+    } catch {
+      return '';
+    }
+  }
+
+  // Legacy bare-hostname fallback (without scheme, port, path, query, or auth)
+  if (
+    trimmed.length > MAX_DOMAIN_LENGTH ||
+    trimmed.includes('/') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('@') ||
+    trimmed.includes(':') ||
+    /\s/.test(trimmed)
+  ) {
     return '';
   }
-  return host;
+  try {
+    const parsed = new URL(`https://${trimmed}`);
+    const host = parsed.hostname.trim().toLowerCase();
+    if (
+      !host ||
+      host.length > MAX_DOMAIN_LENGTH ||
+      FORBIDDEN_RECORD_KEYS.has(host) ||
+      host !== trimmed.toLowerCase()
+    ) {
+      return '';
+    }
+    return host;
+  } catch {
+    return '';
+  }
 }
 
 export function normalizeArticlePreferenceKey(rawKey: string): string {
@@ -290,6 +357,205 @@ export function normalizeArticlePreferenceKey(rawKey: string): string {
     return '';
   }
   return normalized;
+}
+
+export interface MatchedSitePreference {
+  key: string;
+  pref: ScopedTranslationPreference;
+  originKey: string;
+  legacyHostKey: string;
+}
+
+export function resolveMatchedSitePreference(
+  sitePreferences: Record<string, ScopedTranslationPreference> | undefined,
+  rawUrlOrHost?: string,
+): MatchedSitePreference | null {
+  if (!rawUrlOrHost) return null;
+  const originKey = normalizeSitePreferenceKey(rawUrlOrHost);
+  const legacyHostKey = extractHostnameForMatching(rawUrlOrHost);
+
+  if (
+    originKey &&
+    sitePreferences &&
+    Object.prototype.hasOwnProperty.call(sitePreferences, originKey)
+  ) {
+    const pref = sitePreferences[originKey];
+    if (pref) {
+      return { key: originKey, pref, originKey, legacyHostKey };
+    }
+  }
+
+  if (
+    legacyHostKey &&
+    legacyHostKey !== originKey &&
+    sitePreferences &&
+    Object.prototype.hasOwnProperty.call(sitePreferences, legacyHostKey)
+  ) {
+    const pref = sitePreferences[legacyHostKey];
+    if (pref) {
+      return { key: legacyHostKey, pref, originKey, legacyHostKey };
+    }
+  }
+
+  return null;
+}
+
+function boundPreferenceGenerationMap(
+  map: Record<string, number>,
+  activePrefs: Record<string, ScopedTranslationPreference> | undefined,
+  maxEntries: number,
+  priorityKeys?: ReadonlySet<string>,
+): { bounded: Record<string, number>; prunedEvictions: boolean } {
+  const keys = Object.keys(map);
+  if (keys.length <= maxEntries) {
+    return { bounded: map, prunedEvictions: false };
+  }
+
+  const activeSet = new Set(Object.keys(activePrefs ?? {}));
+  const keptOrder: string[] = [];
+  const tombstoneKeys: string[] = [];
+
+  for (const key of keys) {
+    if (activeSet.has(key) || priorityKeys?.has(key)) {
+      keptOrder.push(key);
+    } else {
+      tombstoneKeys.push(key);
+    }
+  }
+
+  const remainingSlots = Math.max(0, maxEntries - keptOrder.length);
+  const droppedTombstones = Math.max(0, tombstoneKeys.length - remainingSlots);
+  const keptTombstones = remainingSlots > 0 ? tombstoneKeys.slice(-remainingSlots) : [];
+  const keepSet = new Set<string>([...keptOrder.slice(0, maxEntries), ...keptTombstones]);
+
+  const bounded: Record<string, number> = {};
+  for (const key of keys) {
+    if (keepSet.has(key)) {
+      bounded[key] = map[key];
+    }
+  }
+
+  return { bounded, prunedEvictions: droppedTombstones > 0 };
+}
+
+function sanitizePreferenceGenerationMap(
+  raw: unknown,
+  kind: 'site' | 'article',
+  activePrefs: Record<string, ScopedTranslationPreference> | undefined,
+  maxEntries: number,
+): Record<string, number> {
+  if (!isPlainRecord(raw)) {
+    return {};
+  }
+  const clean: Record<string, number> = {};
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    if (typeof rawVal !== 'number' || !Number.isFinite(rawVal) || rawVal < 0) continue;
+    const normalizedKey =
+      kind === 'site'
+        ? normalizeSitePreferenceKey(rawKey)
+        : normalizeArticlePreferenceKey(rawKey);
+    if (!normalizedKey) continue;
+    clean[normalizedKey] = Math.max(clean[normalizedKey] ?? 0, Math.floor(rawVal));
+  }
+  return boundPreferenceGenerationMap(clean, activePrefs, maxEntries).bounded;
+}
+
+function advanceScopedPreferenceGenerations(params: {
+  prevPrefs: Record<string, ScopedTranslationPreference> | undefined;
+  nextPrefs: Record<string, ScopedTranslationPreference>;
+  prevGens: Record<string, number>;
+  maxEntries: number;
+}): { generations: Record<string, number>; prunedEvictions: boolean; anyChanged: boolean } {
+  const prevMap = params.prevPrefs ?? {};
+  const nextMap = params.nextPrefs;
+  const allKeys = new Set<string>([...Object.keys(prevMap), ...Object.keys(nextMap)]);
+  const nextGens: Record<string, number> = { ...params.prevGens };
+  let anyChanged = false;
+
+  for (const key of allKeys) {
+    const prevEntry = prevMap[key];
+    const nextEntry = nextMap[key];
+    const changed =
+      (prevEntry === undefined) !== (nextEntry === undefined) ||
+      prevEntry?.translationStyle !== nextEntry?.translationStyle ||
+      prevEntry?.preferredTranslationMode !== nextEntry?.preferredTranslationMode;
+    if (changed) {
+      const nextVal = (nextGens[key] ?? 0) + 1;
+      delete nextGens[key];
+      nextGens[key] = nextVal;
+      anyChanged = true;
+    }
+  }
+
+  const { bounded, prunedEvictions } = boundPreferenceGenerationMap(
+    nextGens,
+    nextMap,
+    params.maxEntries,
+  );
+  return { generations: bounded, prunedEvictions, anyChanged };
+}
+
+export function mergeScopedPreferenceMetaRecord(
+  existing: Partial<ScopedPreferenceMetaRecord> | undefined,
+  incoming: Pick<
+    PublicSettings,
+    | 'globalPreferenceGeneration'
+    | 'scopedPreferenceClearEpoch'
+    | 'sitePreferenceGenerations'
+    | 'articlePreferenceGenerations'
+  >,
+): ScopedPreferenceMetaRecord {
+  const mergedSite: Record<string, number> = {
+    ...(existing?.sitePreferenceGenerations ?? {}),
+  };
+  const incomingSiteKeys = new Set<string>();
+  for (const [key, val] of Object.entries(incoming.sitePreferenceGenerations ?? {})) {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      const nextVal = Math.max(mergedSite[key] ?? 0, Math.floor(val));
+      delete mergedSite[key];
+      mergedSite[key] = nextVal;
+      incomingSiteKeys.add(key);
+    }
+  }
+
+  const mergedArticle: Record<string, number> = {
+    ...(existing?.articlePreferenceGenerations ?? {}),
+  };
+  const incomingArticleKeys = new Set<string>();
+  for (const [key, val] of Object.entries(incoming.articlePreferenceGenerations ?? {})) {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      const nextVal = Math.max(mergedArticle[key] ?? 0, Math.floor(val));
+      delete mergedArticle[key];
+      mergedArticle[key] = nextVal;
+      incomingArticleKeys.add(key);
+    }
+  }
+
+  return {
+    id: SCOPED_PREFERENCE_META_KEY,
+    nextEpoch: existing?.nextEpoch ?? 0,
+    globalClearVersion: existing?.globalClearVersion ?? 0,
+    globalPreferenceGeneration: Math.max(
+      existing?.globalPreferenceGeneration ?? 0,
+      sanitizeNonNegativeInt(incoming.globalPreferenceGeneration, 0),
+    ),
+    scopedPreferenceClearEpoch: Math.max(
+      existing?.scopedPreferenceClearEpoch ?? 0,
+      sanitizeNonNegativeInt(incoming.scopedPreferenceClearEpoch, 0),
+    ),
+    sitePreferenceGenerations: boundPreferenceGenerationMap(
+      mergedSite,
+      undefined,
+      MAX_SITE_PREFERENCE_GENERATIONS,
+      incomingSiteKeys,
+    ).bounded,
+    articlePreferenceGenerations: boundPreferenceGenerationMap(
+      mergedArticle,
+      undefined,
+      MAX_ARTICLE_PREFERENCE_GENERATIONS,
+      incomingArticleKeys,
+    ).bounded,
+  };
 }
 
 function sanitizeScopedPreferenceMap(
@@ -615,6 +881,15 @@ function sanitizePublicSettings(raw: unknown): PublicSettings {
     ? sanitizePublicProvider(raw.fastTranslationProvider, DEFAULT_FAST_PUBLIC_PROVIDER, false)
     : null;
 
+  const sitePreferences =
+    raw.persistScopedPreferences === false
+      ? {}
+      : sanitizeScopedPreferenceMap(raw.sitePreferences, 'site', MAX_SITE_PREFERENCES);
+  const articlePreferences =
+    raw.persistScopedPreferences === false
+      ? {}
+      : sanitizeScopedPreferenceMap(raw.articlePreferences, 'article', MAX_ARTICLE_PREFERENCES);
+
   return {
     primaryProvider,
     fastTranslationProvider,
@@ -651,6 +926,26 @@ function sanitizePublicSettings(raw: unknown): PublicSettings {
       raw.preferenceGeneration,
       DEFAULT_PUBLIC_SETTINGS.preferenceGeneration ?? 0,
     ),
+    globalPreferenceGeneration: sanitizeNonNegativeInt(
+      raw.globalPreferenceGeneration,
+      DEFAULT_PUBLIC_SETTINGS.globalPreferenceGeneration ?? 0,
+    ),
+    scopedPreferenceClearEpoch: sanitizeNonNegativeInt(
+      raw.scopedPreferenceClearEpoch,
+      DEFAULT_PUBLIC_SETTINGS.scopedPreferenceClearEpoch ?? 0,
+    ),
+    sitePreferenceGenerations: sanitizePreferenceGenerationMap(
+      raw.sitePreferenceGenerations,
+      'site',
+      sitePreferences,
+      MAX_SITE_PREFERENCE_GENERATIONS,
+    ),
+    articlePreferenceGenerations: sanitizePreferenceGenerationMap(
+      raw.articlePreferenceGenerations,
+      'article',
+      articlePreferences,
+      MAX_ARTICLE_PREFERENCE_GENERATIONS,
+    ),
     showFloatingDock:
       typeof raw.showFloatingDock === 'boolean'
         ? raw.showFloatingDock
@@ -667,14 +962,8 @@ function sanitizePublicSettings(raw: unknown): PublicSettings {
       typeof raw.persistScopedPreferences === 'boolean'
         ? raw.persistScopedPreferences
         : (DEFAULT_PUBLIC_SETTINGS.persistScopedPreferences ?? true),
-    sitePreferences:
-      raw.persistScopedPreferences === false
-        ? {}
-        : sanitizeScopedPreferenceMap(raw.sitePreferences, 'site', MAX_SITE_PREFERENCES),
-    articlePreferences:
-      raw.persistScopedPreferences === false
-        ? {}
-        : sanitizeScopedPreferenceMap(raw.articlePreferences, 'article', MAX_ARTICLE_PREFERENCES),
+    sitePreferences,
+    articlePreferences,
     proactiveAssistEnabled:
       typeof raw.proactiveAssistEnabled === 'boolean'
         ? raw.proactiveAssistEnabled
@@ -962,10 +1251,8 @@ export function resolveScopedReadingPreference(
   }
 
   const articleKey = normalizeArticlePreferenceKey(pageUrl);
-  const siteKey = normalizeSitePreferenceKey(pageUrl);
-
   const articlePref = articleKey ? settings.articlePreferences?.[articleKey] : undefined;
-  const sitePref = siteKey ? settings.sitePreferences?.[siteKey] : undefined;
+  const sitePref = resolveMatchedSitePreference(settings.sitePreferences, pageUrl)?.pref;
 
   const hasArticleStyle = Boolean(articlePref && isValidTranslationStyle(articlePref.translationStyle));
   const hasArticleMode = Boolean(
@@ -1056,6 +1343,13 @@ async function mirrorActiveProfileMetaBestEffort(
   profileGeneration: number,
   providerConfigGeneration: number,
   preferenceGeneration: number,
+  scopedPrefSettings?: Pick<
+    PublicSettings,
+    | 'globalPreferenceGeneration'
+    | 'scopedPreferenceClearEpoch'
+    | 'sitePreferenceGenerations'
+    | 'articlePreferenceGenerations'
+  >,
 ): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   try {
@@ -1079,6 +1373,12 @@ async function mirrorActiveProfileMetaBestEffort(
       preferenceGeneration,
     );
     await store.put(meta);
+    if (scopedPrefSettings) {
+      const existingScoped = (await store.get(SCOPED_PREFERENCE_META_KEY)) as
+        | ScopedPreferenceMetaRecord
+        | undefined;
+      await store.put(mergeScopedPreferenceMetaRecord(existingScoped, scopedPrefSettings));
+    }
     await tx.done;
   } catch {
     // Best-effort mirror after committed chrome.storage.local write:
@@ -1372,6 +1672,20 @@ async function applyPublicSettingsPatch(
 
   const prevProviderConfigGen = sanitizeNonNegativeInt(current.providerConfigGeneration, 0);
   const prevPreferenceGen = sanitizeNonNegativeInt(current.preferenceGeneration, 0);
+  const prevGlobalPrefGen = sanitizeNonNegativeInt(current.globalPreferenceGeneration, 0);
+  const prevClearEpoch = sanitizeNonNegativeInt(current.scopedPreferenceClearEpoch, 0);
+  const prevSiteGens = sanitizePreferenceGenerationMap(
+    current.sitePreferenceGenerations,
+    'site',
+    current.sitePreferences,
+    MAX_SITE_PREFERENCE_GENERATIONS,
+  );
+  const prevArticleGens = sanitizePreferenceGenerationMap(
+    current.articlePreferenceGenerations,
+    'article',
+    current.articlePreferences,
+    MAX_ARTICLE_PREFERENCE_GENERATIONS,
+  );
   const nextPersistScopedPreferences =
     typeof patch.persistScopedPreferences === 'boolean'
       ? patch.persistScopedPreferences
@@ -1390,6 +1704,19 @@ async function applyPublicSettingsPatch(
     : patch.articlePreferences !== undefined
       ? sanitizeScopedPreferenceMap(patch.articlePreferences, 'article', MAX_ARTICLE_PREFERENCES)
       : sanitizeScopedPreferenceMap(current.articlePreferences, 'article', MAX_ARTICLE_PREFERENCES);
+
+  const siteGenAdvance = advanceScopedPreferenceGenerations({
+    prevPrefs: current.sitePreferences,
+    nextPrefs: nextSitePreferences,
+    prevGens: prevSiteGens,
+    maxEntries: MAX_SITE_PREFERENCE_GENERATIONS,
+  });
+  const articleGenAdvance = advanceScopedPreferenceGenerations({
+    prevPrefs: current.articlePreferences,
+    nextPrefs: nextArticlePreferences,
+    prevGens: prevArticleGens,
+    maxEntries: MAX_ARTICLE_PREFERENCE_GENERATIONS,
+  });
 
   const nextPublic: PublicSettings = {
     primaryProvider: primaryResolved.provider ?? nextPrimaryBase,
@@ -1428,6 +1755,10 @@ async function applyPublicSettingsPatch(
     profileGeneration: current.profileGeneration,
     providerConfigGeneration: prevProviderConfigGen,
     preferenceGeneration: prevPreferenceGen,
+    globalPreferenceGeneration: prevGlobalPrefGen,
+    scopedPreferenceClearEpoch: prevClearEpoch,
+    sitePreferenceGenerations: siteGenAdvance.generations,
+    articlePreferenceGenerations: articleGenAdvance.generations,
     showFloatingDock:
       typeof patch.showFloatingDock === 'boolean'
         ? patch.showFloatingDock
@@ -1465,9 +1796,30 @@ async function applyPublicSettingsPatch(
   const providerConfigChanged =
     didProviderConfigChange(current.primaryProvider, nextPublic.primaryProvider) ||
     didProviderConfigChange(current.fastTranslationProvider, nextPublic.fastTranslationProvider);
-  const preferenceChanged =
+  const globalPrefChanged =
     current.translationStyle !== nextPublic.translationStyle ||
-    current.preferredTranslationMode !== nextPublic.preferredTranslationMode ||
+    current.preferredTranslationMode !== nextPublic.preferredTranslationMode;
+  const disabledScopedPersist =
+    (current.persistScopedPreferences ?? true) && !nextPersistScopedPreferences;
+  const hadAnyScopedPrefs =
+    Object.keys(current.sitePreferences ?? {}).length > 0 ||
+    Object.keys(current.articlePreferences ?? {}).length > 0;
+  const bulkClearedAllScoped =
+    patch.sitePreferences !== undefined &&
+    patch.articlePreferences !== undefined &&
+    hadAnyScopedPrefs &&
+    Object.keys(nextSitePreferences).length === 0 &&
+    Object.keys(nextArticlePreferences).length === 0;
+  const scopedClearEpochChanged =
+    disabledScopedPersist ||
+    bulkClearedAllScoped ||
+    siteGenAdvance.prunedEvictions ||
+    articleGenAdvance.prunedEvictions;
+  const preferenceChanged =
+    globalPrefChanged ||
+    scopedClearEpochChanged ||
+    siteGenAdvance.anyChanged ||
+    articleGenAdvance.anyChanged ||
     current.highlightKeyPoints !== nextPublic.highlightKeyPoints ||
     (current.persistScopedPreferences ?? true) !== nextPersistScopedPreferences ||
     (current.proactiveAssistEnabled ?? false) !== nextProactiveAssistEnabled ||
@@ -1482,6 +1834,12 @@ async function applyPublicSettingsPatch(
   }
   if (preferenceChanged) {
     nextPublic.preferenceGeneration = prevPreferenceGen + 1;
+  }
+  if (globalPrefChanged) {
+    nextPublic.globalPreferenceGeneration = prevGlobalPrefGen + 1;
+  }
+  if (scopedClearEpochChanged) {
+    nextPublic.scopedPreferenceClearEpoch = prevClearEpoch + 1;
   }
 
   const storage = getChromeLocalStorage();
@@ -1504,6 +1862,7 @@ async function applyPublicSettingsPatch(
       nextPublic.profileGeneration,
       nextPublic.providerConfigGeneration ?? prevProviderConfigGen,
       nextPublic.preferenceGeneration ?? prevPreferenceGen,
+      nextPublic,
     );
   }
 
@@ -1764,6 +2123,10 @@ async function assembleFullSettings(pub: PublicSettings): Promise<Settings> {
     profileGeneration: pub.profileGeneration,
     providerConfigGeneration: sanitizeNonNegativeInt(pub.providerConfigGeneration, 0),
     preferenceGeneration: sanitizeNonNegativeInt(pub.preferenceGeneration, 0),
+    globalPreferenceGeneration: sanitizeNonNegativeInt(pub.globalPreferenceGeneration, 0),
+    scopedPreferenceClearEpoch: sanitizeNonNegativeInt(pub.scopedPreferenceClearEpoch, 0),
+    sitePreferenceGenerations: { ...(pub.sitePreferenceGenerations ?? {}) },
+    articlePreferenceGenerations: { ...(pub.articlePreferenceGenerations ?? {}) },
     showFloatingDock: pub.showFloatingDock,
     hiddenDockDomains: [...pub.hiddenDockDomains],
     floatingDockTopRatio: pub.floatingDockTopRatio,

@@ -1,38 +1,56 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "siteId": "mdn",
-  "siteName": "3. MDN technical documentation with collapsed details, brush code & interactive controls",
-  "observedUrlPattern": "https://developer.mozilla.org/en-US/docs/Web/API/<interface>",
-  "layoutSignature": "header.top-navigation + main#content > article.main-page-content (h1/p/details>summary+collapsed-p/pre.brush>code/inline-kbd/standalone-kbd/.mdn-controls input+select)",
+  "siteName": "3. MDN technical documentation with TOC, definition list, collapsed details, brush code & live sample",
+  "fixtureClass": "documented_site_reconstruction",
+  "referenceSource": "Public MDN Web Docs Yari article DOM structure reference (https://developer.mozilla.org/en-US/docs/Web/API/IntersectionObserver; top header, aside.toc navigation, article.main-page-content, <dl><dt><dd> API definitions, collapsed <details>, <pre class='brush: js'> code block, live sample <iframe>, and interactive controls — reconstructed offline from documented public DOM conventions, not live-scraped).",
+  "observedUrlPattern": "https://developer.mozilla.org/en-US/docs/Web/API/IntersectionObserver",
+  "layoutSignature": "header.top-navigation + aside.toc>nav + main#content > article.main-page-content (h1/p/dl>dt+dd/details>summary+collapsed-p/pre.brush>code/iframe.sample-code-frame/inline-kbd/standalone-kbd/.mdn-controls input+select)",
+  "observedStructuralTraits": [
+    "header.top-navigation and aside.toc > nav table-of-contents chrome protected",
+    "main#content > article.main-page-content documentation container",
+    "API specification <dl><dt><dd> definition terms and descriptions eligible",
+    "Collapsed <details> translates visible <summary> while protecting hidden body",
+    "<pre class='brush: js'><code> syntax block and live sample <iframe class='sample-code-frame'> protected",
+    "Inline <kbd> preserved inside prose while standalone <kbd> and search/select controls remain protected"
+  ],
   "sanitizationMethod": "anonymized_structural_reconstruction",
   "frozenAt": "2026-12-04",
-  "bodyHtml": "<header class=\"top-navigation\" id=\"mdn-header\"><p id=\"mdn-header-p\">PROTECTED_MDN_HEADER References Guides Plus Curriculum Blog</p></header><main id=\"content\"><article class=\"main-page-content\"><h1 id=\"mdn-h1\">IntersectionObserver Web API</h1><p id=\"mdn-p1\">The IntersectionObserver interface provides a way to asynchronously observe changes in target visibility.</p><details id=\"mdn-details\"><summary id=\"mdn-summary\">Browser compatibility implementation notes</summary><p id=\"mdn-closed-body\">PROTECTED_MDN_CLOSED_BODY collapsed section must remain protected until opened.</p></details><pre class=\"brush js\" id=\"mdn-pre\"><code id=\"mdn-code\">PROTECTED_MDN_PRE const observer = new IntersectionObserver(handleEntries, { rootMargin: '240px 0px' });</code></pre><p id=\"mdn-p2\">Press <kbd id=\"mdn-inline-kbd\">Ctrl+Shift+I</kbd> to inspect observer threshold rectangles in developer tools.</p><span class=\"shortcut-badge\"><kbd id=\"mdn-kbd\">PROTECTED_MDN_STANDALONE_KBD</kbd></span><div class=\"mdn-controls\"><input id=\"mdn-input\" type=\"search\" value=\"PROTECTED_MDN_INPUT_VALUE\" /><select id=\"mdn-select\"><option value=\"all\">PROTECTED_MDN_SELECT_OPTION</option></select></div></article></main>",
+  "bodyHtml": "<header class=\"top-navigation\" id=\"mdn-header\"><p id=\"mdn-header-p\">PROTECTED_MDN_HEADER References Guides Plus Curriculum Blog</p></header><aside class=\"toc\" id=\"mdn-toc\"><nav id=\"mdn-toc-nav\" aria-label=\"Table of contents\"><p id=\"mdn-toc-p\">PROTECTED_MDN_TOC In this article Constructor Instance properties Examples</p></nav></aside><main id=\"content\"><article class=\"main-page-content\"><h1 id=\"mdn-h1\">IntersectionObserver Web API</h1><p id=\"mdn-p1\">The IntersectionObserver interface provides a way to asynchronously observe changes in target visibility.</p><dl id=\"mdn-dl\"><dt id=\"mdn-dt1\">rootMargin</dt><dd id=\"mdn-dd1\">Margin around the root bounding box used during intersection calculations.</dd></dl><details id=\"mdn-details\"><summary id=\"mdn-summary\">Browser compatibility implementation notes</summary><p id=\"mdn-closed-body\">PROTECTED_MDN_CLOSED_BODY collapsed section must remain protected until opened.</p></details><pre class=\"brush: js\" id=\"mdn-pre\"><code id=\"mdn-code\">PROTECTED_MDN_PRE const observer = new IntersectionObserver(handleEntries, { rootMargin: '240px 0px' });</code></pre><iframe id=\"mdn-live-sample\" class=\"sample-code-frame\" title=\"Live IntersectionObserver sample\" sandbox=\"allow-scripts\"></iframe><p id=\"mdn-p2\">Press <kbd id=\"mdn-inline-kbd\">Ctrl+Shift+I</kbd> to inspect observer threshold rectangles in developer tools.</p><span class=\"shortcut-badge\"><kbd id=\"mdn-kbd\">PROTECTED_MDN_STANDALONE_KBD</kbd></span><div class=\"mdn-controls\"><input id=\"mdn-input\" type=\"search\" value=\"PROTECTED_MDN_INPUT_VALUE\" /><select id=\"mdn-select\"><option value=\"all\">PROTECTED_MDN_SELECT_OPTION</option></select></div></article></main>",
   "shadowHosts": [],
   "groundTruth": {
     "expectedEligibleIds": [
       "mdn-h1",
       "mdn-p1",
+      "mdn-dt1",
+      "mdn-dd1",
       "mdn-summary",
       "mdn-p2"
     ],
     "restorableEligibleIds": [
       "mdn-h1",
       "mdn-p1",
+      "mdn-dt1",
+      "mdn-dd1",
       "mdn-summary",
       "mdn-p2"
     ],
     "protectedIds": [
       "mdn-header",
       "mdn-header-p",
+      "mdn-toc-nav",
+      "mdn-toc-p",
       "mdn-closed-body",
       "mdn-pre",
       "mdn-code",
+      "mdn-live-sample",
       "mdn-kbd",
       "mdn-input",
       "mdn-select"
     ],
     "protectedSentinels": [
       "PROTECTED_MDN_HEADER",
+      "PROTECTED_MDN_TOC",
       "PROTECTED_MDN_CLOSED_BODY",
       "PROTECTED_MDN_PRE",
       "PROTECTED_MDN_STANDALONE_KBD",

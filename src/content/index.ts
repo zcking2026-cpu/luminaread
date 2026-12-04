@@ -12,7 +12,7 @@ import { ContentApp, type ContentCommandHandler } from './components/ContentApp'
 import pageMarkersCss from './styles/page-markers.css?inline';
 import shadowCss from './styles/shadow.css?inline';
 import { createTranslateBatchStreamBridge } from './translate-batch-bridge';
-import type { TranslatorCallbacks } from './translator-port';
+import type { TranslatorCallbackProps, TranslatorCallbacks } from './translator-port';
 import { WordScanner } from './word-scanner';
 
 const ROOT_ID = 'luminaread-root';
@@ -124,6 +124,85 @@ function injectPageMarkerStyles(): HTMLStyleElement {
   style.textContent = pageMarkersCss;
   (document.head ?? document.documentElement).appendChild(style);
   return style;
+}
+
+export function createProductionTranslatorCallbackProps(
+  activeTranslator: BilingualTranslator,
+  isRuntimeActive: () => boolean,
+  registerTranslatorCallbacks: (cbs: TranslatorCallbacks) => () => void,
+): TranslatorCallbackProps {
+  return {
+    onToggleBilingual: (preferred) =>
+      isRuntimeActive() ? activeTranslator.toggle(preferred) !== 'off' : false,
+    isBilingualEnabled: () => activeTranslator.isEnabled(),
+    onSetTranslationMode: (mode) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.setMode(mode);
+    },
+    getTranslationMode: () => activeTranslator.getMode(),
+    onSetBilingualStyle: (style) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.setStyle(style);
+    },
+    onSetTranslationStyle: (style, opts) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.setTranslationStyle(style, opts);
+    },
+    onSetHighlightKeyPoints: (enabled) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.setHighlightKeyPoints(enabled);
+    },
+    onRestoreCachedMode: (mode) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.restoreCachedMode(mode);
+    },
+    onContinueLiveTranslation: () => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.continueLiveTranslation();
+    },
+    onRetranslatePage: (mode, intent) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.retranslateCurrentPage(mode, intent);
+    },
+    onClearMemoryCache: () => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.clearMemoryCache();
+    },
+    onApplyGlossarySnapshot: (snapshot) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.applyGlossarySnapshot(snapshot);
+    },
+    onGlossaryUpdated: (glossaryRevision, affectedTerms) => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.handleGlossaryUpdated(glossaryRevision, affectedTerms);
+    },
+    onApplyPageRevisions: (revisions) =>
+      isRuntimeActive() ? activeTranslator.applyPageRevisions(revisions) : [],
+    onApplyRevisionUpdate: (revision) =>
+      isRuntimeActive() ? activeTranslator.applyRevisionUpdate(revision) : false,
+    onRemoveRevisionById: (revisionId) =>
+      isRuntimeActive() ? activeTranslator.removeRevisionById(revisionId) : false,
+    onRebindUnappliedRevision: (revisionId, targetOccurrenceKey) =>
+      isRuntimeActive()
+        ? activeTranslator.rebindUnappliedRevision(revisionId, targetOccurrenceKey)
+        : null,
+    onApplyCommittedRebind: (sourceRevisionId, committed, targetElement) =>
+      isRuntimeActive()
+        ? activeTranslator.applyCommittedRebind(sourceRevisionId, committed, targetElement)
+        : { applied: false, reason: 'stale_target' },
+    getUnappliedRevisions: () =>
+      isRuntimeActive() ? activeTranslator.getUnappliedRevisions() : [],
+    getLiveBlockDescriptors: () =>
+      isRuntimeActive() ? activeTranslator.getLiveBlockDescriptors() : [],
+    getManualRebindCandidates: () =>
+      isRuntimeActive() ? activeTranslator.getManualRebindCandidates() : [],
+    onResetForNavigation: () => {
+      if (!isRuntimeActive()) return;
+      activeTranslator.resetForNavigation();
+    },
+    getRestoreState: () => activeTranslator.getRestoreState(),
+    registerTranslatorCallbacks,
+  };
 }
 
 export async function bootstrapContentRuntime(): Promise<void> {
@@ -458,83 +537,26 @@ export async function bootstrapContentRuntime(): Promise<void> {
     };
   };
 
+  const registerTranslatorCallbacks = (cbs: TranslatorCallbacks): (() => void) => {
+    if (!isRuntimeActive()) return () => {};
+    translatorCallbacks = cbs;
+    return () => {
+      if (translatorCallbacks === cbs) {
+        translatorCallbacks = null;
+      }
+    };
+  };
+
   root = createRoot(mountEl);
   root.render(
     createElement(ContentApp, {
       initialSettings,
       registerCommandHandler,
-      onToggleBilingual: (preferred) =>
-        isRuntimeActive() ? activeTranslator.toggle(preferred) !== 'off' : false,
-      isBilingualEnabled: () => activeTranslator.isEnabled(),
-      onSetTranslationMode: (mode) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.setMode(mode);
-      },
-      getTranslationMode: () => activeTranslator.getMode(),
-      onSetBilingualStyle: (style) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.setStyle(style);
-      },
-      onSetTranslationStyle: (style, opts) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.setTranslationStyle(style, opts);
-      },
-      onSetHighlightKeyPoints: (enabled) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.setHighlightKeyPoints(enabled);
-      },
-      onRestoreCachedMode: (mode) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.restoreCachedMode(mode);
-      },
-      onContinueLiveTranslation: () => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.continueLiveTranslation();
-      },
-      onRetranslatePage: (mode, intent) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.retranslateCurrentPage(mode, intent);
-      },
-      onClearMemoryCache: () => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.clearMemoryCache();
-      },
-      onApplyGlossarySnapshot: (snapshot) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.applyGlossarySnapshot(snapshot);
-      },
-      onGlossaryUpdated: (glossaryRevision, affectedTerms) => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.handleGlossaryUpdated(glossaryRevision, affectedTerms);
-      },
-      onApplyPageRevisions: (revisions) =>
-        isRuntimeActive() ? activeTranslator.applyPageRevisions(revisions) : [],
-      onApplyRevisionUpdate: (revision) =>
-        isRuntimeActive() ? activeTranslator.applyRevisionUpdate(revision) : false,
-      onRemoveRevisionById: (revisionId) =>
-        isRuntimeActive() ? activeTranslator.removeRevisionById(revisionId) : false,
-      onRebindUnappliedRevision: (revisionId, targetOccurrenceKey) =>
-        isRuntimeActive()
-          ? activeTranslator.rebindUnappliedRevision(revisionId, targetOccurrenceKey)
-          : null,
-      getUnappliedRevisions: () =>
-        isRuntimeActive() ? activeTranslator.getUnappliedRevisions() : [],
-      getLiveBlockDescriptors: () =>
-        isRuntimeActive() ? activeTranslator.getLiveBlockDescriptors() : [],
-      onResetForNavigation: () => {
-        if (!isRuntimeActive()) return;
-        activeTranslator.resetForNavigation();
-      },
-      getRestoreState: () => activeTranslator.getRestoreState(),
-      registerTranslatorCallbacks: (cbs) => {
-        if (!isRuntimeActive()) return () => {};
-        translatorCallbacks = cbs;
-        return () => {
-          if (translatorCallbacks === cbs) {
-            translatorCallbacks = null;
-          }
-        };
-      },
+      ...createProductionTranslatorCallbackProps(
+        activeTranslator,
+        isRuntimeActive,
+        registerTranslatorCallbacks,
+      ),
       onRunWordScan: (vocab) => {
         if (!isRuntimeActive()) return 0;
         return activeScanner.scan(vocab, document.body);

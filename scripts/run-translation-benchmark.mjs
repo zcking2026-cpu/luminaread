@@ -13,6 +13,8 @@ const ts = requireFromRoot('typescript');
 
 const CORPUS_PATH = path.join(ROOT_DIR, 'benchmarks', 'translation-quality', 'corpus.json');
 const REPORT_PATH = path.join(ROOT_DIR, 'docs', 'upgrade', 'TRANSLATION_QUALITY_BENCHMARK.md');
+const SETTINGS_TYPES_TS_PATH = path.join(ROOT_DIR, 'src', 'shared', 'types', 'settings.ts');
+const LIMITS_TS_PATH = path.join(ROOT_DIR, 'src', 'shared', 'validation', 'limits.ts');
 const INLINE_MARKUP_TS_PATH = path.join(ROOT_DIR, 'src', 'shared', 'utils', 'inline-markup.ts');
 const TEXT_UTILS_TS_PATH = path.join(ROOT_DIR, 'src', 'shared', 'utils', 'text.ts');
 const LLM_SCHEMAS_TS_PATH = path.join(
@@ -30,6 +32,7 @@ const TRANSLATION_QUALITY_TS_PATH = path.join(
   'validation',
   'translation-quality.ts',
 );
+const PROMPTS_TS_PATH = path.join(ROOT_DIR, 'src', 'llm', 'prompts.ts');
 
 const FP_MAX_RATE = 0.02;
 const LIVE_CONCISE_FALLBACK_MAX_RATE = 0.1;
@@ -64,23 +67,38 @@ export const REQUIRED_ACCEPTED_ENCODINGS = Object.freeze([
   'numbered_list',
 ]);
 
-export const REQUIRED_STRUCTURAL_ENCODINGS = Object.freeze([
-  'section_marker',
-  'keyed_json',
-  'numbered_list',
-  'positional_json',
-  'line_split',
+export const REQUIRED_CLEAN_ACCEPTED_PAIRS = Object.freeze([
+  Object.freeze({ encoding: 'section_marker', scenario: 'clean_accepted' }),
+  Object.freeze({ encoding: 'keyed_json', scenario: 'clean_accepted' }),
+  Object.freeze({ encoding: 'numbered_list', scenario: 'clean_accepted' }),
 ]);
 
-export const REQUIRED_STRUCTURAL_SCENARIOS = Object.freeze([
-  'clean_accepted',
-  'missing_section',
-  'duplicate_conflict',
-  'out_of_range_or_merge_split',
-  'swapped_or_invalid_id',
-  'truncated_unclosed',
-  'positional_json_downgrade',
-  'line_split_downgrade',
+export const REQUIRED_DEFECT_ENCODING_SCENARIO_PAIRS = Object.freeze([
+  // section_marker applicable defects
+  Object.freeze({ encoding: 'section_marker', scenario: 'missing_section' }),
+  Object.freeze({ encoding: 'section_marker', scenario: 'duplicate_id_conflict' }),
+  Object.freeze({ encoding: 'section_marker', scenario: 'out_of_range_id' }),
+  Object.freeze({ encoding: 'section_marker', scenario: 'merge_split_equal_count' }),
+  Object.freeze({ encoding: 'section_marker', scenario: 'swapped_or_invalid_id' }),
+  Object.freeze({ encoding: 'section_marker', scenario: 'truncated_unclosed' }),
+  // keyed_json applicable defects
+  Object.freeze({ encoding: 'keyed_json', scenario: 'missing_section' }),
+  Object.freeze({ encoding: 'keyed_json', scenario: 'out_of_range_id' }),
+  Object.freeze({ encoding: 'keyed_json', scenario: 'merge_split_equal_count' }),
+  Object.freeze({ encoding: 'keyed_json', scenario: 'swapped_or_invalid_id' }),
+  // numbered_list applicable defects
+  Object.freeze({ encoding: 'numbered_list', scenario: 'missing_section' }),
+  Object.freeze({ encoding: 'numbered_list', scenario: 'duplicate_id_conflict' }),
+  Object.freeze({ encoding: 'numbered_list', scenario: 'merge_split_equal_count' }),
+  Object.freeze({ encoding: 'numbered_list', scenario: 'swapped_or_invalid_id' }),
+  // unverified positional downgrades
+  Object.freeze({ encoding: 'positional_json', scenario: 'positional_json_downgrade' }),
+  Object.freeze({ encoding: 'line_split', scenario: 'line_split_downgrade' }),
+]);
+
+export const REQUIRED_STRUCTURAL_ENCODING_SCENARIO_PAIRS = Object.freeze([
+  ...REQUIRED_CLEAN_ACCEPTED_PAIRS,
+  ...REQUIRED_DEFECT_ENCODING_SCENARIO_PAIRS,
 ]);
 
 const AUTHORITATIVE_MULTI_ENCODINGS = new Set([
@@ -332,7 +350,7 @@ function rewriteRelativeTsImportsToMjs(jsSource) {
   });
 }
 
-async function withQualityModules(callback) {
+export async function withQualityModules(callback) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luminaread-tq-bench-'));
   try {
     const compilerOptions = {
@@ -341,13 +359,19 @@ async function withQualityModules(callback) {
       moduleResolution: ts.ModuleResolutionKind.Bundler,
     };
 
-    fs.mkdirSync(path.join(tmpDir, 'types'), { recursive: true });
-    fs.mkdirSync(path.join(tmpDir, 'utils'), { recursive: true });
-    fs.mkdirSync(path.join(tmpDir, 'validation'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'shared', 'types'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'shared', 'utils'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'shared', 'validation'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'llm'), { recursive: true });
 
-    for (const typeStub of ['quality', 'messages', 'models', 'puzzle']) {
-      fs.writeFileSync(path.join(tmpDir, 'types', `${typeStub}.mjs`), 'export {};\n', 'utf8');
+    for (const typeStub of ['quality', 'messages', 'models', 'puzzle', 'context', 'pricing']) {
+      fs.writeFileSync(
+        path.join(tmpDir, 'shared', 'types', `${typeStub}.mjs`),
+        'export {};\n',
+        'utf8',
+      );
     }
+    fs.writeFileSync(path.join(tmpDir, 'llm', 'types.mjs'), 'export {};\n', 'utf8');
 
     const transpileTo = (srcAbsPath, relOutPath) => {
       const src = fs.readFileSync(srcAbsPath, 'utf8');
@@ -362,26 +386,37 @@ async function withQualityModules(callback) {
       return outAbsPath;
     };
 
-    const inlineOutPath = transpileTo(INLINE_MARKUP_TS_PATH, path.join('utils', 'inline-markup.mjs'));
-    transpileTo(TEXT_UTILS_TS_PATH, path.join('utils', 'text.mjs'));
-    transpileTo(LLM_SCHEMAS_TS_PATH, path.join('validation', 'llm-output-schemas.mjs'));
+    transpileTo(SETTINGS_TYPES_TS_PATH, path.join('shared', 'types', 'settings.mjs'));
+    transpileTo(LIMITS_TS_PATH, path.join('shared', 'validation', 'limits.mjs'));
+    const inlineOutPath = transpileTo(
+      INLINE_MARKUP_TS_PATH,
+      path.join('shared', 'utils', 'inline-markup.mjs'),
+    );
+    transpileTo(TEXT_UTILS_TS_PATH, path.join('shared', 'utils', 'text.mjs'));
+    transpileTo(
+      LLM_SCHEMAS_TS_PATH,
+      path.join('shared', 'validation', 'llm-output-schemas.mjs'),
+    );
     const streamParserOutPath = transpileTo(
       STREAM_PARSER_TS_PATH,
-      path.join('utils', 'stream-parser.mjs'),
+      path.join('shared', 'utils', 'stream-parser.mjs'),
     );
     const tqOutPath = transpileTo(
       TRANSLATION_QUALITY_TS_PATH,
-      path.join('validation', 'translation-quality.mjs'),
+      path.join('shared', 'validation', 'translation-quality.mjs'),
     );
+    const promptsOutPath = transpileTo(PROMPTS_TS_PATH, path.join('llm', 'prompts.mjs'));
 
     const inlineMarkupMod = await import(pathToFileURL(inlineOutPath).href);
     const streamParserMod = await import(pathToFileURL(streamParserOutPath).href);
     const translationQualityMod = await import(pathToFileURL(tqOutPath).href);
+    const promptsMod = await import(pathToFileURL(promptsOutPath).href);
 
     return await callback({
       ...translationQualityMod,
       ...inlineMarkupMod,
       ...streamParserMod,
+      ...promptsMod,
     });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -463,6 +498,13 @@ function runSingleProductionParserPath(testCase, mode, tq) {
     }
     parsedEntries = parser.finalizeDetailed({ truncated: Boolean(testCase.truncated) });
     lateDuplicateIndices = new Set(parser.getConflictedIndices());
+  } else if (testCase.encoding === 'section_marker' && Boolean(testCase.truncated)) {
+    // Production non-streaming RPC path (translation-service.ts) feeds the complete body in one shot
+    // and propagates finishReason truncation into finalizeDetailed({ truncated: true }).
+    const rpcParser = new tq.SectionedTranslationStreamParser(expectedCount);
+    rpcParser.pushIncremental(testCase.rawOutput);
+    parsedEntries = rpcParser.finalizeDetailed({ truncated: true });
+    lateDuplicateIndices = new Set(rpcParser.getConflictedIndices());
   } else if (testCase.encoding === 'section_marker') {
     parsedEntries = tq.finalizeSectionedTranslationDetailed(testCase.rawOutput, expectedCount);
     for (const [key, entry] of Object.entries(parsedEntries)) {
@@ -558,6 +600,63 @@ function runSingleProductionParserPath(testCase, mode, tq) {
     failures.push(`semanticVerified invariant violated (${mode})`);
   }
 
+  if (testCase.scenario !== 'clean_accepted') {
+    const affectedIndices = Array.isArray(exp.affectedIndices)
+      ? exp.affectedIndices
+      : exp.sectionTiers
+          .map((tier, idx) => (tier !== 'accepted' ? idx : -1))
+          .filter((idx) => idx >= 0);
+
+    if (affectedIndices.length === 0) {
+      failures.push(`Defect case '${testCase.id}' declared zero affectedIndices (${mode})`);
+    }
+
+    for (const idx of affectedIndices) {
+      const sec = sectionResults[idx];
+      if (!sec) {
+        failures.push(`affectedIndex ${idx} out of range (${mode})`);
+        continue;
+      }
+      if (sec.tier !== 'failed' && sec.tier !== 'provisional') {
+        failures.push(
+          `Affected section #${idx} returned tier '${sec.tier}' instead of 'failed'/'provisional' (${mode})`,
+        );
+      }
+      if (
+        sec.accepted !== false ||
+        sec.permissions.canFinalizeDom !== false ||
+        sec.permissions.canWriteIdbCache !== false ||
+        sec.permissions.canWriteMemoryCache !== false ||
+        sec.permissions.canSeedContext !== false
+      ) {
+        failures.push(
+          `Affected section #${idx} must be blocked from DOM finalization and persistent/memory cache writes (${mode})`,
+        );
+      }
+    }
+
+    if (testCase.scenario === 'merge_split_equal_count') {
+      if (affectedIndices.length < 2) {
+        failures.push(
+          `merge_split_equal_count case '${testCase.id}' must verify at least 2 affected sections (${mode})`,
+        );
+      }
+      for (const idx of affectedIndices) {
+        const sec = sectionResults[idx];
+        if (!sec || sec.tier !== 'failed') {
+          failures.push(
+            `merge_split_equal_count affected section #${idx} must fail acceptance ('failed'), got '${sec?.tier ?? 'missing'}' (${mode})`,
+          );
+        }
+        if (!batchRes.suspectedSwapOrDuplicateIndices.includes(idx)) {
+          failures.push(
+            `merge_split_equal_count affected section #${idx} missing from suspectedSwapOrDuplicateIndices (${mode})`,
+          );
+        }
+      }
+    }
+  }
+
   if (
     testCase.scenario === 'positional_json_downgrade' ||
     testCase.scenario === 'line_split_downgrade'
@@ -604,25 +703,17 @@ function runSingleProductionParserPath(testCase, mode, tq) {
   };
 }
 
-function evaluateStructuralEncodingMatrix(corpus, tq) {
+export function evaluateStructuralEncodingMatrix(corpus, tq) {
   const cases = Array.isArray(corpus.structuralEncodingCases)
     ? corpus.structuralEncodingCases
     : [];
 
-  const presentEncodings = new Set();
-  const cleanAcceptedEncodings = new Set();
-  const presentScenarios = new Set();
   const caseResults = [];
+  const casesByPairKey = new Map();
   let cleanAcceptedSectionsEvaluated = 0;
   let cleanAcceptedFalsePositives = 0;
 
   for (const testCase of cases) {
-    presentEncodings.add(testCase.encoding);
-    presentScenarios.add(testCase.scenario);
-    if (testCase.scenario === 'clean_accepted') {
-      cleanAcceptedEncodings.add(testCase.encoding);
-    }
-
     const modesToRun =
       testCase.parserPath === 'both'
         ? ['stream_parser', 'batch_detailed']
@@ -631,7 +722,15 @@ function evaluateStructuralEncodingMatrix(corpus, tq) {
     const pathRuns = modesToRun.map((mode) =>
       runSingleProductionParserPath(testCase, mode, tq),
     );
-    const passed = pathRuns.every((run) => run.passed);
+    const executedBothPaths =
+      modesToRun.includes('stream_parser') && modesToRun.includes('batch_detailed');
+    const failures = [
+      ...pathRuns.flatMap((run) => run.failures),
+      ...(executedBothPaths
+        ? []
+        : [`Case '${testCase.id}' must exercise both 'stream_parser' and 'batch_detailed' paths`]),
+    ];
+    const passed = failures.length === 0;
 
     if (testCase.scenario === 'clean_accepted') {
       for (const run of pathRuns) {
@@ -642,7 +741,7 @@ function evaluateStructuralEncodingMatrix(corpus, tq) {
       }
     }
 
-    caseResults.push({
+    const resultRow = {
       id: testCase.id,
       encoding: testCase.encoding,
       scenario: testCase.scenario,
@@ -653,27 +752,48 @@ function evaluateStructuralEncodingMatrix(corpus, tq) {
       emittedIssueCodes: Array.from(
         new Set(pathRuns.flatMap((run) => run.emittedIssueCodes)),
       ),
-      failures: pathRuns.flatMap((run) => run.failures),
+      failures,
+    };
+    caseResults.push(resultRow);
+
+    const pairKey = `${testCase.encoding}::${testCase.scenario}`;
+    const existingList = casesByPairKey.get(pairKey) ?? [];
+    existingList.push(resultRow);
+    casesByPairKey.set(pairKey, existingList);
+  }
+
+  const pairMatrix = [];
+  const missingPairs = [];
+  const failedPairs = [];
+
+  for (const pair of REQUIRED_STRUCTURAL_ENCODING_SCENARIO_PAIRS) {
+    const pairKey = `${pair.encoding}::${pair.scenario}`;
+    const matched = casesByPairKey.get(pairKey) ?? [];
+    const passedCount = matched.filter((row) => row.passed).length;
+    const pairPassed = matched.length > 0 && passedCount === matched.length;
+    if (matched.length === 0) {
+      missingPairs.push(`${pair.encoding}:${pair.scenario}`);
+    } else if (!pairPassed) {
+      failedPairs.push(`${pair.encoding}:${pair.scenario}`);
+    }
+    pairMatrix.push({
+      encoding: pair.encoding,
+      scenario: pair.scenario,
+      caseCount: matched.length,
+      passedCaseCount: passedCount,
+      caseIds: matched.map((row) => row.id),
+      parserPaths: Array.from(new Set(matched.flatMap((row) => row.parserPathsExecuted))),
+      passed: pairPassed,
     });
   }
 
-  const missingEncodings = REQUIRED_STRUCTURAL_ENCODINGS.filter(
-    (enc) => !presentEncodings.has(enc),
-  );
-  const missingCleanAcceptedEncodings = REQUIRED_ACCEPTED_ENCODINGS.filter(
-    (enc) => !cleanAcceptedEncodings.has(enc),
-  );
-  const missingScenarios = REQUIRED_STRUCTURAL_SCENARIOS.filter(
-    (scenario) => !presentScenarios.has(scenario),
-  );
-
   const passedCases = caseResults.filter((c) => c.passed).length;
+  const passedPairCount = pairMatrix.filter((row) => row.passed).length;
+  const requiredPairsComplete = missingPairs.length === 0 && failedPairs.length === 0;
   const passed =
     cases.length > 0 &&
     passedCases === cases.length &&
-    missingEncodings.length === 0 &&
-    missingCleanAcceptedEncodings.length === 0 &&
-    missingScenarios.length === 0 &&
+    requiredPairsComplete &&
     cleanAcceptedFalsePositives === 0;
 
   return {
@@ -682,12 +802,12 @@ function evaluateStructuralEncodingMatrix(corpus, tq) {
     passedCases,
     cleanAcceptedSectionsEvaluated,
     cleanAcceptedFalsePositives,
-    requiredEncodingsComplete: missingEncodings.length === 0,
-    missingEncodings,
-    requiredCleanAcceptedComplete: missingCleanAcceptedEncodings.length === 0,
-    missingCleanAcceptedEncodings,
-    requiredScenariosComplete: missingScenarios.length === 0,
-    missingScenarios,
+    requiredPairCount: REQUIRED_STRUCTURAL_ENCODING_SCENARIO_PAIRS.length,
+    passedPairCount,
+    requiredPairsComplete,
+    missingPairs,
+    failedPairs,
+    pairMatrix,
     cases: caseResults,
   };
 }
@@ -1003,12 +1123,32 @@ function buildChatCompletionsUrl(baseUrl) {
   return `${trimmed}/chat/completions`;
 }
 
-async function callChatCompletion({ baseUrl, apiKey, model, systemPrompt, userPrompt, temperature = 0.2 }) {
+export function isTruncatedFinishReason(finishReason) {
+  const normalized = typeof finishReason === 'string' ? finishReason.trim().toLowerCase() : '';
+  return normalized === 'length' || normalized === 'max_tokens';
+}
+
+export async function callChatCompletion({
+  baseUrl,
+  apiKey,
+  model,
+  messages,
+  systemPrompt,
+  userPrompt,
+  temperature = 0.2,
+}) {
   const endpoint = buildChatCompletionsUrl(baseUrl);
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey && apiKey.trim()) {
     headers.Authorization = `Bearer ${apiKey.trim()}`;
   }
+
+  const outboundMessages = Array.isArray(messages)
+    ? messages
+    : [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ];
 
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -1016,10 +1156,7 @@ async function callChatCompletion({ baseUrl, apiKey, model, systemPrompt, userPr
     body: JSON.stringify({
       model,
       temperature,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
+      messages: outboundMessages,
     }),
   });
 
@@ -1029,52 +1166,57 @@ async function callChatCompletion({ baseUrl, apiKey, model, systemPrompt, userPr
   }
 
   const data = await response.json();
-  const content = data?.choices?.[0]?.message?.content;
+  const choice = data?.choices?.[0];
+  const content = choice?.message?.content;
   if (typeof content !== 'string') {
     throw new Error(`Invalid chat completion payload from ${endpoint}`);
   }
-  return content.trim();
+  const finishReason =
+    typeof choice?.finish_reason === 'string' && choice.finish_reason.trim()
+      ? choice.finish_reason.trim().toLowerCase()
+      : 'unknown';
+
+  return {
+    content: content.trim(),
+    finishReason,
+  };
 }
 
-function buildSectionedBatchPrompt(batchPassages, style) {
+export function buildTier2BatchContextBefore(batchPassages) {
   const termPairs = [];
   const seenTerms = new Set();
   for (const passage of batchPassages) {
     for (const term of passage.terminology ?? []) {
-      const key = `${term.sourceTerm}=>${term.targetTranslation}`;
+      const en = typeof term?.sourceTerm === 'string' ? term.sourceTerm.trim() : '';
+      const zh = typeof term?.targetTranslation === 'string' ? term.targetTranslation.trim() : '';
+      if (!en || !zh) continue;
+      const key = `${en.toLowerCase()}=>${zh}`;
       if (!seenTerms.has(key)) {
         seenTerms.add(key);
-        termPairs.push(`${term.sourceTerm} -> ${term.targetTranslation}`);
+        termPairs.push(`${en} => ${zh}`);
       }
     }
   }
-  const termsInstruction =
-    termPairs.length > 0 ? `\nConfirmed terminology (must follow): ${termPairs.join('; ')}` : '';
+  return termPairs.length > 0 ? `[Terms] ${termPairs.join('; ')}` : undefined;
+}
 
-  const sectionedSource = batchPassages
-    .map((passage, idx) => `<<<P${idx + 1}>>>\n${passage.source}`)
-    .join('\n\n');
+export function buildTier2BatchTitle(batchPassages) {
+  const titles = batchPassages
+    .map((passage) => (typeof passage?.title === 'string' ? passage.title.trim() : ''))
+    .filter(Boolean);
+  return titles.length > 0 ? titles.join(' | ') : 'LuminaRead Holdout Benchmark';
+}
 
-  const formatInstruction =
-    'OUTPUT FORMAT: Output ONLY each exact <<<Pk>>> delimiter on its own line (<<<P1>>> through <<<P' +
-    String(batchPassages.length) +
-    '>>>) followed immediately by its Simplified Chinese translation. Do not skip, merge, reorder, or duplicate any section ID, and output zero commentary.';
-
-  if (style === 'concise') {
-    return {
-      systemPrompt:
-        'You are a precision English-to-Simplified-Chinese translator. Produce concise, plain-language translations (~50%-70% length of standard translation when prose permits, preserving full density for commands/logs/advisories) while strictly preserving 100% of numbers, percentages, dates, URLs, IP addresses, ports, software versions, inline code/commands, list item count, negations, conditionals, and confirmed terminology. ' +
-        formatInstruction,
-      userPrompt: `Translate every section concisely into Simplified Chinese:${termsInstruction}\n\n${sectionedSource}`,
-    };
+export function buildTier2CandidateMessages(batchPassages, style, buildSectionedBatchMessages) {
+  if (typeof buildSectionedBatchMessages !== 'function') {
+    throw new Error(
+      'Production buildSectionedBatchMessages from src/llm/prompts.ts is required for Tier 2 requests.',
+    );
   }
-
-  return {
-    systemPrompt:
-      'You are a precision English-to-Simplified-Chinese translator. Translate every section faithfully and completely into natural Simplified Chinese while strictly preserving 100% of numbers, percentages, dates, URLs, IP addresses, ports, software versions, inline code/commands, list item count, negations, conditionals, and confirmed terminology. ' +
-      formatInstruction,
-    userPrompt: `Translate every section into Simplified Chinese:${termsInstruction}\n\n${sectionedSource}`,
-  };
+  const batchSources = batchPassages.map((passage) => passage.source);
+  const batchTitle = buildTier2BatchTitle(batchPassages);
+  const contextBefore = buildTier2BatchContextBefore(batchPassages);
+  return buildSectionedBatchMessages(batchSources, batchTitle, style, contextBefore);
 }
 
 function buildJudgePrompt(passage, style, candidateText) {
@@ -1179,21 +1321,89 @@ function finalizeStyleMetrics(metrics, judgeEligible) {
   };
 }
 
-function parseProductionMultiSectionOutput(rawOutput, expectedCount, tq) {
+export function parseProductionMultiSectionOutput(
+  rawOutput,
+  expectedCount,
+  tq,
+  options = {},
+) {
+  const truncated = Boolean(options.truncated);
   const parser = new tq.SectionedTranslationStreamParser(expectedCount);
   parser.push(rawOutput);
-  const parsedEntries = parser.finalizeDetailed({ truncated: false });
+  const parsedEntries = parser.finalizeDetailed({ truncated });
   const lateDuplicateIndices = new Set(parser.getConflictedIndices());
-  return { parsedEntries, lateDuplicateIndices };
+  return { parsedEntries, lateDuplicateIndices, truncated };
 }
 
-async function evaluateLiveTier2(corpus, tq) {
-  const benchBaseUrl = process.env.LUMINAREAD_BENCH_BASE_URL?.trim() ?? '';
-  const benchModel = process.env.LUMINAREAD_BENCH_MODEL?.trim() ?? '';
-  const benchApiKey = process.env.LUMINAREAD_BENCH_API_KEY?.trim() ?? '';
-  const judgeBaseUrl = process.env.LUMINAREAD_JUDGE_BASE_URL?.trim() ?? '';
-  const judgeModel = process.env.LUMINAREAD_JUDGE_MODEL?.trim() ?? '';
-  const judgeApiKey = process.env.LUMINAREAD_JUDGE_API_KEY?.trim() ?? '';
+export async function runTier2CandidateBatch({ batchPassages, style, candidateConfig, tq }) {
+  const batchSources = batchPassages.map((passage) => passage.source);
+  const messages = buildTier2CandidateMessages(
+    batchPassages,
+    style,
+    tq.buildSectionedBatchMessages,
+  );
+  const completion = await callChatCompletion({
+    ...candidateConfig,
+    messages,
+  });
+  const truncated = isTruncatedFinishReason(completion.finishReason);
+  const parsed = parseProductionMultiSectionOutput(
+    completion.content,
+    batchPassages.length,
+    tq,
+    { truncated },
+  );
+
+  const firstEntry = Object.values(parsed.parsedEntries)[0];
+  const batchStructural = tq.detectBatchStructuralIssues({
+    sources: batchSources,
+    translations: batchPassages.map((_, idx) => parsed.parsedEntries[idx]?.text ?? ''),
+    alignmentSource: firstEntry?.alignmentSource ?? 'section_marker',
+    ...(parsed.lateDuplicateIndices.size > 0
+      ? { lateDuplicateIndices: parsed.lateDuplicateIndices }
+      : {}),
+  });
+
+  const sectionEvaluations = batchPassages.map((passage, idx) => {
+    const entry = parsed.parsedEntries[idx];
+    const evaluation = tq.evaluateSectionAcceptance({
+      sourceText: passage.source,
+      translationText: entry?.text ?? '',
+      expectedCount: batchPassages.length,
+      style,
+      ...(entry ? { alignmentSource: entry.alignmentSource } : {}),
+      ...(entry?.lateDuplicateConflict ? { lateDuplicateConflict: true } : {}),
+      isTruncatedUnclosed: !entry && truncated,
+      confirmedTerms: passage.terminology,
+    });
+    return {
+      index: idx,
+      passageId: passage.id,
+      entry: entry ?? null,
+      evaluation,
+    };
+  });
+
+  return {
+    style,
+    messages,
+    rawContent: completion.content,
+    finishReason: completion.finishReason,
+    truncated,
+    parsedEntries: parsed.parsedEntries,
+    lateDuplicateIndices: parsed.lateDuplicateIndices,
+    batchStructural,
+    sectionEvaluations,
+  };
+}
+
+export async function evaluateLiveTier2(corpus, tq, env = process.env) {
+  const benchBaseUrl = env.LUMINAREAD_BENCH_BASE_URL?.trim() ?? '';
+  const benchModel = env.LUMINAREAD_BENCH_MODEL?.trim() ?? '';
+  const benchApiKey = env.LUMINAREAD_BENCH_API_KEY?.trim() ?? '';
+  const judgeBaseUrl = env.LUMINAREAD_JUDGE_BASE_URL?.trim() ?? '';
+  const judgeModel = env.LUMINAREAD_JUDGE_MODEL?.trim() ?? '';
+  const judgeApiKey = env.LUMINAREAD_JUDGE_API_KEY?.trim() ?? '';
 
   if (!benchBaseUrl || !benchModel) {
     const err = new Error(
@@ -1242,73 +1452,49 @@ async function evaluateLiveTier2(corpus, tq) {
   const perPassage = [];
   let conciseFallbacks = 0;
   let compressionFailures = 0;
+  let truncatedBatches = 0;
   const batchStructuralIssues = [];
 
   for (let start = 0; start < holdoutPassages.length; start += LIVE_HOLDOUT_BATCH_SIZE) {
     const batchPassages = holdoutPassages.slice(start, start + LIVE_HOLDOUT_BATCH_SIZE);
-    const batchSources = batchPassages.map((p) => p.source);
 
-    const stdPrompt = buildSectionedBatchPrompt(batchPassages, 'standard');
-    const conPrompt = buildSectionedBatchPrompt(batchPassages, 'concise');
-
-    const stdRaw = await callChatCompletion({
-      ...sharedCandidateConfig,
-      ...stdPrompt,
+    const stdBatch = await runTier2CandidateBatch({
+      batchPassages,
+      style: 'standard',
+      candidateConfig: sharedCandidateConfig,
+      tq,
     });
-    const conRaw = await callChatCompletion({
-      ...sharedCandidateConfig,
-      ...conPrompt,
+    const conBatch = await runTier2CandidateBatch({
+      batchPassages,
+      style: 'concise',
+      candidateConfig: sharedCandidateConfig,
+      tq,
     });
 
-    const stdParsed = parseProductionMultiSectionOutput(stdRaw, batchPassages.length, tq);
-    const conParsed = parseProductionMultiSectionOutput(conRaw, batchPassages.length, tq);
-
-    for (const [styleName, parsedBundle] of [
-      ['standard', stdParsed],
-      ['concise', conParsed],
-    ]) {
-      const firstEntry = Object.values(parsedBundle.parsedEntries)[0];
-      const batchRes = tq.detectBatchStructuralIssues({
-        sources: batchSources,
-        translations: batchPassages.map((_, idx) => parsedBundle.parsedEntries[idx]?.text ?? ''),
-        alignmentSource: firstEntry?.alignmentSource ?? 'section_marker',
-        ...(parsedBundle.lateDuplicateIndices.size > 0
-          ? { lateDuplicateIndices: parsedBundle.lateDuplicateIndices }
-          : {}),
-      });
+    for (const batchRun of [stdBatch, conBatch]) {
+      if (batchRun.truncated) {
+        truncatedBatches += 1;
+      }
       batchStructuralIssues.push({
         batchStart: start,
-        style: styleName,
-        hasBlockingMismatch: batchRes.hasBlockingMismatch,
-        missingIndices: batchRes.missingIndices,
-        duplicateConflictedIndices: batchRes.duplicateConflictedIndices,
-        suspectedSwapOrDuplicateIndices: batchRes.suspectedSwapOrDuplicateIndices,
+        style: batchRun.style,
+        finishReason: batchRun.finishReason,
+        truncated: batchRun.truncated,
+        hasBlockingMismatch: batchRun.batchStructural.hasBlockingMismatch || batchRun.truncated,
+        missingIndices: batchRun.batchStructural.missingIndices,
+        duplicateConflictedIndices: batchRun.batchStructural.duplicateConflictedIndices,
+        suspectedSwapOrDuplicateIndices: batchRun.batchStructural.suspectedSwapOrDuplicateIndices,
       });
     }
 
     for (let idx = 0; idx < batchPassages.length; idx += 1) {
       const passage = batchPassages[idx];
-      const stdEntry = stdParsed.parsedEntries[idx];
-      const conEntry = conParsed.parsedEntries[idx];
-
-      const stdEval = tq.evaluateSectionAcceptance({
-        sourceText: passage.source,
-        translationText: stdEntry?.text ?? '',
-        expectedCount: batchPassages.length,
-        style: 'standard',
-        ...(stdEntry ? { alignmentSource: stdEntry.alignmentSource } : {}),
-        ...(stdEntry?.lateDuplicateConflict ? { lateDuplicateConflict: true } : {}),
-        confirmedTerms: passage.terminology,
-      });
-      const conEval = tq.evaluateSectionAcceptance({
-        sourceText: passage.source,
-        translationText: conEntry?.text ?? '',
-        expectedCount: batchPassages.length,
-        style: 'concise',
-        ...(conEntry ? { alignmentSource: conEntry.alignmentSource } : {}),
-        ...(conEntry?.lateDuplicateConflict ? { lateDuplicateConflict: true } : {}),
-        confirmedTerms: passage.terminology,
-      });
+      const stdSection = stdBatch.sectionEvaluations[idx];
+      const conSection = conBatch.sectionEvaluations[idx];
+      const stdEntry = stdSection.entry;
+      const conEntry = conSection.entry;
+      const stdEval = stdSection.evaluation;
+      const conEval = conSection.evaluation;
 
       const stdValidId = Boolean(
         stdEntry &&
@@ -1353,13 +1539,22 @@ async function evaluateLiveTier2(corpus, tq) {
           ['concise', conEntry, conValidId],
         ]) {
           const judgePrompt = buildJudgePrompt(passage, styleName, entry?.text ?? '');
-          const judgeRaw = await callChatCompletion({
+          const judgeCompletion = await callChatCompletion({
             baseUrl: judgeBaseUrl,
             apiKey: judgeApiKey,
             model: judgeModel,
             temperature: 0,
             ...judgePrompt,
           });
+          if (isTruncatedFinishReason(judgeCompletion.finishReason)) {
+            styleMetrics[styleName].invalidJudgeResponses += 1;
+            judgeVerdicts[styleName] = {
+              valid: false,
+              error: `Judge response truncated with finish_reason='${judgeCompletion.finishReason}'.`,
+            };
+            continue;
+          }
+          const judgeRaw = judgeCompletion.content;
           let parsedJson = null;
           let parseErr = null;
           try {
@@ -1406,6 +1601,8 @@ async function evaluateLiveTier2(corpus, tq) {
         factDensityException: Boolean(passage.factDensityException),
         standard: {
           alignmentSource: stdEntry?.alignmentSource ?? null,
+          finishReason: stdBatch.finishReason,
+          truncated: stdBatch.truncated,
           validId: stdValidId,
           accepted: stdEval.accepted,
           tier: stdEval.tier,
@@ -1414,6 +1611,8 @@ async function evaluateLiveTier2(corpus, tq) {
         },
         concise: {
           alignmentSource: conEntry?.alignmentSource ?? null,
+          finishReason: conBatch.finishReason,
+          truncated: conBatch.truncated,
           validId: conValidId,
           accepted: conEval.accepted,
           tier: conEval.tier,
@@ -1448,6 +1647,7 @@ async function evaluateLiveTier2(corpus, tq) {
   const judgeVerificationComplete =
     differentFamilyJudgeEligible && totalInvalidJudgeResponses === 0;
   const deterministicAndCompressionOk =
+    truncatedBatches === 0 &&
     conciseFallbackRate <= LIVE_CONCISE_FALLBACK_MAX_RATE &&
     compressionFailures === 0 &&
     batchStructuralIssues.every((b) => !b.hasBlockingMismatch);
@@ -1475,6 +1675,8 @@ async function evaluateLiveTier2(corpus, tq) {
     partition: 'holdoutPassages',
     holdoutPassageCount: total,
     sameConfigBothStyles: true,
+    productionPromptSource: 'src/llm/prompts.ts#buildSectionedBatchMessages',
+    truncatedBatches,
     candidate: {
       model: benchModel,
       family: candidateFamily,
@@ -1522,7 +1724,7 @@ function buildBenchmarkMarkdown(tier1, tier2) {
   lines.push('');
   lines.push(`- **Corpus Version**: \`${tier1.corpusVersion}\` (frozen \`${tier1.frozenAt}\`)`);
   lines.push(
-    '- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts) + [stream-parser.ts](../../src/shared/utils/stream-parser.ts)',
+    '- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts) + [stream-parser.ts](../../src/shared/utils/stream-parser.ts) + [prompts.ts](../../src/llm/prompts.ts)',
   );
   lines.push(
     '- **Corpus File**: [corpus.json](../../benchmarks/translation-quality/corpus.json)',
@@ -1607,14 +1809,21 @@ function buildBenchmarkMarkdown(tier1, tier2) {
   lines.push('');
   const sem = tier1.structuralEncodingMatrix;
   lines.push(
-    `- **Matrix Status**: **${sem.passed ? 'PASS' : 'FAIL'}** (${sem.passedCases} / ${sem.totalCases} raw-output cases passed; clean multi-section FP: ${sem.cleanAcceptedFalsePositives} / ${sem.cleanAcceptedSectionsEvaluated} sections)`,
+    `- **Matrix Status**: **${sem.passed ? 'PASS' : 'FAIL'}** (${sem.passedCases} / ${sem.totalCases} raw-output cases passed across both live \`stream_parser\` & RPC \`batch_detailed\` paths; clean multi-section FP: ${sem.cleanAcceptedFalsePositives} / ${sem.cleanAcceptedSectionsEvaluated} sections)`,
   );
   lines.push(
-    `- **Required Encodings Complete**: **${sem.requiredEncodingsComplete ? 'PASS' : 'FAIL'}** (\`${REQUIRED_STRUCTURAL_ENCODINGS.join('`, `')}\`)`,
+    `- **Explicit \`(encoding, scenario)\` Pair Matrix**: ${sem.passedPairCount} / ${sem.requiredPairCount} required pairs passed (**${sem.requiredPairsComplete ? 'PASS' : 'FAIL'}**${sem.missingPairs.length > 0 ? `, missing: ${sem.missingPairs.join(', ')}` : ''}${sem.failedPairs.length > 0 ? `, failed: ${sem.failedPairs.join(', ')}` : ''})`,
   );
+  lines.push('');
   lines.push(
-    `- **Required Scenarios Complete**: **${sem.requiredScenariosComplete ? 'PASS' : 'FAIL'}** (\`${REQUIRED_STRUCTURAL_SCENARIOS.join('`, `')}\`)`,
+    '| Required `(encoding, scenario)` Pair | Cases | Parser Path(s) | Status |',
   );
+  lines.push('|---|---:|---|---|');
+  for (const pairRow of sem.pairMatrix) {
+    lines.push(
+      `| \`${pairRow.encoding}\` × \`${pairRow.scenario}\` | ${pairRow.passedCaseCount}/${pairRow.caseCount} | ${pairRow.parserPaths.map((p) => `\`${p}\``).join(', ')} | **${pairRow.passed ? 'PASS' : 'FAIL'}** |`,
+    );
+  }
   lines.push('');
   lines.push(
     '| Case ID | Encoding | Scenario | Parser Path(s) | Parsed Source | Section Tiers | Emitted Codes | Status |',

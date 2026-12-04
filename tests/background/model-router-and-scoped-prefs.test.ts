@@ -37,11 +37,16 @@ import {
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
 import { resetDbForTest } from '../../src/storage/db';
 import { upsertUserGlossaryEntry } from '../../src/storage/glossary-repo';
-import { getPageScopedCachedTranslations } from '../../src/storage/page-state-repo';
+import {
+  commitBatchTranslationsAtomic,
+  getCacheEpochSnapshot,
+  getPageScopedCachedTranslations,
+} from '../../src/storage/page-state-repo';
 import { getGlobalUsageSummary } from '../../src/storage/usage-repo';
 import {
   loadPublicSettings,
   makePublicProviderFingerprint,
+  normalizeSitePreferenceKey,
   projectContentSettings,
   resetSettingsStoreForTest,
   resolveScopedReadingPreference,
@@ -1048,6 +1053,325 @@ describe('Phase 5 Wave 1 Part A — Service Routing, Coexisting styleBuckets, an
     );
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[1][0])).toBe('http://127.0.0.1:4100/v1/chat/completions');
+  });
+
+  it('isolates site preferences by exact origin across ports and fences content SET_SCOPED_PREFERENCE to ctx.origin (A2 F-001)', async () => {
+    expect(normalizeSitePreferenceKey('http://127.0.0.1:3001/doc')).toBe('http://127.0.0.1:3001');
+    expect(normalizeSitePreferenceKey('http://127.0.0.1:3002/doc')).toBe('http://127.0.0.1:3002');
+    expect(normalizeSitePreferenceKey('HTTPS://Docs.Example.COM:443/path')).toBe(
+      'https://docs.example.com',
+    );
+    expect(normalizeSitePreferenceKey('docs.example.com')).toBe('docs.example.com');
+    expect(normalizeSitePreferenceKey('127.0.0.1:3001')).toBe('');
+
+    const url3001 = 'http://127.0.0.1:3001/doc';
+    const url3002 = 'http://127.0.0.1:3002/doc';
+    const baseFp = makeProviderFingerprint(fastProvider);
+
+    await saveSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+      translationStyle: 'standard',
+    });
+
+    await recordActiveDocument(31, {
+      documentId: 'doc-3001',
+      url: url3001,
+    });
+    await recordActiveDocument(32, {
+      documentId: 'doc-3002',
+      url: url3002,
+    });
+
+    const scope3001 = makeContentScope(31, url3001, 'doc-3001');
+    const scope3002 = makeContentScope(32, url3002, 'doc-3002');
+
+    // Cross-port spoofing from :3001 attempting to overwrite :3002 MUST fail closed
+    const spoofUrlRes = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'site',
+        scopeKey: 'http://127.0.0.1:3002',
+        translationStyle: 'concise',
+      },
+      scope3001,
+    );
+    expect(spoofUrlRes.ok).toBe(false);
+
+    const spoofHostPortRes = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'site',
+        scopeKey: '127.0.0.1:3002',
+        translationStyle: 'concise',
+      },
+      scope3001,
+    );
+    expect(spoofHostPortRes.ok).toBe(false);
+
+    // Content calls passing bare hostname still bind strictly to ctx.origin
+    const set3001Res = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'site',
+        scopeKey: '127.0.0.1',
+        translationStyle: 'professional',
+      },
+      scope3001,
+    );
+    expect(set3001Res.ok).toBe(true);
+
+    const set3002Res = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'site',
+        scopeKey: '127.0.0.1',
+        translationStyle: 'concise',
+      },
+      scope3002,
+    );
+    expect(set3002Res.ok).toBe(true);
+
+    const pubAfterSets = await loadPublicSettings();
+    expect(pubAfterSets.sitePreferences?.['http://127.0.0.1:3001']?.translationStyle).toBe(
+      'professional',
+    );
+    expect(pubAfterSets.sitePreferences?.['http://127.0.0.1:3002']?.translationStyle).toBe(
+      'concise',
+    );
+    expect(resolveScopedReadingPreference(pubAfterSets, url3001).translationStyle).toBe(
+      'professional',
+    );
+    expect(resolveScopedReadingPreference(pubAfterSets, url3002).translationStyle).toBe('concise');
+
+    // In-flight commit for :3002 MUST NOT be blocked or mutated when :3001 changes
+    const gen3002Before = pubAfterSets.sitePreferenceGenerations?.['http://127.0.0.1:3002'] ?? 0;
+    const providerGenBefore = pubAfterSets.providerConfigGeneration ?? 0;
+
+    const prep3002 = await prepareBatchTranslation({
+      texts: ['Origin 3002 document paragraph stays concise.'],
+      pageUrl: url3002,
+      pageTitle: 'Port 3002 Doc',
+      provider: fastProvider,
+      translationStyle: 'concise',
+      bypassCache: false,
+    });
+    expect(prep3002?.rejectedCode).toBeUndefined();
+
+    // Mutate :3001 while :3002 is in flight
+    const mutate3001Res = await handleSettingsMessage(
+      {
+        type: 'SET_SCOPED_PREFERENCE',
+        scope: 'site',
+        scopeKey: 'http://127.0.0.1:3001',
+        translationStyle: 'faithful',
+      },
+      scope3001,
+    );
+    expect(mutate3001Res.ok).toBe(true);
+
+    const commit3002Ok = await commitBatchCache({
+      pageUrl: url3002,
+      pageTitle: 'Port 3002 Doc',
+      provider: fastProvider,
+      translationStyle: 'concise',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: 'Origin 3002 document paragraph stays concise.',
+          translation: '端口 3002 文档在 3001 变更后仍成功写入缓存。',
+          resolvedIdentity: {
+            effectiveStyle: 'concise',
+            providerFingerprint: baseFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prep3002!.epochSnap,
+      startGlossaryRevision: prep3002!.glossaryRevision,
+    });
+    expect(commit3002Ok).toBe(true);
+
+    const pubAfter3001Mutate = await loadPublicSettings();
+    expect(pubAfter3001Mutate.sitePreferenceGenerations?.['http://127.0.0.1:3002']).toBe(
+      gen3002Before,
+    );
+    expect(pubAfter3001Mutate.providerConfigGeneration).toBe(providerGenBefore);
+    expect(resolveScopedReadingPreference(pubAfter3001Mutate, url3002).translationStyle).toBe(
+      'concise',
+    );
+    expect(resolveScopedReadingPreference(pubAfter3001Mutate, url3001).translationStyle).toBe(
+      'faithful',
+    );
+  });
+
+  it('increments persisted scoped preference generations on delete + recreate without bumping providerConfigGeneration and rejects stale commits inside IDB transaction (A2 F-001)', async () => {
+    await saveSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+      translationStyle: 'standard',
+    });
+
+    const baseFp = makeProviderFingerprint(fastProvider);
+    const siteOrigin = 'http://127.0.0.1:3001';
+    const sitePageUrl = `${siteOrigin}/shared-doc`;
+    const articlePageUrl = `${siteOrigin}/article-only`;
+
+    const initialPub = await loadPublicSettings();
+    const initialProviderConfigGen = initialPub.providerConfigGeneration ?? 0;
+
+    // 1. Site scope: set -> prepare -> delete -> recreate identical value -> commitBatchCache & IDB atomic reject!
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: siteOrigin,
+      translationStyle: 'concise',
+    });
+    const pubSiteSet = await loadPublicSettings();
+    const siteGen1 = pubSiteSet.sitePreferenceGenerations?.[siteOrigin] ?? 0;
+    expect(siteGen1).toBeGreaterThanOrEqual(1);
+    expect(pubSiteSet.providerConfigGeneration).toBe(initialProviderConfigGen);
+
+    const prepSiteBeforeDelete = await prepareBatchTranslation({
+      texts: ['Site paragraph before delete+recreate.'],
+      pageUrl: sitePageUrl,
+      pageTitle: 'Site Doc',
+      provider: fastProvider,
+      translationStyle: 'concise',
+      bypassCache: false,
+    });
+    const rawSnapSite = await getCacheEpochSnapshot(sitePageUrl, 'concise');
+
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: siteOrigin,
+      clear: true,
+    });
+    const pubSiteDeleted = await loadPublicSettings();
+    const siteGenDeleted = pubSiteDeleted.sitePreferenceGenerations?.[siteOrigin] ?? 0;
+    expect(siteGenDeleted).toBeGreaterThan(siteGen1);
+    expect(pubSiteDeleted.providerConfigGeneration).toBe(initialProviderConfigGen);
+
+    await setScopedPreference({
+      scope: 'site',
+      scopeKey: siteOrigin,
+      translationStyle: 'concise',
+    });
+    const pubSiteRecreated = await loadPublicSettings();
+    const siteGenRecreated = pubSiteRecreated.sitePreferenceGenerations?.[siteOrigin] ?? 0;
+    expect(siteGenRecreated).toBeGreaterThan(siteGenDeleted);
+    expect(pubSiteRecreated.providerConfigGeneration).toBe(initialProviderConfigGen);
+
+    // Reload after resetting in-memory store to confirm generations persisted in storage.local
+    await resetSettingsStoreForTest();
+    const reloadedPub = await loadPublicSettings();
+    expect(reloadedPub.sitePreferenceGenerations?.[siteOrigin]).toBe(siteGenRecreated);
+
+    const staleSiteCommit = await commitBatchCache({
+      pageUrl: sitePageUrl,
+      pageTitle: 'Site Doc',
+      provider: fastProvider,
+      translationStyle: 'concise',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: 'Site paragraph before delete+recreate.',
+          translation: '删除重建前的陈旧站点译文不应入库。',
+          resolvedIdentity: {
+            effectiveStyle: 'concise',
+            providerFingerprint: baseFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepSiteBeforeDelete!.epochSnap,
+      startGlossaryRevision: prepSiteBeforeDelete!.glossaryRevision,
+    });
+    expect(staleSiteCommit).toBe(false);
+
+    const atomicSiteRes = await commitBatchTranslationsAtomic({
+      pageUrl: sitePageUrl,
+      pageTitle: 'Site Doc',
+      provider: { ...fastProvider, translationStyle: 'concise' },
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: 'Site paragraph before delete+recreate.',
+          translation: '底层 IDB 事务也必须拦截删除重建前的站点提交。',
+        },
+      ],
+      bypassCache: false,
+      startGlobalClearVersion: rawSnapSite.startGlobalClearVersion,
+      startNextEpoch: rawSnapSite.startNextEpoch,
+      startPageEpoch: rawSnapSite.startPageEpoch,
+      startStyleEpoch: rawSnapSite.startStyleEpoch,
+      expectedSitePreferenceKey: rawSnapSite.startSitePreferenceKey,
+      expectedSitePreferenceGeneration: rawSnapSite.startSitePreferenceGeneration,
+    });
+    expect(atomicSiteRes.committed).toBe(false);
+
+    // 2. Article scope: set -> prepare -> delete -> recreate identical value -> reject!
+    await setScopedPreference({
+      scope: 'article',
+      scopeKey: articlePageUrl,
+      translationStyle: 'faithful',
+    });
+    const pubArtSet = await loadPublicSettings();
+    const artGen1 = pubArtSet.articlePreferenceGenerations?.[articlePageUrl] ?? 0;
+    expect(artGen1).toBeGreaterThanOrEqual(1);
+    expect(pubArtSet.providerConfigGeneration).toBe(initialProviderConfigGen);
+
+    const prepArtBeforeDelete = await prepareBatchTranslation({
+      texts: ['Article paragraph before delete+recreate.'],
+      pageUrl: articlePageUrl,
+      pageTitle: 'Article Doc',
+      provider: fastProvider,
+      translationStyle: 'faithful',
+      bypassCache: false,
+    });
+
+    await setScopedPreference({
+      scope: 'article',
+      scopeKey: articlePageUrl,
+      clear: true,
+    });
+    const pubArtDeleted = await loadPublicSettings();
+    const artGenDeleted = pubArtDeleted.articlePreferenceGenerations?.[articlePageUrl] ?? 0;
+    expect(artGenDeleted).toBeGreaterThan(artGen1);
+
+    await setScopedPreference({
+      scope: 'article',
+      scopeKey: articlePageUrl,
+      translationStyle: 'faithful',
+    });
+    const pubArtRecreated = await loadPublicSettings();
+    const artGenRecreated = pubArtRecreated.articlePreferenceGenerations?.[articlePageUrl] ?? 0;
+    expect(artGenRecreated).toBeGreaterThan(artGenDeleted);
+    expect(pubArtRecreated.providerConfigGeneration).toBe(initialProviderConfigGen);
+
+    const staleArtCommit = await commitBatchCache({
+      pageUrl: articlePageUrl,
+      pageTitle: 'Article Doc',
+      provider: fastProvider,
+      translationStyle: 'faithful',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: 'Article paragraph before delete+recreate.',
+          translation: '删除重建前的陈旧文章译文不应入库。',
+          resolvedIdentity: {
+            effectiveStyle: 'faithful',
+            providerFingerprint: baseFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prepArtBeforeDelete!.epochSnap,
+      startGlossaryRevision: prepArtBeforeDelete!.glossaryRevision,
+    });
+    expect(staleArtCommit).toBe(false);
   });
 });
 

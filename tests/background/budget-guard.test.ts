@@ -12,6 +12,7 @@ import {
 } from '../../src/background/budget-guard';
 import { persistUsage } from '../../src/background/usage-accounting';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
+import { attachStreamPort } from '../../src/background/stream-handler';
 import { resetDnrStateForTest } from '../../src/background/dnr';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
@@ -26,7 +27,8 @@ import {
   type CostBudgetConfig,
   type ProviderConfig,
 } from '../../src/shared/types/settings';
-import type { BudgetStatusSnapshot } from '../../src/shared/types/usage';
+import type { StreamEvent } from '../../src/shared/types/messages';
+import type { BudgetStatusSnapshot, UsageLogEntry } from '../../src/shared/types/usage';
 import {
   calculateWorstCaseUsageCostUsd,
   estimateConservativePromptTokensUpperBound,
@@ -1395,5 +1397,342 @@ describe('budget-guard atomic reservations, reconciliation, and policy enforceme
       'priced',
     );
     expect(snapAfterAbortedLifecycle.activeReservationCount).toBe(0);
+  });
+
+  it('persists BOTH rejected attempt 0 and final attempt 1 linked by parentOperationId & retryAttempt, and reloads live costBudget/customModelPricing mid-backoff across TRANSLATE_BATCH RPC/stream and TEST_CONNECTION', async () => {
+    const provider = makeCloudPricedProvider();
+    const pageUrl = 'https://example.com/live-retry-e2e';
+    const db = await getDb();
+    await recordActiveDocument(7, { documentId: 'doc-bgt-1', url: pageUrl });
+    const contentSender = makeContentSender(pageUrl, 7, 'doc-bgt-1');
+
+    // 1. TRANSLATE_BATCH RPC via handleRuntimeMessage: 429 followed by 200 retry -> persists attempt 0 (rejected, retryAttempt: 0, partialOrFailed: true, unknownOutcome: false)
+    //    AND attempt 1 (succeeded, retryAttempt: 1, isRetry: true) sharing exact same parentOperationId, using updated customModelPricing!
+    await saveSettings({
+      primaryProvider: provider,
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 20_000,
+        dailyLimitUsd: 10,
+        hardBlockOnExceed: true,
+      }),
+      customModelPricing: {
+        [provider.model]: { inputPerMillionUsd: 2.5, outputPerMillionUsd: 10.0 },
+      },
+    });
+
+    const rpcRetryFetch = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        // Update customModelPricing during 429 backoff (Retry-After: 0)
+        await saveSettings({
+          customModelPricing: {
+            [provider.model]: { inputPerMillionUsd: 100.0, outputPerMillionUsd: 200.0 },
+          },
+        });
+        return new Response('rate limited', { status: 429, headers: { 'Retry-After': '0' } });
+      })
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '<<<P0>>>\n你好世界。\n' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', rpcRetryFetch);
+
+    const rpcRetryRes = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Hello world.'],
+        pageTitle: 'RPC Live Retry',
+        pageUrl,
+      },
+      contentSender,
+    );
+    expect(rpcRetryRes.ok).toBe(true);
+    expect(rpcRetryFetch).toHaveBeenCalledTimes(2);
+
+    const rpcLogs = (await db.getAll('usageLogs')) as UsageLogEntry[];
+    expect(rpcLogs).toHaveLength(2);
+    const rpcRejected = rpcLogs.find((l) => l.retryAttempt === 0)!;
+    const rpcSucceeded = rpcLogs.find((l) => l.retryAttempt === 1)!;
+    expect(rpcRejected).toBeDefined();
+    expect(rpcSucceeded).toBeDefined();
+    expect(rpcRejected.parentOperationId).toBeTruthy();
+    expect(rpcSucceeded.parentOperationId).toBe(rpcRejected.parentOperationId);
+    expect(rpcRejected.attemptId).not.toBe(rpcSucceeded.attemptId);
+    expect(rpcRejected.partialOrFailed).toBe(true);
+    expect(rpcRejected.unknownOutcome).toBe(false);
+    expect(rpcRejected.totalTokens).toBe(0);
+    expect(rpcSucceeded.isRetry).toBe(true);
+    expect(rpcSucceeded.totalTokens).toBe(15);
+    // Live customModelPricing updated mid-backoff: (10*100 + 5*200) / 1_000_000 = 0.002
+    expect(rpcSucceeded.estimatedCostUsd).toBeCloseTo(0.002, 10);
+
+    const snapAfterRpc = await getBudgetStatusSnapshot(
+      (await loadPublicSettings()).budgetConfig,
+      pageUrl,
+      'priced',
+    );
+    expect(snapAfterRpc.activeReservationCount).toBe(0);
+    expect(snapAfterRpc.dailySpentTokens).toBe(15);
+
+    // 2. TRANSLATE_BATCH stream via attachStreamPort: 429 followed by 200 retry -> persists BOTH linked attempts sharing parentOperationId
+    await db.clear('usageLogs');
+    await resetBudgetCounter('all');
+    await saveSettings({
+      primaryProvider: provider,
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 20_000,
+        dailyLimitUsd: 10,
+        hardBlockOnExceed: true,
+      }),
+      customModelPricing: {},
+    });
+
+    const encoder = new TextEncoder();
+    const streamRetryFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('rate limited', { status: 429, headers: { 'Retry-After': '0' } }),
+      )
+      .mockImplementationOnce(async () => {
+        const sse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  choices: [{ delta: { content: '<<<P0>>>\n流式你好世界。\n' }, finish_reason: 'stop' }],
+                  usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
+                })}\n\n`,
+              ),
+            );
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      });
+    vi.stubGlobal('fetch', streamRetryFetch);
+
+    const postedEvents: StreamEvent[] = [];
+    const messageListeners: Array<(msg: unknown) => void> = [];
+    const mockPort = {
+      name: 'luminaread-stream',
+      sender: contentSender,
+      postMessage: vi.fn((ev: StreamEvent) => {
+        postedEvents.push(ev);
+      }),
+      onMessage: { addListener: (fn: (msg: unknown) => void) => messageListeners.push(fn) },
+      onDisconnect: { addListener: vi.fn() },
+      disconnect: vi.fn(),
+    } as unknown as chrome.runtime.Port;
+
+    attachStreamPort(mockPort);
+    for (const listener of messageListeners) {
+      listener({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Hello stream retry.'],
+        pageTitle: 'Live Retry Page',
+        pageUrl,
+      });
+    }
+
+    await vi.waitFor(() => {
+      expect(postedEvents.some((e) => e.type === 'DONE')).toBe(true);
+    });
+    expect(streamRetryFetch).toHaveBeenCalledTimes(2);
+
+    const streamLogs = (await db.getAll('usageLogs')) as UsageLogEntry[];
+    expect(streamLogs).toHaveLength(2);
+    const streamAttempt0 = streamLogs.find((l) => l.retryAttempt === 0)!;
+    const streamAttempt1 = streamLogs.find((l) => l.retryAttempt === 1)!;
+    expect(streamAttempt0).toBeDefined();
+    expect(streamAttempt1).toBeDefined();
+    expect(streamAttempt0.parentOperationId).toBeTruthy();
+    expect(streamAttempt1.parentOperationId).toBe(streamAttempt0.parentOperationId);
+    expect(streamAttempt0.attemptId).not.toBe(streamAttempt1.attemptId);
+    expect(streamAttempt0.partialOrFailed).toBe(true);
+    expect(streamAttempt0.unknownOutcome).toBe(false);
+    expect(streamAttempt0.totalTokens).toBe(0);
+    expect(streamAttempt1.isRetry).toBe(true);
+    expect(streamAttempt1.totalTokens).toBe(30);
+
+    // 3. Lowering costBudget during 429 backoff causes retry admission to fail with BUDGET_EXCEEDED and prevents 2nd HTTP fetch
+    await db.clear('usageLogs');
+    await resetBudgetCounter('all');
+    await saveSettings({
+      primaryProvider: provider,
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 20_000,
+        dailyLimitUsd: 10,
+        hardBlockOnExceed: true,
+      }),
+    });
+
+    let resolveFirst429Fetch!: () => void;
+    const first429FetchDispatched = new Promise<void>((resolve) => {
+      resolveFirst429Fetch = resolve;
+    });
+    const lowerBudgetOnBackoffFetch = vi.fn().mockImplementationOnce(async () => {
+      resolveFirst429Fetch();
+      return new Response('rate limited', { status: 429, headers: { 'Retry-After': '0.15' } });
+    });
+    vi.stubGlobal('fetch', lowerBudgetOnBackoffFetch);
+
+    const rpcPromise = handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Hello lowered budget.'],
+        pageTitle: 'Lowered Budget Mid-Backoff',
+        pageUrl,
+      },
+      contentSender,
+    );
+
+    // Lower hard token budget deterministically after 1st fetch returns 429 and before Retry-After elapses
+    await first429FetchDispatched;
+    await saveSettings({
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 1,
+        hardBlockOnExceed: true,
+      }),
+    });
+
+    const rpcBlocked = await rpcPromise;
+    expect(rpcBlocked).toMatchObject({
+      ok: false,
+      code: 'BUDGET_EXCEEDED',
+    });
+    expect(lowerBudgetOnBackoffFetch).toHaveBeenCalledTimes(1);
+
+    const blockedLogs = (await db.getAll('usageLogs')) as UsageLogEntry[];
+    expect(blockedLogs).toHaveLength(1);
+    expect(blockedLogs[0].retryAttempt).toBe(0);
+    expect(blockedLogs[0].partialOrFailed).toBe(true);
+    expect(blockedLogs[0].unknownOutcome).toBe(false);
+    expect(blockedLogs[0].totalTokens).toBe(0);
+
+    const snapAfterMidBackoffBlock = await getBudgetStatusSnapshot(
+      (await loadPublicSettings()).budgetConfig,
+      pageUrl,
+      'priced',
+    );
+    expect(snapAfterMidBackoffBlock.activeReservationCount).toBe(0);
+
+    // 4. OpenAI 422 stream_options fallback via attachStreamPort also reloads live costBudget before 2nd POST
+    resetStreamOptionsDowngradeCacheForTest();
+    await db.clear('usageLogs');
+    await resetBudgetCounter('all');
+    await saveSettings({
+      primaryProvider: provider,
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 20_000,
+        dailyLimitUsd: 10,
+        hardBlockOnExceed: true,
+      }),
+    });
+
+    const fallbackBlockedFetch = vi.fn().mockImplementationOnce(async () => {
+      await saveSettings({
+        budgetConfig: makeConfig({
+          dailyLimitTokens: 1,
+          hardBlockOnExceed: true,
+        }),
+      });
+      return new Response('unknown parameter: stream_options', { status: 422 });
+    });
+    vi.stubGlobal('fetch', fallbackBlockedFetch);
+
+    const fallbackEvents: StreamEvent[] = [];
+    const fallbackListeners: Array<(msg: unknown) => void> = [];
+    const fallbackPort = {
+      name: 'luminaread-stream',
+      sender: contentSender,
+      postMessage: vi.fn((ev: StreamEvent) => {
+        fallbackEvents.push(ev);
+      }),
+      onMessage: { addListener: (fn: (msg: unknown) => void) => fallbackListeners.push(fn) },
+      onDisconnect: { addListener: vi.fn() },
+      disconnect: vi.fn(),
+    } as unknown as chrome.runtime.Port;
+
+    attachStreamPort(fallbackPort);
+    for (const listener of fallbackListeners) {
+      listener({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Hello stream fallback.'],
+        pageTitle: 'Stream Fallback Budget Block',
+        pageUrl,
+      });
+    }
+
+    await vi.waitFor(() => {
+      expect(fallbackEvents.some((e) => e.type === 'ERROR')).toBe(true);
+    });
+    expect(fallbackEvents.find((e) => e.type === 'ERROR')).toMatchObject({
+      type: 'ERROR',
+      code: 'BUDGET_EXCEEDED',
+    });
+    expect(fallbackBlockedFetch).toHaveBeenCalledTimes(1);
+
+    const fallbackLogs = (await db.getAll('usageLogs')) as UsageLogEntry[];
+    expect(fallbackLogs).toHaveLength(1);
+    expect(fallbackLogs[0].retryAttempt).toBe(0);
+    expect(fallbackLogs[0].partialOrFailed).toBe(true);
+    expect(fallbackLogs[0].unknownOutcome).toBe(false);
+    const snapAfterFallbackBlock = await getBudgetStatusSnapshot(
+      (await loadPublicSettings()).budgetConfig,
+      pageUrl,
+      'priced',
+    );
+    expect(snapAfterFallbackBlock.activeReservationCount).toBe(0);
+
+    // 5. TEST_CONNECTION propagates parentOperationId & retryAttempt: 0 and enforces INV-6 (no auto-retry on 504 unknown_outcome)
+    await db.clear('usageLogs');
+    await resetBudgetCounter('all');
+    await saveSettings({
+      primaryProvider: provider,
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 10_000,
+        hardBlockOnExceed: true,
+      }),
+    });
+
+    const testDiagFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(new Response('gateway timeout', { status: 504 }));
+    vi.stubGlobal('fetch', testDiagFetch);
+
+    const diagOk = await handleRuntimeMessage({ type: 'TEST_CONNECTION', provider }, studySender);
+    expect(diagOk.ok).toBe(true);
+    const diag504 = await handleRuntimeMessage({ type: 'TEST_CONNECTION', provider }, studySender);
+    expect(diag504).toMatchObject({ ok: false, code: 'PROVIDER_ERROR' });
+    // INV-6: 504 never auto-retries (only 1 fetch per TEST_CONNECTION call = 2 total)
+    expect(testDiagFetch).toHaveBeenCalledTimes(2);
+
+    const diagLogs = (await db.getAll('usageLogs')) as UsageLogEntry[];
+    expect(diagLogs).toHaveLength(2);
+    const diagOkLog = diagLogs.find((l) => !l.partialOrFailed)!;
+    const diag504Log = diagLogs.find((l) => l.partialOrFailed === true)!;
+    expect(diagOkLog.parentOperationId).toBe(diagOkLog.attemptId);
+    expect(diagOkLog.retryAttempt).toBe(0);
+    expect(diag504Log.parentOperationId).toBe(diag504Log.attemptId);
+    expect(diag504Log.retryAttempt).toBe(0);
+    expect(diag504Log.unknownOutcome).toBe(true);
   });
 });

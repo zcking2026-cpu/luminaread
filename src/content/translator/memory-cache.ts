@@ -1,3 +1,4 @@
+import { sendBgMessage } from '../../shared/messaging';
 import type {
   GlossaryDomain,
   GlossarySnapshot,
@@ -11,6 +12,7 @@ import {
   resolveEffectiveGlossaryForText,
   type TermPair,
 } from '../../shared/utils/glossary';
+import { normalizePageUrl } from '../../shared/utils/url';
 import { MAX_INFERRED_TERMS_SNAPSHOT } from '../../shared/validation/limits';
 import {
   MAX_PAGE_GLOSSARY_TERMS,
@@ -18,6 +20,21 @@ import {
 } from './types';
 
 export const MAX_MEMORY_CACHE_ENTRIES = 600;
+
+export interface InferredRevisionAdvanceEvent {
+  pageUrl: string;
+  navigationGeneration: number;
+  inferredRevision: number;
+}
+
+export type InferredRevisionAdvanceHandler = (
+  event: InferredRevisionAdvanceEvent,
+) => void | Promise<void>;
+
+export interface TranslationMemoryCacheOptions {
+  maxEntries?: number;
+  onInferredRevisionAdvance?: InferredRevisionAdvanceHandler;
+}
 
 export interface MemoryCacheGlossaryOptions {
   glossarySig?: string;
@@ -92,9 +109,37 @@ export class TranslationMemoryCache {
   private glossaryRevision = 0;
   private inferredRevision = 0;
   private userGlossaryEntries: UserGlossaryEntry[] = [];
+  private boundPageUrl = '';
+  private boundNavigationGeneration = 0;
+  private onInferredRevisionAdvance?: InferredRevisionAdvanceHandler;
+  private lastInferredSyncPromise: Promise<void> | null = null;
 
-  constructor(maxEntries: number = MAX_MEMORY_CACHE_ENTRIES) {
-    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  constructor(maxEntriesOrOptions: number | TranslationMemoryCacheOptions = MAX_MEMORY_CACHE_ENTRIES) {
+    if (typeof maxEntriesOrOptions === 'number') {
+      this.maxEntries = Math.max(1, Math.floor(maxEntriesOrOptions));
+    } else {
+      const requestedMax = maxEntriesOrOptions.maxEntries ?? MAX_MEMORY_CACHE_ENTRIES;
+      this.maxEntries = Math.max(1, Math.floor(requestedMax));
+      this.onInferredRevisionAdvance = maxEntriesOrOptions.onInferredRevisionAdvance;
+    }
+  }
+
+  setDocumentContext(pageUrl: string, navigationGeneration: number): void {
+    this.boundPageUrl = pageUrl ? normalizePageUrl(pageUrl) : '';
+    this.boundNavigationGeneration =
+      Number.isInteger(navigationGeneration) && navigationGeneration >= 0
+        ? navigationGeneration
+        : 0;
+  }
+
+  setOnInferredRevisionAdvance(handler?: InferredRevisionAdvanceHandler): void {
+    this.onInferredRevisionAdvance = handler;
+  }
+
+  async waitForInferredSync(): Promise<void> {
+    if (this.lastInferredSyncPromise) {
+      await this.lastInferredSyncPromise;
+    }
   }
 
   getGeneration(): number {
@@ -278,6 +323,7 @@ export class TranslationMemoryCache {
     this.cache.clear();
     this.pageGlossary.clear();
     this.inferredRevision = 0;
+    this.boundNavigationGeneration = 0;
     return this.cacheGeneration;
   }
 
@@ -296,8 +342,41 @@ export class TranslationMemoryCache {
         if (this.pageGlossary.size >= MAX_PAGE_GLOSSARY_TERMS) break;
       }
     }
-    if (added) {
-      this.inferredRevision += 1;
+    if (!added) return;
+
+    this.inferredRevision += 1;
+    const rawPageUrl =
+      this.boundPageUrl || (typeof window !== 'undefined' ? window.location?.href ?? '' : '');
+    const normalizedPageUrl = rawPageUrl ? normalizePageUrl(rawPageUrl) : '';
+    const event: InferredRevisionAdvanceEvent = {
+      pageUrl: normalizedPageUrl,
+      navigationGeneration: this.boundNavigationGeneration,
+      inferredRevision: this.inferredRevision,
+    };
+
+    if (this.onInferredRevisionAdvance) {
+      try {
+        void Promise.resolve(this.onInferredRevisionAdvance(event)).catch(() => {});
+      } catch {
+        // Best-effort hook notification
+      }
+    }
+
+    if (
+      normalizedPageUrl &&
+      /^https?:\/\//i.test(normalizedPageUrl) &&
+      typeof chrome !== 'undefined' &&
+      typeof chrome.runtime?.sendMessage === 'function'
+    ) {
+      this.lastInferredSyncPromise = sendBgMessage({
+        type: 'SYNC_INFERRED_REVISION',
+        pageUrl: event.pageUrl,
+        navigationGeneration: event.navigationGeneration,
+        inferredRevision: event.inferredRevision,
+      }).then(
+        () => undefined,
+        () => undefined,
+      );
     }
   }
 }

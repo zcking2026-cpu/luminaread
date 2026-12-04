@@ -352,6 +352,38 @@ export function isLocalOrPrivateHostname(hostname: string): boolean {
   return false;
 }
 
+const PRIVATE_EXPORT_DNS_LABELS = [
+  'home.arpa',
+  'local',
+  'localhost',
+  'internal',
+  'lan',
+  'home',
+  'corp',
+  'intranet',
+  'localdomain',
+  'private',
+] as const;
+
+/**
+ * Classifies single-label intranet hostnames (e.g. `intranet`, `wiki`) and
+ * local-only/private DNS suffixes (e.g. `home.arpa`, `.local`, `.internal`)
+ * for export redaction without changing transport SSRF/cleartext rules.
+ */
+export function isPrivateOrIntranetDnsHostname(hostname: string): boolean {
+  const host = normalizeHostnameInput(hostname);
+  if (!host) return true;
+  if (isLocalOrPrivateHostname(host) || isBlockedMetadataOrUnspecifiedHost(host)) {
+    return true;
+  }
+  if (!host.includes(':') && !host.includes('.')) {
+    return true;
+  }
+  return PRIVATE_EXPORT_DNS_LABELS.some(
+    (label) => host === label || host.endsWith(`.${label}`),
+  );
+}
+
 function hasDecodedPathTraversalOrBackslash(pathname: string): boolean {
   if (pathname.includes('\\') || pathname.includes('..')) {
     return true;

@@ -27,10 +27,13 @@ import {
 import { getDb } from '../storage/db';
 import { getGlossarySnapshotForPage } from '../storage/glossary-repo';
 import {
+  SCOPED_PREFERENCE_META_KEY,
   makePublicProviderFingerprint,
   normalizeArticlePreferenceKey,
   normalizeSitePreferenceKey,
+  resolveMatchedSitePreference,
   runSerializedProfileOp,
+  type ScopedPreferenceMetaRecord,
 } from '../storage/settings-store';
 import {
   type CacheEpochSnapshot,
@@ -94,6 +97,24 @@ export function resetInferredRevisionRegistryForTest(): void {
   inferredRevisionRegistry.clear();
 }
 
+export function syncObservedInferredRevision(params: {
+  senderDocKey?: string;
+  pageUrl: string;
+  navigationGeneration: number;
+  inferredRevision: number;
+}): ObservedDocRevisions {
+  const revKey = makeRevisionRegistryKey(
+    params.senderDocKey,
+    params.pageUrl,
+    params.navigationGeneration,
+  );
+  const prev = getObservedDocRevisions(revKey);
+  return recordObservedDocRevisions(revKey, {
+    inferredRevision: Math.max(prev?.inferredRevision ?? 0, params.inferredRevision),
+    glossaryRevision: prev?.glossaryRevision ?? 0,
+  });
+}
+
 function makeRevisionRegistryKey(
   senderDocKey: string | undefined,
   pageUrl: string,
@@ -139,6 +160,8 @@ interface ResolvedPageStyleBinding {
   style: TranslationStyle;
   styleScope: 'article' | 'site' | 'global';
   updatedAt: number;
+  siteKey: string;
+  articleKey: string;
 }
 
 function resolvePageStyleBinding(
@@ -152,28 +175,42 @@ function resolvePageStyleBinding(
   pageUrl?: string,
 ): ResolvedPageStyleBinding {
   const globalStyle = normalizeTranslationStyle(settings.translationStyle);
-  if (settings.persistScopedPreferences === false || !pageUrl) {
-    return { style: globalStyle, styleScope: 'global', updatedAt: 0 };
+  if (!pageUrl) {
+    return {
+      style: globalStyle,
+      styleScope: 'global',
+      updatedAt: 0,
+      siteKey: '',
+      articleKey: '',
+    };
   }
   const articleKey = normalizeArticlePreferenceKey(pageUrl);
+  const matchedSite = resolveMatchedSitePreference(settings.sitePreferences, pageUrl);
+  const siteKey = matchedSite?.key ?? normalizeSitePreferenceKey(pageUrl);
+
+  if (settings.persistScopedPreferences === false) {
+    return { style: globalStyle, styleScope: 'global', updatedAt: 0, siteKey, articleKey };
+  }
   const articlePref = articleKey ? settings.articlePreferences?.[articleKey] : undefined;
   if (articlePref && isValidTranslationStyle(articlePref.translationStyle)) {
     return {
       style: articlePref.translationStyle,
       styleScope: 'article',
       updatedAt: articlePref.updatedAt ?? 0,
+      siteKey,
+      articleKey,
     };
   }
-  const siteKey = normalizeSitePreferenceKey(pageUrl);
-  const sitePref = siteKey ? settings.sitePreferences?.[siteKey] : undefined;
-  if (sitePref && isValidTranslationStyle(sitePref.translationStyle)) {
+  if (matchedSite && isValidTranslationStyle(matchedSite.pref.translationStyle)) {
     return {
-      style: sitePref.translationStyle,
+      style: matchedSite.pref.translationStyle,
       styleScope: 'site',
-      updatedAt: sitePref.updatedAt ?? 0,
+      updatedAt: matchedSite.pref.updatedAt ?? 0,
+      siteKey: matchedSite.key,
+      articleKey,
     };
   }
-  return { style: globalStyle, styleScope: 'global', updatedAt: 0 };
+  return { style: globalStyle, styleScope: 'global', updatedAt: 0, siteKey, articleKey };
 }
 
 function parseBaseFpFromProfileFingerprint(profileFp: string): string {
@@ -288,6 +325,8 @@ export async function putProviderScopedCacheEntries(
   options?: {
     startProfileGeneration?: number;
     expectedProviderConfigGeneration?: number;
+    expectedScopedPreferenceClearEpoch?: number;
+    expectedGlobalPreferenceGeneration?: number;
     startGlossaryRevision?: number;
     markupFormat?: TranslationMarkupFormat;
   },
@@ -317,6 +356,9 @@ export async function putProviderScopedCacheEntries(
   const store = tx.objectStore('translationCache');
 
   const meta = await metaStore.get('singleton');
+  const scopedMeta = (await metaStore.get(SCOPED_PREFERENCE_META_KEY)) as
+    | ScopedPreferenceMetaRecord
+    | undefined;
   const currentGlobalClearVersion = meta?.globalClearVersion ?? 0;
   if (currentGlobalClearVersion !== startGlobalClearVersion) {
     await tx.done;
@@ -327,6 +369,22 @@ export async function putProviderScopedCacheEntries(
     options?.expectedProviderConfigGeneration !== undefined &&
     meta?.activeProviderConfigGeneration !== undefined &&
     meta.activeProviderConfigGeneration !== options.expectedProviderConfigGeneration
+  ) {
+    await tx.done;
+    return false;
+  }
+
+  if (
+    options?.expectedScopedPreferenceClearEpoch !== undefined &&
+    (scopedMeta?.scopedPreferenceClearEpoch ?? 0) !== options.expectedScopedPreferenceClearEpoch
+  ) {
+    await tx.done;
+    return false;
+  }
+
+  if (
+    options?.expectedGlobalPreferenceGeneration !== undefined &&
+    (scopedMeta?.globalPreferenceGeneration ?? 0) !== options.expectedGlobalPreferenceGeneration
   ) {
     await tx.done;
     return false;
@@ -447,6 +505,8 @@ export async function prepareBatchTranslation(params: {
           style: normalizeTranslationStyle(params.translationStyle),
           styleScope: 'global',
           updatedAt: 0,
+          siteKey: params.pageUrl ? normalizeSitePreferenceKey(params.pageUrl) : '',
+          articleKey: params.pageUrl ? normalizeArticlePreferenceKey(params.pageUrl) : '',
         };
     const resolvedStyle: TranslationStyle = normalizeTranslationStyle(
       params.translationStyle ?? pageStyleBinding.style,
@@ -533,12 +593,15 @@ export async function prepareBatchTranslation(params: {
     const prevObserved = getObservedDocRevisions(revKey);
     const submittedInferredRev = params.inferredTermSnapshot?.inferredRevision;
     const submittedGlossaryRev = params.glossaryRevision;
+    const latestGlossaryRev = Math.max(
+      prevObserved?.glossaryRevision ?? 0,
+      glossaryMeta.glossaryRevision,
+    );
     const staleRevisionObserved = Boolean(
-      prevObserved &&
-        ((submittedInferredRev !== undefined &&
-          submittedInferredRev < prevObserved.inferredRevision) ||
-          (submittedGlossaryRev !== undefined &&
-            submittedGlossaryRev < prevObserved.glossaryRevision)),
+      (prevObserved &&
+        submittedInferredRev !== undefined &&
+        submittedInferredRev < prevObserved.inferredRevision) ||
+        (submittedGlossaryRev !== undefined && submittedGlossaryRev < latestGlossaryRev),
     );
     recordObservedDocRevisions(revKey, {
       inferredRevision: submittedInferredRev ?? 0,
@@ -552,6 +615,22 @@ export async function prepareBatchTranslation(params: {
             ? {
                 startProviderConfigGeneration: reconciled.activeProviderConfigGeneration,
                 startPreferenceGeneration: reconciled.activePreferenceGeneration,
+                startGlobalPreferenceGeneration: reconciled.activeGlobalPreferenceGeneration,
+                startScopedPreferenceClearEpoch: reconciled.activeScopedPreferenceClearEpoch,
+                ...(pageStyleBinding.siteKey
+                  ? {
+                      startSitePreferenceKey: pageStyleBinding.siteKey,
+                      startSitePreferenceGeneration:
+                        reconciled.sitePreferenceGenerations[pageStyleBinding.siteKey] ?? 0,
+                    }
+                  : {}),
+                ...(pageStyleBinding.articleKey
+                  ? {
+                      startArticlePreferenceKey: pageStyleBinding.articleKey,
+                      startArticlePreferenceGeneration:
+                        reconciled.articlePreferenceGenerations[pageStyleBinding.articleKey] ?? 0,
+                    }
+                  : {}),
               }
             : {}),
           startStyleScope: pageStyleBinding.styleScope,
@@ -569,7 +648,7 @@ export async function prepareBatchTranslation(params: {
     let hitKeys: string[] = [];
     let hitCount = 0;
 
-    if (!params.bypassCache) {
+    if (!params.bypassCache && !staleRevisionObserved) {
       const providerWithStyle: ProviderKeyInfo = {
         ...params.provider,
         translationStyle: resolvedStyle,
@@ -703,8 +782,47 @@ export async function commitBatchCache(params: {
       return false;
     }
 
+    if (
+      params.epochSnap!.startScopedPreferenceClearEpoch !== undefined &&
+      reconciled.activeScopedPreferenceClearEpoch !==
+        params.epochSnap!.startScopedPreferenceClearEpoch
+    ) {
+      return false;
+    }
+
+    if (
+      params.epochSnap!.startArticlePreferenceKey &&
+      params.epochSnap!.startArticlePreferenceGeneration !== undefined &&
+      (reconciled.articlePreferenceGenerations[params.epochSnap!.startArticlePreferenceKey] ??
+        0) !== params.epochSnap!.startArticlePreferenceGeneration
+    ) {
+      return false;
+    }
+
     const currentBinding = resolvePageStyleBinding(reconciled.settings, params.pageUrl);
     const startScope = params.epochSnap!.startStyleScope;
+    const isGlobalScoped = startScope !== 'article' && startScope !== 'site';
+
+    if (
+      startScope !== 'article' &&
+      params.epochSnap!.startSitePreferenceKey &&
+      params.epochSnap!.startSitePreferenceGeneration !== undefined &&
+      (currentBinding.siteKey !== params.epochSnap!.startSitePreferenceKey ||
+        (reconciled.sitePreferenceGenerations[params.epochSnap!.startSitePreferenceKey] ?? 0) !==
+          params.epochSnap!.startSitePreferenceGeneration)
+    ) {
+      return false;
+    }
+
+    if (
+      isGlobalScoped &&
+      params.epochSnap!.startGlobalPreferenceGeneration !== undefined &&
+      reconciled.activeGlobalPreferenceGeneration !==
+        params.epochSnap!.startGlobalPreferenceGeneration
+    ) {
+      return false;
+    }
+
     if (startScope === 'article' || startScope === 'site') {
       if (
         currentBinding.styleScope !== startScope ||
@@ -785,8 +903,6 @@ export async function commitBatchCache(params: {
       glossaryRevision: Math.max(effectiveGlossaryRevision ?? 0, submittedGlossaryRev ?? 0),
     });
 
-    const isGlobalScoped = startScope !== 'article' && startScope !== 'site';
-
     if (params.pageUrl) {
       const atomicRes = await commitBatchTranslationsAtomic({
         pageUrl: params.pageUrl,
@@ -805,6 +921,34 @@ export async function commitBatchCache(params: {
         ...(params.epochSnap!.startProviderConfigGeneration !== undefined
           ? {
               expectedProviderConfigGeneration: params.epochSnap!.startProviderConfigGeneration,
+            }
+          : {}),
+        ...(params.epochSnap!.startScopedPreferenceClearEpoch !== undefined
+          ? {
+              expectedScopedPreferenceClearEpoch:
+                params.epochSnap!.startScopedPreferenceClearEpoch,
+            }
+          : {}),
+        ...(isGlobalScoped && params.epochSnap!.startGlobalPreferenceGeneration !== undefined
+          ? {
+              expectedGlobalPreferenceGeneration:
+                params.epochSnap!.startGlobalPreferenceGeneration,
+            }
+          : {}),
+        ...(startScope !== 'article' &&
+        params.epochSnap!.startSitePreferenceKey &&
+        params.epochSnap!.startSitePreferenceGeneration !== undefined
+          ? {
+              expectedSitePreferenceKey: params.epochSnap!.startSitePreferenceKey,
+              expectedSitePreferenceGeneration: params.epochSnap!.startSitePreferenceGeneration,
+            }
+          : {}),
+        ...(params.epochSnap!.startArticlePreferenceKey &&
+        params.epochSnap!.startArticlePreferenceGeneration !== undefined
+          ? {
+              expectedArticlePreferenceKey: params.epochSnap!.startArticlePreferenceKey,
+              expectedArticlePreferenceGeneration:
+                params.epochSnap!.startArticlePreferenceGeneration,
             }
           : {}),
         startProviderFingerprint: params.epochSnap!.existingProviderFingerprint,
@@ -832,6 +976,18 @@ export async function commitBatchCache(params: {
           ...(params.epochSnap!.startProviderConfigGeneration !== undefined
             ? {
                 expectedProviderConfigGeneration: params.epochSnap!.startProviderConfigGeneration,
+              }
+            : {}),
+          ...(params.epochSnap!.startScopedPreferenceClearEpoch !== undefined
+            ? {
+                expectedScopedPreferenceClearEpoch:
+                  params.epochSnap!.startScopedPreferenceClearEpoch,
+              }
+            : {}),
+          ...(isGlobalScoped && params.epochSnap!.startGlobalPreferenceGeneration !== undefined
+            ? {
+                expectedGlobalPreferenceGeneration:
+                  params.epochSnap!.startGlobalPreferenceGeneration,
               }
             : {}),
           ...(effectiveGlossaryRevision !== undefined

@@ -88,6 +88,7 @@ export async function dispatchRuntimeRequest(
     case 'UPSERT_GLOSSARY_ENTRY':
     case 'DELETE_GLOSSARY_ENTRY':
     case 'GET_GLOSSARY_SNAPSHOT':
+    case 'SYNC_INFERRED_REVISION':
       return await handleGlossaryMessage(message, scope);
 
     case 'LIST_PAGE_REVISIONS':

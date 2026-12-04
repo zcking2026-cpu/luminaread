@@ -1,19 +1,246 @@
-import { describe, expect, it } from 'vitest';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
 import corpusJson from '../../benchmarks/translation-quality/corpus.json';
+import { buildSectionedBatchMessages } from '../../src/llm/prompts';
+import type { LlmMessage } from '../../src/llm/types';
 import type {
   AcceptanceTier,
   ConfirmedTermExpectation,
   QualityIssueCode,
   SectionAcceptancePermissions,
+  SectionAcceptanceResult,
   SectionAlignmentSource,
 } from '../../src/shared/types/quality';
+import type { TranslationStyle } from '../../src/shared/types/settings';
 import { stripSafeInlineMarkup } from '../../src/shared/utils/inline-markup';
+import {
+  finalizeSectionedTranslationDetailed,
+  parseBatchTranslationsDetailed,
+  SectionedTranslationStreamParser,
+  type DetailedBatchParseResult,
+  type ParsedSectionEntry,
+} from '../../src/shared/utils/stream-parser';
 import {
   detectBatchStructuralIssues,
   evaluateSectionAcceptance,
   extractFactAnchors,
   getAcceptancePermissions,
 } from '../../src/shared/validation/translation-quality';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+interface BenchmarkEncodingPair {
+  readonly encoding: string;
+  readonly scenario: string;
+}
+
+interface BenchmarkStructuralCaseResult {
+  readonly id: string;
+  readonly encoding: string;
+  readonly scenario: string;
+  readonly parserPathsExecuted: readonly string[];
+  readonly passed: boolean;
+  readonly observedParsedAlignmentSource: string | null;
+  readonly observedTiers: readonly AcceptanceTier[];
+  readonly emittedIssueCodes: readonly string[];
+  readonly failures: readonly string[];
+}
+
+interface BenchmarkStructuralMatrixResult {
+  readonly passed: boolean;
+  readonly totalCases: number;
+  readonly passedCases: number;
+  readonly cleanAcceptedSectionsEvaluated: number;
+  readonly cleanAcceptedFalsePositives: number;
+  readonly requiredPairCount: number;
+  readonly passedPairCount: number;
+  readonly requiredPairsComplete: boolean;
+  readonly missingPairs: readonly string[];
+  readonly failedPairs: readonly string[];
+  readonly cases: readonly BenchmarkStructuralCaseResult[];
+}
+
+interface Tier2HoldoutPassageLike {
+  readonly id: string;
+  readonly category: string;
+  readonly title: string;
+  readonly source: string;
+  readonly keyFacts: readonly string[];
+  readonly negationConditionalRelations: readonly string[];
+  readonly terminology: readonly ConfirmedTermExpectation[];
+  readonly factDensityException: boolean;
+  readonly maxConciseCompressionRatio?: number;
+}
+
+interface Tier2CandidateBatchResult {
+  readonly style: TranslationStyle;
+  readonly messages: readonly LlmMessage[];
+  readonly rawContent: string;
+  readonly finishReason: string;
+  readonly truncated: boolean;
+  readonly parsedEntries: DetailedBatchParseResult;
+  readonly lateDuplicateIndices: ReadonlySet<number>;
+  readonly batchStructural: ReturnType<typeof detectBatchStructuralIssues>;
+  readonly sectionEvaluations: ReadonlyArray<{
+    readonly index: number;
+    readonly passageId: string;
+    readonly entry: ParsedSectionEntry | null;
+    readonly evaluation: SectionAcceptanceResult;
+  }>;
+}
+
+interface Tier2LiveEvaluationResult {
+  readonly executed: boolean;
+  readonly status: 'PASS' | 'FAIL' | 'UNVERIFIED';
+  readonly passed: boolean;
+  readonly unverifiedReason: string | null;
+  readonly productionPromptSource: string;
+  readonly truncatedBatches: number;
+  readonly passages: ReadonlyArray<{
+    readonly id: string;
+    readonly standard: {
+      readonly finishReason: string;
+      readonly truncated: boolean;
+      readonly accepted: boolean;
+      readonly tier: AcceptanceTier;
+      readonly issues: readonly string[];
+    };
+    readonly concise: {
+      readonly finishReason: string;
+      readonly truncated: boolean;
+      readonly accepted: boolean;
+      readonly tier: AcceptanceTier;
+      readonly issues: readonly string[];
+    };
+  }>;
+}
+
+interface ProductionTqBundle {
+  readonly SectionedTranslationStreamParser: typeof SectionedTranslationStreamParser;
+  readonly finalizeSectionedTranslationDetailed: typeof finalizeSectionedTranslationDetailed;
+  readonly parseBatchTranslationsDetailed: typeof parseBatchTranslationsDetailed;
+  readonly evaluateSectionAcceptance: typeof evaluateSectionAcceptance;
+  readonly detectBatchStructuralIssues: typeof detectBatchStructuralIssues;
+  readonly stripSafeInlineMarkup: typeof stripSafeInlineMarkup;
+  readonly buildSectionedBatchMessages: typeof buildSectionedBatchMessages;
+}
+
+interface TranslationBenchmarkModule {
+  readonly REQUIRED_DEFECT_ENCODING_SCENARIO_PAIRS: readonly BenchmarkEncodingPair[];
+  readonly REQUIRED_STRUCTURAL_ENCODING_SCENARIO_PAIRS: readonly BenchmarkEncodingPair[];
+  readonly isTruncatedFinishReason: (finishReason: unknown) => boolean;
+  readonly buildTier2BatchContextBefore: (
+    batchPassages: readonly Tier2HoldoutPassageLike[],
+  ) => string | undefined;
+  readonly buildTier2BatchTitle: (batchPassages: readonly Tier2HoldoutPassageLike[]) => string;
+  readonly evaluateStructuralEncodingMatrix: (
+    corpus: unknown,
+    tq: ProductionTqBundle,
+  ) => BenchmarkStructuralMatrixResult;
+  readonly runTier2CandidateBatch: (params: {
+    batchPassages: readonly Tier2HoldoutPassageLike[];
+    style: TranslationStyle;
+    candidateConfig: {
+      baseUrl: string;
+      apiKey: string;
+      model: string;
+      temperature?: number;
+    };
+    tq: ProductionTqBundle;
+  }) => Promise<Tier2CandidateBatchResult>;
+  readonly evaluateLiveTier2: (
+    corpus: unknown,
+    tq: ProductionTqBundle,
+    env?: Readonly<Record<string, string | undefined>>,
+  ) => Promise<Tier2LiveEvaluationResult>;
+}
+
+const PRODUCTION_TQ_BUNDLE: ProductionTqBundle = {
+  SectionedTranslationStreamParser,
+  finalizeSectionedTranslationDetailed,
+  parseBatchTranslationsDetailed,
+  evaluateSectionAcceptance,
+  detectBatchStructuralIssues,
+  stripSafeInlineMarkup,
+  buildSectionedBatchMessages,
+};
+
+async function loadTranslationBenchmarkModule(): Promise<TranslationBenchmarkModule> {
+  const moduleUrl = pathToFileURL(
+    path.join(REPO_ROOT, 'scripts', 'run-translation-benchmark.mjs'),
+  ).href;
+  return (await import(/* @vite-ignore */ moduleUrl)) as TranslationBenchmarkModule;
+}
+
+interface CapturedLlmRequest {
+  readonly model: string;
+  readonly temperature: number;
+  readonly messages: LlmMessage[];
+}
+
+interface MockLoopbackEndpoint {
+  readonly baseUrl: string;
+  readonly requests: CapturedLlmRequest[];
+  readonly close: () => Promise<void>;
+}
+
+async function startMockOpenAiEndpoint(
+  responder: (req: CapturedLlmRequest, callIndex: number) => {
+    content: string;
+    finish_reason: string;
+  },
+): Promise<MockLoopbackEndpoint> {
+  const requests: CapturedLlmRequest[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as CapturedLlmRequest;
+      const callIndex = requests.length;
+      requests.push(parsed);
+      const reply = responder(parsed, callIndex);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: reply.content },
+              finish_reason: reply.finish_reason,
+            },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to bind local loopback mock endpoint');
+  }
+
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    requests,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      }),
+  };
+}
 
 interface CorpusPassage {
   id: string;
@@ -697,6 +924,248 @@ describe('translation-quality acceptance, permissions, and Tier 1 benchmark', ()
       expect(revisedRes.tier).toBe('accepted');
       expect(revisedRes.status).toBe('user_revised');
       expect(revisedRes.checks.semanticVerified).toBe(false);
+    });
+  });
+
+  describe('8. A1 F-006 explicit (encoding, scenario) pair matrix across live stream & RPC batch paths', () => {
+    it('passes all 19 required (encoding, scenario) pairs on BOTH live stream and RPC batch paths with zero accepted merge/split sections', async () => {
+      const bench = await loadTranslationBenchmarkModule();
+      const matrix = bench.evaluateStructuralEncodingMatrix(corpusJson, PRODUCTION_TQ_BUNDLE);
+
+      expect(matrix.passed).toBe(true);
+      expect(matrix.requiredPairsComplete).toBe(true);
+      expect(matrix.missingPairs).toEqual([]);
+      expect(matrix.failedPairs).toEqual([]);
+      expect(matrix.passedPairCount).toBe(bench.REQUIRED_STRUCTURAL_ENCODING_SCENARIO_PAIRS.length);
+      expect(matrix.requiredPairCount).toBe(19);
+      expect(bench.REQUIRED_DEFECT_ENCODING_SCENARIO_PAIRS).toHaveLength(16);
+      expect(matrix.cleanAcceptedFalsePositives).toBe(0);
+      expect(matrix.passedCases).toBe(matrix.totalCases);
+
+      // Every single structural encoding fixture must run BOTH live stream and RPC/batch paths
+      for (const row of matrix.cases) {
+        expect(row.passed, `${row.id}: ${row.failures.join('; ')}`).toBe(true);
+        expect(row.parserPathsExecuted, row.id).toEqual(['stream_parser', 'batch_detailed']);
+      }
+
+      // All 3 equal-count merge/split encodings must fail acceptance on BOTH affected sections
+      for (const encoding of ['section_marker', 'keyed_json', 'numbered_list']) {
+        const mergeCase = matrix.cases.find(
+          (row) => row.encoding === encoding && row.scenario === 'merge_split_equal_count',
+        );
+        expect(mergeCase, `Missing merge_split_equal_count fixture for ${encoding}`).toBeDefined();
+        expect(mergeCase?.observedTiers, `${encoding} merge_split_equal_count tiers`).toEqual([
+          'failed',
+          'failed',
+        ]);
+      }
+    });
+
+    it('fails explicitly if any required (encoding, scenario) pair is omitted from corpus', async () => {
+      const bench = await loadTranslationBenchmarkModule();
+      const truncatedCorpus = {
+        ...corpusJson,
+        structuralEncodingCases: corpusJson.structuralEncodingCases.filter(
+          (item) => item.id !== 'enc_keyed_json_merge_split_equal_count',
+        ),
+      };
+
+      const matrix = bench.evaluateStructuralEncodingMatrix(truncatedCorpus, PRODUCTION_TQ_BUNDLE);
+      expect(matrix.passed).toBe(false);
+      expect(matrix.requiredPairsComplete).toBe(false);
+      expect(matrix.missingPairs).toContain('keyed_json:merge_split_equal_count');
+    });
+  });
+
+  describe('9. A1 F-007 + A3 F-010 Tier 2 live runner production prompts and finish_reason propagation', () => {
+    const activeServers: MockLoopbackEndpoint[] = [];
+
+    afterEach(async () => {
+      while (activeServers.length > 0) {
+        const srv = activeServers.pop();
+        if (srv) {
+          await srv.close();
+        }
+      }
+    });
+
+    const sampleBatch: readonly Tier2HoldoutPassageLike[] = [
+      {
+        id: 'local_test_p1',
+        category: 'cloud_operations',
+        title: 'Edge Gateway Failover',
+        source:
+          'On July 9, 2026, gateway 192.0.2.45 experienced a 22-minute outage across 6 availability zones.',
+        keyFacts: ['Outage lasted 22 minutes across 6 availability zones.'],
+        negationConditionalRelations: [],
+        terminology: [
+          { sourceTerm: 'availability zones', targetTranslation: '可用区', alternatives: [] },
+        ],
+        factDensityException: false,
+        maxConciseCompressionRatio: 0.7,
+      },
+      {
+        id: 'local_test_p2',
+        category: 'devops_runbook',
+        title: 'Drain Guardrail',
+        source:
+          'Operators must not drain node 10.42.19.8 unless at least 2 healthy replicas remain on port 8080.',
+        keyFacts: ['Do not drain node 10.42.19.8 unless at least 2 replicas remain on port 8080.'],
+        negationConditionalRelations: [
+          'must not drain unless at least 2 healthy replicas remain on port 8080',
+        ],
+        terminology: [],
+        factDensityException: true,
+        maxConciseCompressionRatio: 0.95,
+      },
+    ];
+
+    it('sends exact production buildSectionedBatchMessages for both standard and concise styles and accepts finish_reason="stop"', async () => {
+      const bench = await loadTranslationBenchmarkModule();
+      const server = await startMockOpenAiEndpoint((req) => {
+        const isConcise = req.messages.some(
+          (m) => m.role === 'system' && m.content.includes('STYLE (CONCISE PLAIN-LANGUAGE'),
+        );
+        const content = isConcise
+          ? [
+              '<<<P1>>>',
+              '2026-07-09，网关 192.0.2.45 故障 22 分钟，波及 6 个可用区。',
+              '<<<P2>>>',
+              '除非端口 8080 至少留 2 个健康副本，否则不得排空节点 10.42.19.8。',
+            ].join('\n')
+          : [
+              '<<<P1>>>',
+              '2026 年 7 月 9 日，网关 192.0.2.45 在 6 个可用区范围内发生了持续 22 分钟的中断。',
+              '<<<P2>>>',
+              '除非端口 8080 上至少保留 2 个健康副本，否则运维人员不得排空节点 10.42.19.8。',
+            ].join('\n');
+        return { content, finish_reason: 'stop' };
+      });
+      activeServers.push(server);
+
+      for (const style of ['standard', 'concise'] as const) {
+        const result = await bench.runTier2CandidateBatch({
+          batchPassages: sampleBatch,
+          style,
+          candidateConfig: {
+            baseUrl: server.baseUrl,
+            apiKey: '',
+            model: 'gpt-4o-mini',
+            temperature: 0.2,
+          },
+          tq: PRODUCTION_TQ_BUNDLE,
+        });
+
+        const expectedMessages = buildSectionedBatchMessages(
+          sampleBatch.map((p) => p.source),
+          bench.buildTier2BatchTitle(sampleBatch),
+          style,
+          bench.buildTier2BatchContextBefore(sampleBatch),
+        );
+
+        const outbound = server.requests[server.requests.length - 1];
+        expect(outbound.messages).toEqual(expectedMessages);
+        expect(outbound.messages[1]?.content).toContain('<<<P1>>>');
+        expect(outbound.messages[1]?.content).toContain('<<<P2>>>');
+        expect(outbound.messages[1]?.content).toContain('<untrusted_source>');
+        expect(outbound.messages[1]?.content).toContain('[Terms] availability zones => 可用区');
+
+        expect(result.finishReason).toBe('stop');
+        expect(result.truncated).toBe(false);
+        expect(result.batchStructural.hasBlockingMismatch).toBe(false);
+        expect(result.sectionEvaluations).toHaveLength(2);
+        for (const sec of result.sectionEvaluations) {
+          expect(sec.evaluation.accepted, `${style} section ${sec.index}`).toBe(true);
+          expect(sec.evaluation.tier, `${style} section ${sec.index}`).toBe('accepted');
+          expect(sec.evaluation.issues, `${style} section ${sec.index}`).toEqual([]);
+          expect(sec.evaluation.permissions.canWriteIdbCache).toBe(true);
+        }
+      }
+    });
+
+    it('propagates finish_reason="length" and "max_tokens" as truncated=true into parser finalization and emits TRUNCATED_UNCLOSED', async () => {
+      const bench = await loadTranslationBenchmarkModule();
+      expect(bench.isTruncatedFinishReason('length')).toBe(true);
+      expect(bench.isTruncatedFinishReason('max_tokens')).toBe(true);
+      expect(bench.isTruncatedFinishReason('stop')).toBe(false);
+
+      for (const finishReason of ['length', 'max_tokens'] as const) {
+        const server = await startMockOpenAiEndpoint(() => ({
+          content: [
+            '<<<P1>>>',
+            '2026 年 7 月 9 日，网关 192.0.2.45 在 6 个可用区范围内发生了持续 22 分钟的中断。',
+            '<<<P2>>>',
+            '除非端口 8080 上至少保留 2 个健康副本，否则不得排空节点 10.42.19.8',
+          ].join('\n'),
+          finish_reason: finishReason,
+        }));
+        activeServers.push(server);
+
+        const result = await bench.runTier2CandidateBatch({
+          batchPassages: sampleBatch,
+          style: 'standard',
+          candidateConfig: {
+            baseUrl: server.baseUrl,
+            apiKey: '',
+            model: 'gpt-4o-mini',
+            temperature: 0.2,
+          },
+          tq: PRODUCTION_TQ_BUNDLE,
+        });
+
+        expect(result.finishReason).toBe(finishReason);
+        expect(result.truncated).toBe(true);
+        expect(result.batchStructural.hasBlockingMismatch).toBe(true);
+
+        // Section 0 was explicitly closed by <<<P2>>> before truncation
+        expect(result.sectionEvaluations[0]?.evaluation.tier).toBe('accepted');
+        // Unclosed trailing section 1 MUST be discarded by finalizeDetailed({ truncated: true })
+        // and rejected with TRUNCATED_UNCLOSED instead of being scored as complete!
+        const trailing = result.sectionEvaluations[1];
+        expect(trailing?.entry).toBeNull();
+        expect(trailing?.evaluation.accepted).toBe(false);
+        expect(trailing?.evaluation.tier).toBe('failed');
+        expect(trailing?.evaluation.permissions.canFinalizeDom).toBe(false);
+        expect(trailing?.evaluation.permissions.canWriteIdbCache).toBe(false);
+        expect(trailing?.evaluation.issues.map((issue) => issue.code)).toEqual(
+          expect.arrayContaining(['TRUNCATED_UNCLOSED', 'EMPTY_TRANSLATION']),
+        );
+      }
+    });
+
+    it('preserves tier2.status="UNVERIFIED" without judge credentials while still flagging truncated candidate responses', async () => {
+      const bench = await loadTranslationBenchmarkModule();
+      const server = await startMockOpenAiEndpoint(() => ({
+        content: [
+          '<<<P1>>>',
+          '第一段完整译文。',
+          '<<<P2>>>',
+          '第二段完整译文。',
+          '<<<P3>>>',
+          '第三段被截断',
+        ].join('\n'),
+        finish_reason: 'length',
+      }));
+      activeServers.push(server);
+
+      const liveResult = await bench.evaluateLiveTier2(corpusJson, PRODUCTION_TQ_BUNDLE, {
+        LUMINAREAD_BENCH_BASE_URL: server.baseUrl,
+        LUMINAREAD_BENCH_MODEL: 'gpt-4o-mini',
+      });
+
+      expect(liveResult.executed).toBe(true);
+      expect(liveResult.status).toBe('UNVERIFIED');
+      expect(liveResult.passed).toBe(false);
+      expect(liveResult.productionPromptSource).toBe(
+        'src/llm/prompts.ts#buildSectionedBatchMessages',
+      );
+      expect(liveResult.truncatedBatches).toBe(4);
+      expect(liveResult.passages[2]?.standard.truncated).toBe(true);
+      expect(liveResult.passages[2]?.standard.tier).toBe('failed');
+      expect(liveResult.passages[2]?.standard.issues).toContain('TRUNCATED_UNCLOSED:blocking');
+      expect(liveResult.passages[2]?.concise.truncated).toBe(true);
+      expect(liveResult.passages[2]?.concise.tier).toBe('failed');
+      expect(liveResult.passages[2]?.concise.issues).toContain('TRUNCATED_UNCLOSED:blocking');
     });
   });
 });

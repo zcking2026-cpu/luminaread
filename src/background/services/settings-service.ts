@@ -176,17 +176,26 @@ export async function handleSettingsMessage(
           return stale;
         }
         if (message.scope === 'site') {
-          const senderHost = normalizeSitePreferenceKey(ctx.origin);
-          if (!senderHost) {
+          const senderOrigin = normalizeSitePreferenceKey(ctx.origin);
+          if (!senderOrigin) {
             return FORBIDDEN_RESPONSE;
           }
-          if (message.scopeKey !== undefined) {
-            const requestedHost = normalizeSitePreferenceKey(message.scopeKey);
-            if (!requestedHost || requestedHost !== senderHost) {
-              return FORBIDDEN_RESPONSE;
+          if (message.scopeKey !== undefined && message.scopeKey.trim() !== '') {
+            const rawScopeKey = message.scopeKey.trim();
+            if (rawScopeKey.includes('://')) {
+              const requestedOrigin = normalizeSitePreferenceKey(rawScopeKey);
+              if (!requestedOrigin || requestedOrigin !== senderOrigin) {
+                return FORBIDDEN_RESPONSE;
+              }
+            } else {
+              const requestedHost = normalizeSitePreferenceKey(rawScopeKey);
+              const senderHost = new URL(senderOrigin).hostname.toLowerCase();
+              if (!requestedHost || requestedHost !== senderHost) {
+                return FORBIDDEN_RESPONSE;
+              }
             }
           }
-          resolvedScopeKey = senderHost;
+          resolvedScopeKey = senderOrigin;
         } else if (message.scope === 'article') {
           const senderPageUrl = normalizeArticlePreferenceKey(ctx.tabUrl);
           if (!senderPageUrl) {

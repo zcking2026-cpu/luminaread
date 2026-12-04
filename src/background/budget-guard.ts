@@ -1,10 +1,12 @@
 import { resolveModelCapabilities } from '../llm/capabilities';
 import { LlmError } from '../llm/types';
 import { AppError } from '../shared/errors';
-import type { LlmAttemptLifecycle, LlmMessage } from '../shared/types/llm';
+import type { LlmAttemptLifecycle, LlmAttemptMeta, LlmMessage, TokenUsage } from '../shared/types/llm';
 import type { ModelPrice } from '../shared/types/pricing';
 import {
   DEFAULT_COST_BUDGET_CONFIG,
+  LEGACY_SETTINGS_STORAGE_KEY,
+  PUBLIC_SETTINGS_STORAGE_KEY,
   type CostBudgetConfig,
   type ProviderConfig,
   type Settings,
@@ -16,6 +18,7 @@ import {
   estimateConservativePromptTokensUpperBound,
   resolveDetailedModelPrice,
 } from '../shared/utils/pricing';
+import { loadPublicSettings } from '../storage/settings-store';
 import {
   getBudgetStatusSnapshot,
   getLocalDayKey,
@@ -24,6 +27,7 @@ import {
   resetBudgetCounter,
   settleBudgetAttempt,
 } from '../storage/usage-repo';
+import { persistUsage, ZERO_API_USAGE } from './usage-accounting';
 
 export {
   getBudgetStatusSnapshot,
@@ -155,16 +159,145 @@ export async function assertProviderOriginPermitted(baseUrl: string): Promise<vo
   }
 }
 
+async function hasPersistedSettingsInStorage(): Promise<boolean> {
+  if (typeof chrome === 'undefined' || typeof chrome.storage?.local?.get !== 'function') {
+    return false;
+  }
+  try {
+    const pubRes = await chrome.storage.local.get(PUBLIC_SETTINGS_STORAGE_KEY);
+    if (
+      pubRes &&
+      typeof pubRes === 'object' &&
+      PUBLIC_SETTINGS_STORAGE_KEY in pubRes &&
+      pubRes[PUBLIC_SETTINGS_STORAGE_KEY] != null
+    ) {
+      return true;
+    }
+    const legacyRes = await chrome.storage.local.get(LEGACY_SETTINGS_STORAGE_KEY);
+    if (
+      legacyRes &&
+      typeof legacyRes === 'object' &&
+      LEGACY_SETTINGS_STORAGE_KEY in legacyRes &&
+      legacyRes[LEGACY_SETTINGS_STORAGE_KEY] != null
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function areBudgetConfigsEqual(a: CostBudgetConfig, b: CostBudgetConfig): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.dailyLimitUsd === b.dailyLimitUsd &&
+    a.perPageLimitUsd === b.perPageLimitUsd &&
+    a.dailyLimitTokens === b.dailyLimitTokens &&
+    a.perPageLimitTokens === b.perPageLimitTokens &&
+    a.warnRatio === b.warnRatio &&
+    a.hardBlockOnExceed === b.hardBlockOnExceed &&
+    a.unpricedPolicy === b.unpricedPolicy
+  );
+}
+
+async function resolveLiveBudgetAndPricing(
+  fallbackBudget: CostBudgetConfig | undefined,
+  fallbackPricing: Record<string, ModelPrice> | undefined,
+  preferLiveSettings: boolean | undefined,
+): Promise<{
+  budgetConfig: CostBudgetConfig;
+  customModelPricing: Record<string, ModelPrice>;
+}> {
+  const pub = await loadPublicSettings().catch(() => null);
+  if (!pub) {
+    return {
+      budgetConfig: fallbackBudget ?? DEFAULT_COST_BUDGET_CONFIG,
+      customModelPricing: fallbackPricing ?? {},
+    };
+  }
+  if (preferLiveSettings || fallbackBudget === undefined) {
+    return {
+      budgetConfig: pub.budgetConfig,
+      customModelPricing: pub.customModelPricing,
+    };
+  }
+  const hasLiveOverrides =
+    pub.settingsSyncVersion > 0 ||
+    !areBudgetConfigsEqual(pub.budgetConfig, DEFAULT_COST_BUDGET_CONFIG) ||
+    Object.keys(pub.customModelPricing).length > 0 ||
+    (await hasPersistedSettingsInStorage());
+  if (hasLiveOverrides) {
+    return {
+      budgetConfig: pub.budgetConfig,
+      customModelPricing: pub.customModelPricing,
+    };
+  }
+  return {
+    budgetConfig: fallbackBudget,
+    customModelPricing: fallbackPricing ?? {},
+  };
+}
+
+export async function resolveFreshCustomPricing(
+  fallbackPricing: Record<string, ModelPrice>,
+  preferLiveSettings: boolean = false,
+): Promise<Record<string, ModelPrice>> {
+  const pub = await loadPublicSettings().catch(() => null);
+  if (!pub) return fallbackPricing;
+  if (
+    preferLiveSettings ||
+    pub.settingsSyncVersion > 0 ||
+    Object.keys(pub.customModelPricing).length > 0 ||
+    (await hasPersistedSettingsInStorage())
+  ) {
+    return pub.customModelPricing;
+  }
+  return fallbackPricing;
+}
+
+export async function resolveAttemptPersistMeta(params: {
+  attemptLifecycle?: LlmAttemptLifecycle;
+  fallbackAttemptId: string;
+  fallbackCustomPricing: Record<string, ModelPrice>;
+  preferLiveSettings?: boolean;
+}): Promise<{
+  attemptId?: string;
+  parentOperationId?: string;
+  retryAttempt?: number;
+  isRetry?: true;
+  customPricing: Record<string, ModelPrice>;
+}> {
+  const meta = params.attemptLifecycle?.getActiveAttemptMeta();
+  const attemptId = meta ? (meta.attemptId ?? undefined) : params.fallbackAttemptId || undefined;
+  const parentOperationId = meta?.parentOperationId || params.fallbackAttemptId || undefined;
+  const retryAttempt = meta ? meta.retryAttemptIndex : params.fallbackAttemptId ? 0 : undefined;
+  const customPricing =
+    retryAttempt !== undefined && retryAttempt > 0
+      ? await resolveFreshCustomPricing(params.fallbackCustomPricing, params.preferLiveSettings)
+      : params.fallbackCustomPricing;
+  return {
+    ...(attemptId ? { attemptId } : {}),
+    ...(parentOperationId ? { parentOperationId } : {}),
+    ...(retryAttempt !== undefined ? { retryAttempt } : {}),
+    ...(retryAttempt !== undefined && retryAttempt > 0 ? { isRetry: true } : {}),
+    customPricing,
+  };
+}
+
 export interface CreateAttemptLifecycleOptions {
   initialAttemptId: string;
   parentOperationId: string;
+  initialRetryAttemptIndex?: number;
   provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>;
   messages: Array<LlmMessage | { content: string }>;
   maxOutputTokens?: number;
   kind: UsageRequestKind;
   pageUrl: string;
+  pageTitle?: string;
   customModelPricing?: Record<string, ModelPrice>;
   budgetConfig?: CostBudgetConfig;
+  preferLiveSettings?: boolean;
   signal?: AbortSignal;
   checkPreRetry?: () => Promise<void> | void;
 }
@@ -172,11 +305,52 @@ export interface CreateAttemptLifecycleOptions {
 export function createAttemptLifecycle(
   options: CreateAttemptLifecycleOptions,
 ): LlmAttemptLifecycle {
-  let activeAttemptId = options.initialAttemptId;
+  let activeAttemptId: string | null = options.initialAttemptId || null;
+  let retryAttemptIndex = Math.max(0, Math.floor(options.initialRetryAttemptIndex ?? 0));
+
+  async function settleCurrentAttempt(
+    attemptToSettle: string,
+    customPricing: Record<string, ModelPrice>,
+    observedUsage?: TokenUsage,
+  ): Promise<void> {
+    const usage = observedUsage ?? ZERO_API_USAGE;
+    const persisted = await persistUsage({
+      pageUrl: options.pageUrl,
+      pageTitle: options.pageTitle ?? '',
+      provider: options.provider,
+      customPricing,
+      kind: options.kind,
+      usage,
+      partialOrFailed: true,
+      unknownOutcome: false,
+      attemptId: attemptToSettle,
+      parentOperationId: options.parentOperationId,
+      retryAttempt: retryAttemptIndex,
+      ...(retryAttemptIndex > 0 ? { isRetry: true } : {}),
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+    });
+    if (!persisted.persisted) {
+      await settleBillableSend({
+        attemptId: attemptToSettle,
+        actualTokens: usage.totalTokens,
+        actualCostUsd: persisted.entry.estimatedCostUsd,
+        unknownOutcome: false,
+      }).catch(() => {});
+    }
+  }
 
   return {
     getActiveAttemptId(): string {
-      return activeAttemptId;
+      return activeAttemptId ?? '';
+    },
+
+    getActiveAttemptMeta(): LlmAttemptMeta {
+      return {
+        attemptId: activeAttemptId,
+        parentOperationId: options.parentOperationId,
+        retryAttemptIndex,
+      };
     },
 
     async beforeRetrySend(info: {
@@ -184,14 +358,16 @@ export function createAttemptLifecycle(
       reason: string;
       retryIndex: number;
     }): Promise<{ nextAttemptId: string }> {
-      const attemptToSettle = info.priorAttemptId || activeAttemptId;
+      let live = await resolveLiveBudgetAndPricing(
+        options.budgetConfig,
+        options.customModelPricing,
+        options.preferLiveSettings,
+      );
+
+      const attemptToSettle = info.priorAttemptId || activeAttemptId || '';
       if (attemptToSettle) {
-        await settleBillableSend({
-          attemptId: attemptToSettle,
-          actualTokens: 0,
-          actualCostUsd: 0,
-          unknownOutcome: false,
-        });
+        await settleCurrentAttempt(attemptToSettle, live.customModelPricing);
+        activeAttemptId = null;
       }
 
       if (options.signal?.aborted) {
@@ -200,6 +376,11 @@ export function createAttemptLifecycle(
 
       if (options.checkPreRetry) {
         await options.checkPreRetry();
+        live = await resolveLiveBudgetAndPricing(
+          options.budgetConfig,
+          options.customModelPricing,
+          options.preferLiveSettings,
+        );
       }
 
       if (options.signal?.aborted) {
@@ -208,9 +389,9 @@ export function createAttemptLifecycle(
 
       const nextAttemptId = createBudgetAttemptId();
       const decision = await admitBillableSend({
-        config: options.budgetConfig ?? DEFAULT_COST_BUDGET_CONFIG,
+        config: live.budgetConfig,
         provider: options.provider,
-        customPricing: options.customModelPricing ?? {},
+        customPricing: live.customModelPricing,
         kind: options.kind,
         pageUrl: options.pageUrl,
         messages: options.messages,
@@ -234,6 +415,7 @@ export function createAttemptLifecycle(
         throw new AppError('BUDGET_EXCEEDED', decision.error);
       }
 
+      retryAttemptIndex += 1;
       activeAttemptId = nextAttemptId;
       return { nextAttemptId };
     },

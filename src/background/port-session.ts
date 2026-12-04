@@ -17,6 +17,7 @@ import {
   admitBillableSend,
   assertProviderOriginPermitted,
   createAttemptLifecycle,
+  resolveAttemptPersistMeta,
   resolveTaskMaxOutputTokens,
   settleBillableSend,
 } from './budget-guard';
@@ -294,11 +295,12 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
       };
 
       const releaseUnsettledBudget = async (): Promise<void> => {
-        const attemptId =
-          reqState.activeAttemptLifecycle?.getActiveAttemptId() ?? reqState.activeAttemptId;
-        if (!attemptId) return;
+        const attemptId = reqState.activeAttemptLifecycle
+          ? reqState.activeAttemptLifecycle.getActiveAttemptMeta().attemptId
+          : reqState.activeAttemptId;
         reqState.activeAttemptLifecycle = null;
         reqState.activeAttemptId = null;
+        if (!attemptId) return;
         await settleBillableSend({
           attemptId,
           actualTokens: 0,
@@ -352,8 +354,10 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
           maxOutputTokens,
           kind: params.kind,
           pageUrl: params.pageUrl,
+          pageTitle: reqState.activePageTitle,
           customModelPricing: params.customPricing,
           budgetConfig: params.config,
+          preferLiveSettings: true,
           signal,
           checkPreRetry: async () => {
             if (disconnected || myRequestState.callerCancelled || signal.aborted) {
@@ -425,42 +429,31 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
       } catch (err) {
         let errorUsage: UsageLogEntry | undefined = reqState.settledUsage?.entry;
         let errorUsagePersisted: boolean | undefined = reqState.settledUsage?.persisted;
-        const unsettledAttemptId =
-          reqState.activeAttemptLifecycle?.getActiveAttemptId() ?? reqState.activeAttemptId;
 
         if (!reqState.settledUsage && reqState.activeProvider) {
-          if (err instanceof LlmError && err.partialUsage) {
-            reqState.activeAttemptLifecycle = null;
-            reqState.activeAttemptId = null;
-            const persisted = await persistUsage({
-              pageUrl: reqState.activePageUrl,
-              pageTitle: reqState.activePageTitle,
-              provider: reqState.activeProvider,
-              customPricing: reqState.activeCustomPricing,
-              kind: reqState.activeKind,
-              usage: err.partialUsage,
-              ...(err.usageBreakdown ? { usageBreakdown: err.usageBreakdown } : {}),
-              cacheHitCount: reqState.activeCacheHitCount,
-              savedEstimatedTokens: reqState.activeSavedEstimatedTokens,
-              partialOrFailed: true,
-              ...(unsettledAttemptId ? { attemptId: unsettledAttemptId } : {}),
+          const partialErr = err instanceof LlmError && err.partialUsage ? err : null;
+          if (partialErr?.partialUsage || reqState.activeCacheHitCount > 0) {
+            const persistMeta = await resolveAttemptPersistMeta({
+              attemptLifecycle: reqState.activeAttemptLifecycle ?? undefined,
+              fallbackAttemptId: reqState.activeAttemptId ?? '',
+              fallbackCustomPricing: reqState.activeCustomPricing,
+              preferLiveSettings: true,
             });
-            errorUsage = persisted.entry;
-            errorUsagePersisted = persisted.persisted;
-          } else if (reqState.activeCacheHitCount > 0) {
             reqState.activeAttemptLifecycle = null;
             reqState.activeAttemptId = null;
             const persisted = await persistUsage({
               pageUrl: reqState.activePageUrl,
               pageTitle: reqState.activePageTitle,
               provider: reqState.activeProvider,
-              customPricing: reqState.activeCustomPricing,
               kind: reqState.activeKind,
-              usage: ZERO_API_USAGE,
+              usage: partialErr?.partialUsage ?? ZERO_API_USAGE,
+              ...(partialErr?.usageBreakdown
+                ? { usageBreakdown: partialErr.usageBreakdown }
+                : {}),
               cacheHitCount: reqState.activeCacheHitCount,
               savedEstimatedTokens: reqState.activeSavedEstimatedTokens,
               partialOrFailed: true,
-              ...(unsettledAttemptId ? { attemptId: unsettledAttemptId } : {}),
+              ...persistMeta,
             });
             errorUsage = persisted.entry;
             errorUsagePersisted = persisted.persisted;

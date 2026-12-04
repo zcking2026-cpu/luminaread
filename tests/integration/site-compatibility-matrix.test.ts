@@ -5,10 +5,22 @@ import {
   type BatchTranslateOptions,
 } from '../../src/content/bilingual-translator';
 import {
+  DOCUMENTED_SITE_RECONSTRUCTION_IDS,
   REQUIRED_SITE_IDS,
   SITE_SNAPSHOT_FIXTURES,
+  SYNTHETIC_STRESS_FIXTURE_IDS,
   type SiteSnapshotFixture,
 } from '../fixtures/site-snapshots';
+
+const EXPECTED_PUBLIC_PLATFORM_HOSTS: Readonly<Record<string, string>> = {
+  github: 'github.com',
+  wikipedia: 'en.wikipedia.org',
+  mdn: 'developer.mozilla.org',
+  medium: 'medium.com',
+  reddit: 'www.reddit.com',
+  gitbook: 'docs.gitbook.com',
+  tryhackme: 'tryhackme.com',
+};
 
 interface MockIoRecord {
   callback: IntersectionObserverCallback;
@@ -243,26 +255,87 @@ describe('Phase 3 integration: frozen provenance-backed real-site compatibility 
     vi.restoreAllMocks();
   });
 
-  it('loads all 10 required frozen JSON site fixtures with complete schema & provenance metadata', () => {
+  it('loads all 10 frozen JSON fixtures with traceable provenance and explicit documented-reconstruction vs synthetic-stress separation', () => {
     expect(SITE_SNAPSHOT_FIXTURES).toHaveLength(10);
     expect(SITE_SNAPSHOT_FIXTURES.map((f) => f.siteId)).toEqual([...REQUIRED_SITE_IDS]);
 
+    const documentedReconstructions = SITE_SNAPSHOT_FIXTURES.filter(
+      (f) => f.fixtureClass === 'documented_site_reconstruction',
+    );
+    const syntheticStressFixtures = SITE_SNAPSHOT_FIXTURES.filter(
+      (f) => f.fixtureClass === 'synthetic_stress_fixture',
+    );
+
+    expect(documentedReconstructions).toHaveLength(7);
+    expect(documentedReconstructions.map((f) => f.siteId)).toEqual([
+      ...DOCUMENTED_SITE_RECONSTRUCTION_IDS,
+    ]);
+    expect(syntheticStressFixtures).toHaveLength(3);
+    expect(syntheticStressFixtures.map((f) => f.siteId)).toEqual([
+      ...SYNTHETIC_STRESS_FIXTURE_IDS,
+    ]);
+
     for (const fixture of SITE_SNAPSHOT_FIXTURES) {
-      expect(fixture.schemaVersion, `${fixture.siteId}.schemaVersion`).toBe('1.0.0');
+      expect(fixture.schemaVersion, `${fixture.siteId}.schemaVersion`).toBe('2.0.0');
       expect(fixture.siteName.trim().length, `${fixture.siteId}.siteName`).toBeGreaterThan(0);
-      expect(fixture.observedUrlPattern, `${fixture.siteId}.observedUrlPattern`).toMatch(
-        /^https:\/\/.+/,
-      );
+      expect(
+        fixture.fixtureClass === 'documented_site_reconstruction' ||
+          fixture.fixtureClass === 'synthetic_stress_fixture',
+        `${fixture.siteId}.fixtureClass`,
+      ).toBe(true);
+      expect(
+        fixture.referenceSource.trim().length,
+        `${fixture.siteId}.referenceSource`,
+      ).toBeGreaterThan(30);
+      expect(
+        fixture.observedStructuralTraits.length,
+        `${fixture.siteId}.observedStructuralTraits`,
+      ).toBeGreaterThanOrEqual(3);
+      for (const trait of fixture.observedStructuralTraits) {
+        expect(trait.trim().length, `${fixture.siteId} structural trait`).toBeGreaterThan(5);
+      }
       expect(
         fixture.layoutSignature.trim().length,
         `${fixture.siteId}.layoutSignature`,
       ).toBeGreaterThan(20);
-      expect(
-        fixture.sanitizationMethod,
-        `${fixture.siteId}.sanitizationMethod`,
-      ).toBe('anonymized_structural_reconstruction');
       expect(fixture.frozenAt, `${fixture.siteId}.frozenAt`).toMatch(/^\d{4}-\d{2}-\d{2}$/);
       expect(fixture.bodyHtml.trim().length, `${fixture.siteId}.bodyHtml`).toBeGreaterThan(20);
+      expect(fixture.observedUrlPattern, `${fixture.siteId}.observedUrlPattern`).not.toMatch(
+        /example\.(?:org|com|invalid)|<[^>]+>/i,
+      );
+
+      if (fixture.fixtureClass === 'documented_site_reconstruction') {
+        const parsedUrl = new URL(fixture.observedUrlPattern);
+        expect(parsedUrl.protocol, `${fixture.siteId} protocol`).toBe('https:');
+        expect(parsedUrl.hostname, `${fixture.siteId} real platform origin`).toBe(
+          EXPECTED_PUBLIC_PLATFORM_HOSTS[fixture.siteId],
+        );
+        expect(
+          fixture.sanitizationMethod,
+          `${fixture.siteId}.sanitizationMethod`,
+        ).toBe('anonymized_structural_reconstruction');
+        expect(fixture.referenceSource, `${fixture.siteId} offline reconstruction honesty`).toMatch(
+          /not live-scraped/i,
+        );
+        expect(fixture.referenceSource, `${fixture.siteId} reference URL`).toContain(
+          fixture.observedUrlPattern,
+        );
+      } else {
+        expect(fixture.observedUrlPattern, `${fixture.siteId} synthetic URI`).toMatch(
+          /^synthetic:\/\/[a-z0-9-]+$/,
+        );
+        expect(
+          fixture.sanitizationMethod,
+          `${fixture.siteId}.sanitizationMethod`,
+        ).toBe('synthetic_spec_stress_fixture');
+        expect(fixture.referenceSource, `${fixture.siteId} spec citation`).toMatch(
+          /https:\/\/(?:www\.w3\.org|html\.spec\.whatwg\.org)\//,
+        );
+        expect(fixture.referenceSource, `${fixture.siteId} synthetic honesty`).toMatch(
+          /not an observed third-party website/i,
+        );
+      }
+
       expect(fixture.groundTruth.expectedEligibleIds.length).toBeGreaterThan(0);
       expect(fixture.groundTruth.restorableEligibleIds.length).toBeGreaterThan(0);
       expect(fixture.groundTruth.protectedIds.length).toBeGreaterThan(0);
@@ -278,8 +351,8 @@ describe('Phase 3 integration: frozen provenance-backed real-site compatibility 
     }
 
     const redditFixture = SITE_SNAPSHOT_FIXTURES.find((f) => f.siteId === 'reddit');
-    expect(redditFixture?.shadowHosts.length).toBeGreaterThan(0);
-    expect(redditFixture?.groundTruth.namedSlotEligibleIds?.length).toBeGreaterThan(0);
+    expect(redditFixture?.shadowHosts.length).toBeGreaterThanOrEqual(2);
+    expect(redditFixture?.groundTruth.namedSlotEligibleIds?.length).toBeGreaterThanOrEqual(2);
   });
 
   it.each(SITE_SNAPSHOT_FIXTURES)(

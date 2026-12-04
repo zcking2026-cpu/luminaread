@@ -42,6 +42,7 @@ import {
   assertProviderOriginPermitted,
   createAttemptLifecycle,
   createBudgetAttemptId,
+  resolveFreshCustomPricing,
   resolveTaskMaxOutputTokens,
   settleBillableSend,
 } from './budget-guard';
@@ -338,16 +339,22 @@ export async function executeBoundedRecoveryAttempt(
   }
 
   let attemptLifecycle: LlmAttemptLifecycle | undefined;
-  const getActiveAttemptId = (): string =>
-    attemptLifecycle?.getActiveAttemptId() ?? initialAttemptId;
+  const getActiveAttemptMeta = () =>
+    attemptLifecycle?.getActiveAttemptMeta() ?? {
+      attemptId: initialAttemptId,
+      parentOperationId: params.parentOperationId ?? initialAttemptId,
+      retryAttemptIndex: 1,
+    };
   let attemptSettled = false;
   let capturedTaskId: string | undefined;
 
   const settleZeroAttempt = async (): Promise<void> => {
     if (attemptSettled) return;
     attemptSettled = true;
+    const activeAttemptId = getActiveAttemptMeta().attemptId;
+    if (!activeAttemptId) return;
     await settleBillableSend({
-      attemptId: getActiveAttemptId(),
+      attemptId: activeAttemptId,
       actualTokens: 0,
       actualCostUsd: 0,
       unknownOutcome: false,
@@ -379,11 +386,13 @@ export async function executeBoundedRecoveryAttempt(
     attemptLifecycle = createAttemptLifecycle({
       initialAttemptId,
       parentOperationId: params.parentOperationId ?? initialAttemptId,
+      initialRetryAttemptIndex: 1,
       provider: params.recoveryProvider,
       messages,
       maxOutputTokens,
       kind: 'TRANSLATE_BATCH',
       pageUrl: params.pageUrl,
+      pageTitle: params.pageTitle,
       customModelPricing: params.customPricing,
       budgetConfig: params.budgetConfig,
       signal: recoveryController.signal,
@@ -490,21 +499,28 @@ export async function executeBoundedRecoveryAttempt(
       confirmedTermsByIndex: recoveryConfirmedTermsBySubIdx,
     });
 
+    const activeMeta = getActiveAttemptMeta();
+    const freshCustomPricing =
+      activeMeta.retryAttemptIndex > 1
+        ? await resolveFreshCustomPricing(params.customPricing)
+        : params.customPricing;
     const persisted = await persistUsage({
       pageUrl: params.pageUrl,
       pageTitle: params.pageTitle,
       provider: params.recoveryProvider,
-      customPricing: params.customPricing,
+      customPricing: freshCustomPricing,
       kind: 'TRANSLATE_BATCH',
       usage: taskResult.usage,
       ...(taskResult.usageBreakdown ? { usageBreakdown: taskResult.usageBreakdown } : {}),
       cacheHitCount: 0,
       savedEstimatedTokens: 0,
-      attemptId: getActiveAttemptId(),
-      ...(params.parentOperationId ? { parentOperationId: params.parentOperationId } : {}),
+      ...(activeMeta.attemptId ? { attemptId: activeMeta.attemptId } : {}),
+      ...(params.parentOperationId || activeMeta.parentOperationId
+        ? { parentOperationId: params.parentOperationId ?? activeMeta.parentOperationId }
+        : {}),
       taskId: taskResult.taskId,
       isRetry: true,
-      retryAttempt: 1,
+      retryAttempt: Math.max(1, activeMeta.retryAttemptIndex),
       ...(isTruncated ? { partialOrFailed: true } : {}),
     });
     attemptSettled = true;
@@ -532,22 +548,29 @@ export async function executeBoundedRecoveryAttempt(
     };
   } catch (err) {
     if (err instanceof LlmError && err.partialUsage) {
+      const activeMeta = getActiveAttemptMeta();
+      const freshCustomPricing =
+        activeMeta.retryAttemptIndex > 1
+          ? await resolveFreshCustomPricing(params.customPricing)
+          : params.customPricing;
       const persisted = await persistUsage({
         pageUrl: params.pageUrl,
         pageTitle: params.pageTitle,
         provider: params.recoveryProvider,
-        customPricing: params.customPricing,
+        customPricing: freshCustomPricing,
         kind: 'TRANSLATE_BATCH',
         usage: err.partialUsage,
         ...(err.usageBreakdown ? { usageBreakdown: err.usageBreakdown } : {}),
         cacheHitCount: 0,
         savedEstimatedTokens: 0,
         partialOrFailed: true,
-        attemptId: getActiveAttemptId(),
-        ...(params.parentOperationId ? { parentOperationId: params.parentOperationId } : {}),
+        ...(activeMeta.attemptId ? { attemptId: activeMeta.attemptId } : {}),
+        ...(params.parentOperationId || activeMeta.parentOperationId
+          ? { parentOperationId: params.parentOperationId ?? activeMeta.parentOperationId }
+          : {}),
         ...(capturedTaskId ? { taskId: capturedTaskId } : {}),
         isRetry: true,
-        retryAttempt: 1,
+        retryAttempt: Math.max(1, activeMeta.retryAttemptIndex),
       });
       attemptSettled = true;
       const abortedOrStale =

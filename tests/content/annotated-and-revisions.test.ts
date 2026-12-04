@@ -7,7 +7,10 @@ import {
   type BatchTranslateOptions,
 } from '../../src/content/bilingual-translator';
 import { ContentApp } from '../../src/content/components/ContentApp';
-import { DEFAULT_CONTENT_PUBLIC_SETTINGS } from '../../src/content/index';
+import {
+  createProductionTranslatorCallbackProps,
+  DEFAULT_CONTENT_PUBLIC_SETTINGS,
+} from '../../src/content/index';
 import { createTranslateBatchStreamBridge } from '../../src/content/translate-batch-bridge';
 import { QUALITY_STATUS_LABELS } from '../../src/content/translator/dom-renderer';
 import type {
@@ -1050,5 +1053,455 @@ describe('Phase 4 & 6: annotated mode, 8 quality statuses, hover pairing, Chines
     expect(sendMessageMock).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: 'UPSERT_TRANSLATION_REVISION' }),
     );
+  });
+
+  it('A3 F-007 (production callback wiring): binds explicit occurrence #2 across ambiguous duplicate anchorContextHash via applyCommittedRebind', async () => {
+    window.history.replaceState(null, '', '/rebind-ambiguous-dup');
+    const pageUrl = normalizePageUrl(window.location.href);
+    document.body.innerHTML = `
+      <article>
+        <p id="sep-0">Shared boundary context paragraph around duplicates.</p>
+        <p id="dup-0">Restart the worker pool gracefully after applying configuration.</p>
+        <p id="sep-1">Shared boundary context paragraph around duplicates.</p>
+        <p id="dup-1">Restart the worker pool gracefully after applying configuration.</p>
+        <p id="sep-2">Shared boundary context paragraph around duplicates.</p>
+      </article>
+    `;
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _t: string,
+        _s: AbortSignal,
+        onProgress: BatchProgressCallback,
+      ) => {
+        const out = texts.map((t) =>
+          t.includes('Restart the worker pool') ? '重复段落原机翻。' : '分隔段落原机翻。',
+        );
+        out.forEach((txt, i) =>
+          onProgress(i, txt, true, 'v1-hl', {
+            acceptanceTier: 'accepted',
+            qualityStatus: 'completeness_passed',
+          }),
+        );
+        return {
+          translations: out,
+          markupFormats: texts.map(() => 'v1-hl' as const),
+          acceptanceTiers: texts.map(() => 'accepted' as const),
+          qualityStatuses: texts.map(() => 'completeness_passed' as const),
+        };
+      },
+    );
+
+    const orphanRev: TranslationRevisionRecord = {
+      id: buildRevisionId(pageUrl, 'standard', 'sec_missing:p:deadbeef:0'),
+      pageUrl,
+      style: 'standard',
+      occurrenceKey: 'sec_missing:p:deadbeef:0',
+      sectionPathHash: 'sec_missing',
+      tagName: 'p',
+      sourceHash: 'deadbeef',
+      duplicateOccurrenceIndex: 0,
+      duplicateGroupSize: 1,
+      sourceRevision: 777,
+      anchorContextHash: 'ctx_missing',
+      sourceText: 'Deleted source paragraph text.',
+      originalTranslation: '被删段落原译文。',
+      revisedTranslation: '【定向重挂】仅挂载到第二个相同段落。',
+      createdAt: 900,
+      updatedAt: 900,
+    };
+
+    let cmdHandler: ((msg: unknown, cb: (r: unknown) => void) => void) | null = null;
+    let cbsRef:
+      | Parameters<NonNullable<Parameters<typeof ContentApp>[0]['registerTranslatorCallbacks']>>[0]
+      | null = null;
+    const wiredTranslator = track(
+      new BilingualTranslator({
+        translateBatchStream,
+        style: 'subtle',
+        translationStyle: 'standard',
+        getPageUrl: () => pageUrl,
+        onUnappliedRevisionsChange: (entries) => cbsRef?.onUnappliedRevisionsChange?.(entries),
+        onRequestBlockRevision: (t) => cbsRef?.onRequestBlockRevision?.(t),
+        onRequestBlockErrorReport: (t) => cbsRef?.onRequestBlockErrorReport?.(t),
+      }),
+    );
+
+    const dupDescs = wiredTranslator
+      .getLiveBlockDescriptors()
+      .filter((d) => d.sourceText.includes('Restart the worker pool'));
+    expect(dupDescs).toHaveLength(2);
+    expect(dupDescs[0].anchorContextHash).toBe(dupDescs[1].anchorContextHash);
+    expect(dupDescs[0].occurrenceKey).not.toBe(dupDescs[1].occurrenceKey);
+    const dup1Desc = dupDescs[1];
+
+    const committedRecord: TranslationRevisionRecord = {
+      ...orphanRev,
+      id: buildRevisionId(pageUrl, 'standard', dup1Desc.occurrenceKey),
+      ...dup1Desc,
+      updatedAt: 2000,
+    };
+
+    const sendMessageMock = vi.fn(async (req: { type: string; input?: unknown }) => {
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      if (req.type === 'GET_GLOSSARY_SNAPSHOT') {
+        return { ok: true, data: { glossaryRevision: 0, entries: [] } };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return {
+          ok: true,
+          data: {
+            pageUrl,
+            totalTokens: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            estimatedUsd: 0,
+            pricingStatus: 'unpriced',
+            requestCount: 0,
+          },
+        };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'LIST_PAGE_REVISIONS') return { ok: true, data: [orphanRev] };
+      if (req.type === 'SAVE_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'REBIND_TRANSLATION_REVISION') {
+        return { ok: true, data: committedRecord };
+      }
+      return { ok: true, data: null };
+    });
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: 'test-ext',
+        onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+        sendMessage: sendMessageMock,
+        connect: vi.fn(() => ({
+          onMessage: { addListener: vi.fn() },
+          onDisconnect: { addListener: vi.fn() },
+          postMessage: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+      },
+      storage: { onChanged: { addListener: vi.fn(), removeListener: vi.fn() } },
+    });
+
+    const applyCommittedSpy = vi.spyOn(wiredTranslator, 'applyCommittedRebind');
+    const applyUpdateSpy = vi.spyOn(wiredTranslator, 'applyRevisionUpdate');
+
+    const uiRoot = document.createElement('div');
+    uiRoot.id = 'luminaread-root';
+    document.body.appendChild(uiRoot);
+
+    await act(async () => {
+      render(
+        createElement(ContentApp, {
+          initialSettings: DEFAULT_CONTENT_PUBLIC_SETTINGS,
+          ...createProductionTranslatorCallbackProps(wiredTranslator, () => true, (cbs) => {
+            cbsRef = cbs;
+            return () => {};
+          }),
+          requireTrustedDockEvents: false,
+          registerCommandHandler: (h) => {
+            cmdHandler = h as unknown as (msg: unknown, cb: (r: unknown) => void) => void;
+            return () => {};
+          },
+          onRunWordScan: vi.fn().mockReturnValue(0),
+          onClearWordScan: vi.fn(),
+          onWordSolvedOnPage: vi.fn(),
+          registerMarkClickHandler: vi.fn(),
+        }),
+        { container: uiRoot },
+      );
+    });
+
+    await act(async () => {
+      cmdHandler?.({ type: 'SET_TRANSLATION_MODE', mode: 'bilingual' }, vi.fn());
+    });
+    triggerAllVisible(observers[observers.length - 1]);
+
+    const dup0 = document.getElementById('dup-0')!;
+    const dup1 = document.getElementById('dup-1')!;
+    await vi.waitFor(() => {
+      expect((dup0.nextElementSibling as HTMLElement | null)?.textContent).toBe('重复段落原机翻。');
+      expect((dup1.nextElementSibling as HTMLElement | null)?.textContent).toBe('重复段落原机翻。');
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /未重挂修订/ }));
+    });
+
+    const selectEl = screen.getByLabelText('选择重挂目标段落');
+    fireEvent.change(selectEl, { target: { value: dup1Desc.occurrenceKey } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重挂到此段' }));
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'REBIND_TRANSLATION_REVISION',
+      input: {
+        sourceRevisionId: orphanRev.id,
+        pageUrl,
+        style: 'standard',
+        targetDescriptor: dup1Desc,
+      },
+    });
+    expect(applyCommittedSpy).toHaveBeenCalledTimes(1);
+    expect(applyCommittedSpy).toHaveBeenCalledWith(orphanRev.id, committedRecord, dup1);
+    expect(applyCommittedSpy.mock.results[0]?.value).toEqual({ applied: true });
+    expect(applyUpdateSpy).not.toHaveBeenCalled();
+
+    expect(screen.getByText('已将历史修订重新挂载到所选段落。')).toBeInTheDocument();
+    expect((dup1.nextElementSibling as HTMLElement).textContent).toBe(
+      '【定向重挂】仅挂载到第二个相同段落。',
+    );
+    expect((dup1.nextElementSibling as HTMLElement).dataset.lrQualityStatus).toBe('user_revised');
+    expect((dup0.nextElementSibling as HTMLElement).textContent).toBe('重复段落原机翻。');
+    expect((dup0.nextElementSibling as HTMLElement).dataset.lrQualityStatus).toBe(
+      'completeness_passed',
+    );
+    expect(wiredTranslator.getUnappliedRevisions()).toHaveLength(0);
+  });
+
+  it('A3 F-007 (stale target): returns stale_target without mutating siblings and surfaces distinct non-applied UI feedback on mutation or detachment', async () => {
+    window.history.replaceState(null, '', '/rebind-stale-target');
+    const pageUrl = normalizePageUrl(window.location.href);
+    document.body.innerHTML = `
+      <article>
+        <p id="sep-0">Shared boundary context paragraph around duplicates.</p>
+        <p id="dup-0">Restart the worker pool gracefully after applying configuration.</p>
+        <p id="sep-1">Shared boundary context paragraph around duplicates.</p>
+        <p id="dup-1">Restart the worker pool gracefully after applying configuration.</p>
+        <p id="sep-2">Shared boundary context paragraph around duplicates.</p>
+      </article>
+    `;
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _t: string,
+        _s: AbortSignal,
+        onProgress: BatchProgressCallback,
+      ) => {
+        const out = texts.map((t) =>
+          t.includes('Restart the worker pool') ? '重复段落原机翻。' : '分隔段落原机翻。',
+        );
+        out.forEach((txt, i) =>
+          onProgress(i, txt, true, 'v1-hl', {
+            acceptanceTier: 'accepted',
+            qualityStatus: 'completeness_passed',
+          }),
+        );
+        return {
+          translations: out,
+          markupFormats: texts.map(() => 'v1-hl' as const),
+          acceptanceTiers: texts.map(() => 'accepted' as const),
+          qualityStatuses: texts.map(() => 'completeness_passed' as const),
+        };
+      },
+    );
+
+    const orphanRev: TranslationRevisionRecord = {
+      id: buildRevisionId(pageUrl, 'standard', 'sec_missing:p:deadbeef:0'),
+      pageUrl,
+      style: 'standard',
+      occurrenceKey: 'sec_missing:p:deadbeef:0',
+      sectionPathHash: 'sec_missing',
+      tagName: 'p',
+      sourceHash: 'deadbeef',
+      duplicateOccurrenceIndex: 0,
+      duplicateGroupSize: 1,
+      sourceRevision: 777,
+      anchorContextHash: 'ctx_missing',
+      sourceText: 'Deleted source paragraph text.',
+      originalTranslation: '被删段落原译文。',
+      revisedTranslation: '【失效重挂测试】不应误挂到失效或兄弟段落。',
+      createdAt: 900,
+      updatedAt: 900,
+    };
+
+    let cmdHandler: ((msg: unknown, cb: (r: unknown) => void) => void) | null = null;
+    let cbsRef:
+      | Parameters<NonNullable<Parameters<typeof ContentApp>[0]['registerTranslatorCallbacks']>>[0]
+      | null = null;
+    const wiredTranslator = track(
+      new BilingualTranslator({
+        translateBatchStream,
+        style: 'subtle',
+        translationStyle: 'standard',
+        getPageUrl: () => pageUrl,
+        onUnappliedRevisionsChange: (entries) => cbsRef?.onUnappliedRevisionsChange?.(entries),
+        onRequestBlockRevision: (t) => cbsRef?.onRequestBlockRevision?.(t),
+        onRequestBlockErrorReport: (t) => cbsRef?.onRequestBlockErrorReport?.(t),
+      }),
+    );
+
+    const dupDescs = wiredTranslator
+      .getLiveBlockDescriptors()
+      .filter((d) => d.sourceText.includes('Restart the worker pool'));
+    const dup1Desc = dupDescs[1];
+
+    const dup0 = document.getElementById('dup-0')!;
+    const dup1 = document.getElementById('dup-1')!;
+
+    let rebindCall = 0;
+    const sendMessageMock = vi.fn(async (req: { type: string; input?: unknown }) => {
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      if (req.type === 'GET_GLOSSARY_SNAPSHOT') {
+        return { ok: true, data: { glossaryRevision: 0, entries: [] } };
+      }
+      if (req.type === 'GET_PAGE_USAGE') {
+        return {
+          ok: true,
+          data: {
+            pageUrl,
+            totalTokens: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            estimatedUsd: 0,
+            pricingStatus: 'unpriced',
+            requestCount: 0,
+          },
+        };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'LIST_PAGE_REVISIONS') return { ok: true, data: [orphanRev] };
+      if (req.type === 'SAVE_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'REBIND_TRANSLATION_REVISION') {
+        rebindCall += 1;
+        const input = req.input as { targetDescriptor: typeof dup1Desc };
+        if (rebindCall === 1) {
+          // Mutate target paragraph text while RPC is in flight
+          dup1.textContent = 'Target paragraph mutated while rebind commit was in flight.';
+          const committedMutated: TranslationRevisionRecord = {
+            ...orphanRev,
+            id: buildRevisionId(pageUrl, 'standard', input.targetDescriptor.occurrenceKey),
+            ...input.targetDescriptor,
+            updatedAt: 2001,
+          };
+          return { ok: true, data: committedMutated };
+        }
+        // Second attempt: detach target paragraph while RPC is in flight
+        dup0.remove();
+        const committedDetached: TranslationRevisionRecord = {
+          ...orphanRev,
+          id: buildRevisionId(pageUrl, 'standard', input.targetDescriptor.occurrenceKey),
+          ...input.targetDescriptor,
+          updatedAt: 2002,
+        };
+        return { ok: true, data: committedDetached };
+      }
+      return { ok: true, data: null };
+    });
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: 'test-ext',
+        onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+        sendMessage: sendMessageMock,
+        connect: vi.fn(() => ({
+          onMessage: { addListener: vi.fn() },
+          onDisconnect: { addListener: vi.fn() },
+          postMessage: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+      },
+      storage: { onChanged: { addListener: vi.fn(), removeListener: vi.fn() } },
+    });
+
+    const applyCommittedSpy = vi.spyOn(wiredTranslator, 'applyCommittedRebind');
+
+    const uiRoot = document.createElement('div');
+    uiRoot.id = 'luminaread-root';
+    document.body.appendChild(uiRoot);
+
+    await act(async () => {
+      render(
+        createElement(ContentApp, {
+          initialSettings: DEFAULT_CONTENT_PUBLIC_SETTINGS,
+          ...createProductionTranslatorCallbackProps(wiredTranslator, () => true, (cbs) => {
+            cbsRef = cbs;
+            return () => {};
+          }),
+          requireTrustedDockEvents: false,
+          registerCommandHandler: (h) => {
+            cmdHandler = h as unknown as (msg: unknown, cb: (r: unknown) => void) => void;
+            return () => {};
+          },
+          onRunWordScan: vi.fn().mockReturnValue(0),
+          onClearWordScan: vi.fn(),
+          onWordSolvedOnPage: vi.fn(),
+          registerMarkClickHandler: vi.fn(),
+        }),
+        { container: uiRoot },
+      );
+    });
+
+    await act(async () => {
+      cmdHandler?.({ type: 'SET_TRANSLATION_MODE', mode: 'bilingual' }, vi.fn());
+    });
+    triggerAllVisible(observers[observers.length - 1]);
+
+    await vi.waitFor(() => {
+      expect((dup0.nextElementSibling as HTMLElement | null)?.textContent).toBe('重复段落原机翻。');
+      expect((dup1.nextElementSibling as HTMLElement | null)?.textContent).toBe('重复段落原机翻。');
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /未重挂修订/ }));
+    });
+
+    // 1. Target text mutates while RPC is in flight -> stale_target, NOT applied, distinct notice
+    const selectEl = screen.getByLabelText('选择重挂目标段落');
+    fireEvent.change(selectEl, { target: { value: dup1Desc.occurrenceKey } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重挂到此段' }));
+    });
+
+    expect(applyCommittedSpy).toHaveBeenCalledTimes(1);
+    expect(applyCommittedSpy.mock.results[0]?.value).toEqual({
+      applied: false,
+      reason: 'stale_target',
+    });
+    expect(screen.queryByText('已将历史修订重新挂载到所选段落。')).toBeNull();
+    expect(
+      screen.getByText('修订记录已更新，但所选段落已变化或失效，暂未挂载到当前页面元素。'),
+    ).toBeInTheDocument();
+    expect((dup0.nextElementSibling as HTMLElement).textContent).toBe('重复段落原机翻。');
+    expect((dup0.nextElementSibling as HTMLElement).dataset.lrQualityStatus).toBe(
+      'completeness_passed',
+    );
+    expect((dup1.nextElementSibling as HTMLElement).textContent).toBe('重复段落原机翻。');
+    expect((dup1.nextElementSibling as HTMLElement).dataset.lrQualityStatus).toBe(
+      'completeness_passed',
+    );
+    expect(wiredTranslator.getUnappliedRevisions()).toHaveLength(1);
+
+    // 2. Target element detaches while RPC is in flight -> stale_target, NOT applied, distinct notice
+    const selectAfterMutation = screen.getByLabelText('选择重挂目标段落');
+    const dup0CurrentDesc = wiredTranslator
+      .getLiveBlockDescriptors()
+      .find((d) => d.sourceText.includes('Restart the worker pool'))!;
+    fireEvent.change(selectAfterMutation, { target: { value: dup0CurrentDesc.occurrenceKey } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '重挂到此段' }));
+    });
+
+    expect(applyCommittedSpy).toHaveBeenCalledTimes(2);
+    expect(applyCommittedSpy.mock.results[1]?.value).toEqual({
+      applied: false,
+      reason: 'stale_target',
+    });
+    expect(screen.queryByText('已将历史修订重新挂载到所选段落。')).toBeNull();
+    expect(
+      screen.getByText('修订记录已更新，但所选段落已变化或失效，暂未挂载到当前页面元素。'),
+    ).toBeInTheDocument();
+    expect(wiredTranslator.getUnappliedRevisions()).toHaveLength(1);
   });
 });

@@ -14,6 +14,7 @@ import { normalizePageUrl } from '../shared/utils/url';
 import {
   isBlockedMetadataOrUnspecifiedHost,
   isLocalOrPrivateHostname,
+  isPrivateOrIntranetDnsHostname,
 } from '../shared/validation/url-security';
 import { getDb } from './db';
 
@@ -62,7 +63,11 @@ function makeErrorReportId(now: number): string {
 function isPrivateOrIpHostname(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
   if (!host) return true;
-  if (isLocalOrPrivateHostname(host) || isBlockedMetadataOrUnspecifiedHost(host)) {
+  if (
+    isLocalOrPrivateHostname(host) ||
+    isBlockedMetadataOrUnspecifiedHost(host) ||
+    isPrivateOrIntranetDnsHostname(host)
+  ) {
     return true;
   }
   const unbracketed = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;

@@ -25,7 +25,11 @@ import {
   rebindTranslationRevision,
   upsertTranslationRevision,
 } from '../../src/storage/revision-repo';
-import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
+import {
+  makePublicProviderFingerprint,
+  resetSettingsStoreForTest,
+  saveSettings,
+} from '../../src/storage/settings-store';
 
 const EXT_ID = 'test-ext-id';
 
@@ -342,6 +346,72 @@ describe('revision-repo (IDB v5 translationRevisions & translationErrorReports)'
     const cleanMeta = byId.get(metadataReport.id)!;
     expect(cleanMeta.pageUrl).toBe('[private-host]/[redacted]');
     expect(cleanMeta.providerFingerprint).toBe('[redacted-fp]');
+  });
+
+  it('A2 F-005: sanitized export redacts single-label intranet hostnames and local-only/private DNS suffixes (home.arpa, .internal, .corp, etc.) while preserving public HTTPS origins', async () => {
+    const intranetSingleLabel = await createErrorReport(
+      {
+        pageUrl: 'http://intranet/wiki/secret?token=123',
+        pageTitle: 'Intranet Wiki',
+        style: 'standard',
+        category: 'semantic_mistranslation',
+        sourceText: 'Internal wiki page.',
+        translatedText: '内网维基页面。',
+        model: 'gpt-4o-mini',
+        providerFingerprint: 'fp:0123456789abcdef',
+      },
+      8100,
+    );
+
+    const homeArpaHost = await createErrorReport(
+      {
+        pageUrl: 'https://nas.home.arpa/admin?tab=storage',
+        pageTitle: 'NAS Admin',
+        style: 'standard',
+        category: 'fact_or_number_loss',
+        sourceText: 'Storage pool degraded.',
+        translatedText: '存储池降级。',
+        model: 'gpt-4o-mini',
+        providerFingerprint: 'fp:0123456789abcdef',
+      },
+      8200,
+    );
+
+    const corpDnsHost = await createErrorReport(
+      {
+        pageUrl: 'https://jenkins.internal/job/release-1',
+        pageTitle: 'Jenkins Build',
+        style: 'standard',
+        category: 'omission_or_truncation',
+        sourceText: 'Build failed.',
+        translatedText: '构建失败。',
+        model: 'gpt-4o-mini',
+        providerFingerprint: 'fp:0123456789abcdef',
+      },
+      8300,
+    );
+
+    const publicHttpsHost = await createErrorReport(
+      {
+        pageUrl: 'https://docs.example.com/guide?a=1',
+        pageTitle: 'Public Guide',
+        style: 'standard',
+        category: 'terminology_inconsistency',
+        sourceText: 'Public documentation.',
+        translatedText: '公开文档。',
+        model: 'gpt-4o-mini',
+        providerFingerprint: 'fp:0123456789abcdef',
+      },
+      8400,
+    );
+
+    const bundle = await exportErrorReports(true, 8500);
+    const byId = new Map(bundle.reports.map((r) => [r.id, r]));
+
+    expect(byId.get(intranetSingleLabel.id)?.pageUrl).toBe('[private-host]/[redacted]');
+    expect(byId.get(homeArpaHost.id)?.pageUrl).toBe('[private-host]/[redacted]');
+    expect(byId.get(corpDnsHost.id)?.pageUrl).toBe('[private-host]/[redacted]');
+    expect(byId.get(publicHttpsHost.id)?.pageUrl).toBe('https://docs.example.com/[redacted]');
   });
 
   it('A3 F-007: rebindTranslationRevision moves a revision atomically and rejects occupied destination with CONFLICT leaving both untouched', async () => {
@@ -700,7 +770,7 @@ describe('feedback-service security boundaries via handleRuntimeMessage (router.
       expect(foreignCreate.code).toBe('FORBIDDEN');
     }
 
-    // Content script creating error report for own page -> succeeds and auto-fills model & opaque providerFingerprint
+    // Content script creating error report with omitted provenance -> stores explicit 'unknown' without inventing from current settings
     const ownCreate = await handleRuntimeMessage(
       {
         type: 'CREATE_ERROR_REPORT',
@@ -717,8 +787,8 @@ describe('feedback-service security boundaries via handleRuntimeMessage (router.
     );
     expect(ownCreate.ok).toBe(true);
     const report = ownCreate.ok ? (ownCreate.data as TranslationErrorReportRecord) : null;
-    expect(report?.model).toBeTruthy();
-    expect(report?.providerFingerprint.startsWith('fp:')).toBe(true);
+    expect(report?.model).toBe('unknown');
+    expect(report?.providerFingerprint).toBe('unknown');
 
     // Content script MUST NOT list, export, or delete error reports
     for (const req of [
@@ -764,6 +834,81 @@ describe('feedback-service security boundaries via handleRuntimeMessage (router.
       studySender,
     );
     expect(deleted).toEqual({ ok: true, data: true });
+  });
+
+  it('A1 F-009: CREATE_ERROR_REPORT preserves supplied partial provenance and stores omitted/empty model or providerFingerprint as unknown instead of fabricating from active fast/primary settings', async () => {
+    const primaryProvider = {
+      id: 'primary',
+      name: 'Primary OpenAI',
+      type: 'openai-compatible' as const,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-primary-secret',
+      model: 'gpt-4o',
+      stripOriginHeader: false,
+    };
+    const fastProvider = {
+      id: 'fast',
+      name: 'Fast Local',
+      type: 'openai-compatible' as const,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKey: '',
+      model: 'qwen2.5:7b',
+      stripOriginHeader: true,
+    };
+    await saveSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+    });
+    const primaryFp = makePublicProviderFingerprint(primaryProvider);
+    const contentA = makeContentSender('https://docs.example.com/article', 10, 'doc-a');
+
+    // Submit primary's opaque providerFingerprint with omitted model -> keeps primaryFp & stores model: 'unknown'
+    const partialRes = await handleRuntimeMessage(
+      {
+        type: 'CREATE_ERROR_REPORT',
+        input: {
+          pageUrl: 'https://docs.example.com/article',
+          pageTitle: 'Docs Article',
+          style: 'standard',
+          category: 'semantic_mistranslation',
+          sourceText: 'Original paragraph text.',
+          translatedText: '原始段落译文。',
+          providerFingerprint: primaryFp,
+        },
+      },
+      contentA,
+    );
+    expect(partialRes.ok).toBe(true);
+    if (partialRes.ok) {
+      const rec = partialRes.data as TranslationErrorReportRecord;
+      expect(rec.providerFingerprint).toBe(primaryFp);
+      expect(rec.model).toBe('unknown');
+      expect(rec.style).toBe('standard');
+    }
+
+    // Submit whitespace-only model and omitted providerFingerprint -> both explicitly stored as 'unknown'
+    const emptyRes = await handleRuntimeMessage(
+      {
+        type: 'CREATE_ERROR_REPORT',
+        input: {
+          pageUrl: 'https://docs.example.com/article',
+          pageTitle: 'Docs Article',
+          style: 'concise',
+          category: 'omission_or_truncation',
+          sourceText: 'Second paragraph text.',
+          translatedText: '第二段译文。',
+          model: '   ',
+        },
+      },
+      contentA,
+    );
+    expect(emptyRes.ok).toBe(true);
+    if (emptyRes.ok) {
+      const rec = emptyRes.data as TranslationErrorReportRecord;
+      expect(rec.model).toBe('unknown');
+      expect(rec.providerFingerprint).toBe('unknown');
+      expect(rec.style).toBe('concise');
+    }
   });
 
   it('validates annotated mode, learning style, study hashes, 7 feedback RPCs, selectionKind, and outlineHeadings caps', () => {

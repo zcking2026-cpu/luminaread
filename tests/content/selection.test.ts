@@ -138,4 +138,58 @@ describe('selection extractor', () => {
     sel.addRange(hiddenRange);
     expect(captureSelectionSnapshot(document)).toBeNull();
   });
+
+  it('excludes visible contenteditable spans and extension UI (.lr-root) from enclosing sentence and paragraph context (A3 F-003)', () => {
+    document.body.innerHTML = `
+      <p id="editable-p">Visible lead sentence before <span contenteditable="true">PRIVATE_EDITOR_DRAFT</span> and visible tail words.<span class="lr-root">EXT_UI_LEAK</span></p>
+    `;
+
+    const p = document.getElementById('editable-p')!;
+    const leadText = p.firstChild as Text;
+    const range = document.createRange();
+    const start = leadText.data.indexOf('lead');
+    range.setStart(leadText, start);
+    range.setEnd(leadText, start + 'lead'.length);
+    range.getBoundingClientRect = () =>
+      ({ top: 30, left: 40, bottom: 50, right: 90, width: 50, height: 20 } as DOMRect);
+
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    const snap = captureSelectionSnapshot(document);
+    expect(snap).not.toBeNull();
+    expect(snap?.text).toBe('lead');
+    expect(snap?.text).not.toContain('PRIVATE_EDITOR_DRAFT');
+    expect(snap?.sentence).not.toContain('PRIVATE_EDITOR_DRAFT');
+    expect(snap?.paragraph).not.toContain('PRIVATE_EDITOR_DRAFT');
+    expect(snap?.sentence).not.toContain('EXT_UI_LEAK');
+    expect(snap?.paragraph).not.toContain('EXT_UI_LEAK');
+    expect(snap?.paragraph).toBe('Visible lead sentence before and visible tail words.');
+
+    // Range dragging across the visible contenteditable span excludes it from text, sentence, and paragraph
+    const tailText = p.childNodes[2] as Text;
+    const acrossRange = document.createRange();
+    acrossRange.setStart(leadText, leadText.data.indexOf('before'));
+    acrossRange.setEnd(tailText, tailText.data.indexOf('tail') + 'tail'.length);
+    acrossRange.getBoundingClientRect = () =>
+      ({ top: 30, left: 40, bottom: 50, right: 240, width: 200, height: 20 } as DOMRect);
+    sel.removeAllRanges();
+    sel.addRange(acrossRange);
+
+    const acrossSnap = captureSelectionSnapshot(document);
+    expect(acrossSnap).not.toBeNull();
+    expect(acrossSnap?.text).toBe('before and visible tail');
+    expect(acrossSnap?.text).not.toContain('PRIVATE_EDITOR_DRAFT');
+    expect(acrossSnap?.sentence).not.toContain('PRIVATE_EDITOR_DRAFT');
+    expect(acrossSnap?.paragraph).not.toContain('PRIVATE_EDITOR_DRAFT');
+
+    // Selection directly inside contenteditable returns null
+    const editableSpan = p.querySelector('[contenteditable="true"]')!;
+    const insideRange = document.createRange();
+    insideRange.selectNodeContents(editableSpan);
+    sel.removeAllRanges();
+    sel.addRange(insideRange);
+    expect(captureSelectionSnapshot(document)).toBeNull();
+  });
 });

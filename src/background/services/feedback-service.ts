@@ -12,10 +12,6 @@ import {
   rebindTranslationRevision,
   upsertTranslationRevision,
 } from '../../storage/revision-repo';
-import {
-  loadPublicSettings,
-  makePublicProviderFingerprint,
-} from '../../storage/settings-store';
 import { resolveAuthoritativePageUrl, verifyContentPageBinding } from '../trust';
 import {
   FORBIDDEN_RESPONSE,
@@ -150,18 +146,8 @@ export async function handleFeedbackMessage(
         return target.response;
       }
 
-      let model = message.input.model?.trim() ?? '';
-      let providerFingerprint = message.input.providerFingerprint?.trim() ?? '';
-      if (!model || !providerFingerprint) {
-        const pub = await loadPublicSettings();
-        const effective = pub.fastTranslationProvider ?? pub.primaryProvider;
-        if (!model) {
-          model = effective.model.trim() || effective.name.trim() || 'unknown';
-        }
-        if (!providerFingerprint) {
-          providerFingerprint = makePublicProviderFingerprint(effective);
-        }
-      }
+      const model = message.input.model?.trim() || 'unknown';
+      const providerFingerprint = message.input.providerFingerprint?.trim() || 'unknown';
 
       const created = await createErrorReport({
         ...message.input,

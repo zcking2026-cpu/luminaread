@@ -2041,6 +2041,20 @@ function validateSettingsPatch(raw: unknown): ValidationResult<PublicSettingsPat
     out.preferenceGeneration = preferenceGeneration.value;
   }
 
+  const globalPreferenceGeneration = validateOptionalFiniteNumber(
+    raw.globalPreferenceGeneration,
+    'patch.globalPreferenceGeneration',
+    { integer: true, min: 0 },
+  );
+  if (!globalPreferenceGeneration.ok) return globalPreferenceGeneration;
+
+  const scopedPreferenceClearEpoch = validateOptionalFiniteNumber(
+    raw.scopedPreferenceClearEpoch,
+    'patch.scopedPreferenceClearEpoch',
+    { integer: true, min: 0 },
+  );
+  if (!scopedPreferenceClearEpoch.ok) return scopedPreferenceClearEpoch;
+
   const showFloatingDock = validateOptionalBoolean(
     raw.showFloatingDock,
     'patch.showFloatingDock',
@@ -3278,6 +3292,31 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       return ok({
         type: 'GET_GLOSSARY_SNAPSHOT',
         ...(pageUrl.value !== undefined ? { pageUrl: pageUrl.value } : {}),
+      });
+    }
+
+    case 'SYNC_INFERRED_REVISION': {
+      const pageUrl = validateString(raw.pageUrl, 'pageUrl', {
+        maxLen: MAX_URL_CHARS,
+        nonEmpty: true,
+      });
+      if (!pageUrl.ok) return pageUrl;
+      const navigationGeneration = validateFiniteNumber(
+        raw.navigationGeneration,
+        'navigationGeneration',
+        { integer: true, min: 0 },
+      );
+      if (!navigationGeneration.ok) return navigationGeneration;
+      const inferredRevision = validateFiniteNumber(raw.inferredRevision, 'inferredRevision', {
+        integer: true,
+        min: 0,
+      });
+      if (!inferredRevision.ok) return inferredRevision;
+      return ok({
+        type: 'SYNC_INFERRED_REVISION',
+        pageUrl: pageUrl.value,
+        navigationGeneration: navigationGeneration.value,
+        inferredRevision: inferredRevision.value,
       });
     }
 

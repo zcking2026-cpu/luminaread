@@ -45,6 +45,7 @@ import { saveSentenceImitation, saveSentencePuzzle } from '../../storage/learnin
 import { appendSentenceFollowUp, upsertSentence } from '../../storage/sentence-repo';
 import { loadPublicSettings } from '../../storage/settings-store';
 import { appendWordFollowUp, upsertWordSense } from '../../storage/word-repo';
+import { resolveAttemptPersistMeta } from '../budget-guard';
 import { ensureDnrReady } from '../dnr';
 import { routeModelForTask } from '../model-router';
 import { resolveNotebookSourceUrl, verifyContentPageBinding } from '../trust';
@@ -440,15 +441,20 @@ export async function handleStudyStream(
       const isTruncated = isTruncatedFinish(finishReason);
 
       // Persist completed inference before notebook autosave so autosave errors never drop spent usage
+      const wordPersistMeta = await resolveAttemptPersistMeta({
+        attemptLifecycle,
+        fallbackAttemptId: admitted.attemptId,
+        fallbackCustomPricing: pub.customModelPricing,
+        preferLiveSettings: true,
+      });
       const persisted = await persistUsage({
         pageUrl,
         pageTitle: req.sourceTitle,
         provider: primaryProvider,
-        customPricing: pub.customModelPricing,
         kind: 'WORD_LOOKUP',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
+        ...wordPersistMeta,
         ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -580,15 +586,20 @@ export async function handleStudyStream(
       const { prose, structured } = parseSentenceAnalysis(fullRaw);
       const isTruncated = isTruncatedFinish(finishReason);
 
+      const sentencePersistMeta = await resolveAttemptPersistMeta({
+        attemptLifecycle,
+        fallbackAttemptId: admitted.attemptId,
+        fallbackCustomPricing: pub.customModelPricing,
+        preferLiveSettings: true,
+      });
       const persisted = await persistUsage({
         pageUrl,
         pageTitle: req.sourceTitle,
         provider: primaryProvider,
-        customPricing: pub.customModelPricing,
         kind: 'SENTENCE_DISSECT',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
+        ...sentencePersistMeta,
         ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -732,15 +743,20 @@ export async function handleStudyStream(
       const cleanProse = sanitizeBoundedProse(rawProse, MAX_FOLLOWUP_PROSE_CHARS);
       const followUpMeta = metaJson ? parseFollowUpMeta(metaJson) : null;
 
+      const followUpPersistMeta = await resolveAttemptPersistMeta({
+        attemptLifecycle,
+        fallbackAttemptId: admitted.attemptId,
+        fallbackCustomPricing: pub.customModelPricing,
+        preferLiveSettings: true,
+      });
       const persisted = await persistUsage({
         pageUrl,
         pageTitle: req.sourceTitle,
         provider: primaryProvider,
-        customPricing: pub.customModelPricing,
         kind: 'FOLLOW_UP',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
+        ...followUpPersistMeta,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -837,15 +853,20 @@ export async function handleStudyStream(
       const { keyPoints } = metaJson ? parseArticleSummaryMeta(metaJson) : { keyPoints: [] };
       const citedExcerptIds = extractCitedExcerptIds(cleanProse, keyPoints, req.excerpts);
 
+      const summaryPersistMeta = await resolveAttemptPersistMeta({
+        attemptLifecycle,
+        fallbackAttemptId: admitted.attemptId,
+        fallbackCustomPricing: pub.customModelPricing,
+        preferLiveSettings: true,
+      });
       const persisted = await persistUsage({
         pageUrl,
         pageTitle: req.pageTitle,
         provider: primaryProvider,
-        customPricing: pub.customModelPricing,
         kind: 'SUMMARIZE_ARTICLE',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
+        ...summaryPersistMeta,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -914,18 +935,22 @@ export async function handleStudyStream(
           finishReason = r;
         },
       });
-      const activePuzzleAttemptId = attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId;
+      const puzzlePersistMeta = await resolveAttemptPersistMeta({
+        attemptLifecycle,
+        fallbackAttemptId: admitted.attemptId,
+        fallbackCustomPricing: pub.customModelPricing,
+        preferLiveSettings: true,
+      });
       const puzzle = parseSentencePuzzle(raw, req.sentence.id);
       if (!puzzle) {
         const persisted = await persistUsage({
           pageUrl: '',
           pageTitle: '安静书房',
           provider: primaryProvider,
-          customPricing: pub.customModelPricing,
           kind: 'GENERATE_PUZZLE',
           usage,
           usageBreakdown: extractUsageBreakdown(rawUsage),
-          attemptId: activePuzzleAttemptId,
+          ...puzzlePersistMeta,
           partialOrFailed: true,
         });
         const persistedInfo = session.setSettledUsage(persisted);
@@ -945,11 +970,10 @@ export async function handleStudyStream(
         pageUrl: '',
         pageTitle: '安静书房',
         provider: primaryProvider,
-        customPricing: pub.customModelPricing,
         kind: 'GENERATE_PUZZLE',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: activePuzzleAttemptId,
+        ...puzzlePersistMeta,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedInfo = session.setSettledUsage(persisted);
@@ -1024,15 +1048,20 @@ export async function handleStudyStream(
       const cleanProse = sanitizeBoundedProse(rawProse, MAX_IMITATION_PROSE_CHARS);
       const imitationMeta = metaJson ? parseImitationFeedbackMeta(metaJson) : null;
 
+      const imitationPersistMeta = await resolveAttemptPersistMeta({
+        attemptLifecycle,
+        fallbackAttemptId: admitted.attemptId,
+        fallbackCustomPricing: pub.customModelPricing,
+        preferLiveSettings: true,
+      });
       const persisted = await persistUsage({
         pageUrl: '',
         pageTitle: '安静书房',
         provider: primaryProvider,
-        customPricing: pub.customModelPricing,
         kind: 'IMITATION_FEEDBACK',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
-        attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
+        ...imitationPersistMeta,
         ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedInfo = session.setSettledUsage(persisted);

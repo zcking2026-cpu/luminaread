@@ -9,6 +9,7 @@ import {
   admitBillableSend,
   assertProviderOriginPermitted,
   createAttemptLifecycle,
+  resolveAttemptPersistMeta,
   settleBillableSend,
 } from '../budget-guard';
 import { ensureDnrReady, withTemporaryOriginStripRule } from '../dnr';
@@ -129,8 +130,10 @@ export async function handleDiagnosticsMessage(
           maxOutputTokens: 16,
           kind: 'TEST_CONNECTION',
           pageUrl: '',
+          pageTitle: '连接测试',
           customModelPricing: pub.customModelPricing,
           budgetConfig: pub.budgetConfig,
+          preferLiveSettings: true,
           signal,
           checkPreRetry: async () => {
             if (signal.aborted) {
@@ -146,15 +149,20 @@ export async function handleDiagnosticsMessage(
         let attemptSettled = false;
         try {
           const res = await client.testConnection(signal, { attemptLifecycle });
+          const persistMeta = await resolveAttemptPersistMeta({
+            attemptLifecycle,
+            fallbackAttemptId: decision.attemptId,
+            fallbackCustomPricing: pub.customModelPricing,
+            preferLiveSettings: true,
+          });
           await persistUsage({
             pageUrl: '',
             pageTitle: '连接测试',
             provider,
-            customPricing: pub.customModelPricing,
             kind: 'TEST_CONNECTION',
             usage: res.usage,
             ...(res.usageBreakdown ? { usageBreakdown: res.usageBreakdown } : {}),
-            attemptId: attemptLifecycle.getActiveAttemptId(),
+            ...persistMeta,
           });
           attemptSettled = true;
           return {
@@ -168,28 +176,36 @@ export async function handleDiagnosticsMessage(
           };
         } catch (err) {
           if (err instanceof LlmError && err.partialUsage) {
+            const persistMeta = await resolveAttemptPersistMeta({
+              attemptLifecycle,
+              fallbackAttemptId: decision.attemptId,
+              fallbackCustomPricing: pub.customModelPricing,
+              preferLiveSettings: true,
+            });
             await persistUsage({
               pageUrl: '',
               pageTitle: '连接测试',
               provider,
-              customPricing: pub.customModelPricing,
               kind: 'TEST_CONNECTION',
               usage: err.partialUsage,
               ...(err.usageBreakdown ? { usageBreakdown: err.usageBreakdown } : {}),
               partialOrFailed: true,
-              attemptId: attemptLifecycle.getActiveAttemptId(),
+              ...persistMeta,
             });
             attemptSettled = true;
           }
           throw err;
         } finally {
           if (!attemptSettled) {
-            await settleBillableSend({
-              attemptId: attemptLifecycle.getActiveAttemptId(),
-              actualTokens: 0,
-              actualCostUsd: 0,
-              unknownOutcome: false,
-            }).catch(() => {});
+            const activeAttemptId = attemptLifecycle.getActiveAttemptMeta().attemptId;
+            if (activeAttemptId) {
+              await settleBillableSend({
+                attemptId: activeAttemptId,
+                actualTokens: 0,
+                actualCostUsd: 0,
+                unknownOutcome: false,
+              }).catch(() => {});
+            }
           }
         }
       });

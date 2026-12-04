@@ -1,9 +1,9 @@
 # LuminaRead — TRANSLATION_QUALITY_BENCHMARK.md
 
 - **Corpus Version**: `1.1.0` (frozen `2026-12-04`)
-- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts) + [stream-parser.ts](../../src/shared/utils/stream-parser.ts)
+- **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts) + [stream-parser.ts](../../src/shared/utils/stream-parser.ts) + [prompts.ts](../../src/llm/prompts.ts)
 - **Corpus File**: [corpus.json](../../benchmarks/translation-quality/corpus.json)
-- **Generated At**: `2026-12-04T11:53:24.843Z`
+- **Generated At**: `2026-12-04T12:30:16.969Z`
 - **Node Runtime**: `v24.20.0`
 
 > [!IMPORTANT]
@@ -20,7 +20,7 @@
 | Total Tier 1 Frozen Passages | 15 | Sum of `passages` + `conciseBenchmarkPassages` |
 | Valid Reference Translations & Variants | 60 | `referenceStandard`, `referenceConcise`, and all `acceptableVariants` |
 | Synthetic Defect Cases (`syntheticDefectCases`) | 30 | Across 19/19 required defect classes |
-| Raw-Output Production-Parser Encoding Cases (`structuralEncodingCases`) | 21 | Fed directly through `SectionedTranslationStreamParser` & `parseBatchTranslationsDetailed` |
+| Raw-Output Production-Parser Encoding Cases (`structuralEncodingCases`) | 23 | Fed directly through `SectionedTranslationStreamParser` & `parseBatchTranslationsDetailed` |
 | Frozen Tier 2 Holdout Passages (`holdoutPassages`) | 6 | Disjoint from Tier 1 (`disjoint=true`) |
 
 ---
@@ -66,9 +66,30 @@
 
 ### 2.3 Production-Parser Structural Encoding Matrix (A1 F-006)
 
-- **Matrix Status**: **PASS** (21 / 21 raw-output cases passed; clean multi-section FP: 0 / 24 sections)
-- **Required Encodings Complete**: **PASS** (`section_marker`, `keyed_json`, `numbered_list`, `positional_json`, `line_split`)
-- **Required Scenarios Complete**: **PASS** (`clean_accepted`, `missing_section`, `duplicate_conflict`, `out_of_range_or_merge_split`, `swapped_or_invalid_id`, `truncated_unclosed`, `positional_json_downgrade`, `line_split_downgrade`)
+- **Matrix Status**: **PASS** (23 / 23 raw-output cases passed across both live `stream_parser` & RPC `batch_detailed` paths; clean multi-section FP: 0 / 24 sections)
+- **Explicit `(encoding, scenario)` Pair Matrix**: 19 / 19 required pairs passed (**PASS**)
+
+| Required `(encoding, scenario)` Pair | Cases | Parser Path(s) | Status |
+|---|---:|---|---|
+| `section_marker` × `clean_accepted` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `keyed_json` × `clean_accepted` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `numbered_list` × `clean_accepted` | 2/2 | `stream_parser`, `batch_detailed` | **PASS** |
+| `section_marker` × `missing_section` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `section_marker` × `duplicate_id_conflict` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `section_marker` × `out_of_range_id` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `section_marker` × `merge_split_equal_count` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `section_marker` × `swapped_or_invalid_id` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `section_marker` × `truncated_unclosed` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `keyed_json` × `missing_section` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `keyed_json` × `out_of_range_id` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `keyed_json` × `merge_split_equal_count` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `keyed_json` × `swapped_or_invalid_id` | 2/2 | `stream_parser`, `batch_detailed` | **PASS** |
+| `numbered_list` × `missing_section` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `numbered_list` × `duplicate_id_conflict` | 2/2 | `stream_parser`, `batch_detailed` | **PASS** |
+| `numbered_list` × `merge_split_equal_count` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `numbered_list` × `swapped_or_invalid_id` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `positional_json` × `positional_json_downgrade` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
+| `line_split` × `line_split_downgrade` | 1/1 | `stream_parser`, `batch_detailed` | **PASS** |
 
 | Case ID | Encoding | Scenario | Parser Path(s) | Parsed Source | Section Tiers | Emitted Codes | Status |
 |---|---|---|---|---|---|---|---|
@@ -76,21 +97,23 @@
 | `enc_keyed_json_clean` | `keyed_json` | `clean_accepted` | `stream_parser`, `batch_detailed` | `keyed_json` | `accepted`, `accepted`, `accepted` | — | **PASS** |
 | `enc_numbered_list_bracketed_clean` | `numbered_list` | `clean_accepted` | `stream_parser`, `batch_detailed` | `numbered_list` | `accepted`, `accepted`, `accepted` | — | **PASS** |
 | `enc_numbered_list_plain_clean` | `numbered_list` | `clean_accepted` | `stream_parser`, `batch_detailed` | `numbered_list` | `accepted`, `accepted`, `accepted` | — | **PASS** |
-| `enc_section_marker_missing_id` | `section_marker` | `missing_section` | `stream_parser` | `section_marker` | `accepted`, `failed`, `accepted` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_section_marker_missing_id` | `section_marker` | `missing_section` | `stream_parser`, `batch_detailed` | `section_marker` | `accepted`, `failed`, `accepted` | `EMPTY_TRANSLATION` | **PASS** |
 | `enc_keyed_json_missing_id` | `keyed_json` | `missing_section` | `stream_parser`, `batch_detailed` | `keyed_json` | `accepted`, `failed`, `accepted` | `EMPTY_TRANSLATION` | **PASS** |
 | `enc_numbered_list_missing_section` | `numbered_list` | `missing_section` | `stream_parser`, `batch_detailed` | `numbered_list` | `accepted`, `accepted`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
-| `enc_section_marker_duplicate_conflict` | `section_marker` | `duplicate_conflict` | `stream_parser` | `section_marker` | `provisional`, `accepted` | `LATE_DUPLICATE_CONFLICT` | **PASS** |
-| `enc_keyed_json_duplicate_id` | `keyed_json` | `duplicate_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
-| `enc_numbered_list_duplicate_bracketed` | `numbered_list` | `duplicate_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
-| `enc_numbered_list_duplicate_plain` | `numbered_list` | `duplicate_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
-| `enc_section_marker_out_of_range_id` | `section_marker` | `out_of_range_or_merge_split` | `stream_parser` | `section_marker` | `accepted`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
-| `enc_keyed_json_out_of_range_id` | `keyed_json` | `out_of_range_or_merge_split` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
-| `enc_section_marker_merge_split_equal_count` | `section_marker` | `out_of_range_or_merge_split` | `stream_parser` | `section_marker` | `failed`, `accepted` | `PORT_DROPPED` | **PASS** |
-| `enc_section_marker_equal_count_swapped` | `section_marker` | `swapped_or_invalid_id` | `stream_parser` | `section_marker` | `failed`, `failed` | `PORT_DROPPED`, `VERSION_DROPPED`, `NUMBER_DROPPED`, `CONDITIONAL_DROPPED` | **PASS** |
+| `enc_section_marker_duplicate_conflict` | `section_marker` | `duplicate_id_conflict` | `stream_parser`, `batch_detailed` | `section_marker` | `provisional`, `accepted` | `LATE_DUPLICATE_CONFLICT` | **PASS** |
+| `enc_keyed_json_duplicate_id` | `keyed_json` | `duplicate_id_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_numbered_list_duplicate_bracketed` | `numbered_list` | `duplicate_id_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_numbered_list_duplicate_plain` | `numbered_list` | `duplicate_id_conflict` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_section_marker_out_of_range_id` | `section_marker` | `out_of_range_id` | `stream_parser`, `batch_detailed` | `section_marker` | `accepted`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_keyed_json_out_of_range_id` | `keyed_json` | `out_of_range_id` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
+| `enc_section_marker_merge_split_equal_count` | `section_marker` | `merge_split_equal_count` | `stream_parser`, `batch_detailed` | `section_marker` | `failed`, `failed` | `URL_DROPPED`, `PORT_DROPPED`, `IP_DROPPED`, `NUMBER_DROPPED` | **PASS** |
+| `enc_keyed_json_merge_split_equal_count` | `keyed_json` | `merge_split_equal_count` | `stream_parser`, `batch_detailed` | `keyed_json` | `failed`, `failed` | `URL_DROPPED`, `PORT_DROPPED`, `IP_DROPPED`, `NUMBER_DROPPED` | **PASS** |
+| `enc_numbered_list_merge_split_equal_count` | `numbered_list` | `merge_split_equal_count` | `stream_parser`, `batch_detailed` | `numbered_list` | `failed`, `failed` | `URL_DROPPED`, `PORT_DROPPED`, `IP_DROPPED`, `NUMBER_DROPPED` | **PASS** |
+| `enc_section_marker_equal_count_swapped` | `section_marker` | `swapped_or_invalid_id` | `stream_parser`, `batch_detailed` | `section_marker` | `failed`, `failed` | `PORT_DROPPED`, `VERSION_DROPPED`, `NUMBER_DROPPED`, `CONDITIONAL_DROPPED` | **PASS** |
 | `enc_keyed_json_invalid_ids` | `keyed_json` | `swapped_or_invalid_id` | `stream_parser`, `batch_detailed` | `null` | `failed`, `failed` | `EMPTY_TRANSLATION` | **PASS** |
 | `enc_keyed_json_equal_count_swapped` | `keyed_json` | `swapped_or_invalid_id` | `stream_parser`, `batch_detailed` | `keyed_json` | `failed`, `failed` | `PORT_DROPPED`, `VERSION_DROPPED`, `NUMBER_DROPPED`, `CONDITIONAL_DROPPED` | **PASS** |
 | `enc_numbered_list_reversed_ids` | `numbered_list` | `swapped_or_invalid_id` | `stream_parser`, `batch_detailed` | `line_split` | `failed`, `failed` | `UNVERIFIED_POSITIONAL_ALIGNMENT`, `PORT_DROPPED`, `VERSION_DROPPED`, `NUMBER_DROPPED`, `CONDITIONAL_DROPPED` | **PASS** |
-| `enc_section_marker_truncated_unclosed` | `section_marker` | `truncated_unclosed` | `stream_parser` | `section_marker` | `accepted`, `failed` | `TRUNCATED_UNCLOSED`, `EMPTY_TRANSLATION` | **PASS** |
+| `enc_section_marker_truncated_unclosed` | `section_marker` | `truncated_unclosed` | `stream_parser`, `batch_detailed` | `section_marker` | `accepted`, `failed` | `TRUNCATED_UNCLOSED`, `EMPTY_TRANSLATION` | **PASS** |
 | `enc_positional_json_multi_downgrade` | `positional_json` | `positional_json_downgrade` | `stream_parser`, `batch_detailed` | `positional_json` | `provisional`, `provisional` | `UNVERIFIED_POSITIONAL_ALIGNMENT` | **PASS** |
 | `enc_line_split_multi_downgrade` | `line_split` | `line_split_downgrade` | `stream_parser`, `batch_detailed` | `line_split` | `provisional`, `provisional` | `UNVERIFIED_POSITIONAL_ALIGNMENT` | **PASS** |
 

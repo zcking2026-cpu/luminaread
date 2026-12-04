@@ -8,7 +8,8 @@ import {
   listUserGlossaryEntries,
   upsertUserGlossaryEntry,
 } from '../../storage/glossary-repo';
-import { getTrackedActiveDocuments } from '../trust';
+import { syncObservedInferredRevision } from '../batch-cache';
+import { getTrackedActiveDocuments, verifyContentPageBinding } from '../trust';
 import {
   FORBIDDEN_GLOBAL_RESPONSE,
   FORBIDDEN_RESPONSE,
@@ -24,7 +25,8 @@ export type GlossaryRuntimeRequest = Extract<
       | 'LIST_GLOSSARY_ENTRIES'
       | 'UPSERT_GLOSSARY_ENTRY'
       | 'DELETE_GLOSSARY_ENTRY'
-      | 'GET_GLOSSARY_SNAPSHOT';
+      | 'GET_GLOSSARY_SNAPSHOT'
+      | 'SYNC_INFERRED_REVISION';
   }
 >;
 
@@ -193,6 +195,23 @@ export async function handleGlossaryMessage(
       }
       const snapshot = await getGlossarySnapshotForPage(resolved.pageUrl || undefined);
       return { ok: true, data: snapshot };
+    }
+
+    case 'SYNC_INFERRED_REVISION': {
+      if (ctx.kind !== 'content') {
+        return FORBIDDEN_RESPONSE;
+      }
+      const binding = await verifyContentPageBinding(ctx, message.pageUrl);
+      if (!binding.ok) {
+        return { ok: false, error: binding.error, code: binding.code };
+      }
+      const synced = syncObservedInferredRevision({
+        senderDocKey: `${ctx.tabId}:${ctx.documentId ?? ''}`,
+        pageUrl: binding.pageUrl,
+        navigationGeneration: message.navigationGeneration,
+        inferredRevision: message.inferredRevision,
+      });
+      return { ok: true, data: synced };
     }
   }
 }

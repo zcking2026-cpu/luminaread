@@ -306,6 +306,12 @@ export type RuntimeRequest =
   | { type: 'UPSERT_GLOSSARY_ENTRY'; input: UserGlossaryEntryInput }
   | { type: 'DELETE_GLOSSARY_ENTRY'; id: string }
   | { type: 'GET_GLOSSARY_SNAPSHOT'; pageUrl?: string }
+  | {
+      type: 'SYNC_INFERRED_REVISION';
+      pageUrl: string;
+      navigationGeneration: number;
+      inferredRevision: number;
+    }
   | { type: 'LIST_PAGE_REVISIONS'; pageUrl: string; style?: TranslationStyle; targetTabId?: number }
   | { type: 'UPSERT_TRANSLATION_REVISION'; input: TranslationRevisionInput }
   | { type: 'REBIND_TRANSLATION_REVISION'; input: RebindTranslationRevisionInput }

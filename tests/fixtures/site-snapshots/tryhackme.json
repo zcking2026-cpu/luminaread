@@ -1,12 +1,21 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "siteId": "tryhackme",
-  "siteName": "7. TryHackMe interactive lab room with inline flags, hint details & answer form",
-  "observedUrlPattern": "https://tryhackme.com/room/<room-slug>",
-  "layoutSignature": "nav.thm-navbar + main.room-workspace > section.task-card (h2/p>code/details.hint-drawer>summary+collapsed-p/form.answer-form>input+button)",
+  "siteName": "7. TryHackMe interactive lab room with room header, task details, terminal block & answer form",
+  "fixtureClass": "documented_site_reconstruction",
+  "referenceSource": "Public TryHackMe interactive room DOM structure reference (https://tryhackme.com/room/networkservices; room header + navbar, task <details> drawer, inline CLI flags <code>, terminal <pre><code> block, and answer submission <form><input><button> — reconstructed offline from documented public DOM conventions, not live-scraped).",
+  "observedUrlPattern": "https://tryhackme.com/room/networkservices",
+  "layoutSignature": "header.room-header + nav.thm-navbar + main.room-workspace > section.task-card (h2/p>code/details.hint-drawer>summary+collapsed-p/pre.terminal-output>code/form.answer-form>input+button)",
+  "observedStructuralTraits": [
+    "header.room-header and nav.thm-navbar lab chrome protected",
+    "main.room-workspace > section.task-card prose with preserved inline <code> CLI flags",
+    "Task <details class='hint-drawer'> translates visible <summary> while protecting collapsed hint body",
+    "Terminal <pre class='terminal-output'><code> block protected from translation",
+    "Answer submission <form class='answer-form'><input><button type='submit'> protected"
+  ],
   "sanitizationMethod": "anonymized_structural_reconstruction",
   "frozenAt": "2026-12-04",
-  "bodyHtml": "<nav class=\"thm-navbar\" id=\"thm-nav\"><p id=\"thm-nav-p\">PROTECTED_THM_NAV Dashboard Learn Compete Modules</p></nav><main class=\"room-workspace\"><section class=\"task-card\"><h2 id=\"thm-h2\">Task 3 Network Enumeration Basics</h2><p id=\"thm-p1\">Run the discovery scanner with <code id=\"thm-inline-code\">-sV --min-rate 1000</code> against the target subnet.</p><details class=\"hint-drawer\" id=\"thm-details\"><summary id=\"thm-summary\">View enumeration syntax hint</summary><p id=\"thm-closed-hint\">PROTECTED_THM_CLOSED_HINT port 8443 exposes internal diagnostic metrics.</p></details><form class=\"answer-form\" id=\"thm-form\"><input id=\"thm-input\" type=\"text\" value=\"PROTECTED_THM_INPUT_FLAG\" /><button id=\"thm-submit\" type=\"submit\">PROTECTED_THM_SUBMIT_BTN</button></form></section></main>",
+  "bodyHtml": "<header class=\"room-header\" id=\"thm-room-header\"><p id=\"thm-room-meta\">PROTECTED_THM_ROOM_HEADER Room progress 45% Free Room</p></header><nav class=\"thm-navbar\" id=\"thm-nav\"><p id=\"thm-nav-p\">PROTECTED_THM_NAV Dashboard Learn Compete Modules</p></nav><main class=\"room-workspace\"><section class=\"task-card\"><h2 id=\"thm-h2\">Task 3 Network Enumeration Basics</h2><p id=\"thm-p1\">Run the discovery scanner with <code id=\"thm-inline-code\">-sV --min-rate 1000</code> against the target subnet.</p><details class=\"hint-drawer\" id=\"thm-details\"><summary id=\"thm-summary\">View enumeration syntax hint</summary><p id=\"thm-closed-hint\">PROTECTED_THM_CLOSED_HINT port 8443 exposes internal diagnostic metrics.</p></details><pre class=\"terminal-output\" id=\"thm-terminal\"><code id=\"thm-terminal-code\">PROTECTED_THM_TERMINAL nmap -sV --min-rate 1000 10.10.14.22</code></pre><form class=\"answer-form\" id=\"thm-form\"><input id=\"thm-input\" type=\"text\" value=\"PROTECTED_THM_INPUT_FLAG\" /><button id=\"thm-submit\" type=\"submit\">PROTECTED_THM_SUBMIT_BTN</button></form></section></main>",
   "shadowHosts": [],
   "groundTruth": {
     "expectedEligibleIds": [
@@ -20,16 +29,22 @@
       "thm-summary"
     ],
     "protectedIds": [
+      "thm-room-header",
+      "thm-room-meta",
       "thm-nav",
       "thm-nav-p",
       "thm-closed-hint",
+      "thm-terminal",
+      "thm-terminal-code",
       "thm-form",
       "thm-input",
       "thm-submit"
     ],
     "protectedSentinels": [
+      "PROTECTED_THM_ROOM_HEADER",
       "PROTECTED_THM_NAV",
       "PROTECTED_THM_CLOSED_HINT",
+      "PROTECTED_THM_TERMINAL",
       "PROTECTED_THM_INPUT_FLAG",
       "PROTECTED_THM_SUBMIT_BTN"
     ],

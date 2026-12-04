@@ -52,6 +52,15 @@ interface LiveOccurrenceItem {
   descriptor: BlockOccurrenceDescriptor;
 }
 
+export type CommittedRebindResult =
+  | { applied: true }
+  | { applied: false; reason: 'stale_target' };
+
+export interface ManualRebindCandidate {
+  descriptor: BlockOccurrenceDescriptor;
+  element: HTMLElement;
+}
+
 export interface RevisionManagerDeps {
   readonly state: TranslatorRuntimeState;
   readonly renderer: DomRenderer;
@@ -174,6 +183,13 @@ export class RevisionManager {
 
   getLiveBlockDescriptors(): BlockOccurrenceDescriptor[] {
     return this.collectLiveOccurrenceItems().map((item) => item.descriptor);
+  }
+
+  getManualRebindCandidates(): ManualRebindCandidate[] {
+    return this.collectLiveOccurrenceItems().map((item) => ({
+      descriptor: item.descriptor,
+      element: item.el,
+    }));
   }
 
   getUnappliedRevisions(): UnappliedRevisionEntry[] {
@@ -306,10 +322,12 @@ export class RevisionManager {
   private reconcileRevisions(options?: {
     renderToLiveBlocks?: boolean;
     restoreUnmatched?: boolean;
+    forceUnapplied?: UnappliedRevisionEntry;
   }): UnappliedRevisionEntry[] {
     const activeRevisions = this.getActiveStyleRevisions();
     const renderToLiveBlocks = options?.renderToLiveBlocks ?? true;
     const restoreUnmatched = options?.restoreUnmatched ?? false;
+    const forceUnapplied = options?.forceUnapplied;
 
     if (activeRevisions.length === 0) {
       if (restoreUnmatched) {
@@ -338,11 +356,21 @@ export class RevisionManager {
       }
     }
 
+    const revisionsToResolve = forceUnapplied
+      ? activeRevisions.filter((rev) => rev.id !== forceUnapplied.revision.id)
+      : activeRevisions;
+
     const { appliedByItemId, unapplied } = resolveRevisionReattachment(
-      activeRevisions,
+      revisionsToResolve,
       liveItems,
       weakBoundMap,
     );
+    if (
+      forceUnapplied &&
+      activeRevisions.some((rev) => rev.id === forceUnapplied.revision.id)
+    ) {
+      unapplied.push(forceUnapplied);
+    }
 
     const nextAppliedElements = new Set<HTMLElement>();
     for (const [itemId, rev] of appliedByItemId.entries()) {
@@ -470,12 +498,30 @@ export class RevisionManager {
     return hadStored || hadApplied || hadUnapplied;
   }
 
+  private doesLiveDescriptorMatchCommitted(
+    live: BlockOccurrenceDescriptor,
+    committed: TranslationRevisionRecord,
+  ): boolean {
+    return (
+      live.occurrenceKey === committed.occurrenceKey &&
+      live.sectionPathHash === committed.sectionPathHash &&
+      live.tagName === committed.tagName &&
+      live.sourceHash === committed.sourceHash &&
+      live.sourceRevision === committed.sourceRevision &&
+      live.anchorContextHash === committed.anchorContextHash &&
+      normalizeLiveText(live.sourceText) === normalizeLiveText(committed.sourceText)
+    );
+  }
+
   applyCommittedRebind(
     sourceRevisionId: string,
     committed: TranslationRevisionRecord,
-  ): boolean {
+    targetElement?: Element | null,
+  ): CommittedRebindResult {
     const trimmedSourceId = sourceRevisionId.trim();
-    if (!trimmedSourceId) return false;
+    if (!trimmedSourceId) {
+      return { applied: false, reason: 'stale_target' };
+    }
     const nextCopy: TranslationRevisionRecord = { ...committed };
 
     this.storedRevisions = this.storedRevisions.filter(
@@ -490,32 +536,74 @@ export class RevisionManager {
         this.appliedElements.delete(el);
         this.appliedRevisionByElement.delete(el);
         this.weakBoundRevisionByElement.delete(el);
+        if (
+          el !== targetElement &&
+          el.isConnected &&
+          this.deps.renderer.getBlock(el)?.dataset.lrQualityStatus === 'user_revised'
+        ) {
+          this.restoreOriginalOnElement(el, applied?.originalTranslation);
+        }
       }
     }
 
     if (nextCopy.style !== this.getActiveStyle()) {
       this.reconcileRevisions({ renderToLiveBlocks: false, restoreUnmatched: false });
-      return false;
+      return { applied: false, reason: 'stale_target' };
     }
 
     const liveItems = this.collectLiveOccurrenceItems();
-    const liveById = new Map<string, LiveOccurrenceItem>();
-    const weakBoundMap = new Map<string, string>();
-    for (const item of liveItems) {
-      liveById.set(item.id, item);
-      const boundId = this.weakBoundRevisionByElement.get(item.el);
-      if (boundId) {
-        weakBoundMap.set(item.id, boundId);
-      }
-    }
-
-    const singleResult = resolveRevisionReattachment([nextCopy], liveItems, weakBoundMap);
     let matchedEl: HTMLElement | null = null;
-    for (const [itemId] of singleResult.appliedByItemId.entries()) {
-      const item = liveById.get(itemId);
-      if (item) {
-        matchedEl = item.el;
-        break;
+
+    if (targetElement !== undefined) {
+      if (targetElement && targetElement.isConnected) {
+        const liveItem = liveItems.find((item) => item.el === targetElement);
+        if (liveItem && this.doesLiveDescriptorMatchCommitted(liveItem.descriptor, nextCopy)) {
+          const existingApplied = this.appliedRevisionByElement.get(liveItem.el);
+          if (!existingApplied || existingApplied.id === nextCopy.id) {
+            matchedEl = liveItem.el;
+          }
+        }
+        if (!matchedEl) {
+          const reason: UnappliedRevisionEntry['reason'] = !liveItem
+            ? 'not_found'
+            : liveItem.descriptor.sourceHash !== nextCopy.sourceHash ||
+                liveItem.descriptor.sourceRevision !== nextCopy.sourceRevision ||
+                normalizeLiveText(liveItem.descriptor.sourceText) !==
+                  normalizeLiveText(nextCopy.sourceText)
+              ? 'source_changed'
+              : 'anchor_context_mismatch';
+          this.reconcileRevisions({
+            renderToLiveBlocks: true,
+            restoreUnmatched: false,
+            forceUnapplied: { revision: nextCopy, reason },
+          });
+          return { applied: false, reason: 'stale_target' };
+        }
+      } else {
+        this.reconcileRevisions({
+          renderToLiveBlocks: true,
+          restoreUnmatched: false,
+          forceUnapplied: { revision: nextCopy, reason: 'not_found' },
+        });
+        return { applied: false, reason: 'stale_target' };
+      }
+    } else {
+      const liveById = new Map<string, LiveOccurrenceItem>();
+      const weakBoundMap = new Map<string, string>();
+      for (const item of liveItems) {
+        liveById.set(item.id, item);
+        const boundId = this.weakBoundRevisionByElement.get(item.el);
+        if (boundId) {
+          weakBoundMap.set(item.id, boundId);
+        }
+      }
+      const singleResult = resolveRevisionReattachment([nextCopy], liveItems, weakBoundMap);
+      for (const [itemId] of singleResult.appliedByItemId.entries()) {
+        const item = liveById.get(itemId);
+        if (item) {
+          matchedEl = item.el;
+          break;
+        }
       }
     }
 
@@ -526,10 +614,12 @@ export class RevisionManager {
       if (this.deps.state.mode !== 'off') {
         this.renderRevisionOnElement(matchedEl, nextCopy);
       }
+      this.reconcileRevisions({ renderToLiveBlocks: true, restoreUnmatched: false });
+      return { applied: true };
     }
 
     this.reconcileRevisions({ renderToLiveBlocks: true, restoreUnmatched: false });
-    return matchedEl !== null;
+    return { applied: false, reason: 'stale_target' };
   }
 
   rebindUnappliedRevision(

@@ -11,7 +11,18 @@ import type {
   PreferredPageTranslationMode,
   TranslationStyle,
 } from '../shared/types/settings';
-import type { BatchUsageCallbackPayload, ForcedRetranslateIntent } from './bilingual-translator';
+import type {
+  BatchUsageCallbackPayload,
+  CommittedRebindResult,
+  ForcedRetranslateIntent,
+  ManualRebindCandidate,
+} from './bilingual-translator';
+
+export type { CommittedRebindResult, ManualRebindCandidate };
+
+export type ReboundRevisionOutcome = TranslationRevisionRecord & {
+  readonly rebindApplyResult?: CommittedRebindResult;
+};
 
 export interface TranslatorRestoreState {
   isCacheOnlyRestored: boolean;
@@ -61,9 +72,11 @@ export interface TranslatorPort {
   applyCommittedRebind?(
     sourceRevisionId: string,
     committed: TranslationRevisionRecord,
-  ): boolean;
+    targetElement?: Element | null,
+  ): CommittedRebindResult;
   getUnappliedRevisions?(): UnappliedRevisionEntry[];
   getLiveBlockDescriptors?(): BlockOccurrenceDescriptor[];
+  getManualRebindCandidates?(): ManualRebindCandidate[];
   resetForNavigation(): void;
   destroy?(): void;
 }
@@ -99,9 +112,11 @@ export interface TranslatorCallbackProps {
   onApplyCommittedRebind?: (
     sourceRevisionId: string,
     committed: TranslationRevisionRecord,
-  ) => boolean;
+    targetElement?: Element | null,
+  ) => CommittedRebindResult;
   getUnappliedRevisions?: () => UnappliedRevisionEntry[];
   getLiveBlockDescriptors?: () => BlockOccurrenceDescriptor[];
+  getManualRebindCandidates?: () => ManualRebindCandidate[];
   onResetForNavigation?: () => void;
   getRestoreState?: () => TranslatorRestoreState;
   registerTranslatorCallbacks?: (cbs: TranslatorCallbacks) => () => void;
@@ -303,20 +318,26 @@ export function createTranslatorPort(
       return props.onRebindUnappliedRevision?.(revisionId, targetOccurrenceKey) ?? null;
     },
 
-    applyCommittedRebind(sourceRevisionId: string, committed: TranslationRevisionRecord) {
+    applyCommittedRebind(
+      sourceRevisionId: string,
+      committed: TranslationRevisionRecord,
+      targetElement?: Element | null,
+    ): CommittedRebindResult {
       const props = getProps();
       if (props.translator) {
         if (props.translator.applyCommittedRebind) {
-          return props.translator.applyCommittedRebind(sourceRevisionId, committed);
+          return props.translator.applyCommittedRebind(sourceRevisionId, committed, targetElement);
         }
         props.translator.removeRevisionById?.(sourceRevisionId);
-        return props.translator.applyRevisionUpdate?.(committed) ?? false;
+        const applied = props.translator.applyRevisionUpdate?.(committed) ?? false;
+        return applied ? { applied: true } : { applied: false, reason: 'stale_target' };
       }
       if (props.onApplyCommittedRebind) {
-        return props.onApplyCommittedRebind(sourceRevisionId, committed);
+        return props.onApplyCommittedRebind(sourceRevisionId, committed, targetElement);
       }
       props.onRemoveRevisionById?.(sourceRevisionId);
-      return props.onApplyRevisionUpdate?.(committed) ?? false;
+      const applied = props.onApplyRevisionUpdate?.(committed) ?? false;
+      return applied ? { applied: true } : { applied: false, reason: 'stale_target' };
     },
 
     getUnappliedRevisions() {
@@ -333,6 +354,14 @@ export function createTranslatorPort(
         return props.translator.getLiveBlockDescriptors?.() ?? [];
       }
       return props.getLiveBlockDescriptors?.() ?? [];
+    },
+
+    getManualRebindCandidates() {
+      const props = getProps();
+      if (props.translator) {
+        return props.translator.getManualRebindCandidates?.() ?? [];
+      }
+      return props.getManualRebindCandidates?.() ?? [];
     },
 
     resetForNavigation() {

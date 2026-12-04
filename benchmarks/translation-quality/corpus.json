@@ -1,7 +1,7 @@
 {
   "version": "1.1.0",
   "frozenAt": "2026-12-04",
-  "description": "Frozen 10-domain English-to-Chinese translation quality benchmark corpus, 3 concise benchmark passages, 30 per-class synthetic defect cases, 21 raw-output production-parser structural encoding cases, and 6 frozen Tier 2 holdout passages.",
+  "description": "Frozen 10-domain English-to-Chinese translation quality benchmark corpus, 3 concise benchmark passages, 30 per-class synthetic defect cases, 23 raw-output production-parser structural encoding cases covering the explicit (encoding, scenario) pair matrix, and 6 frozen Tier 2 holdout passages.",
   "passages": [
     {
       "id": "general_article",
@@ -1584,7 +1584,7 @@
       "id": "enc_section_marker_missing_id",
       "encoding": "section_marker",
       "scenario": "missing_section",
-      "parserPath": "stream_parser",
+      "parserPath": "both",
       "truncated": false,
       "sources": [
         "Keep HTTPS ingress open on port 443 with TLS 1.3.",
@@ -1599,6 +1599,9 @@
       "expected": {
         "parsedAlignmentSource": "section_marker",
         "allAccepted": false,
+        "affectedIndices": [
+          1
+        ],
         "sectionTiers": [
           "accepted",
           "failed",
@@ -1625,6 +1628,9 @@
       "expected": {
         "parsedAlignmentSource": "keyed_json",
         "allAccepted": false,
+        "affectedIndices": [
+          1
+        ],
         "sectionTiers": [
           "accepted",
           "failed",
@@ -1651,6 +1657,9 @@
       "expected": {
         "parsedAlignmentSource": "numbered_list",
         "allAccepted": false,
+        "affectedIndices": [
+          2
+        ],
         "sectionTiers": [
           "accepted",
           "accepted",
@@ -1665,8 +1674,8 @@
     {
       "id": "enc_section_marker_duplicate_conflict",
       "encoding": "section_marker",
-      "scenario": "duplicate_conflict",
-      "parserPath": "stream_parser",
+      "scenario": "duplicate_id_conflict",
+      "parserPath": "both",
       "truncated": false,
       "sources": [
         "Municipal transit agencies replaced 420 diesel buses across 14 cities.",
@@ -1681,6 +1690,9 @@
       "expected": {
         "parsedAlignmentSource": "section_marker",
         "allAccepted": false,
+        "affectedIndices": [
+          0
+        ],
         "sectionTiers": [
           "provisional",
           "accepted"
@@ -1694,7 +1706,7 @@
     {
       "id": "enc_keyed_json_duplicate_id",
       "encoding": "keyed_json",
-      "scenario": "duplicate_conflict",
+      "scenario": "duplicate_id_conflict",
       "parserPath": "both",
       "truncated": false,
       "sources": [
@@ -1705,6 +1717,10 @@
       "expected": {
         "parsedAlignmentSource": null,
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1718,7 +1734,7 @@
     {
       "id": "enc_numbered_list_duplicate_bracketed",
       "encoding": "numbered_list",
-      "scenario": "duplicate_conflict",
+      "scenario": "duplicate_id_conflict",
       "parserPath": "both",
       "truncated": false,
       "sources": [
@@ -1729,6 +1745,10 @@
       "expected": {
         "parsedAlignmentSource": null,
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1742,7 +1762,7 @@
     {
       "id": "enc_numbered_list_duplicate_plain",
       "encoding": "numbered_list",
-      "scenario": "duplicate_conflict",
+      "scenario": "duplicate_id_conflict",
       "parserPath": "both",
       "truncated": false,
       "sources": [
@@ -1753,6 +1773,10 @@
       "expected": {
         "parsedAlignmentSource": null,
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1766,8 +1790,8 @@
     {
       "id": "enc_section_marker_out_of_range_id",
       "encoding": "section_marker",
-      "scenario": "out_of_range_or_merge_split",
-      "parserPath": "stream_parser",
+      "scenario": "out_of_range_id",
+      "parserPath": "both",
       "truncated": false,
       "sources": [
         "Deploy release v2.4.1 with strict TLS on port 8443.",
@@ -1781,6 +1805,9 @@
       "expected": {
         "parsedAlignmentSource": "section_marker",
         "allAccepted": false,
+        "affectedIndices": [
+          1
+        ],
         "sectionTiers": [
           "accepted",
           "failed"
@@ -1794,7 +1821,7 @@
     {
       "id": "enc_keyed_json_out_of_range_id",
       "encoding": "keyed_json",
-      "scenario": "out_of_range_or_merge_split",
+      "scenario": "out_of_range_id",
       "parserPath": "both",
       "truncated": false,
       "sources": [
@@ -1805,6 +1832,10 @@
       "expected": {
         "parsedAlignmentSource": null,
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1818,27 +1849,98 @@
     {
       "id": "enc_section_marker_merge_split_equal_count",
       "encoding": "section_marker",
-      "scenario": "out_of_range_or_merge_split",
-      "parserPath": "stream_parser",
+      "scenario": "merge_split_equal_count",
+      "parserPath": "both",
       "truncated": false,
       "sources": [
-        "Deploy release v2.4.1 on port 8443 with strict TLS enabled.",
-        "Wait 30 seconds before retiring legacy gateway nodes."
+        "Deploy release v2.4.1 on port 8443 and verify rollout status at https://ops.example.org/deploy.",
+        "Wait 30 seconds before retiring legacy gateway 10.24.8.12 on port 9090."
       ],
-      "rawOutput": "<<<P1>>>\n部署启用严格 TLS 的 v2.4.1 版本。\n<<<P2>>>\n将其接入端口 8443 后，再等待 30 秒下线旧网关节点。",
+      "rawOutput": "<<<P1>>>\n部署 v2.4.1 版本并在 30 秒后下线旧网关 10.24.8.12。\n<<<P2>>>\n同时开放端口 8443 并核对 https://ops.example.org/deploy 状态，随后关闭端口 9090。",
       "chunks": [
-        "<<<P1>>>\n部署启用严格 TLS 的 v2.4.1 版本。\n",
-        "<<<P2>>>\n将其接入端口 8443 后，再等待 30 秒下线旧网关节点。"
+        "<<<P1>>>\n部署 v2.4.1 版本并在 30 秒后下线旧网关 10.24.8.12。\n",
+        "<<<P2>>>\n同时开放端口 8443 并核对 https://ops.example.org/deploy 状态，随后关闭端口 9090。"
       ],
       "expected": {
         "parsedAlignmentSource": "section_marker",
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
-          "accepted"
+          "failed"
         ],
         "expectedIssueCodes": [
-          "PORT_DROPPED"
+          "PORT_DROPPED",
+          "URL_DROPPED",
+          "IP_DROPPED",
+          "NUMBER_DROPPED"
+        ],
+        "batchBlockingMismatch": true,
+        "suspectedSwapOrDuplicate": true
+      }
+    },
+    {
+      "id": "enc_keyed_json_merge_split_equal_count",
+      "encoding": "keyed_json",
+      "scenario": "merge_split_equal_count",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 on port 8443 and verify rollout status at https://ops.example.org/deploy.",
+        "Wait 30 seconds before retiring legacy gateway 10.24.8.12 on port 9090."
+      ],
+      "rawOutput": "[{\"id\":\"P1\",\"text\":\"部署 v2.4.1 版本并在 30 秒后下线旧网关 10.24.8.12。\"},{\"id\":\"P2\",\"text\":\"同时开放端口 8443 并核对 https://ops.example.org/deploy 状态，随后关闭端口 9090。\"}]",
+      "expected": {
+        "parsedAlignmentSource": "keyed_json",
+        "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "PORT_DROPPED",
+          "URL_DROPPED",
+          "IP_DROPPED",
+          "NUMBER_DROPPED"
+        ],
+        "batchBlockingMismatch": true,
+        "suspectedSwapOrDuplicate": true
+      }
+    },
+    {
+      "id": "enc_numbered_list_merge_split_equal_count",
+      "encoding": "numbered_list",
+      "scenario": "merge_split_equal_count",
+      "parserPath": "both",
+      "truncated": false,
+      "sources": [
+        "Deploy release v2.4.1 on port 8443 and verify rollout status at https://ops.example.org/deploy.",
+        "Wait 30 seconds before retiring legacy gateway 10.24.8.12 on port 9090."
+      ],
+      "rawOutput": "[1] 部署 v2.4.1 版本并在 30 秒后下线旧网关 10.24.8.12。\n[2] 同时开放端口 8443 并核对 https://ops.example.org/deploy 状态，随后关闭端口 9090。",
+      "expected": {
+        "parsedAlignmentSource": "numbered_list",
+        "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
+        "sectionTiers": [
+          "failed",
+          "failed"
+        ],
+        "expectedIssueCodes": [
+          "PORT_DROPPED",
+          "URL_DROPPED",
+          "IP_DROPPED",
+          "NUMBER_DROPPED"
         ],
         "batchBlockingMismatch": true,
         "suspectedSwapOrDuplicate": true
@@ -1848,7 +1950,7 @@
       "id": "enc_section_marker_equal_count_swapped",
       "encoding": "section_marker",
       "scenario": "swapped_or_invalid_id",
-      "parserPath": "stream_parser",
+      "parserPath": "both",
       "truncated": false,
       "sources": [
         "Deploy release v2.4.1 on port 8443 with strict TLS enabled.",
@@ -1862,6 +1964,10 @@
       "expected": {
         "parsedAlignmentSource": "section_marker",
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1888,6 +1994,10 @@
       "expected": {
         "parsedAlignmentSource": null,
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1912,6 +2022,10 @@
       "expected": {
         "parsedAlignmentSource": "keyed_json",
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1938,6 +2052,10 @@
       "expected": {
         "parsedAlignmentSource": "line_split",
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "failed",
           "failed"
@@ -1954,7 +2072,7 @@
       "id": "enc_section_marker_truncated_unclosed",
       "encoding": "section_marker",
       "scenario": "truncated_unclosed",
-      "parserPath": "stream_parser",
+      "parserPath": "both",
       "truncated": true,
       "sources": [
         "Deploy release v2.4.1 with strict TLS enabled on port 8443.",
@@ -1968,6 +2086,9 @@
       "expected": {
         "parsedAlignmentSource": "section_marker",
         "allAccepted": false,
+        "affectedIndices": [
+          1
+        ],
         "sectionTiers": [
           "accepted",
           "failed"
@@ -1993,6 +2114,10 @@
       "expected": {
         "parsedAlignmentSource": "positional_json",
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "provisional",
           "provisional"
@@ -2017,6 +2142,10 @@
       "expected": {
         "parsedAlignmentSource": "line_split",
         "allAccepted": false,
+        "affectedIndices": [
+          0,
+          1
+        ],
         "sectionTiers": [
           "provisional",
           "provisional"

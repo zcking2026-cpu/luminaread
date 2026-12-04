@@ -25,7 +25,15 @@ import {
   type ResolvedBucketEntry,
   type StyleCacheBucket,
 } from './db';
-import { loadPublicSettings, runSerializedProfileOp } from './settings-store';
+import {
+  SCOPED_PREFERENCE_META_KEY,
+  loadPublicSettings,
+  mergeScopedPreferenceMetaRecord,
+  normalizeArticlePreferenceKey,
+  normalizeSitePreferenceKey,
+  runSerializedProfileOp,
+  type ScopedPreferenceMetaRecord,
+} from './settings-store';
 import {
   MAX_CACHE_ENTRIES,
   makeCacheKey,
@@ -59,6 +67,12 @@ export interface CacheEpochSnapshot {
   startProfileGeneration: number;
   startProviderConfigGeneration?: number;
   startPreferenceGeneration?: number;
+  startGlobalPreferenceGeneration?: number;
+  startScopedPreferenceClearEpoch?: number;
+  startSitePreferenceKey?: string;
+  startSitePreferenceGeneration?: number;
+  startArticlePreferenceKey?: string;
+  startArticlePreferenceGeneration?: number;
   startStyleScope?: 'article' | 'site' | 'global';
   startScopedStyle?: TranslationStyle;
   startScopedUpdatedAt?: number;
@@ -75,6 +89,10 @@ export interface ReconciledActiveProfile {
   activeProfileGeneration: number;
   activeProviderConfigGeneration: number;
   activePreferenceGeneration: number;
+  activeGlobalPreferenceGeneration: number;
+  activeScopedPreferenceClearEpoch: number;
+  sitePreferenceGenerations: Record<string, number>;
+  articlePreferenceGenerations: Record<string, number>;
 }
 
 export interface ClearPageCacheOptions {
@@ -347,6 +365,14 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
   const committedGen = settings.profileGeneration;
   const committedProviderConfigGen = settings.providerConfigGeneration ?? 0;
   const committedPreferenceGen = settings.preferenceGeneration ?? 0;
+  let activeGlobalPreferenceGeneration = settings.globalPreferenceGeneration ?? 0;
+  let activeScopedPreferenceClearEpoch = settings.scopedPreferenceClearEpoch ?? 0;
+  let sitePreferenceGenerations: Record<string, number> = {
+    ...(settings.sitePreferenceGenerations ?? {}),
+  };
+  let articlePreferenceGenerations: Record<string, number> = {
+    ...(settings.articlePreferenceGenerations ?? {}),
+  };
 
   let activeProfileGeneration = committedGen;
   let activeProviderConfigGeneration = committedProviderConfigGen;
@@ -356,6 +382,10 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
     const tx = db.transaction('cacheMeta', 'readwrite');
     const metaStore = tx.objectStore('cacheMeta');
     const meta = (await metaStore.get(CACHE_META_KEY)) ?? defaultCacheMeta();
+    const existingScoped = (await metaStore.get(SCOPED_PREFERENCE_META_KEY)) as
+      | ScopedPreferenceMetaRecord
+      | undefined;
+    const mergedScoped = mergeScopedPreferenceMetaRecord(existingScoped, settings);
     const existingGen = meta.activeProfileGeneration;
     const existingProviderConfigGen = meta.activeProviderConfigGeneration;
     const existingPreferenceGen = meta.activePreferenceGeneration;
@@ -381,6 +411,11 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
         if (prevStyle !== activeStyle) {
           meta.activePreferenceGeneration =
             Math.max(existingPreferenceGen ?? 0, committedPreferenceGen) + 1;
+          mergedScoped.globalPreferenceGeneration =
+            Math.max(
+              existingScoped?.globalPreferenceGeneration ?? 0,
+              mergedScoped.globalPreferenceGeneration,
+            ) + 1;
         }
       }
     }
@@ -404,10 +439,32 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
     if (dirty) {
       await metaStore.put(meta);
     }
+
+    const hasScopedData =
+      mergedScoped.globalPreferenceGeneration > 0 ||
+      mergedScoped.scopedPreferenceClearEpoch > 0 ||
+      Object.keys(mergedScoped.sitePreferenceGenerations).length > 0 ||
+      Object.keys(mergedScoped.articlePreferenceGenerations).length > 0;
+    const scopedDirty = existingScoped
+      ? mergedScoped.globalPreferenceGeneration !== existingScoped.globalPreferenceGeneration ||
+        mergedScoped.scopedPreferenceClearEpoch !== existingScoped.scopedPreferenceClearEpoch ||
+        JSON.stringify(mergedScoped.sitePreferenceGenerations) !==
+          JSON.stringify(existingScoped.sitePreferenceGenerations) ||
+        JSON.stringify(mergedScoped.articlePreferenceGenerations) !==
+          JSON.stringify(existingScoped.articlePreferenceGenerations)
+      : hasScopedData;
+    if (scopedDirty) {
+      await metaStore.put(mergedScoped);
+    }
+
     activeProfileGeneration = meta.activeProfileGeneration ?? committedGen;
     activeProviderConfigGeneration =
       meta.activeProviderConfigGeneration ?? committedProviderConfigGen;
     activePreferenceGeneration = meta.activePreferenceGeneration ?? committedPreferenceGen;
+    activeGlobalPreferenceGeneration = mergedScoped.globalPreferenceGeneration;
+    activeScopedPreferenceClearEpoch = mergedScoped.scopedPreferenceClearEpoch;
+    sitePreferenceGenerations = mergedScoped.sitePreferenceGenerations;
+    articlePreferenceGenerations = mergedScoped.articlePreferenceGenerations;
     await tx.done;
   }
 
@@ -420,6 +477,10 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
     activeProfileGeneration,
     activeProviderConfigGeneration,
     activePreferenceGeneration,
+    activeGlobalPreferenceGeneration,
+    activeScopedPreferenceClearEpoch,
+    sitePreferenceGenerations,
+    articlePreferenceGenerations,
   };
 }
 
@@ -436,9 +497,15 @@ export async function getCacheEpochSnapshot(
 ): Promise<CacheEpochSnapshot> {
   const resolvedStyle = normalizeTranslationStyle(style);
   const pageUrl = normalizePageUrl(rawUrl);
+  const siteKey = rawUrl ? normalizeSitePreferenceKey(rawUrl) : '';
+  const articleKey = rawUrl ? normalizeArticlePreferenceKey(rawUrl) : '';
   const db = await getDb();
   const tx = db.transaction(['cacheMeta', 'pageTranslationStates'], 'readonly');
-  const meta = (await tx.objectStore('cacheMeta').get(CACHE_META_KEY)) ?? defaultCacheMeta();
+  const metaStore = tx.objectStore('cacheMeta');
+  const meta = (await metaStore.get(CACHE_META_KEY)) ?? defaultCacheMeta();
+  const scopedMeta = (await metaStore.get(SCOPED_PREFERENCE_META_KEY)) as
+    | ScopedPreferenceMetaRecord
+    | undefined;
   const pageState = pageUrl
     ? await tx.objectStore('pageTranslationStates').get(pageUrl)
     : undefined;
@@ -462,6 +529,16 @@ export async function getCacheEpochSnapshot(
     startProfileGeneration: meta.activeProfileGeneration ?? 0,
     startProviderConfigGeneration: meta.activeProviderConfigGeneration ?? 0,
     startPreferenceGeneration: meta.activePreferenceGeneration ?? 0,
+    startGlobalPreferenceGeneration: scopedMeta?.globalPreferenceGeneration ?? 0,
+    startScopedPreferenceClearEpoch: scopedMeta?.scopedPreferenceClearEpoch ?? 0,
+    ...(siteKey ? { startSitePreferenceKey: siteKey } : {}),
+    startSitePreferenceGeneration: siteKey
+      ? (scopedMeta?.sitePreferenceGenerations?.[siteKey] ?? 0)
+      : 0,
+    ...(articleKey ? { startArticlePreferenceKey: articleKey } : {}),
+    startArticlePreferenceGeneration: articleKey
+      ? (scopedMeta?.articlePreferenceGenerations?.[articleKey] ?? 0)
+      : 0,
     existingProviderFingerprint: pageState ? pageState.providerFingerprint : null,
   };
 }
@@ -931,6 +1008,12 @@ export async function commitBatchTranslationsAtomic(params: {
   startStyleEpoch?: number | null;
   startProfileGeneration?: number;
   expectedProviderConfigGeneration?: number;
+  expectedScopedPreferenceClearEpoch?: number;
+  expectedGlobalPreferenceGeneration?: number;
+  expectedSitePreferenceKey?: string;
+  expectedSitePreferenceGeneration?: number;
+  expectedArticlePreferenceKey?: string;
+  expectedArticlePreferenceGeneration?: number;
   startProviderFingerprint?: string | null;
   startGlossaryRevision?: number;
   reconcileGlossaryFence?: boolean;
@@ -963,6 +1046,9 @@ export async function commitBatchTranslationsAtomic(params: {
   const cacheStore = tx.objectStore('translationCache');
 
   const meta = (await metaStore.get(CACHE_META_KEY)) ?? defaultCacheMeta();
+  const scopedMeta = (await metaStore.get(SCOPED_PREFERENCE_META_KEY)) as
+    | ScopedPreferenceMetaRecord
+    | undefined;
   let pageState = await pageStore.get(normUrl);
 
   // 1. Atomic version/generation/epoch/provider guards
@@ -975,6 +1061,42 @@ export async function commitBatchTranslationsAtomic(params: {
     params.expectedProviderConfigGeneration !== undefined &&
     meta.activeProviderConfigGeneration !== undefined &&
     meta.activeProviderConfigGeneration !== params.expectedProviderConfigGeneration
+  ) {
+    await tx.done;
+    return { committed: false, cachedKeysCount: 0 };
+  }
+
+  if (
+    params.expectedScopedPreferenceClearEpoch !== undefined &&
+    (scopedMeta?.scopedPreferenceClearEpoch ?? 0) !== params.expectedScopedPreferenceClearEpoch
+  ) {
+    await tx.done;
+    return { committed: false, cachedKeysCount: 0 };
+  }
+
+  if (
+    params.expectedGlobalPreferenceGeneration !== undefined &&
+    (scopedMeta?.globalPreferenceGeneration ?? 0) !== params.expectedGlobalPreferenceGeneration
+  ) {
+    await tx.done;
+    return { committed: false, cachedKeysCount: 0 };
+  }
+
+  if (
+    params.expectedSitePreferenceKey &&
+    params.expectedSitePreferenceGeneration !== undefined &&
+    (scopedMeta?.sitePreferenceGenerations?.[params.expectedSitePreferenceKey] ?? 0) !==
+      params.expectedSitePreferenceGeneration
+  ) {
+    await tx.done;
+    return { committed: false, cachedKeysCount: 0 };
+  }
+
+  if (
+    params.expectedArticlePreferenceKey &&
+    params.expectedArticlePreferenceGeneration !== undefined &&
+    (scopedMeta?.articlePreferenceGenerations?.[params.expectedArticlePreferenceKey] ?? 0) !==
+      params.expectedArticlePreferenceGeneration
   ) {
     await tx.done;
     return { committed: false, cachedKeysCount: 0 };

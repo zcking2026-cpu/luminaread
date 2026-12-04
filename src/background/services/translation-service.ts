@@ -81,6 +81,7 @@ import {
   admitBillableSend,
   assertProviderOriginPermitted,
   createAttemptLifecycle,
+  resolveAttemptPersistMeta,
   resolveTaskMaxOutputTokens,
   settleBillableSend,
 } from '../budget-guard';
@@ -680,8 +681,10 @@ async function handleTranslateBatchRpc(
     usageBreakdown?: TokenUsageBreakdown;
     finishReason: LlmFinishReason;
     providerConfirmedTerminal: boolean;
-    attemptId: string;
+    attemptId: string | null;
     parentOperationId: string;
+    retryAttempt: number;
+    customPricing: PublicSettings['customModelPricing'];
     taskId: string;
   };
   try {
@@ -691,8 +694,10 @@ async function handleTranslateBatchRpc(
       usageBreakdown?: TokenUsageBreakdown;
       finishReason: LlmFinishReason;
       providerConfirmedTerminal: boolean;
-      attemptId: string;
+      attemptId: string | null;
       parentOperationId: string;
+      retryAttempt: number;
+      customPricing: PublicSettings['customModelPricing'];
       taskId: string;
     }>(
       {
@@ -761,8 +766,10 @@ async function handleTranslateBatchRpc(
           maxOutputTokens,
           kind: 'TRANSLATE_BATCH',
           pageUrl,
+          pageTitle: message.pageTitle,
           customModelPricing: pub.customModelPricing,
           budgetConfig: pub.budgetConfig,
+          preferLiveSettings: true,
           signal: task.signal,
           checkPreRetry: async () => {
             if (task.signal.aborted) {
@@ -801,6 +808,12 @@ async function handleTranslateBatchRpc(
               providerConfirmedTerminal = true;
             },
           });
+          const persistMeta = await resolveAttemptPersistMeta({
+            attemptLifecycle,
+            fallbackAttemptId: decision.attemptId,
+            fallbackCustomPricing: pub.customModelPricing,
+            preferLiveSettings: true,
+          });
           handedOff = true;
           return {
             raw: res.text,
@@ -808,40 +821,34 @@ async function handleTranslateBatchRpc(
             usageBreakdown: extractUsageBreakdown(capturedRawUsage),
             finishReason: capturedFinish,
             providerConfirmedTerminal,
-            attemptId: attemptLifecycle.getActiveAttemptId(),
-            parentOperationId: decision.attemptId,
+            attemptId: persistMeta.attemptId ?? null,
+            parentOperationId: persistMeta.parentOperationId ?? decision.attemptId,
+            retryAttempt: persistMeta.retryAttempt ?? 0,
+            customPricing: persistMeta.customPricing,
             taskId: String(task.id),
           };
         } catch (err) {
-          const activeAttemptId = attemptLifecycle.getActiveAttemptId();
-          if (err instanceof LlmError && err.partialUsage) {
-            await persistUsage({
-              pageUrl,
-              pageTitle: message.pageTitle,
-              provider,
-              customPricing: pub.customModelPricing,
-              kind: 'TRANSLATE_BATCH',
-              usage: err.partialUsage,
-              usageBreakdown: extractUsageBreakdown(capturedRawUsage),
-              cacheHitCount: prepared.hitCount,
-              savedEstimatedTokens: prepared.savedEstimatedTokens,
-              partialOrFailed: true,
-              attemptId: activeAttemptId,
-              taskId: String(task.id),
+          const partialErr = err instanceof LlmError && err.partialUsage ? err : null;
+          if (partialErr?.partialUsage || prepared.hitCount > 0) {
+            const persistMeta = await resolveAttemptPersistMeta({
+              attemptLifecycle,
+              fallbackAttemptId: decision.attemptId,
+              fallbackCustomPricing: pub.customModelPricing,
+              preferLiveSettings: true,
             });
-            attemptSettled = true;
-          } else if (prepared.hitCount > 0) {
             await persistUsage({
               pageUrl,
               pageTitle: message.pageTitle,
               provider,
-              customPricing: pub.customModelPricing,
               kind: 'TRANSLATE_BATCH',
-              usage: ZERO_API_USAGE,
+              usage: partialErr?.partialUsage ?? ZERO_API_USAGE,
+              ...(partialErr?.partialUsage
+                ? { usageBreakdown: extractUsageBreakdown(capturedRawUsage) }
+                : {}),
               cacheHitCount: prepared.hitCount,
               savedEstimatedTokens: prepared.savedEstimatedTokens,
               partialOrFailed: true,
-              attemptId: activeAttemptId,
+              ...persistMeta,
               taskId: String(task.id),
             });
             attemptSettled = true;
@@ -849,12 +856,15 @@ async function handleTranslateBatchRpc(
           throw err;
         } finally {
           if (!handedOff && !attemptSettled) {
-            await settleBillableSend({
-              attemptId: attemptLifecycle.getActiveAttemptId(),
-              actualTokens: 0,
-              actualCostUsd: 0,
-              unknownOutcome: false,
-            }).catch(() => {});
+            const activeAttemptId = attemptLifecycle.getActiveAttemptMeta().attemptId;
+            if (activeAttemptId) {
+              await settleBillableSend({
+                attemptId: activeAttemptId,
+                actualTokens: 0,
+                actualCostUsd: 0,
+                unknownOutcome: false,
+              }).catch(() => {});
+            }
           }
         }
       },
@@ -877,6 +887,8 @@ async function handleTranslateBatchRpc(
     providerConfirmedTerminal,
     attemptId,
     parentOperationId,
+    retryAttempt,
+    customPricing: finalCustomPricing,
     taskId,
   } = taskResult;
   let usageSettled = false;
@@ -904,13 +916,16 @@ async function handleTranslateBatchRpc(
       pageUrl,
       pageTitle: message.pageTitle,
       provider,
-      customPricing: pub.customModelPricing,
+      customPricing: finalCustomPricing,
       kind: 'TRANSLATE_BATCH',
       usage,
       usageBreakdown,
       cacheHitCount: prepared.hitCount,
       savedEstimatedTokens: prepared.savedEstimatedTokens,
-      attemptId,
+      ...(attemptId ? { attemptId } : {}),
+      parentOperationId,
+      retryAttempt,
+      ...(retryAttempt > 0 ? { isRetry: true } : {}),
       taskId,
       ...(isTruncated ? { partialOrFailed: true } : {}),
     });
@@ -937,7 +952,7 @@ async function handleTranslateBatchRpc(
       activeSlot: slotName,
       activeProvider: provider,
       budgetConfig: pub.budgetConfig,
-      customPricing: pub.customModelPricing,
+      customPricing: finalCustomPricing,
       tabId,
       signal: rpcSignal,
       providerConfirmedTerminal,
@@ -1048,7 +1063,7 @@ async function handleTranslateBatchRpc(
       },
     };
   } finally {
-    if (!usageSettled) {
+    if (!usageSettled && attemptId) {
       await settleBillableSend({
         attemptId,
         actualTokens: 0,
@@ -1778,17 +1793,22 @@ export async function handleTranslateBatchStream(
   });
 
   // Always persist spent tokens before emitting DONE, even if epoch changed
+  const streamPersistMeta = await resolveAttemptPersistMeta({
+    attemptLifecycle,
+    fallbackAttemptId: admitted.attemptId,
+    fallbackCustomPricing: pub.customModelPricing,
+    preferLiveSettings: true,
+  });
   const persisted = await persistUsage({
     pageUrl,
     pageTitle: req.pageTitle,
     provider: translationProvider,
-    customPricing: pub.customModelPricing,
     kind: 'TRANSLATE_BATCH',
     usage,
     usageBreakdown: extractUsageBreakdown(capturedRawUsage),
     cacheHitCount: hitCount,
     savedEstimatedTokens,
-    attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
+    ...streamPersistMeta,
     ...(isTruncated ? { partialOrFailed: true } : {}),
   });
   const persistedInfo = session.setSettledUsage(persisted);
@@ -1810,7 +1830,7 @@ export async function handleTranslateBatchStream(
     activeSlot: slotName,
     activeProvider: translationProvider,
     budgetConfig: pub.budgetConfig,
-    customPricing: pub.customModelPricing,
+    customPricing: streamPersistMeta.customPricing,
     tabId: ctx.kind === 'content' || ctx.kind === 'study' ? ctx.tabId : undefined,
     signal,
     providerConfirmedTerminal,
@@ -1821,7 +1841,7 @@ export async function handleTranslateBatchStream(
       MAX_RECOVERY_BUDGET_MS,
       Math.max(0, batchStartedAtMs + LLM_STREAM_TIMEOUT_MS - recoveryStartedAtMs),
     ),
-    parentOperationId: admitted.attemptId,
+    parentOperationId: streamPersistMeta.parentOperationId ?? admitted.attemptId,
     confirmedTermsByIndex,
     articleDomain,
     resolvedTerms: matchedTerms,
@@ -2039,15 +2059,20 @@ export async function handleQuickTranslateStream(
   const { usage } = quickRes;
 
   const cleanedProse = stripQuickTranslateWrappers(full, { streaming: false });
+  const quickPersistMeta = await resolveAttemptPersistMeta({
+    attemptLifecycle,
+    fallbackAttemptId: admitted.attemptId,
+    fallbackCustomPricing: pub.customModelPricing,
+    preferLiveSettings: true,
+  });
   const persisted = await persistUsage({
     pageUrl,
     pageTitle: req.sourceTitle,
     provider: translationProvider,
-    customPricing: pub.customModelPricing,
     kind: 'QUICK_TRANSLATE',
     usage,
     usageBreakdown: extractUsageBreakdown(capturedRawUsage),
-    attemptId: attemptLifecycle?.getActiveAttemptId() ?? admitted.attemptId,
+    ...quickPersistMeta,
     ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
   });
   const persistedInfo = session.setSettledUsage(persisted);

@@ -65,6 +65,7 @@ export async function persistUsage(params: {
   cacheHitCount?: number;
   savedEstimatedTokens?: number;
   partialOrFailed?: boolean;
+  unknownOutcome?: boolean;
   attemptId?: string;
   budgetAttemptId?: string;
   parentOperationId?: string;
@@ -73,6 +74,7 @@ export async function persistUsage(params: {
   retryAttempt?: number;
 }): Promise<{ entry: UsageLogEntry; persisted: boolean }> {
   const effectiveAttemptId = params.budgetAttemptId ?? params.attemptId;
+  const resolvedUnknownOutcome = params.unknownOutcome ?? params.usage.unknownOutcome;
   const price = resolveDetailedModelPrice(params.provider, params.customPricing);
   const promptTokens = Number.isFinite(params.usage.promptTokens)
     ? Math.max(0, params.usage.promptTokens)
@@ -110,7 +112,7 @@ export async function persistUsage(params: {
       ? Math.max(0, params.savedEstimatedTokens ?? 0)
       : 0,
     ...(params.partialOrFailed ? { partialOrFailed: true } : {}),
-    ...(params.usage.unknownOutcome ? { unknownOutcome: true } : {}),
+    ...(resolvedUnknownOutcome !== undefined ? { unknownOutcome: resolvedUnknownOutcome } : {}),
     providerFingerprint: makeProviderFingerprint(params.provider),
     ...(params.isRetry !== undefined ? { isRetry: params.isRetry } : {}),
     ...(params.retryAttempt !== undefined ? { retryAttempt: params.retryAttempt } : {}),

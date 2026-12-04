@@ -78,19 +78,28 @@ function isHiddenOrFormElement(el: Element): boolean {
   return false;
 }
 
+function isEditableElement(el: Element): boolean {
+  if (el.hasAttribute('contenteditable')) {
+    const val = el.getAttribute('contenteditable')?.trim().toLowerCase() ?? '';
+    if (val !== 'false') {
+      return true;
+    }
+  }
+  if (el instanceof HTMLElement && el.isContentEditable === true) {
+    return true;
+  }
+  return false;
+}
+
 function isExcludedElement(el: Element | null): boolean {
   if (!el) return false;
   if (el.closest('#luminaread-root, .lr-root, .lr-bilingual-block')) return true;
-  if (
-    el.closest(
-      'input, textarea, select, button, option, script, style, noscript, [contenteditable]:not([contenteditable="false"])',
-    )
-  ) {
+  if (el.closest('input, textarea, select, button, option, script, style, noscript')) {
     return true;
   }
   let cur: Element | null = el;
   while (cur) {
-    if (isHiddenOrFormElement(cur)) {
+    if (isHiddenOrFormElement(cur) || isEditableElement(cur)) {
       return true;
     }
     cur = cur.parentElement;
@@ -135,16 +144,14 @@ function isLiveTextNodeExcludedOrHidden(textNode: Text): boolean {
 }
 
 function collectCleanBlockText(root: Node): string {
+  if (root instanceof Element && (isExcludedElement(root) || isElementHidden(root))) {
+    return '';
+  }
   let out = '';
   for (const child of Array.from(root.childNodes)) {
     if (child instanceof Element) {
       const tag = child.tagName.toUpperCase();
-      if (
-        child.classList.contains('lr-bilingual-block') ||
-        child.id === 'luminaread-root' ||
-        isHiddenOrFormElement(child) ||
-        isElementHidden(child)
-      ) {
+      if (isExcludedElement(child) || isElementHidden(child)) {
         continue;
       }
       if (tag === 'BR') {

@@ -4557,4 +4557,215 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
 
     translator.destroy();
   });
+
+  it('blocks stale concurrent batch finalize/stream render and context seeding when a sibling batch advances inferredRevision, requeuing cleanly under the fresh revision (A1 F-005)', async () => {
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    const sendMessageSpy = vi.fn(async () => ({
+      ok: true,
+      data: { inferredRevision: 1, glossaryRevision: 0 },
+    }));
+    vi.stubGlobal('chrome', {
+      runtime: {
+        sendMessage: sendMessageSpy,
+      },
+    });
+
+    try {
+      document.body.innerHTML = `
+        <article>
+          <p id="c1">Execution pipeline stages incoming blocks safely.</p>
+          <p id="c2">Worker queues isolate downstream FakeTerm tasks cleanly.</p>
+          <p id="c3">Next paragraph observes FakeTerm downstream rendering state.</p>
+        </article>
+      `;
+
+      type DeferredBatch = {
+        texts: string[];
+        options?: BatchTranslateOptions;
+        emitProgress: BatchProgressCallback;
+        resolve: (res: { translations: string[]; markupFormats: Array<'v1-hl'> }) => void;
+      };
+      const calls: DeferredBatch[] = [];
+
+      const translateBatchStream = vi.fn(
+        (
+          texts: string[],
+          _title: string,
+          _signal: AbortSignal,
+          onProgress: BatchProgressCallback,
+          options?: BatchTranslateOptions,
+        ) =>
+          new Promise<{ translations: string[]; markupFormats: Array<'v1-hl'> }>((resolve) => {
+            calls.push({
+              texts: [...texts],
+              options: options ? { ...options } : undefined,
+              emitProgress: onProgress,
+              resolve,
+            });
+          }),
+      );
+
+      const translator = new BilingualTranslator({
+        translateBatchStream,
+        style: 'subtle',
+        maxConcurrent: 2,
+        batchSize: 1,
+        getPageUrl: () => 'https://docs.example.com/concurrent-inferred',
+      });
+      translator.enable();
+
+      const c1 = document.getElementById('c1')!;
+      const c2 = document.getElementById('c2')!;
+      const c3 = document.getElementById('c3')!;
+      observers[0].callback(
+        [
+          { target: c1, isIntersecting: true } as unknown as IntersectionObserverEntry,
+          { target: c2, isIntersecting: true } as unknown as IntersectionObserverEntry,
+        ],
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        expect(calls).toHaveLength(2);
+      });
+      expect(calls[0].texts).toEqual(['Execution pipeline stages incoming blocks safely.']);
+      expect(calls[1].texts).toEqual(['Worker queues isolate downstream FakeTerm tasks cleanly.']);
+      expect(calls[0].options?.inferredTermSnapshot?.inferredRevision).toBe(0);
+      expect(calls[1].options?.inferredTermSnapshot?.inferredRevision).toBe(0);
+      expect(calls[1].options?.contextBefore).toBe(
+        '[Prev] Execution pipeline stages incoming blocks safely.',
+      );
+
+      // Batch 1 finalizes first, recording inferred term (Pipeline => 流水线) and advancing rev 0 -> 1
+      const c1Out = '执行流水线（Pipeline）机制会安全拆分传入块。';
+      calls[0].emitProgress(0, c1Out, true, 'v1-hl');
+      calls[0].resolve({ translations: [c1Out], markupFormats: ['v1-hl'] });
+
+      await vi.waitFor(() => {
+        expect(c1.nextElementSibling?.textContent).toBe(c1Out);
+        expect(sendMessageSpy).toHaveBeenCalledWith({
+          type: 'SYNC_INFERRED_REVISION',
+          pageUrl: 'https://docs.example.com/concurrent-inferred',
+          navigationGeneration: 1,
+          inferredRevision: 1,
+        });
+      });
+
+      // Batch 2 (captured at inferredRevision=0) emits streaming partial and stale DONE response ->
+      // MUST NOT render stale streaming/final text, MUST NOT seed c2 [Prev ZH] or FakeTerm into contextBefore,
+      // and MUST requeue!
+      const stalePartial = '陈旧流式片断不应渲染';
+      const staleFinal = '陈旧过时伪术语（FakeTerm）译文不应落地。';
+      calls[1].emitProgress(0, stalePartial, false, 'v1-hl');
+      expect(c2.nextElementSibling?.textContent).not.toBe(stalePartial);
+
+      calls[1].emitProgress(0, staleFinal, true, 'v1-hl');
+      calls[1].resolve({ translations: [staleFinal], markupFormats: ['v1-hl'] });
+
+      await vi.waitFor(() => {
+        expect(calls).toHaveLength(3);
+      });
+      expect(c2.nextElementSibling?.textContent).not.toBe(staleFinal);
+      expect(c2.nextElementSibling?.textContent).not.toBe(stalePartial);
+
+      // Intersect c3 BEFORE Batch 3 resolves to verify Batch 2 seeded NEITHER [Prev ZH] NOR FakeTerm!
+      observers[0].callback(
+        [{ target: c3, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        expect(calls).toHaveLength(4);
+      });
+      expect(calls[3].texts).toEqual(['Next paragraph observes FakeTerm downstream rendering state.']);
+      expect(calls[3].options?.contextBefore ?? '').not.toContain('[Prev ZH]');
+      expect(calls[3].options?.contextBefore ?? '').not.toContain('伪术语');
+      expect(calls[3].options?.contextBefore ?? '').not.toContain('FakeTerm =>');
+      expect(
+        calls[3].options?.inferredTermSnapshot?.terms.some((pair) => pair.en === 'FakeTerm') ?? false,
+      ).toBe(false);
+      calls[3].emitProgress(0, '下一段观察下游状态。', true, 'v1-hl');
+      calls[3].resolve({ translations: ['下一段观察下游状态。'], markupFormats: ['v1-hl'] });
+
+      // Verify Batch 3 (re-queued c2) received updated rev=1 + contextBefore seeded by Batch 1 ONLY
+      expect(calls[2].texts).toEqual(['Worker queues isolate downstream FakeTerm tasks cleanly.']);
+      expect(calls[2].options?.inferredTermSnapshot?.inferredRevision).toBe(1);
+      expect(calls[2].options?.inferredTermSnapshot?.terms).toEqual(
+        expect.arrayContaining([expect.objectContaining({ en: 'Pipeline' })]),
+      );
+      expect(calls[2].options?.contextBefore).toContain(`[Prev ZH] ${c1Out}`);
+
+      const c2FreshOut = '工作器队列基于流水线（Pipeline）术语安全隔离下游任务。';
+      calls[2].emitProgress(0, c2FreshOut, true, 'v1-hl');
+      calls[2].resolve({ translations: [c2FreshOut], markupFormats: ['v1-hl'] });
+
+      await vi.waitFor(() => {
+        expect(c2.nextElementSibling?.textContent).toBe(c2FreshOut);
+      });
+
+      // Ensure disable()+enable() serves c2FreshOut (not staleFinal) from memoryCache at 0 extra calls
+      translator.disable();
+      translator.enable();
+      observers[1].callback(
+        [
+          { target: c1, isIntersecting: true } as unknown as IntersectionObserverEntry,
+          { target: c2, isIntersecting: true } as unknown as IntersectionObserverEntry,
+        ],
+        {} as IntersectionObserver,
+      );
+      await vi.waitFor(() => {
+        expect(c2.nextElementSibling?.textContent).toBe(c2FreshOut);
+      });
+      expect(calls).toHaveLength(4);
+
+      // Verify bounded requeue cap (MAX_REVISION_REQUEUES = 2) stops infinite loops if revisions keep advancing
+      let c3Calls = 0;
+      const loopTranslator = new BilingualTranslator({
+        translateBatchStream: vi.fn(
+          async (
+            _texts: string[],
+            _title: string,
+            _signal: AbortSignal,
+            onProgress: BatchProgressCallback,
+          ) => {
+            c3Calls += 1;
+            // Advance glossaryRevision externally mid-flight on every attempt
+            loopTranslator.applyGlossarySnapshot({
+              glossaryRevision: c3Calls,
+              entries: [],
+            });
+            onProgress(0, `过期译文-${c3Calls}`, true, 'v1-hl');
+            return { translations: [`过期译文-${c3Calls}`], markupFormats: ['v1-hl' as const] };
+          },
+        ),
+        style: 'subtle',
+        getPageUrl: () => 'https://docs.example.com/concurrent-inferred',
+      });
+      translator.destroy();
+      c1.nextElementSibling?.remove();
+      c2.nextElementSibling?.remove();
+      c3.nextElementSibling?.remove();
+      document.body.innerHTML = `<article><p id="c3-only">Bounded retry guards protect live interactive translation.</p></article>`;
+      const c3Only = document.getElementById('c3-only')!;
+      loopTranslator.enable();
+      observers[observers.length - 1].callback(
+        [{ target: c3Only, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        const block = c3Only.nextElementSibling as HTMLElement | null;
+        expect(block?.dataset.lrError).toBe('true');
+      });
+      expect(c3Calls).toBe(3); // 1 initial + 2 requeues (capped cleanly)
+      expect(c3Only.nextElementSibling?.textContent).not.toContain('过期译文-');
+
+      loopTranslator.destroy();
+    } finally {
+      if (prevChrome === undefined) {
+        delete (globalThis as { chrome?: unknown }).chrome;
+      } else {
+        vi.stubGlobal('chrome', prevChrome);
+      }
+    }
+  });
 });

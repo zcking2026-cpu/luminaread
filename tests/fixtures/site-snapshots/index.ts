@@ -36,12 +36,19 @@ export interface SiteGroundTruthManifest {
   readonly namedSlotEligibleIds?: readonly string[];
 }
 
+export type SiteFixtureClass =
+  | 'documented_site_reconstruction'
+  | 'synthetic_stress_fixture';
+
 export interface SiteSnapshotFixture {
   readonly schemaVersion: string;
   readonly siteId: string;
   readonly siteName: string;
+  readonly fixtureClass: SiteFixtureClass;
+  readonly referenceSource: string;
   readonly observedUrlPattern: string;
   readonly layoutSignature: string;
+  readonly observedStructuralTraits: readonly string[];
   readonly sanitizationMethod: string;
   readonly frozenAt: string;
   readonly bodyHtml: string;
@@ -50,7 +57,7 @@ export interface SiteSnapshotFixture {
   readonly postInitialMutation?: SitePostInitialMutationDescriptor;
 }
 
-export const REQUIRED_SITE_IDS = [
+export const DOCUMENTED_SITE_RECONSTRUCTION_IDS = [
   'github',
   'wikipedia',
   'mdn',
@@ -58,9 +65,17 @@ export const REQUIRED_SITE_IDS = [
   'reddit',
   'gitbook',
   'tryhackme',
+] as const;
+
+export const SYNTHETIC_STRESS_FIXTURE_IDS = [
   'multicolumn-news',
   'dynamic-spa',
   'virtual-aria-grid',
+] as const;
+
+export const REQUIRED_SITE_IDS = [
+  ...DOCUMENTED_SITE_RECONSTRUCTION_IDS,
+  ...SYNTHETIC_STRESS_FIXTURE_IDS,
 ] as const;
 
 export const SITE_SNAPSHOT_FIXTURES: readonly SiteSnapshotFixture[] = [

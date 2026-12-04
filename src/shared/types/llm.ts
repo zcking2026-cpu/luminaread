@@ -81,8 +81,15 @@ export interface ModelInfo {
   label?: string;
 }
 
+export interface LlmAttemptMeta {
+  attemptId: string | null;
+  parentOperationId: string;
+  retryAttemptIndex: number;
+}
+
 export interface LlmAttemptLifecycle {
   getActiveAttemptId(): string;
+  getActiveAttemptMeta(): LlmAttemptMeta;
   beforeRetrySend(info: {
     priorAttemptId: string;
     reason: string;

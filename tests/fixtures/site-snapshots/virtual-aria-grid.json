@@ -1,10 +1,17 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "siteId": "virtual-aria-grid",
-  "siteName": "10. Virtual / Infinite Scroll List + ARIA Grid with row recycling",
-  "observedUrlPattern": "https://console.example.org/clusters/<clusterId>/telemetry",
+  "siteName": "10. Synthetic WAI-ARIA Grid & Virtualized Infinite-Scroll Row Recycling Stress Fixture",
+  "fixtureClass": "synthetic_stress_fixture",
+  "referenceSource": "Synthetic W3C WAI-ARIA Authoring Practices Guide Grid Pattern (https://www.w3.org/WAI/ARIA/apg/patterns/grid/) & virtualized row-recycling stress fixture verifying ARIA gridcell eligibility, numeric/acronym exclusion, and zero orphaned blocks after DOM recycling — not an observed third-party website.",
+  "observedUrlPattern": "synthetic://w3c-wai-aria-apg-grid-virtual-list",
   "layoutSignature": "main#virt-main (h1 + div#aria-grid[role='grid'] > [role='row'] > [role='columnheader'|'gridcell'] + div#virt-list virtualized viewport) with row recycling",
-  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "observedStructuralTraits": [
+    "WAI-ARIA role='grid' > role='row' > role='columnheader' | role='gridcell' nested translation placement",
+    "Pure numeric (42.5%) and short acronym (HTTP) gridcells protected from translation",
+    "div#virt-list virtualized viewport removing recycled items and appending new items with zero orphaned blocks"
+  ],
+  "sanitizationMethod": "synthetic_spec_stress_fixture",
   "frozenAt": "2026-12-04",
   "bodyHtml": "<main id=\"virt-main\"><h1 id=\"virt-h1\">Telemetry Cluster Overview</h1><div role=\"grid\" id=\"aria-grid\"><div role=\"row\"><div role=\"columnheader\" id=\"grid-col-1\">Cluster Service</div><div role=\"columnheader\" id=\"grid-col-2\">Operational Status</div></div><div role=\"row\"><div role=\"gridcell\" id=\"grid-cell-1\">Ingestion Worker Pool</div><div role=\"gridcell\" id=\"grid-cell-2\">Healthy across primary zones</div></div><div role=\"row\"><div role=\"gridcell\" id=\"grid-cell-3\">Running</div><div role=\"gridcell\" id=\"grid-cell-num\">42.5%</div><div role=\"gridcell\" id=\"grid-cell-acronym\">HTTP</div></div></div><div id=\"virt-list\"><article id=\"virt-item-1\"><p id=\"virt-p1\">Virtual scroll item one tracks distributed queue lag metrics across shards.</p></article><article id=\"virt-item-2\"><p id=\"virt-p2\">Virtual scroll item two monitors memory pool compaction ratios cleanly.</p></article></div></main>",
   "shadowHosts": [],

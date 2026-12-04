@@ -181,6 +181,10 @@ export interface Settings {
   profileGeneration: number;
   providerConfigGeneration?: number;
   preferenceGeneration?: number;
+  globalPreferenceGeneration?: number;
+  scopedPreferenceClearEpoch?: number;
+  sitePreferenceGenerations?: Record<string, number>;
+  articlePreferenceGenerations?: Record<string, number>;
   showFloatingDock: boolean;
   hiddenDockDomains: string[];
   floatingDockTopRatio: number;
@@ -208,6 +212,10 @@ export interface PublicSettings {
   profileGeneration: number;
   providerConfigGeneration?: number;
   preferenceGeneration?: number;
+  globalPreferenceGeneration?: number;
+  scopedPreferenceClearEpoch?: number;
+  sitePreferenceGenerations?: Record<string, number>;
+  articlePreferenceGenerations?: Record<string, number>;
   showFloatingDock: boolean;
   hiddenDockDomains: string[];
   floatingDockTopRatio: number;
@@ -409,6 +417,10 @@ export const DEFAULT_SETTINGS: Settings = {
   profileGeneration: 0,
   providerConfigGeneration: 0,
   preferenceGeneration: 0,
+  globalPreferenceGeneration: 0,
+  scopedPreferenceClearEpoch: 0,
+  sitePreferenceGenerations: {},
+  articlePreferenceGenerations: {},
   showFloatingDock: true,
   hiddenDockDomains: [],
   floatingDockTopRatio: 0.72,
@@ -446,6 +458,10 @@ export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
   profileGeneration: 0,
   providerConfigGeneration: 0,
   preferenceGeneration: 0,
+  globalPreferenceGeneration: 0,
+  scopedPreferenceClearEpoch: 0,
+  sitePreferenceGenerations: {},
+  articlePreferenceGenerations: {},
   showFloatingDock: true,
   hiddenDockDomains: [],
   floatingDockTopRatio: 0.72,

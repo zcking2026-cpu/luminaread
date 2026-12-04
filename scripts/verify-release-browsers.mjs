@@ -207,6 +207,36 @@ function buildPerfBenchmarkHtml() {
             wordCount: built.wordCount,
           };
         };
+
+        window.__lrPerfSwapTtftArticle = function (sampleIndex, sampleTag) {
+          const nextPath = '/perf-benchmark/ttft-' + String(sampleTag);
+          window.history.pushState({ ttft: sampleTag }, '', nextPath);
+          const main = document.getElementById('perf-main');
+          const article = document.createElement('article');
+          article.id = 'perf-article';
+          article.dataset.ttftSample = String(sampleTag);
+          const frag = document.createDocumentFragment();
+          for (let p = 0; p < PARA_COUNT; p += 1) {
+            const words = new Array(WORDS_PER_PARA);
+            const base = ((sampleIndex + 17) * 13 + p * 7) % WORD_POOL.length;
+            words[0] = 'ttftprobe' + String(sampleIndex) + 'p' + String(p);
+            for (let w = 1; w < WORDS_PER_PARA; w += 1) {
+              words[w] = WORD_POOL[(base + w) % WORD_POOL.length];
+            }
+            const para = document.createElement('p');
+            para.id = 'perf-ttft-' + String(sampleTag) + '-' + String(p);
+            para.textContent = words.join(' ') + '.';
+            frag.appendChild(para);
+          }
+          article.appendChild(frag);
+          main.replaceChildren(article);
+          window.scrollTo(0, 0);
+          return {
+            sampleTag,
+            url: window.location.href,
+            paragraphCount: PARA_COUNT,
+          };
+        };
       })();
     </script>
   </head>
@@ -1693,163 +1723,323 @@ async function runPerformanceBenchmark({ cdp, swSession, servers }) {
       `First-screen worst long task ${firstScreenWorstLongTaskMs}ms exceeded ${PERF_FIRST_SCREEN_LONG_TASK_MAX_MS}ms budget`,
     );
 
-    // 2. Measure TTFT extension overhead (direct loopback mock-LLM fetch vs extension-mediated first-delta/render TTFT <= 80ms)
+    // 2. Measure TTFT extension overhead on ACTUAL production .lr-bilingual-block pipeline
+    //    (direct loopback mock-LLM fetch vs production SET_TRANSLATION_MODE -> .lr-bilingual-block render <= 80ms)
     await evalInSession(cdp, perfPage.sessionId, `window.__lrPerf.setPhase('ttft_probe')`);
-    const ttftProbeResult = await evalInSession(
-      cdp,
-      swSession,
-      `(async () => {
-        const [execRes] = await chrome.scripting.executeScript({
-          target: { tabId: ${perfTabSetup.tabId}, frameIds: [0] },
-          args: [${JSON.stringify(llmCompletionsUrl)}],
-          func: async (llmUrl) => {
-            const sampleTags = ['alpha', 'beta', 'gamma', 'delta'];
-            const measureDirectOnce = async (tag) => {
-              const t0 = performance.now();
-              const resp = await fetch(llmUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/plain' },
-                body: JSON.stringify({
-                  model: 'mock-model',
-                  stream: true,
-                  messages: [
-                    {
-                      role: 'user',
-                      content: '<<<P1>>>\\nModern browser runtime streams direct probe ' + tag + ' cleanly.',
-                    },
-                  ],
-                }),
-              });
-              if (!resp.ok || !resp.body) {
-                throw new Error('Direct TTFT fetch failed with status ' + resp.status);
+    const sampleTags = ['warmup', 'sample-1', 'sample-2', 'sample-3'];
+    const directSamples = [];
+    const extBatchDispatchSamples = [];
+    const extModeDispatchSamples = [];
+    const schedulerDebounceSamples = [];
+    let currentPerfUrl = perfUrl0;
+
+    const measureDirectFetchTtft = async (tag) =>
+      await evalInSession(
+        cdp,
+        perfPage.sessionId,
+        `(async () => {
+          const t0 = performance.now();
+          const resp = await fetch(${JSON.stringify(llmCompletionsUrl)}, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: JSON.stringify({
+              model: 'mock-model',
+              stream: true,
+              messages: [
+                {
+                  role: 'user',
+                  content: '<<<P1>>>\\nModern browser runtime streams direct probe ' + ${JSON.stringify(tag)} + ' cleanly.',
+                },
+              ],
+            }),
+          });
+          if (!resp.ok || !resp.body) {
+            throw new Error('Direct TTFT fetch failed with status ' + resp.status);
+          }
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            if (buf.includes('data:')) {
+              const elapsed = performance.now() - t0;
+              reader.cancel().catch(() => {});
+              return Number(elapsed.toFixed(2));
+            }
+          }
+          return Number((performance.now() - t0).toFixed(2));
+        })()`,
+      );
+
+    const measureProductionBlockTtft = async (sampleIdx, tag) => {
+      // Return to idle mode='off' before swapping to a fresh unique URL/article (guaranteed cache miss)
+      const offRes = await evalInSession(
+        cdp,
+        swSession,
+        `(async () => await chrome.tabs.sendMessage(
+          ${perfTabSetup.tabId},
+          { type: 'SET_TRANSLATION_MODE', mode: 'off', expectedUrl: ${JSON.stringify(currentPerfUrl)} },
+          { frameId: 0 },
+        ))()`,
+      );
+      assert(
+        offRes?.ok === true,
+        `TTFT sample '${tag}' SET_TRANSLATION_MODE(off) failed: ${JSON.stringify(offRes)}`,
+      );
+      await waitForCondition(
+        async () =>
+          (await evalInSession(
+            cdp,
+            perfPage.sessionId,
+            `document.querySelectorAll('.lr-bilingual-block').length`,
+          )) === 0,
+        {
+          timeoutMs: 5_000,
+          intervalMs: 50,
+          description: `TTFT sample '${tag}' clean idle state`,
+        },
+      );
+
+      const swapped = await evalInSession(
+        cdp,
+        perfPage.sessionId,
+        `window.__lrPerfSwapTtftArticle(${sampleIdx}, ${JSON.stringify(tag)})`,
+      );
+      currentPerfUrl = swapped.url;
+
+      // Arm a live MutationObserver on #perf-article watching real production .lr-bilingual-block nodes
+      await evalInSession(
+        cdp,
+        perfPage.sessionId,
+        `(() => {
+          const article = document.getElementById('perf-article');
+          if (!article) {
+            throw new Error('Missing #perf-article for production TTFT probe');
+          }
+          const state = {
+            tModeDispatch: performance.now(),
+            tBatchDispatch: null,
+            tFirstTranslatedRender: null,
+            renderedTextSample: '',
+            done: false,
+            error: null,
+          };
+          const extractBlockBodyText = (block) => {
+            let out = '';
+            for (const node of Array.from(block.childNodes)) {
+              if (node.nodeType === Node.TEXT_NODE) {
+                out += node.textContent || '';
+              } else if (
+                node instanceof HTMLElement &&
+                !node.classList.contains('lr-block-controls') &&
+                !node.classList.contains('lr-block-actions')
+              ) {
+                out += node.textContent || '';
               }
-              const reader = resp.body.getReader();
-              const decoder = new TextDecoder();
-              let buf = '';
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                buf += decoder.decode(value, { stream: true });
-                if (buf.includes('data:')) {
-                  const elapsed = performance.now() - t0;
-                  reader.cancel().catch(() => {});
-                  return Number(elapsed.toFixed(2));
+            }
+            return out.trim();
+          };
+          const inspectBlocks = () => {
+            if (state.done) return;
+            const blocks = article.querySelectorAll('.lr-bilingual-block');
+            for (const block of Array.from(blocks)) {
+              if (!(block instanceof HTMLElement)) continue;
+              if (state.tBatchDispatch === null) {
+                state.tBatchDispatch = performance.now();
+              }
+              if (block.dataset.lrError === 'true') {
+                state.error = 'Production .lr-bilingual-block entered error state: ' + (block.textContent || '');
+                state.done = true;
+                observer.disconnect();
+                return;
+              }
+              if (block.dataset.lrLoading === 'false') {
+                const bodyText = extractBlockBodyText(block);
+                if (bodyText.length > 0 && bodyText !== '翻译中…') {
+                  state.tFirstTranslatedRender = performance.now();
+                  state.renderedTextSample = bodyText.slice(0, 60);
+                  state.done = true;
+                  observer.disconnect();
+                  return;
                 }
               }
-              return Number((performance.now() - t0).toFixed(2));
-            };
-
-            const measureExtOnce = (tag) =>
-              new Promise((resolve, reject) => {
-                const t0 = performance.now();
-                const port = chrome.runtime.connect({ name: 'luminaread-stream' });
-                let settled = false;
-                const probeEl = document.createElement('div');
-                probeEl.dataset.lrTtftProbe = tag;
-                probeEl.style.cssText = 'position:fixed;top:-9999px;left:-9999px;';
-                document.body.appendChild(probeEl);
-                const finish = (err, elapsed) => {
-                  if (settled) return;
-                  settled = true;
-                  probeEl.remove();
-                  try {
-                    port.disconnect();
-                  } catch {
-                    // ignore
-                  }
-                  if (err) reject(err);
-                  else resolve(Number(elapsed.toFixed(2)));
-                };
-                port.onMessage.addListener((ev) => {
-                  if (ev && (ev.type === 'BATCH_PROGRESS' || ev.type === 'DELTA' || ev.type === 'DONE')) {
-                    const txt =
-                      typeof ev.text === 'string'
-                        ? ev.text
-                        : typeof ev.prose === 'string'
-                          ? ev.prose
-                          : Array.isArray(ev.payload?.translations)
-                            ? String(ev.payload.translations[0] || '')
-                            : '';
-                    probeEl.textContent = txt;
-                    finish(null, performance.now() - t0);
-                  } else if (ev && ev.type === 'ERROR') {
-                    finish(new Error('Extension TTFT error: ' + ev.code + ' ' + ev.error));
-                  }
-                });
-                port.onDisconnect.addListener(() => {
-                  if (!settled) {
-                    finish(new Error('Extension TTFT port disconnected before first delta'));
-                  }
-                });
-                port.postMessage({
-                  kind: 'TRANSLATE_BATCH',
-                  texts: [
-                    'Modern browser runtime streams extension probe ' +
-                      tag +
-                      ' cleanly across isolated tabs.',
-                  ],
-                  pageTitle: document.title,
-                  pageUrl: window.location.href,
-                  expectedPageUrl: window.location.href,
-                  bypassCache: true,
-                });
-              });
-
-            // Warm up loopback socket + SW stream pipeline once
-            await measureDirectOnce(sampleTags[0]);
-            await measureExtOnce(sampleTags[0]);
-
-            const directSamples = [];
-            const extSamples = [];
-            for (let i = 1; i < sampleTags.length; i += 1) {
-              directSamples.push(await measureDirectOnce(sampleTags[i]));
-              extSamples.push(await measureExtOnce(sampleTags[i]));
             }
-            return { directSamples, extSamples };
-          },
-        });
-        return execRes.result;
-      })()`,
-    );
-    const directMedianMs = Number(medianNumber(ttftProbeResult.directSamples).toFixed(2));
-    const extMedianMs = Number(medianNumber(ttftProbeResult.extSamples).toFixed(2));
+          };
+          const observer = new MutationObserver(() => inspectBlocks());
+          observer.observe(article, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+            attributeFilter: ['data-lr-loading', 'data-lr-streaming', 'data-lr-error'],
+          });
+          window.__lrTtftProbe = { state, observer, inspectBlocks };
+          return true;
+        })()`,
+      );
+
+      const llmReqCountBefore = servers.llmRequests.length;
+      const modeDispatchRes = await evalInSession(
+        cdp,
+        swSession,
+        `(async () => await chrome.tabs.sendMessage(
+          ${perfTabSetup.tabId},
+          { type: 'SET_TRANSLATION_MODE', mode: 'bilingual', expectedUrl: ${JSON.stringify(currentPerfUrl)} },
+          { frameId: 0 },
+        ))()`,
+      );
+      assert(
+        modeDispatchRes?.ok === true,
+        `TTFT sample '${tag}' SET_TRANSLATION_MODE(bilingual) failed: ${JSON.stringify(modeDispatchRes)}`,
+      );
+
+      const probeSnap = await waitForCondition(
+        async () => {
+          const snap = await evalInSession(
+            cdp,
+            perfPage.sessionId,
+            `(() => {
+              const p = window.__lrTtftProbe;
+              if (!p) return null;
+              p.inspectBlocks();
+              if (!p.state.done) return null;
+              return {
+                error: p.state.error,
+                tModeDispatch: p.state.tModeDispatch,
+                tBatchDispatch: p.state.tBatchDispatch,
+                tFirstTranslatedRender: p.state.tFirstTranslatedRender,
+                renderedTextSample: p.state.renderedTextSample,
+              };
+            })()`,
+          );
+          return snap;
+        },
+        {
+          timeoutMs: 10_000,
+          intervalMs: 40,
+          description: `TTFT sample '${tag}' first non-empty production .lr-bilingual-block render`,
+        },
+      );
+
+      assert(!probeSnap.error, `TTFT sample '${tag}' failed: ${probeSnap.error}`);
+      assert(
+        servers.llmRequests.length > llmReqCountBefore,
+        `TTFT sample '${tag}' did not hit live loopback mock LLM (served from cache?)`,
+      );
+
+      // Let first-screen batch finish settling before advancing to next sample
+      await waitForCondition(
+        async () => {
+          const settle = await evalInSession(
+            cdp,
+            perfPage.sessionId,
+            `(() => {
+              const blocks = Array.from(document.querySelectorAll('.lr-bilingual-block'));
+              const loading = blocks.filter((b) => b.dataset.lrLoading === 'true' || b.dataset.lrStreaming === 'true').length;
+              const errors = blocks.filter((b) => b.dataset.lrError === 'true').length;
+              return { total: blocks.length, loading, errors };
+            })()`,
+          );
+          return settle.total >= 1 && settle.loading === 0 && settle.errors === 0 ? settle : null;
+        },
+        {
+          timeoutMs: 10_000,
+          intervalMs: 80,
+          description: `TTFT sample '${tag}' batch completion`,
+        },
+      );
+
+      const batchDispatchMs = Number(
+        Math.max(0, probeSnap.tFirstTranslatedRender - probeSnap.tBatchDispatch).toFixed(2),
+      );
+      const modeDispatchMs = Number(
+        Math.max(0, probeSnap.tFirstTranslatedRender - probeSnap.tModeDispatch).toFixed(2),
+      );
+      const schedulerDebounceMs = Number(
+        Math.max(0, probeSnap.tBatchDispatch - probeSnap.tModeDispatch).toFixed(2),
+      );
+
+      return {
+        batchDispatchMs,
+        modeDispatchMs,
+        schedulerDebounceMs,
+        renderedTextSample: probeSnap.renderedTextSample,
+      };
+    };
+
+    for (let i = 0; i < sampleTags.length; i += 1) {
+      const tag = sampleTags[i];
+      const directMs = await measureDirectFetchTtft(tag);
+      const extRes = await measureProductionBlockTtft(i, tag);
+      if (i > 0) {
+        directSamples.push(directMs);
+        extBatchDispatchSamples.push(extRes.batchDispatchMs);
+        extModeDispatchSamples.push(extRes.modeDispatchMs);
+        schedulerDebounceSamples.push(extRes.schedulerDebounceMs);
+      }
+    }
+
+    const directMedianMs = Number(medianNumber(directSamples).toFixed(2));
+    const extMedianMs = Number(medianNumber(extBatchDispatchSamples).toFixed(2));
+    const modeToFirstRenderMedianMs = Number(medianNumber(extModeDispatchSamples).toFixed(2));
+    const schedulerDebounceMedianMs = Number(medianNumber(schedulerDebounceSamples).toFixed(2));
     const ttftOverheadMs = Number(Math.max(0, extMedianMs - directMedianMs).toFixed(2));
     ttftMetrics = {
+      measurementTarget: 'production_.lr-bilingual-block_pipeline',
       directFetchTtftMs: directMedianMs,
       extensionStreamTtftMs: extMedianMs,
       ttftOverheadMs,
       maxAllowedOverheadMs: PERF_TTFT_OVERHEAD_MAX_MS,
-      directSamplesMs: ttftProbeResult.directSamples,
-      extensionSamplesMs: ttftProbeResult.extSamples,
+      modeToFirstRenderMedianMs,
+      schedulerDebounceMedianMs,
+      directSamplesMs: directSamples,
+      extensionSamplesMs: extBatchDispatchSamples,
+      modeToFirstRenderSamplesMs: extModeDispatchSamples,
     };
     assert(
       ttftOverheadMs <= PERF_TTFT_OVERHEAD_MAX_MS,
       `TTFT extension overhead ${ttftOverheadMs}ms exceeded ${PERF_TTFT_OVERHEAD_MAX_MS}ms budget (${JSON.stringify(ttftMetrics)})`,
     );
 
-    // 3. 10 consecutive SPA navigations: JS Heap net delta (<= 15 MB), incremental long tasks (<= 50 ms), 0 residue
+    // 3. 10 consecutive SPA navigations: same-lifecycle live-session JS Heap net delta (<= 15 MB, BEFORE teardown),
+    //    incremental long tasks (<= 50 ms), and 0 residue after teardown
     await evalInSession(
       cdp,
       swSession,
       `(async () => await chrome.tabs.sendMessage(
         ${perfTabSetup.tabId},
-        { type: 'SET_TRANSLATION_MODE', mode: 'off', expectedUrl: ${JSON.stringify(perfUrl0)} },
+        { type: 'SET_TRANSLATION_MODE', mode: 'off', expectedUrl: ${JSON.stringify(currentPerfUrl)} },
         { frameId: 0 },
       ))()`,
     );
     await waitForCondition(
       async () =>
-        (await evalInSession(cdp, perfPage.sessionId, `document.querySelectorAll('.lr-bilingual-block').length`)) ===
-        0,
-      { timeoutMs: 5_000, intervalMs: 80, description: '/perf-benchmark idle off state before SPA baseline heap' },
+        (await evalInSession(
+          cdp,
+          perfPage.sessionId,
+          `document.querySelectorAll('.lr-bilingual-block').length === 0 && document.querySelectorAll('#luminaread-root').length === 1`,
+        )) === true,
+      {
+        timeoutMs: 5_000,
+        intervalMs: 80,
+        description: '/perf-benchmark mounted idle off state before SPA baseline heap',
+      },
     );
-
-    const heapBeforeBytes = await measureJsHeapUsedBytes(cdp, perfPage.sessionId);
+    const resetBaseline = await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `window.__lrPerfSwapArticle(0)`,
+    );
+    currentPerfUrl = resetBaseline.url;
     await evalInSession(
       cdp,
       perfPage.sessionId,
       `new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 120)))`,
     );
+
+    const heapBeforeBytes = await measureJsHeapUsedBytes(cdp, perfPage.sessionId);
     await evalInSession(cdp, perfPage.sessionId, `window.__lrPerf.setPhase('incremental')`);
 
     for (let cycle = 1; cycle <= PERF_SPA_CYCLES; cycle += 1) {
@@ -1858,6 +2048,7 @@ async function runPerformanceBenchmark({ cdp, swSession, servers }) {
         perfPage.sessionId,
         `window.__lrPerfSwapArticle(${cycle})`,
       );
+      currentPerfUrl = swapRes.url;
       assert(
         swapRes.paragraphCount === PERF_PARAGRAPH_COUNT &&
           swapRes.wordCount === PERF_PARAGRAPH_COUNT * PERF_WORDS_PER_PARAGRAPH,
@@ -1975,7 +2166,48 @@ async function runPerformanceBenchmark({ cdp, swSession, servers }) {
       }
     }
 
-    // Teardown after cycle 10 and verify 0 residual DOM/Shadow nodes/styles + heap delta <= 15MB
+    // Measure live-session JS Heap at the EXACT SAME live mounted idle lifecycle point (mode='off', BEFORE teardown!)
+    const postCycleIdleRes = await evalInSession(
+      cdp,
+      swSession,
+      `(async () => await chrome.tabs.sendMessage(
+        ${perfTabSetup.tabId},
+        { type: 'SET_TRANSLATION_MODE', mode: 'off', expectedUrl: ${JSON.stringify(currentPerfUrl)} },
+        { frameId: 0 },
+      ))()`,
+    );
+    assert(
+      postCycleIdleRes?.ok === true,
+      `SET_TRANSLATION_MODE(off) after cycle ${PERF_SPA_CYCLES} failed: ${JSON.stringify(postCycleIdleRes)}`,
+    );
+    await waitForCondition(
+      async () =>
+        (await evalInSession(
+          cdp,
+          perfPage.sessionId,
+          `document.querySelectorAll('.lr-bilingual-block').length === 0 && document.querySelectorAll('[data-lr-hidden-source]').length === 0 && document.querySelectorAll('#luminaread-root').length === 1`,
+        )) === true,
+      {
+        timeoutMs: 6_000,
+        intervalMs: 80,
+        description: '/perf-benchmark live mounted idle off state after 10 SPA cycles (before teardown)',
+      },
+    );
+    await evalInSession(
+      cdp,
+      perfPage.sessionId,
+      `new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 120)))`,
+    );
+
+    const heapAfterBytes = await measureJsHeapUsedBytes(cdp, perfPage.sessionId);
+    const spaHeapDeltaBytes = heapAfterBytes - heapBeforeBytes;
+    const spaHeapDeltaMb = Number((spaHeapDeltaBytes / (1024 * 1024)).toFixed(3));
+    assert(
+      spaHeapDeltaBytes <= PERF_SPA_HEAP_DELTA_MAX_BYTES,
+      `10-cycle SPA live-session JS heap net delta ${spaHeapDeltaMb} MB (${spaHeapDeltaBytes} bytes) exceeded 15 MB budget`,
+    );
+
+    // THEN execute TEARDOWN_CONTENT_INSTANCE separately and verify 0 residual DOM/Shadow nodes/styles
     await evalInSession(
       cdp,
       swSession,
@@ -2030,10 +2262,6 @@ async function runPerformanceBenchmark({ cdp, swSession, servers }) {
       },
     );
 
-    const heapAfterBytes = await measureJsHeapUsedBytes(cdp, perfPage.sessionId);
-    const spaHeapDeltaBytes = heapAfterBytes - heapBeforeBytes;
-    const spaHeapDeltaMb = Number((spaHeapDeltaBytes / (1024 * 1024)).toFixed(3));
-
     const incrementalWorstLongTaskMs = await evalInSession(
       cdp,
       perfPage.sessionId,
@@ -2047,6 +2275,7 @@ async function runPerformanceBenchmark({ cdp, swSession, servers }) {
 
     spaMetrics = {
       cyclesCompleted: PERF_SPA_CYCLES,
+      heapMeasurementLifecycle: 'live_mounted_mode_off_before_teardown',
       heapBeforeBytes,
       heapAfterBytes,
       heapDeltaBytes: spaHeapDeltaBytes,
@@ -2058,10 +2287,6 @@ async function runPerformanceBenchmark({ cdp, swSession, servers }) {
       residueAfterTeardown: spaResidue,
     };
 
-    assert(
-      spaHeapDeltaBytes <= PERF_SPA_HEAP_DELTA_MAX_BYTES,
-      `10-cycle SPA JS heap net delta ${spaHeapDeltaMb} MB (${spaHeapDeltaBytes} bytes) exceeded 15 MB budget`,
-    );
     assert(
       incrementalWorstLongTaskMs <= PERF_INCREMENTAL_LONG_TASK_MAX_MS,
       `Incremental worst long task ${incrementalWorstLongTaskMs}ms exceeded ${PERF_INCREMENTAL_LONG_TASK_MAX_MS}ms budget (${JSON.stringify(incrementalLongTasks)})`,

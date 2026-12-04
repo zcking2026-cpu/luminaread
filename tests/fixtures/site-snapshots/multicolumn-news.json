@@ -1,12 +1,19 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "2.0.0",
   "siteId": "multicolumn-news",
-  "siteName": "8. Multi-Column News Site with CSS column-count: 2",
-  "observedUrlPattern": "https://news.example.org/<section>/<year>/<slug>",
+  "siteName": "8. Synthetic CSS Multi-Column Layout Stress Fixture (column-count: 2)",
+  "fixtureClass": "synthetic_stress_fixture",
+  "referenceSource": "Synthetic W3C CSS Multi-column Layout Module Level 1 specification stress fixture (https://www.w3.org/TR/css-multicol-1/) exercising nested translation block placement inside column-count: 2 editorial flows — not an observed third-party website.",
+  "observedUrlPattern": "synthetic://w3c-css-multicol-layout-module-1",
   "layoutSignature": "nav.masthead-nav + main.story-shell > article.news-article (h1 + div.story-columns[style='column-count: 2;'] > p/figure>img+figcaption/p) + footer.edition-footer",
-  "sanitizationMethod": "anonymized_structural_reconstruction",
+  "observedStructuralTraits": [
+    "CSS Multi-column Layout container div.story-columns[style='column-count: 2;']",
+    "Nested translation placement inside multi-column <p> and <figure><figcaption> blocks",
+    "nav.masthead-nav and footer.edition-footer navigation chrome protection"
+  ],
+  "sanitizationMethod": "synthetic_spec_stress_fixture",
   "frozenAt": "2026-12-04",
-  "bodyHtml": "<nav class=\"masthead-nav\" id=\"news-nav\"><p id=\"news-nav-p\">PROTECTED_NEWS_NAV World Markets Technology Science Opinion</p></nav><main class=\"story-shell\"><article class=\"news-article\"><h1 id=\"news-h1\">Global Grid Storage Surpasses Record Capacity</h1><div class=\"story-columns\" id=\"news-columns\" style=\"column-count: 2;\"><p id=\"news-p1\">Regional utility operators deployed grid-scale lithium iron phosphate batteries across coastal substations this quarter.</p><p id=\"news-p2\">Grid balancing software automatically dispatches stored energy during evening demand peaks to avoid fossil peaker plants.</p><figure id=\"news-figure\"><img src=\"https://example.invalid/grid.png\" alt=\"Battery storage array\" /><figcaption id=\"news-figcaption\">Aerial view of the utility battery storage array installed near the northern substation.</figcaption></figure><p id=\"news-p3\">Regulators expect interconnection queue reforms to accelerate additional clean storage projects throughout next year.</p></div></article></main><footer class=\"edition-footer\" id=\"news-footer\"><p id=\"news-footer-p\">PROTECTED_NEWS_FOOTER Daily Chronicle Newsroom Contact Subscriptions</p></footer>",
+  "bodyHtml": "<nav class=\"masthead-nav\" id=\"news-nav\"><p id=\"news-nav-p\">PROTECTED_NEWS_NAV World Markets Technology Science Opinion</p></nav><main class=\"story-shell\"><article class=\"news-article\"><h1 id=\"news-h1\">Global Grid Storage Surpasses Record Capacity</h1><div class=\"story-columns\" id=\"news-columns\" style=\"column-count: 2;\"><p id=\"news-p1\">Regional utility operators deployed grid-scale lithium iron phosphate batteries across coastal substations this quarter.</p><p id=\"news-p2\">Grid balancing software automatically dispatches stored energy during evening demand peaks to avoid fossil peaker plants.</p><figure id=\"news-figure\"><img src=\"/assets/grid-storage-array.png\" alt=\"Battery storage array\" /><figcaption id=\"news-figcaption\">Aerial view of the utility battery storage array installed near the northern substation.</figcaption></figure><p id=\"news-p3\">Regulators expect interconnection queue reforms to accelerate additional clean storage projects throughout next year.</p></div></article></main><footer class=\"edition-footer\" id=\"news-footer\"><p id=\"news-footer-p\">PROTECTED_NEWS_FOOTER Daily Chronicle Newsroom Contact Subscriptions</p></footer>",
   "shadowHosts": [],
   "groundTruth": {
     "expectedEligibleIds": [

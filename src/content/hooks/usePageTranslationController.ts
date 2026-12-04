@@ -24,6 +24,8 @@ import { normalizePageUrl } from '../../shared/utils/url';
 import { MAX_PAGE_TITLE_CHARS } from '../../shared/validation/limits';
 import type { ForcedRetranslateIntent } from '../bilingual-translator';
 import type {
+  CommittedRebindResult,
+  ReboundRevisionOutcome,
   ResolvedTranslatorPort,
   TranslatorCallbacks,
   TranslatorRestoreState,
@@ -779,14 +781,22 @@ export function usePageTranslationController({
     async (
       revisionId: string,
       targetOccurrenceKey: string,
-    ): Promise<TranslationRevisionRecord | null> => {
-      const liveDescriptors = translator.getLiveBlockDescriptors?.() ?? [];
-      const targetDescriptor = liveDescriptors.find(
-        (desc) => desc.occurrenceKey === targetOccurrenceKey,
+    ): Promise<ReboundRevisionOutcome | null> => {
+      const candidates = translator.getManualRebindCandidates?.() ?? [];
+      const matchedCandidate = candidates.find(
+        (candidate) => candidate.descriptor.occurrenceKey === targetOccurrenceKey,
       );
+      const targetDescriptor =
+        matchedCandidate?.descriptor ??
+        (candidates.length === 0
+          ? (translator.getLiveBlockDescriptors?.() ?? []).find(
+              (desc) => desc.occurrenceKey === targetOccurrenceKey,
+            )
+          : undefined);
       if (!targetDescriptor) {
         return null;
       }
+      const targetElement = matchedCandidate?.element;
 
       const unappliedPool = translator.getUnappliedRevisions?.() ?? unappliedRevisions;
       const sourceEntry = unappliedPool.find((entry) => entry.revision.id === revisionId);
@@ -815,14 +825,19 @@ export function usePageTranslationController({
         return null;
       }
 
-      translator.applyCommittedRebind?.(revisionId, persisted);
+      const applyResult: CommittedRebindResult = translator.applyCommittedRebind
+        ? translator.applyCommittedRebind(revisionId, persisted, targetElement)
+        : { applied: false, reason: 'stale_target' };
       const nextUnapplied = translator.getUnappliedRevisions?.();
       if (Array.isArray(nextUnapplied)) {
         setUnappliedRevisions(nextUnapplied);
-      } else {
+      } else if (applyResult.applied) {
         setUnappliedRevisions((prev) => prev.filter((item) => item.revision.id !== revisionId));
       }
-      return persisted;
+      return {
+        ...persisted,
+        rebindApplyResult: applyResult,
+      };
     },
     [activePageUrlRef, mountedRef, pageGenerationRef, settingsRef, translator, unappliedRevisions],
   );

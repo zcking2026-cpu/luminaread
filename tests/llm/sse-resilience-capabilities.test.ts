@@ -960,6 +960,11 @@ describe('per-send attemptLifecycle integration across resilience and OpenAI str
 
     const lifecycle: LlmAttemptLifecycle = {
       getActiveAttemptId: () => activeId,
+      getActiveAttemptMeta: () => ({
+        attemptId: activeId,
+        parentOperationId: 'attempt-0',
+        retryAttemptIndex: counter,
+      }),
       beforeRetrySend: vi.fn(async ({ priorAttemptId, reason, retryIndex }) => {
         events.push(`beforeRetry:${priorAttemptId}:${reason}:${retryIndex}`);
         counter += 1;
@@ -1012,6 +1017,11 @@ describe('per-send attemptLifecycle integration across resilience and OpenAI str
     const beforeRetrySpy = vi.fn();
     const unkLifecycle: LlmAttemptLifecycle = {
       getActiveAttemptId: () => 'unk-0',
+      getActiveAttemptMeta: () => ({
+        attemptId: 'unk-0',
+        parentOperationId: 'unk-0',
+        retryAttemptIndex: 0,
+      }),
       beforeRetrySend: beforeRetrySpy,
     };
     fetchMock.mockResolvedValueOnce(new Response('gateway timeout', { status: 504 }));
@@ -1026,10 +1036,17 @@ describe('per-send attemptLifecycle integration across resilience and OpenAI str
   it('awaits attemptLifecycle.beforeRetrySend before OpenAI 400/422 stream_options fallback and aborts without second POST on pre-retry error', async () => {
     const events: string[] = [];
     let activeId = 'so-0';
+    let retryAttemptIndex = 0;
     const lifecycle: LlmAttemptLifecycle = {
       getActiveAttemptId: () => activeId,
+      getActiveAttemptMeta: () => ({
+        attemptId: activeId,
+        parentOperationId: 'so-0',
+        retryAttemptIndex,
+      }),
       beforeRetrySend: vi.fn(async ({ priorAttemptId, reason, retryIndex }) => {
         events.push(`beforeRetry:${priorAttemptId}:${reason}:${retryIndex}`);
+        retryAttemptIndex += 1;
         activeId = 'so-1';
         return { nextAttemptId: activeId };
       }),
@@ -1066,6 +1083,11 @@ describe('per-send attemptLifecycle integration across resilience and OpenAI str
     resetStreamOptionsDowngradeCacheForTest();
     const budgetRejectLifecycle: LlmAttemptLifecycle = {
       getActiveAttemptId: () => 'so-reject-0',
+      getActiveAttemptMeta: () => ({
+        attemptId: 'so-reject-0',
+        parentOperationId: 'so-reject-0',
+        retryAttemptIndex: 0,
+      }),
       beforeRetrySend: vi.fn(async () => {
         throw new AppError('BUDGET_EXCEEDED', '预算不足');
       }),
@@ -1088,6 +1110,11 @@ describe('per-send attemptLifecycle integration across resilience and OpenAI str
     resetStreamOptionsDowngradeCacheForTest();
     const directLifecycle: LlmAttemptLifecycle = {
       getActiveAttemptId: () => 'direct-0',
+      getActiveAttemptMeta: () => ({
+        attemptId: 'direct-0',
+        parentOperationId: 'direct-0',
+        retryAttemptIndex: 0,
+      }),
       beforeRetrySend: vi.fn(async () => ({ nextAttemptId: 'direct-1' })),
     };
     vi.stubGlobal(

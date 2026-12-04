@@ -1,6 +1,7 @@
 import { AppError } from '../shared/errors';
 import type {
   LlmAttemptLifecycle,
+  LlmAttemptMeta,
   LlmChatResult,
   LlmErrorCode,
   LlmFinishReason,
@@ -21,6 +22,7 @@ import {
 
 export type {
   LlmAttemptLifecycle,
+  LlmAttemptMeta,
   LlmChatResult,
   LlmErrorCode,
   LlmFinishReason,

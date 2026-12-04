@@ -7,9 +7,9 @@ import {
 } from '../../src/background/batch-cache';
 import { resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
-import { resetRouterStateForTest } from '../../src/background/router';
+import { resetRouterStateForTest, handleRuntimeMessage } from '../../src/background/router';
 import { attachStreamPort } from '../../src/background/stream-handler';
-import { resetTrustStateForTest } from '../../src/background/trust';
+import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
 import { TranslationMemoryCache } from '../../src/content/translator/memory-cache';
 import type { StreamEvent } from '../../src/shared/types/messages';
 import { DEFAULT_SETTINGS } from '../../src/shared/types/settings';
@@ -832,5 +832,203 @@ describe('Phase 2 (F-008) pre-lookup glossary resolution & dual-layer cache inva
       senderDocKey: tab2DocKey,
     });
     expect(tab2Commit).toBe(true);
+  });
+
+  it('propagates accepted inferredRevision advances via SYNC_INFERRED_REVISION, blocks concurrent rev=0 IDB commit, and skips IDB lookup for stale rev=0 prepare (A1 F-005)', async () => {
+    const pageUrl = 'https://docs.example.com/concurrent-inferred-sync';
+    const docId = 'doc-concurrent-1';
+    const tabId = 303;
+    const senderDocKey = `${tabId}:${docId}`;
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const baseFp = makeProviderFingerprint(provider);
+    await saveSettings({ primaryProvider: provider, translationStyle: 'standard' });
+
+    await recordActiveDocument(tabId, {
+      documentId: docId,
+      url: pageUrl,
+    });
+
+    const contentSender: chrome.runtime.MessageSender = {
+      id: EXT_ID,
+      frameId: 0,
+      url: pageUrl,
+      documentId: docId,
+      tab: { id: tabId, url: pageUrl } as chrome.tabs.Tab,
+    };
+
+    const existingChrome = chrome;
+    const sendMessageSpy = vi.fn(async (req: unknown) =>
+      handleRuntimeMessage(req, contentSender),
+    );
+    vi.stubGlobal('chrome', {
+      ...existingChrome,
+      runtime: {
+        ...existingChrome.runtime,
+        sendMessage: sendMessageSpy,
+      },
+    });
+
+    // Two concurrent batches both prepare at inferredRevision = 0
+    const text1 = 'Pipeline stages process incoming blocks sequentially.';
+    const text2 = 'Each worker honors inferred glossary terminology.';
+    const prep1 = await prepareBatchTranslation({
+      texts: [text1],
+      pageUrl,
+      pageTitle: 'Concurrent Doc',
+      provider,
+      translationStyle: 'standard',
+      bypassCache: false,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey,
+    });
+    const prep2 = await prepareBatchTranslation({
+      texts: [text2],
+      pageUrl,
+      pageTitle: 'Concurrent Doc',
+      provider,
+      translationStyle: 'standard',
+      bypassCache: false,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey,
+    });
+    expect(prep1?.epochSnap?.staleRevisionObserved).toBeUndefined();
+    expect(prep2?.epochSnap?.staleRevisionObserved).toBeUndefined();
+
+    // Batch 1 commits cleanly at inferredRevision = 0 so text1 now lives in IDB
+    const commit1 = await commitBatchCache({
+      pageUrl,
+      pageTitle: 'Concurrent Doc',
+      provider,
+      translationStyle: 'standard',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: text1,
+          translation: '流水线（Pipeline）阶段会顺序处理传入块。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: baseFp,
+            glossarySig: prep1!.glossarySigs[0],
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prep1!.epochSnap,
+      startGlossaryRevision: prep1!.glossaryRevision,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey,
+    });
+    expect(commit1).toBe(true);
+
+    // Batch 1 finalizes in content and records an accepted inferred term (0 -> 1),
+    // propagating SYNC_INFERRED_REVISION to the worker with NO intervening prepareBatchTranslation!
+    const memCache = new TranslationMemoryCache();
+    memCache.setDocumentContext(pageUrl, 1);
+    memCache.recordGlossaryTerms('流水线（Pipeline）阶段会顺序处理传入块。');
+    expect(memCache.getInferredRevision()).toBe(1);
+    await memCache.waitForInferredSync();
+
+    expect(sendMessageSpy).toHaveBeenCalledWith({
+      type: 'SYNC_INFERRED_REVISION',
+      pageUrl,
+      navigationGeneration: 1,
+      inferredRevision: 1,
+    });
+
+    // 1. Concurrent Batch 2 (at inferredRevision = 0) CANNOT commit to IDB
+    const commit2 = await commitBatchCache({
+      pageUrl,
+      pageTitle: 'Concurrent Doc',
+      provider,
+      translationStyle: 'standard',
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: text2,
+          translation: '陈旧 rev=0 译文不应写入 IDB。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: baseFp,
+            glossarySig: prep2!.glossarySigs[0],
+          },
+        },
+      ],
+      bypassCache: false,
+      epochSnap: prep2!.epochSnap,
+      startGlossaryRevision: prep2!.glossaryRevision,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey,
+    });
+    expect(commit2).toBe(false);
+
+    const directCheck2 = await getPageScopedCachedTranslations({
+      pageUrl,
+      provider: { ...provider, translationStyle: 'standard' },
+      texts: [text2],
+      glossarySigs: prep2!.glossarySigs,
+      restrictToPageKeys: true,
+    });
+    expect(directCheck2.hitCount).toBe(0);
+
+    // Confirm text1 IS stored in IDB, yet a stale rev=0 prepareBatchTranslation SKIPS IDB lookup and returns 0 hits
+    const directCheck1 = await getPageScopedCachedTranslations({
+      pageUrl,
+      provider: { ...provider, translationStyle: 'standard' },
+      texts: [text1],
+      glossarySigs: prep1!.glossarySigs,
+      restrictToPageKeys: true,
+    });
+    expect(directCheck1.hitCount).toBe(1);
+
+    const db = await getDb();
+    const txSpy = vi.spyOn(db, 'transaction');
+    const staleLookupPrep = await prepareBatchTranslation({
+      texts: [text1],
+      pageUrl,
+      pageTitle: 'Concurrent Doc',
+      provider,
+      translationStyle: 'standard',
+      bypassCache: false,
+      inferredTermSnapshot: { navigationGeneration: 1, inferredRevision: 0, terms: [] },
+      navigationGeneration: 1,
+      senderDocKey,
+    });
+    const touchedTranslationCache = txSpy.mock.calls.some(([storeNames]) =>
+      Array.isArray(storeNames)
+        ? storeNames.includes('translationCache')
+        : storeNames === 'translationCache',
+    );
+    txSpy.mockRestore();
+    expect(touchedTranslationCache).toBe(false);
+    expect(staleLookupPrep?.epochSnap?.staleRevisionObserved).toBe(true);
+    expect(staleLookupPrep?.hitCount).toBe(0);
+    expect(staleLookupPrep?.cachedMap).toEqual({});
+
+    // Security check: non-content sender & mismatched pageUrl are rejected by SYNC_INFERRED_REVISION
+    const nonContentRes = await handleRuntimeMessage(
+      {
+        type: 'SYNC_INFERRED_REVISION',
+        pageUrl,
+        navigationGeneration: 1,
+        inferredRevision: 9,
+      },
+      studySender,
+    );
+    expect(nonContentRes.ok).toBe(false);
+
+    const spoofPageRes = await handleRuntimeMessage(
+      {
+        type: 'SYNC_INFERRED_REVISION',
+        pageUrl: 'https://evil.example.com/spoof',
+        navigationGeneration: 1,
+        inferredRevision: 9,
+      },
+      contentSender,
+    );
+    expect(spoofPageRes.ok).toBe(false);
   });
 });

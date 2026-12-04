@@ -11,6 +11,7 @@ import type {
   UnappliedRevisionReason,
 } from '../../shared/types/context';
 import { MAX_PAGE_TITLE_CHARS } from '../../shared/validation/limits';
+import type { ReboundRevisionOutcome } from '../translator-port';
 
 export type BlockFeedbackModalMode = 'revision' | 'error_report';
 
@@ -29,7 +30,7 @@ export interface BlockFeedbackModalProps {
   onRebindUnappliedRevision: (
     revisionId: string,
     targetOccurrenceKey: string,
-  ) => Promise<TranslationRevisionRecord | null>;
+  ) => Promise<ReboundRevisionOutcome | null>;
   onSubmitErrorReport: (input: TranslationErrorReportInput) => Promise<void>;
 }
 
@@ -203,10 +204,12 @@ export function BlockFeedbackModal({
     setSubmittedNotice(null);
     try {
       const rebound = await onRebindUnappliedRevision(revisionId, targetOccurrenceKey);
-      if (rebound) {
-        setSubmittedNotice('已将历史修订重新挂载到所选段落。');
-      } else {
+      if (!rebound) {
         setErrorMessage('未能重挂该历史修订，请确认目标段落仍存在于当前页面。');
+      } else if (rebound.rebindApplyResult && !rebound.rebindApplyResult.applied) {
+        setErrorMessage('修订记录已更新，但所选段落已变化或失效，暂未挂载到当前页面元素。');
+      } else {
+        setSubmittedNotice('已将历史修订重新挂载到所选段落。');
       }
     } catch (err) {
       const code =
