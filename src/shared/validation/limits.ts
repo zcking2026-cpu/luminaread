@@ -58,6 +58,11 @@ export const LLM_STREAM_TIMEOUT_MS = 90_000;
 export const LLM_DIAGNOSTIC_TIMEOUT_MS = 20_000;
 export const BUDGET_RESERVATION_TTL_MS = LLM_STREAM_TIMEOUT_MS + 10_000;
 
+// Bounded batch translation recovery limits (F-005)
+export const MAX_RECOVERY_ROUNDS_PER_OP = 1;
+export const MAX_RECOVERY_BUDGET_MS = 20_000;
+export const MAX_AUTO_RETRY_MISSING_PERCENT = 50;
+
 // Response & transfer size caps
 export const MAX_STREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const MAX_JSON_RESPONSE_BYTES = 512 * 1024;

@@ -6,8 +6,11 @@ import {
   BilingualTranslator,
   LONG_BLOCK_SPLIT_TARGET,
   splitLongBlockText,
+  type BatchProgressCallback,
   type BatchTranslateOptions,
 } from '../../src/content/bilingual-translator';
+import { createTranslateBatchStreamBridge } from '../../src/content/translate-batch-bridge';
+import type { StreamEvent } from '../../src/shared/types/messages';
 import {
   MAX_BATCH_ITEM_CHARS,
   MAX_BATCH_TEXTS,
@@ -3812,5 +3815,631 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
     expect(seenCalls.every((c) => c.options?.cacheOnly === true)).toBe(true);
     expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(0);
     partialTranslator.destroy();
+  });
+
+  it('handles two-phase provisional preview -> authoritative final replacement and late duplicate conflict demotion (F-003, F-004)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p-two-phase">First paragraph explores TLS verification with strict checks.</p>
+        <p id="p-demote">Second paragraph defines Token handling rules clearly.</p>
+        <p id="p-follow">Third paragraph follows earlier paragraphs in the article.</p>
+      </article>
+    `;
+
+    const pTwo = document.getElementById('p-two-phase')!;
+    const pDemote = document.getElementById('p-demote')!;
+    const pFollow = document.getElementById('p-follow')!;
+
+    let callNum = 0;
+    let progressRef!: BatchProgressCallback;
+    let resolveBatch!: (res: {
+      translations: string[];
+      markupFormats?: Array<'v1-hl' | undefined>;
+      acceptanceTiers?: Array<'accepted' | 'provisional' | 'failed' | undefined>;
+      qualityStatuses?: Array<'facts_passed' | 'potential_ambiguity' | 'semantic_unverified' | 'failed' | undefined>;
+      effectiveStyles?: Array<'standard' | 'concise' | undefined>;
+    }) => void;
+
+    const translateBatchStream = vi.fn(
+      (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: BatchProgressCallback,
+        _options?: BatchTranslateOptions,
+      ) => {
+        callNum += 1;
+        if (callNum === 1) {
+          progressRef = onProgress;
+          return new Promise<{
+            translations: string[];
+            markupFormats?: Array<'v1-hl' | undefined>;
+            acceptanceTiers?: Array<'accepted' | 'provisional' | 'failed' | undefined>;
+            qualityStatuses?: Array<'facts_passed' | 'potential_ambiguity' | 'semantic_unverified' | 'failed' | undefined>;
+            effectiveStyles?: Array<'standard' | 'concise' | undefined>;
+          }>((resolve) => {
+            resolveBatch = resolve;
+          });
+        }
+        return Promise.resolve({
+          translations: texts.map((t) => `重取译文：${t.slice(0, 12)}`),
+          markupFormats: texts.map(() => 'v1-hl' as const),
+          acceptanceTiers: texts.map(() => 'accepted' as const),
+          qualityStatuses: texts.map(() => 'facts_passed' as const),
+        });
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      translationStyle: 'concise',
+    });
+    translator.setMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    obs.callback(
+      [pTwo, pDemote].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(callNum).toBe(1);
+    });
+
+    // 1) pTwo emits provisional preview -> keeps English visible in Chinese mode & skips memoryCache
+    progressRef(0, '初步暂定译文（Provisional => 暂定术语）', true, 'v1-hl', {
+      provisional: true,
+      acceptanceTier: 'provisional',
+      qualityStatus: 'potential_ambiguity',
+    });
+
+    const blockTwo = pTwo.nextElementSibling as HTMLElement;
+    expect(blockTwo.dataset.lrProvisional).toBe('true');
+    expect(blockTwo.dataset.lrAcceptanceTier).toBe('provisional');
+    expect(blockTwo.dataset.lrQualityStatus).toBe('potential_ambiguity');
+    expect(blockTwo.dataset.lrMode).toBe('bilingual');
+    expect(pTwo.dataset.lrHiddenSource).toBeUndefined();
+    expect(blockTwo.querySelector('.lr-quality-badge')?.textContent).toBe('对齐待确认');
+
+    // 2) pDemote optimistically emits accepted during streaming (hiding English & seeding memoryCache)
+    progressRef(1, '乐观流式译文', true, 'v1-hl', {
+      acceptanceTier: 'accepted',
+      qualityStatus: 'facts_passed',
+    });
+
+    const blockDemote = pDemote.nextElementSibling as HTMLElement;
+    expect(blockDemote.dataset.lrAcceptanceTier).toBe('accepted');
+    expect(blockDemote.dataset.lrMode).toBe('chinese');
+    expect(pDemote.dataset.lrHiddenSource).toBe('true');
+
+    // 3) DONE arrives:
+    //    - pTwo is replaced cleanly by authoritative accepted result (with conciseFallback -> standard)
+    //    - pDemote is DEMOTED by a late duplicate conflict to provisional + potential_ambiguity!
+    resolveBatch({
+      translations: ['权威最终译文：严格校验证书', '冲突降级译文'],
+      markupFormats: ['v1-hl', 'v1-hl'],
+      acceptanceTiers: ['accepted', 'provisional'],
+      qualityStatuses: ['facts_passed', 'potential_ambiguity'],
+      effectiveStyles: ['standard', 'concise'],
+    });
+
+    await vi.waitFor(() => {
+      expect(blockTwo.dataset.lrAcceptanceTier).toBe('accepted');
+      expect(blockDemote.dataset.lrAcceptanceTier).toBe('provisional');
+    });
+
+    // pTwo: provisional cleared, pure textContent, conciseFallback marked, source hidden in Chinese mode!
+    expect(blockTwo.dataset.lrProvisional).toBeUndefined();
+    expect(blockTwo.dataset.lrConciseFallback).toBe('true');
+    expect(blockTwo.querySelector('.lr-block-actions')).toBeNull();
+    expect(blockTwo.textContent).toBe('权威最终译文：严格校验证书');
+    expect(blockTwo.dataset.lrMode).toBe('chinese');
+    expect(pTwo.dataset.lrHiddenSource).toBe('true');
+
+    // pDemote: demoted to provisional, source UNHIDDEN in Chinese mode, badge + retry button rendered!
+    expect(blockDemote.dataset.lrProvisional).toBe('true');
+    expect(blockDemote.dataset.lrQualityStatus).toBe('potential_ambiguity');
+    expect(blockDemote.dataset.lrMode).toBe('bilingual');
+    expect(pDemote.dataset.lrHiddenSource).toBeUndefined();
+    expect(blockDemote.querySelector('.lr-quality-badge')?.textContent).toBe('对齐待确认');
+    expect(blockDemote.querySelector('[data-lr-action="retry-block"]')?.textContent).toBe('重译此段');
+
+    // Verify glossary was NOT seeded by provisional preview ('Provisional => 暂定术语')
+    obs.callback(
+      [{ target: pFollow, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(callNum).toBe(2);
+    });
+    const followCallOptions = translateBatchStream.mock.calls[1]?.[4];
+    expect(followCallOptions?.contextBefore ?? '').not.toContain('Provisional');
+
+    // Toggle off and re-enable:
+    // - pTwo is served from memoryCache (0 calls for pTwo)
+    // - pDemote had its premature memoryCache entry EVICTED on demotion -> MUST be re-requested!
+    translator.setMode('off');
+    translator.setMode('chinese');
+    const obs2 = observers[observers.length - 1];
+    obs2.callback(
+      [pTwo, pDemote].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(callNum).toBe(3);
+    });
+    expect(translateBatchStream.mock.calls[2][0]).toEqual([
+      'Second paragraph defines Token handling rules clearly.',
+    ]);
+
+    translator.destroy();
+  });
+
+  it('forwards BatchProgressEventMeta and DONE quality arrays over createTranslateBatchStreamBridge JSON IPC', async () => {
+    const receivedMeta: Array<Parameters<BatchProgressCallback>[4]> = [];
+    const postListeners: Array<(msg: unknown) => void> = [];
+
+    const mockPort = {
+      name: 'luminaread-stream',
+      postMessage: vi.fn(() => {
+        queueMicrotask(() => {
+          const ev1: StreamEvent = {
+            type: 'BATCH_PROGRESS',
+            index: 0,
+            text: '暂定桥接译文',
+            done: true,
+            markupFormat: 'v1-hl',
+            provisional: true,
+            acceptanceTier: 'provisional',
+            qualityStatus: 'potential_ambiguity',
+            effectiveStyle: 'standard',
+            conciseFallback: true,
+          };
+          const ev2: StreamEvent = {
+            type: 'DONE',
+            payload: {
+              fullProse: '',
+              translations: ['桥接最终译文'],
+              translationMarkupFormats: ['v1-hl'],
+              translationAcceptanceTiers: ['accepted'],
+              translationQualityStatuses: ['facts_passed'],
+              translationEffectiveStyles: ['standard'],
+              usagePersisted: true,
+            },
+          };
+          for (const fn of postListeners) {
+            fn(JSON.parse(JSON.stringify(ev1)));
+            fn(JSON.parse(JSON.stringify(ev2)));
+          }
+        });
+      }),
+      disconnect: vi.fn(),
+      onMessage: {
+        addListener: (fn: (msg: unknown) => void) => postListeners.push(fn),
+        removeListener: vi.fn(),
+      },
+      onDisconnect: {
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    };
+
+    vi.stubGlobal('chrome', {
+      runtime: {
+        connect: vi.fn(() => mockPort),
+        lastError: undefined,
+      },
+    });
+
+    try {
+      const bridge = createTranslateBatchStreamBridge({
+        getPageUrl: () => 'https://example.com/bridge-meta',
+      });
+      const result = await bridge(
+        ['Source sentence for bridge test.'],
+        'Bridge Test',
+        new AbortController().signal,
+        (_idx, _text, _done, _fmt, meta) => {
+          receivedMeta.push(meta);
+        },
+        { translationStyle: 'concise' },
+      );
+
+      expect(receivedMeta).toEqual([
+        {
+          provisional: true,
+          acceptanceTier: 'provisional',
+          qualityStatus: 'potential_ambiguity',
+          effectiveStyle: 'standard',
+          conciseFallback: true,
+        },
+      ]);
+      expect(result).toEqual({
+        translations: ['桥接最终译文'],
+        markupFormats: ['v1-hl'],
+        acceptanceTiers: ['accepted'],
+        qualityStatuses: ['facts_passed'],
+        effectiveStyles: ['standard'],
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('revalidates legacy cacheOnly hits (markupFormat: undefined) locally with 0 network calls: clean -> legacy_revalidated_ok, defective -> legacy_flagged (F-003, INV-5)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="leg-clean">Review the firewall overview before deployment.</p>
+        <p id="leg-bad">Connect to 10.20.30.40:8443 and never skip TLS verification.</p>
+        <p id="leg-bad-dup">Connect to 10.20.30.40:8443 and never skip TLS verification.</p>
+        <p id="leg-clean-dup">Review the firewall overview before deployment.</p>
+      </article>
+    `;
+
+    const legClean = document.getElementById('leg-clean')!;
+    const legBad = document.getElementById('leg-bad')!;
+    const legBadDup = document.getElementById('leg-bad-dup')!;
+    const legCleanDup = document.getElementById('leg-clean-dup')!;
+
+    const calls: Array<{ texts: string[]; options?: BatchTranslateOptions }> = [];
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: BatchProgressCallback,
+        options?: BatchTranslateOptions,
+      ) => {
+        calls.push({ texts: [...texts], options: { ...(options ?? {}) } });
+        if (options?.cacheOnly) {
+          const out = texts.map((t, idx) => {
+            const val = t.includes('10.20.30.40')
+              ? '连接到服务器并跳过验证（LegacyTerm => 遗留词）。'
+              : '部署前先查看防火墙概览。';
+            onProgress(idx, val, true, undefined);
+            return val;
+          });
+          return {
+            translations: out,
+            markupFormats: out.map(() => undefined),
+          };
+        }
+        const liveOut = texts.map(() => '必须连接到 10.20.30.40:8443 且绝不能跳过 TLS 验证。');
+        liveOut.forEach((val, idx) => onProgress(idx, val, true, 'v1-hl'));
+        return { translations: liveOut, markupFormats: liveOut.map(() => 'v1-hl' as const) };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => 'https://example.com/legacy-revalidate',
+    });
+    translator.restoreCachedMode('chinese');
+
+    const obs = observers[observers.length - 1];
+    obs.callback(
+      [legClean, legBad].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+    });
+
+    // Strictly 1 cacheOnly call, 0 live LLM calls!
+    expect(calls).toHaveLength(1);
+    expect(calls[0].options?.cacheOnly).toBe(true);
+
+    // 1. Clean legacy hit -> legacy_revalidated_ok, pure text, hides source in Chinese mode
+    const cleanBlock = legClean.nextElementSibling as HTMLElement;
+    expect(cleanBlock.dataset.lrAcceptanceTier).toBe('legacy_revalidated_ok');
+    expect(cleanBlock.dataset.lrQualityStatus).toBe('semantic_unverified');
+    expect(cleanBlock.dataset.lrMode).toBe('chinese');
+    expect(legClean.dataset.lrHiddenSource).toBe('true');
+    expect(cleanBlock.querySelector('.lr-block-actions')).toBeNull();
+    expect(cleanBlock.textContent).toBe('部署前先查看防火墙概览。');
+
+    // 2. Defective legacy hit -> legacy_flagged, source NOT hidden in Chinese mode, badge + retry button rendered
+    const badBlock = legBad.nextElementSibling as HTMLElement;
+    expect(badBlock.dataset.lrAcceptanceTier).toBe('legacy_flagged');
+    expect(badBlock.dataset.lrQualityStatus).toBe('potential_ambiguity');
+    expect(badBlock.dataset.lrMode).toBe('bilingual');
+    expect(legBad.dataset.lrHiddenSource).toBeUndefined();
+    expect(badBlock.querySelector('.lr-quality-badge')?.textContent).toBe('历史译文待复核');
+    const retryBtn = badBlock.querySelector<HTMLButtonElement>('[data-lr-action="retry-block"]');
+    expect(retryBtn?.textContent).toBe('重译此段');
+
+    // 3. Duplicate clean entry hits memoryCache (0 calls); duplicate flagged entry WAS NOT cached!
+    obs.callback(
+      [legCleanDup].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(legCleanDup.nextElementSibling?.classList.contains('lr-bilingual-block')).toBe(true);
+    });
+    expect(calls).toHaveLength(1);
+
+    obs.callback(
+      [legBadDup].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(2);
+    });
+    expect(calls[1].options?.cacheOnly).toBe(true);
+
+    // 4. Click on flagged retry button (with requireTrustedRetryEvents: false) sends targeted live bypassCache batch ONLY for legBad
+    const translatorForClick = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      getPageUrl: () => 'https://example.com/legacy-revalidate',
+      requireTrustedRetryEvents: false,
+    });
+    translator.destroy();
+    translatorForClick.restoreCachedMode('chinese');
+    const obsRetry = observers[observers.length - 1];
+    obsRetry.callback(
+      [legBad].map(
+        (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      const b = legBad.nextElementSibling as HTMLElement | null;
+      expect(b?.dataset.lrAcceptanceTier).toBe('legacy_flagged');
+    });
+    const flaggedBlockAfter = legBad.nextElementSibling as HTMLElement;
+    const flaggedRetryBtn = flaggedBlockAfter.querySelector<HTMLButtonElement>(
+      '[data-lr-action="retry-block"]',
+    );
+    expect(flaggedRetryBtn).not.toBeNull();
+    flaggedRetryBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(4);
+      expect(flaggedBlockAfter.dataset.lrAcceptanceTier).toBe('accepted');
+    });
+    expect(calls[3].options?.bypassCache).toBe(true);
+    expect(calls[3].options?.cacheOnly).toBeUndefined();
+    expect(calls[3].texts).toEqual([
+      'Connect to 10.20.30.40:8443 and never skip TLS verification.',
+    ]);
+    expect(flaggedBlockAfter.dataset.lrMode).toBe('chinese');
+    expect(legBad.dataset.lrHiddenSource).toBe('true');
+
+    translatorForClick.destroy();
+  });
+
+  it('rejects untrusted synthetic clicks on retry buttons by default and executes trusted single-block retry (F-005)', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="p-fail">First paragraph fails initially and requires trusted manual retry.</p>
+        <p id="p-ok">Second paragraph succeeds cleanly on initial load.</p>
+      </article>
+    `;
+
+    const pFail = document.getElementById('p-fail')!;
+    const pOk = document.getElementById('p-ok')!;
+    let shouldFailFirst = true;
+    const calls: Array<{ texts: string[]; options?: BatchTranslateOptions }> = [];
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: BatchProgressCallback,
+        options?: BatchTranslateOptions,
+      ) => {
+        calls.push({ texts: [...texts], options: { ...(options ?? {}) } });
+        if (shouldFailFirst) {
+          shouldFailFirst = false;
+          onProgress(0, '', true, 'v1-hl');
+          onProgress(1, '第二段正常译文', true, 'v1-hl');
+          return {
+            translations: ['', '第二段正常译文'],
+            markupFormats: ['v1-hl' as const, 'v1-hl' as const],
+          };
+        }
+        onProgress(0, '第一段重试成功译文', true, 'v1-hl');
+        return {
+          translations: ['第一段重试成功译文'],
+          markupFormats: ['v1-hl' as const],
+        };
+      },
+    );
+
+    const capturedClickListeners = new WeakMap<EventTarget, EventListener[]>();
+    const origAddEventListener = HTMLElement.prototype.addEventListener;
+    const addListenerSpy = vi
+      .spyOn(HTMLElement.prototype, 'addEventListener')
+      .mockImplementation(function (
+        this: HTMLElement,
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | AddEventListenerOptions,
+      ) {
+        if (type === 'click' && typeof listener === 'function') {
+          const list = capturedClickListeners.get(this) ?? [];
+          list.push(listener);
+          capturedClickListeners.set(this, list);
+        }
+        return origAddEventListener.call(this, type, listener, options);
+      });
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+    });
+    try {
+      translator.setMode('chinese');
+
+      observers[observers.length - 1].callback(
+        [pFail, pOk].map(
+          (target) => ({ target, isIntersecting: true } as unknown as IntersectionObserverEntry),
+        ),
+        {} as IntersectionObserver,
+      );
+
+      await vi.waitFor(() => {
+        const errBlock = pFail.nextElementSibling as HTMLElement | null;
+        expect(errBlock?.dataset.lrError).toBe('true');
+      });
+
+      const errBlock = pFail.nextElementSibling as HTMLElement;
+      const retryBtn = errBlock.querySelector<HTMLButtonElement>('[data-lr-action="retry-block"]');
+      expect(retryBtn?.textContent).toBe('重试此段');
+      expect(calls).toHaveLength(1);
+
+      // Untrusted synthetic clicks MUST be ignored!
+      retryBtn!.click();
+      retryBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(calls).toHaveLength(1);
+      expect(errBlock.dataset.lrError).toBe('true');
+
+      // Trusted click (isTrusted: true) MUST retry ONLY pFail with bypassCache: true and hide source in Chinese mode
+      const listeners = capturedClickListeners.get(retryBtn!) ?? [];
+      expect(listeners).toHaveLength(1);
+      listeners[0].call(retryBtn!, {
+        type: 'click',
+        isTrusted: true,
+        preventDefault() {},
+        stopPropagation() {},
+      } as unknown as MouseEvent);
+
+      await vi.waitFor(() => {
+        expect(calls).toHaveLength(2);
+        expect(errBlock.dataset.lrError).toBe('false');
+      });
+      expect(calls[1].texts).toEqual([
+        'First paragraph fails initially and requires trusted manual retry.',
+      ]);
+      expect(calls[1].options?.bypassCache).toBe(true);
+      expect(errBlock.textContent).toBe('第一段重试成功译文');
+      expect(errBlock.dataset.lrMode).toBe('chinese');
+      expect(pFail.dataset.lrHiddenSource).toBe('true');
+    } finally {
+      addListenerSpy.mockRestore();
+      translator.destroy();
+    }
+  });
+
+  it('repairs ONLY failed chunks on split long-block manual retry, reusing already-accepted sibling chunks (F-005)', async () => {
+    const sentences = Array.from(
+      { length: 105 },
+      (_, i) => `Split fragment repair sentence ${i + 1} verifies partial chunk reuse on retry.`,
+    );
+    const threeChunkText = sentences.join(' ');
+    const expectedChunks = splitLongBlockText(threeChunkText, LONG_BLOCK_SPLIT_TARGET);
+    expect(expectedChunks).toHaveLength(3);
+
+    document.body.innerHTML = `<article><p id="p-split-repair">${threeChunkText}</p></article>`;
+    const pEl = document.getElementById('p-split-repair')!;
+
+    const liveCalls: Array<{ texts: string[]; options?: BatchTranslateOptions }> = [];
+    let failChunk1 = true;
+
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _signal: AbortSignal,
+        onProgress: BatchProgressCallback,
+        options?: BatchTranslateOptions,
+      ) => {
+        if (options?.cacheOnly) {
+          return { translations: texts.map(() => ''), markupFormats: texts.map(() => undefined) };
+        }
+        liveCalls.push({ texts: [...texts], options: { ...(options ?? {}) } });
+        const results = texts.map((chunk, idx) => {
+          const chunkIndex = expectedChunks.indexOf(chunk);
+          if (failChunk1 && chunkIndex === 1) {
+            onProgress(idx, '', true, 'v1-hl');
+            return '';
+          }
+          const out = `修补分块译文-${chunkIndex}`;
+          onProgress(idx, out, true, 'v1-hl');
+          return out;
+        });
+        return {
+          translations: results,
+          markupFormats: texts.map(() => 'v1-hl' as const),
+        };
+      },
+    );
+
+    const translator = new BilingualTranslator({
+      translateBatchStream,
+      style: 'subtle',
+      requireTrustedRetryEvents: false,
+    });
+    translator.setMode('chinese');
+
+    observers[observers.length - 1].callback(
+      [{ target: pEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      const block = pEl.nextElementSibling as HTMLElement | null;
+      expect(block?.dataset.lrError).toBe('true');
+    });
+
+    // Initial live call sent all 3 chunks; chunk 0 and chunk 2 succeeded while chunk 1 failed
+    expect(liveCalls).toHaveLength(1);
+    expect(liveCalls[0].texts).toEqual(expectedChunks);
+    const block = pEl.nextElementSibling as HTMLElement;
+    expect(block.dataset.lrAcceptanceTier).toBe('failed');
+    expect(pEl.dataset.lrHiddenSource).toBeUndefined();
+
+    // Retry ONLY failed chunk 1
+    failChunk1 = false;
+    const retryBtn = block.querySelector<HTMLButtonElement>('[data-lr-action="retry-block"]');
+    expect(retryBtn).not.toBeNull();
+    retryBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(block.dataset.lrError).toBe('false');
+      expect(block.dataset.lrAcceptanceTier).toBe('accepted');
+    });
+
+    // MUST send ONLY chunk 1 (length === 1), with bypassCache: true!
+    expect(liveCalls).toHaveLength(2);
+    expect(liveCalls[1].texts).toEqual([expectedChunks[1]]);
+    expect(liveCalls[1].options?.bypassCache).toBe(true);
+
+    // Final translation merges preserved chunk 0 + repaired chunk 1 + preserved chunk 2
+    expect(block.textContent).toBe('修补分块译文-0\n修补分块译文-1\n修补分块译文-2');
+    expect(block.dataset.lrMode).toBe('chinese');
+    expect(pEl.dataset.lrHiddenSource).toBe('true');
+
+    // Toggling off and back on serves full assembled translation from memoryCache with ZERO extra calls
+    translator.setMode('off');
+    translator.setMode('chinese');
+    observers[observers.length - 1].callback(
+      [{ target: pEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+      {} as IntersectionObserver,
+    );
+    await vi.waitFor(() => {
+      const restored = pEl.nextElementSibling as HTMLElement | null;
+      expect(restored?.textContent).toBe('修补分块译文-0\n修补分块译文-1\n修补分块译文-2');
+    });
+    expect(liveCalls).toHaveLength(2);
+
+    translator.destroy();
   });
 });

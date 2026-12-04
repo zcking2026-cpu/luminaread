@@ -4,11 +4,13 @@ import type {
   ProviderConfig,
   PublicProviderConfig,
   PublicSettings,
+  ResolvedTranslationIdentity,
   TranslationMarkupFormat,
   TranslationStyle,
 } from '../shared/types/settings';
 import {
   makeProviderFingerprint,
+  makeResolvedCacheProfile,
   makeTranslationCacheProfile,
   normalizePageUrl,
 } from '../shared/utils/url';
@@ -17,6 +19,7 @@ import {
   type CacheMetaRecord,
   type LuminaSchema,
   type PageTranslationState,
+  type ResolvedBucketEntry,
   type StyleCacheBucket,
 } from './db';
 import { loadPublicSettings, runSerializedProfileOp } from './settings-store';
@@ -51,6 +54,8 @@ export interface CacheEpochSnapshot {
   startPageEpoch: number | null;
   startStyleEpoch: number | null;
   startProfileGeneration: number;
+  startProviderConfigGeneration?: number;
+  startPreferenceGeneration?: number;
   existingProviderFingerprint: string | null;
 }
 
@@ -61,6 +66,8 @@ export interface ReconciledActiveProfile {
   activeProfileFp: string;
   activeStyle: TranslationStyle;
   activeProfileGeneration: number;
+  activeProviderConfigGeneration: number;
+  activePreferenceGeneration: number;
 }
 
 export interface ClearPageCacheOptions {
@@ -87,6 +94,15 @@ function defaultCacheMeta(): CacheMetaRecord {
 
 function resolveStyle(provider?: ProviderKeyInfo): TranslationStyle {
   return provider?.translationStyle === 'concise' ? 'concise' : 'standard';
+}
+
+function extractModelFromProviderFingerprint(providerFp: string, fallbackModel: string): string {
+  const firstPipe = providerFp.indexOf('|');
+  if (firstPipe < 0) return fallbackModel;
+  const secondPipe = providerFp.indexOf('|', firstPipe + 1);
+  if (secondPipe < 0) return fallbackModel;
+  const extracted = providerFp.slice(secondPipe + 1).trim();
+  return extracted || fallbackModel;
 }
 
 function makeStyleClearKey(normUrl: string, style: TranslationStyle): string {
@@ -156,6 +172,7 @@ export function readStyleBucket(
       overrideMarkupFormats: existing.overrideMarkupFormats
         ? { ...existing.overrideMarkupFormats }
         : undefined,
+      resolvedEntries: existing.resolvedEntries ? { ...existing.resolvedEntries } : undefined,
       updatedAt: existing.updatedAt,
     };
   }
@@ -165,6 +182,7 @@ export function readStyleBucket(
       cachedKeys: [...(state.cachedKeys ?? [])],
       pageOverrides: { ...(state.pageOverrides ?? {}) },
       overrideMarkupFormats: undefined,
+      resolvedEntries: undefined,
       updatedAt: state.updatedAt,
     };
   }
@@ -173,6 +191,7 @@ export function readStyleBucket(
     cachedKeys: [],
     pageOverrides: {},
     overrideMarkupFormats: {},
+    resolvedEntries: {},
     updatedAt: 0,
   };
 }
@@ -191,6 +210,20 @@ function hydrateStyleBuckets(state: PageTranslationState): Partial<Record<Transl
     buckets.concise = readStyleBucket(state, 'concise');
   }
   return buckets;
+}
+
+function collectBucketReferencedKeys(bucket: StyleCacheBucket, into: Set<string>): void {
+  for (const k of bucket.cachedKeys ?? []) {
+    into.add(k);
+  }
+  for (const k of Object.keys(bucket.pageOverrides ?? {})) {
+    into.add(k);
+  }
+  for (const entry of Object.values(bucket.resolvedEntries ?? {})) {
+    if (entry?.key) {
+      into.add(entry.key);
+    }
+  }
 }
 
 async function collectReferencedKeysByOtherPages(
@@ -215,12 +248,7 @@ async function collectReferencedKeysByOtherPages(
       }
       for (const bucket of Object.values(other.styleBuckets ?? {})) {
         if (!bucket) continue;
-        for (const k of bucket.cachedKeys ?? []) {
-          referenced.add(k);
-        }
-        for (const k of Object.keys(bucket.pageOverrides ?? {})) {
-          referenced.add(k);
-        }
+        collectBucketReferencedKeys(bucket, referenced);
       }
     }
     cursor = await cursor.continue();
@@ -286,14 +314,20 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
   const activeBaseFp = makeProviderFingerprint(provider);
   const activeProfileFp = makeTranslationCacheProfile(provider, activeStyle);
   const committedGen = settings.profileGeneration;
+  const committedProviderConfigGen = settings.providerConfigGeneration ?? 0;
+  const committedPreferenceGen = settings.preferenceGeneration ?? 0;
 
   let activeProfileGeneration = committedGen;
+  let activeProviderConfigGeneration = committedProviderConfigGen;
+  let activePreferenceGeneration = committedPreferenceGen;
   if (typeof indexedDB !== 'undefined') {
     const db = await getDb();
     const tx = db.transaction('cacheMeta', 'readwrite');
     const metaStore = tx.objectStore('cacheMeta');
     const meta = (await metaStore.get(CACHE_META_KEY)) ?? defaultCacheMeta();
     const existingGen = meta.activeProfileGeneration;
+    const existingProviderConfigGen = meta.activeProviderConfigGeneration;
+    const existingPreferenceGen = meta.activePreferenceGeneration;
     let dirty = false;
 
     if (existingGen === undefined || committedGen > existingGen) {
@@ -302,8 +336,42 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
       dirty = true;
     } else if (meta.activeProfileFingerprint !== activeProfileFp) {
       // Out-of-band storage change (e.g. test mutating chrome.storage.local directly)
+      const prevProfile = meta.activeProfileFingerprint;
       meta.activeProfileGeneration = existingGen + 1;
       meta.activeProfileFingerprint = activeProfileFp;
+      dirty = true;
+
+      if (prevProfile) {
+        const prevStyle: TranslationStyle = prevProfile.startsWith('style:concise|')
+          ? 'concise'
+          : 'standard';
+        const prevBaseFp = prevProfile.startsWith('style:concise|')
+          ? prevProfile.slice('style:concise|'.length)
+          : prevProfile;
+        if (prevBaseFp !== activeBaseFp) {
+          meta.activeProviderConfigGeneration =
+            Math.max(existingProviderConfigGen ?? 0, committedProviderConfigGen) + 1;
+        }
+        if (prevStyle !== activeStyle) {
+          meta.activePreferenceGeneration =
+            Math.max(existingPreferenceGen ?? 0, committedPreferenceGen) + 1;
+        }
+      }
+    }
+
+    if (
+      meta.activeProviderConfigGeneration === undefined ||
+      committedProviderConfigGen > meta.activeProviderConfigGeneration
+    ) {
+      meta.activeProviderConfigGeneration = committedProviderConfigGen;
+      dirty = true;
+    }
+
+    if (
+      meta.activePreferenceGeneration === undefined ||
+      committedPreferenceGen > meta.activePreferenceGeneration
+    ) {
+      meta.activePreferenceGeneration = committedPreferenceGen;
       dirty = true;
     }
 
@@ -311,6 +379,9 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
       await metaStore.put(meta);
     }
     activeProfileGeneration = meta.activeProfileGeneration ?? committedGen;
+    activeProviderConfigGeneration =
+      meta.activeProviderConfigGeneration ?? committedProviderConfigGen;
+    activePreferenceGeneration = meta.activePreferenceGeneration ?? committedPreferenceGen;
     await tx.done;
   }
 
@@ -321,6 +392,8 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
     activeProfileFp,
     activeStyle,
     activeProfileGeneration,
+    activeProviderConfigGeneration,
+    activePreferenceGeneration,
   };
 }
 
@@ -360,6 +433,8 @@ export async function getCacheEpochSnapshot(
     startPageEpoch: pageState ? pageState.cacheEpoch : null,
     startStyleEpoch,
     startProfileGeneration: meta.activeProfileGeneration ?? 0,
+    startProviderConfigGeneration: meta.activeProviderConfigGeneration ?? 0,
+    startPreferenceGeneration: meta.activePreferenceGeneration ?? 0,
     existingProviderFingerprint: pageState ? pageState.providerFingerprint : null,
   };
 }
@@ -394,6 +469,13 @@ export async function getPageTranslationState(
   const bucket = readStyleBucket(state, style);
   const overrides = bucket.pageOverrides;
   const uniqueKeys = Array.from(new Set(bucket.cachedKeys));
+  const allowedResolvedFpsByKey = new Map<string, Set<string>>();
+  for (const resolvedEntry of Object.values(bucket.resolvedEntries ?? {})) {
+    if (!resolvedEntry?.key) continue;
+    const allowed = allowedResolvedFpsByKey.get(resolvedEntry.key) ?? new Set<string>();
+    allowed.add(makeResolvedCacheProfile(resolvedEntry));
+    allowedResolvedFpsByKey.set(resolvedEntry.key, allowed);
+  }
   let liveCacheCount = 0;
 
   for (const key of uniqueKeys) {
@@ -402,7 +484,11 @@ export async function getPageTranslationState(
       continue;
     }
     const entry = await cacheStore.get(key);
-    if (entry && entry.providerFingerprint === profileFp) {
+    if (
+      entry &&
+      (entry.providerFingerprint === profileFp ||
+        Boolean(allowedResolvedFpsByKey.get(key)?.has(entry.providerFingerprint ?? '')))
+    ) {
       liveCacheCount += 1;
     }
   }
@@ -546,6 +632,9 @@ export async function getPageScopedCachedTranslations(params: {
 }): Promise<{
   translations: Record<number, string>;
   markupFormats: Record<number, TranslationMarkupFormat | undefined>;
+  effectiveStyles: Record<number, TranslationStyle>;
+  legacyFlags: Record<number, boolean>;
+  resolvedIdentities: Record<number, ResolvedTranslationIdentity>;
   hitKeys: string[];
   hitCount: number;
   matchesActiveProvider: boolean;
@@ -568,6 +657,9 @@ export async function getPageScopedCachedTranslations(params: {
     return {
       translations: {},
       markupFormats: {},
+      effectiveStyles: {},
+      legacyFlags: {},
+      resolvedIdentities: {},
       hitKeys: [],
       hitCount: 0,
       matchesActiveProvider: false,
@@ -584,13 +676,87 @@ export async function getPageScopedCachedTranslations(params: {
   const pageKeySet = new Set(bucket?.cachedKeys ?? []);
   const translations: Record<number, string> = {};
   const markupFormats: Record<number, TranslationMarkupFormat | undefined> = {};
+  const effectiveStyles: Record<number, TranslationStyle> = {};
+  const legacyFlags: Record<number, boolean> = {};
+  const resolvedIdentities: Record<number, ResolvedTranslationIdentity> = {};
   const hitKeySet = new Set<string>();
   let hitCount = 0;
+
+  const recordRegularHit = (
+    index: number,
+    key: string,
+    translation: string,
+    markupFormat: TranslationMarkupFormat | undefined,
+  ): void => {
+    translations[index] = translation;
+    markupFormats[index] = markupFormat;
+    effectiveStyles[index] = style;
+    legacyFlags[index] = markupFormat === undefined;
+    resolvedIdentities[index] = {
+      effectiveStyle: style,
+      providerFingerprint: baseFp,
+      glossarySig: '',
+    };
+    hitKeySet.add(key);
+    hitCount += 1;
+  };
 
   for (let i = 0; i < params.texts.length; i++) {
     const rawText = params.texts[i] ?? '';
     const norm = normalizeSourceText(rawText);
     if (!norm) continue;
+
+    const requestedKey = resolveWriteCacheKey({
+      profileFp,
+      normSourceText: norm,
+      rawSourceText: rawText,
+      legacyText: params.legacyTexts?.[i],
+      style,
+    });
+    const resolvedRef = bucket?.resolvedEntries?.[requestedKey];
+    if (resolvedRef) {
+      const resolvedProfileFp = makeResolvedCacheProfile(resolvedRef);
+      const resolvedIdentity: ResolvedTranslationIdentity = {
+        effectiveStyle: resolvedRef.effectiveStyle,
+        providerFingerprint: resolvedRef.providerFingerprint,
+        glossarySig: resolvedRef.glossarySig,
+      };
+
+      if (pageOverrides && pageOverrides[resolvedRef.key]) {
+        const overrideMarkup =
+          overrideMarkupFormats &&
+          Object.prototype.hasOwnProperty.call(overrideMarkupFormats, resolvedRef.key)
+            ? overrideMarkupFormats[resolvedRef.key]
+            : resolvedRef.markupFormat;
+        translations[i] = pageOverrides[resolvedRef.key];
+        markupFormats[i] = overrideMarkup;
+        effectiveStyles[i] = resolvedRef.effectiveStyle;
+        legacyFlags[i] = overrideMarkup === undefined;
+        resolvedIdentities[i] = resolvedIdentity;
+        hitKeySet.add(resolvedRef.key);
+        hitCount += 1;
+        continue;
+      }
+
+      if (!params.restrictToPageKeys || pageKeySet.has(resolvedRef.key)) {
+        const resolvedEntry = await cacheStore.get(resolvedRef.key);
+        if (
+          resolvedEntry &&
+          resolvedEntry.providerFingerprint === resolvedProfileFp &&
+          resolvedEntry.sourceText === norm
+        ) {
+          translations[i] = resolvedEntry.translation;
+          markupFormats[i] = resolvedEntry.markupFormat;
+          effectiveStyles[i] = resolvedRef.effectiveStyle;
+          legacyFlags[i] = resolvedEntry.markupFormat === undefined;
+          resolvedIdentities[i] = resolvedIdentity;
+          hitKeySet.add(resolvedRef.key);
+          hitCount += 1;
+          await cacheStore.put({ ...resolvedEntry, lastUsedAt: now });
+          continue;
+        }
+      }
+    }
 
     const { legacyNorm, hasDistinctLegacyIdentity } = resolveLegacyIdentity(
       rawText,
@@ -600,13 +766,7 @@ export async function getPageScopedCachedTranslations(params: {
     );
 
     if (hasDistinctLegacyIdentity) {
-      const modernReadKey = resolveWriteCacheKey({
-        profileFp,
-        normSourceText: norm,
-        rawSourceText: rawText,
-        legacyText: params.legacyTexts?.[i],
-        style,
-      });
+      const modernReadKey = requestedKey;
 
       // 1. Check ONLY the exact identity-matched modern key with modern ('v1-hl') provenance
       // so neither a competing legacy record nor an ordinary paragraph's modern record at stdKey
@@ -616,10 +776,12 @@ export async function getPageScopedCachedTranslations(params: {
         pageOverrides[modernReadKey] &&
         overrideMarkupFormats?.[modernReadKey] !== undefined
       ) {
-        translations[i] = pageOverrides[modernReadKey];
-        markupFormats[i] = overrideMarkupFormats[modernReadKey];
-        hitKeySet.add(modernReadKey);
-        hitCount += 1;
+        recordRegularHit(
+          i,
+          modernReadKey,
+          pageOverrides[modernReadKey],
+          overrideMarkupFormats[modernReadKey],
+        );
         continue;
       }
 
@@ -631,10 +793,7 @@ export async function getPageScopedCachedTranslations(params: {
           entry.sourceText === norm &&
           entry.markupFormat !== undefined
         ) {
-          translations[i] = entry.translation;
-          markupFormats[i] = entry.markupFormat;
-          hitKeySet.add(modernReadKey);
-          hitCount += 1;
+          recordRegularHit(i, modernReadKey, entry.translation, entry.markupFormat);
           await cacheStore.put({ ...entry, lastUsedAt: now });
           continue;
         }
@@ -647,10 +806,7 @@ export async function getPageScopedCachedTranslations(params: {
         pageOverrides[legacyKey] &&
         overrideMarkupFormats?.[legacyKey] === undefined
       ) {
-        translations[i] = pageOverrides[legacyKey];
-        markupFormats[i] = undefined;
-        hitKeySet.add(legacyKey);
-        hitCount += 1;
+        recordRegularHit(i, legacyKey, pageOverrides[legacyKey], undefined);
         continue;
       }
 
@@ -662,10 +818,7 @@ export async function getPageScopedCachedTranslations(params: {
           legacyEntry.sourceText === legacyNorm &&
           legacyEntry.markupFormat === undefined
         ) {
-          translations[i] = legacyEntry.translation;
-          markupFormats[i] = undefined;
-          hitKeySet.add(legacyKey);
-          hitCount += 1;
+          recordRegularHit(i, legacyKey, legacyEntry.translation, undefined);
           await cacheStore.put({ ...legacyEntry, lastUsedAt: now });
         }
       }
@@ -675,20 +828,14 @@ export async function getPageScopedCachedTranslations(params: {
     const key = makeCacheKey(profileFp, norm);
 
     if (pageOverrides && pageOverrides[key]) {
-      translations[i] = pageOverrides[key];
-      markupFormats[i] = overrideMarkupFormats?.[key];
-      hitKeySet.add(key);
-      hitCount += 1;
+      recordRegularHit(i, key, pageOverrides[key], overrideMarkupFormats?.[key]);
       continue;
     }
 
     if (!params.restrictToPageKeys || pageKeySet.has(key)) {
       const entry = await cacheStore.get(key);
       if (entry && entry.providerFingerprint === profileFp && entry.sourceText === norm) {
-        translations[i] = entry.translation;
-        markupFormats[i] = entry.markupFormat;
-        hitKeySet.add(key);
-        hitCount += 1;
+        recordRegularHit(i, key, entry.translation, entry.markupFormat);
         await cacheStore.put({ ...entry, lastUsedAt: now });
       }
     }
@@ -698,6 +845,9 @@ export async function getPageScopedCachedTranslations(params: {
   return {
     translations,
     markupFormats,
+    effectiveStyles,
+    legacyFlags,
+    resolvedIdentities,
     hitKeys: Array.from(hitKeySet),
     hitCount,
     matchesActiveProvider,
@@ -709,7 +859,13 @@ export async function commitBatchTranslationsAtomic(params: {
   pageTitle: string;
   provider: ProviderKeyInfo;
   hitKeys: string[];
-  newEntries: Array<{ sourceText: string; translation: string; legacyText?: string }>;
+  newEntries: Array<{
+    sourceText: string;
+    translation: string;
+    legacyText?: string;
+    resolvedIdentity?: ResolvedTranslationIdentity;
+    markupFormat?: TranslationMarkupFormat;
+  }>;
   bypassCache: boolean;
   startGlobalClearVersion: number;
   startNextEpoch: number;
@@ -856,10 +1012,18 @@ export async function commitBatchTranslationsAtomic(params: {
     }
   }
 
-  // 2. Scan other pages (active & inactive style buckets) when bypassCache=true
+  // 2. Scan other pages (and opposite-style buckets on same page) when bypassCache=true
   const referencedByOthers = params.bypassCache
     ? await collectReferencedKeysByOtherPages(pageStore, normUrl)
     : new Set<string>();
+  if (params.bypassCache && pageState && pageState.providerFingerprint === baseFp) {
+    const existingBuckets = hydrateStyleBuckets(pageState);
+    for (const [bucketStyle, bucket] of Object.entries(existingBuckets)) {
+      if (bucketStyle !== style && bucket) {
+        collectBucketReferencedKeys(bucket, referencedByOthers);
+      }
+    }
+  }
 
   // 3. Ensure pageState exists (or cleanly migrate provider / promote clear marker)
   let styleBuckets: Partial<Record<TranslationStyle, StyleCacheBucket>>;
@@ -918,10 +1082,14 @@ export async function commitBatchTranslationsAtomic(params: {
     cachedKeys: [],
     pageOverrides: {},
     overrideMarkupFormats: {},
+    resolvedEntries: {},
     updatedAt: now,
   };
   const overrideMarkupFormats: Record<string, TranslationMarkupFormat> = {
     ...(targetBucket.overrideMarkupFormats ?? {}),
+  };
+  const resolvedEntries: Record<string, ResolvedBucketEntry> = {
+    ...(targetBucket.resolvedEntries ?? {}),
   };
   const cachedKeySet = new Set<string>(targetBucket.cachedKeys);
   for (const hitKey of params.hitKeys) {
@@ -933,41 +1101,107 @@ export async function commitBatchTranslationsAtomic(params: {
     const trimmedTranslation = item.translation.trim();
     if (!normText || !trimmedTranslation) continue;
 
-    const key = resolveWriteCacheKey({
+    const itemMarkup = item.markupFormat !== undefined ? item.markupFormat : entryMarkupFormat;
+    const requestedKey = resolveWriteCacheKey({
       profileFp,
       normSourceText: normText,
       rawSourceText: item.sourceText,
       legacyText: item.legacyText,
       style,
     });
-    if (params.bypassCache && referencedByOthers.has(key)) {
-      targetBucket.pageOverrides[key] = trimmedTranslation;
-      if (entryMarkupFormat) {
-        overrideMarkupFormats[key] = entryMarkupFormat;
-      } else {
-        delete overrideMarkupFormats[key];
-      }
-      cachedKeySet.add(key);
-    } else {
-      const existing = await cacheStore.get(key);
-      await cacheStore.put({
-        key,
-        model: modelName,
-        providerFingerprint: profileFp,
-        sourceText: normText,
-        translation: trimmedTranslation,
-        ...(entryMarkupFormat ? { markupFormat: entryMarkupFormat } : {}),
-        createdAt: existing?.createdAt ?? now,
-        lastUsedAt: now,
+
+    const resId = item.resolvedIdentity;
+    const resEffectiveStyle = resId ? resId.effectiveStyle : style;
+    const resBaseFp = resId ? resId.providerFingerprint.trim() : baseFp;
+    const resGlossarySig = resId ? resId.glossarySig.trim() : '';
+    const isMixedIdentity =
+      resId !== undefined &&
+      (resEffectiveStyle !== style || resBaseFp !== baseFp || resGlossarySig !== '');
+
+    if (isMixedIdentity) {
+      const resolvedIdentity: ResolvedTranslationIdentity = {
+        effectiveStyle: resEffectiveStyle,
+        providerFingerprint: resBaseFp,
+        glossarySig: resGlossarySig,
+      };
+      const resolvedProfileFp = makeResolvedCacheProfile(resolvedIdentity);
+      const resolvedKey = resolveWriteCacheKey({
+        profileFp: resolvedProfileFp,
+        normSourceText: normText,
+        rawSourceText: item.sourceText,
+        legacyText: item.legacyText,
+        style: resEffectiveStyle,
       });
-      delete targetBucket.pageOverrides[key];
-      delete overrideMarkupFormats[key];
-      cachedKeySet.add(key);
+
+      if (params.bypassCache && referencedByOthers.has(resolvedKey)) {
+        targetBucket.pageOverrides[resolvedKey] = trimmedTranslation;
+        if (itemMarkup) {
+          overrideMarkupFormats[resolvedKey] = itemMarkup;
+        } else {
+          delete overrideMarkupFormats[resolvedKey];
+        }
+      } else {
+        const existing = await cacheStore.get(resolvedKey);
+        await cacheStore.put({
+          key: resolvedKey,
+          model: extractModelFromProviderFingerprint(resBaseFp, modelName),
+          providerFingerprint: resolvedProfileFp,
+          effectiveStyle: resEffectiveStyle,
+          baseProviderFingerprint: resBaseFp,
+          glossarySig: resGlossarySig,
+          sourceText: normText,
+          translation: trimmedTranslation,
+          ...(itemMarkup ? { markupFormat: itemMarkup } : {}),
+          createdAt: existing?.createdAt ?? now,
+          lastUsedAt: now,
+        });
+        delete targetBucket.pageOverrides[resolvedKey];
+        delete overrideMarkupFormats[resolvedKey];
+      }
+      delete targetBucket.pageOverrides[requestedKey];
+      delete overrideMarkupFormats[requestedKey];
+      resolvedEntries[requestedKey] = {
+        key: resolvedKey,
+        providerFingerprint: resBaseFp,
+        effectiveStyle: resEffectiveStyle,
+        glossarySig: resGlossarySig,
+        ...(itemMarkup ? { markupFormat: itemMarkup } : {}),
+      };
+      cachedKeySet.add(resolvedKey);
+    } else {
+      if (params.bypassCache && referencedByOthers.has(requestedKey)) {
+        targetBucket.pageOverrides[requestedKey] = trimmedTranslation;
+        if (itemMarkup) {
+          overrideMarkupFormats[requestedKey] = itemMarkup;
+        } else {
+          delete overrideMarkupFormats[requestedKey];
+        }
+      } else {
+        const existing = await cacheStore.get(requestedKey);
+        await cacheStore.put({
+          key: requestedKey,
+          model: modelName,
+          providerFingerprint: profileFp,
+          effectiveStyle: style,
+          baseProviderFingerprint: baseFp,
+          glossarySig: '',
+          sourceText: normText,
+          translation: trimmedTranslation,
+          ...(itemMarkup ? { markupFormat: itemMarkup } : {}),
+          createdAt: existing?.createdAt ?? now,
+          lastUsedAt: now,
+        });
+        delete targetBucket.pageOverrides[requestedKey];
+        delete overrideMarkupFormats[requestedKey];
+      }
+      delete resolvedEntries[requestedKey];
+      cachedKeySet.add(requestedKey);
     }
   }
 
   targetBucket.cachedKeys = Array.from(cachedKeySet);
   targetBucket.overrideMarkupFormats = overrideMarkupFormats;
+  targetBucket.resolvedEntries = resolvedEntries;
   targetBucket.updatedAt = now;
   styleBuckets[style] = targetBucket;
   pageState.styleBuckets = styleBuckets;
@@ -1044,6 +1278,7 @@ export async function clearPageTranslationCache(
   meta.nextEpoch += 1;
   const target = normUrl ? await pageStore.get(normUrl) : undefined;
   let keysToCheck: string[] = [];
+  const remainingSamePageBuckets: StyleCacheBucket[] = [];
 
   if (opts.translationStyle) {
     const style = opts.translationStyle;
@@ -1065,15 +1300,27 @@ export async function clearPageTranslationCache(
     ) {
       const styleBuckets = hydrateStyleBuckets(target);
       const bucketToClear = readStyleBucket(target, style);
-      keysToCheck = Array.from(new Set(bucketToClear.cachedKeys));
+      const keySet = new Set<string>(bucketToClear.cachedKeys);
+      for (const entry of Object.values(bucketToClear.resolvedEntries ?? {})) {
+        if (entry?.key) {
+          keySet.add(entry.key);
+        }
+      }
+      keysToCheck = Array.from(keySet);
 
       styleBuckets[style] = {
         cacheEpoch: meta.nextEpoch,
         cachedKeys: [],
         pageOverrides: {},
         overrideMarkupFormats: {},
+        resolvedEntries: {},
         updatedAt: now,
       };
+      for (const [bucketStyle, b] of Object.entries(styleBuckets)) {
+        if (bucketStyle !== style && b) {
+          remainingSamePageBuckets.push(b);
+        }
+      }
 
       const { migratedFromEpoch: _droppedMigration, ...restTarget } = target;
       const nextStandard = styleBuckets.standard;
@@ -1093,6 +1340,7 @@ export async function clearPageTranslationCache(
           cachedKeys: [],
           pageOverrides: {},
           overrideMarkupFormats: {},
+          resolvedEntries: {},
           updatedAt: now,
         },
       };
@@ -1123,6 +1371,11 @@ export async function clearPageTranslationCache(
       if (!bucket) continue;
       for (const k of bucket.cachedKeys ?? []) {
         keySet.add(k);
+      }
+      for (const entry of Object.values(bucket.resolvedEntries ?? {})) {
+        if (entry?.key) {
+          keySet.add(entry.key);
+        }
       }
     }
     keysToCheck = Array.from(keySet);
@@ -1155,6 +1408,9 @@ export async function clearPageTranslationCache(
   }
 
   const referencedByOthers = await collectReferencedKeysByOtherPages(pageStore, normUrl);
+  for (const b of remainingSamePageBuckets) {
+    collectBucketReferencedKeys(b, referencedByOthers);
+  }
 
   let clearedCount = 0;
   for (const key of keysToCheck) {

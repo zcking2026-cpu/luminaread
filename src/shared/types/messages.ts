@@ -20,6 +20,11 @@ import type {
   TranslationStyle,
 } from './settings';
 import type { PuzzleType, SentencePuzzle } from './puzzle';
+import type {
+  AcceptanceTier,
+  QualityIssue,
+  TranslationQualityStatus,
+} from './quality';
 import type { UsageLogEntry } from './usage';
 
 export interface ParsedWordPayload {
@@ -395,6 +400,10 @@ export interface StreamDonePayload {
   persistedImitation?: ImitationRecord;
   translations?: string[];
   translationMarkupFormats?: Array<TranslationMarkupFormat | undefined>;
+  translationAcceptanceTiers?: Array<AcceptanceTier | undefined>;
+  translationQualityStatuses?: Array<TranslationQualityStatus | undefined>;
+  translationEffectiveStyles?: Array<TranslationStyle | undefined>;
+  translationIssues?: Array<QualityIssue[] | undefined>;
   savedWord?: WordEntry;
   savedSense?: WordSense;
   savedSentence?: SentenceEntry;
@@ -407,15 +416,23 @@ export interface StreamDonePayload {
   usagePersisted?: boolean;
 }
 
+export interface BatchProgressEventMeta {
+  provisional?: boolean;
+  acceptanceTier?: AcceptanceTier;
+  qualityStatus?: TranslationQualityStatus;
+  effectiveStyle?: TranslationStyle;
+  conciseFallback?: boolean;
+}
+
 export type StreamEvent =
   | { type: 'DELTA'; prose: string }
-  | {
+  | ({
       type: 'BATCH_PROGRESS';
       index: number;
       text: string;
       done: boolean;
       markupFormat?: TranslationMarkupFormat;
-    }
+    } & BatchProgressEventMeta)
   | { type: 'DONE'; payload: StreamDonePayload }
   | {
       type: 'ERROR';

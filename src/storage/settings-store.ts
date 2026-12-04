@@ -526,6 +526,14 @@ function sanitizePublicSettings(raw: unknown): PublicSettings {
       raw.profileGeneration,
       DEFAULT_PUBLIC_SETTINGS.profileGeneration,
     ),
+    providerConfigGeneration: sanitizeNonNegativeInt(
+      raw.providerConfigGeneration,
+      DEFAULT_PUBLIC_SETTINGS.providerConfigGeneration ?? 0,
+    ),
+    preferenceGeneration: sanitizeNonNegativeInt(
+      raw.preferenceGeneration,
+      DEFAULT_PUBLIC_SETTINGS.preferenceGeneration ?? 0,
+    ),
     showFloatingDock:
       typeof raw.showFloatingDock === 'boolean'
         ? raw.showFloatingDock
@@ -802,6 +810,8 @@ export function projectContentSettings(
   return {
     settingsSyncVersion: pub.settingsSyncVersion,
     profileGeneration: pub.profileGeneration,
+    providerConfigGeneration: sanitizeNonNegativeInt(pub.providerConfigGeneration, 0),
+    preferenceGeneration: sanitizeNonNegativeInt(pub.preferenceGeneration, 0),
     activeProviderFingerprint: makePublicProviderFingerprint(effective),
     activeModelLabel: deriveActiveModelLabel(effective),
     autoSaveLookups: pub.autoSaveLookups,
@@ -836,6 +846,8 @@ export function runSerializedProfileOp<T>(task: () => Promise<T>): Promise<T> {
 async function mirrorActiveProfileMetaBestEffort(
   profileFp: string,
   profileGeneration: number,
+  providerConfigGeneration: number,
+  preferenceGeneration: number,
 ): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   try {
@@ -850,12 +862,36 @@ async function mirrorActiveProfileMetaBestEffort(
     const nextGen = Math.max(meta.activeProfileGeneration ?? 0, profileGeneration);
     meta.activeProfileFingerprint = profileFp;
     meta.activeProfileGeneration = nextGen;
+    meta.activeProviderConfigGeneration = Math.max(
+      meta.activeProviderConfigGeneration ?? 0,
+      providerConfigGeneration,
+    );
+    meta.activePreferenceGeneration = Math.max(
+      meta.activePreferenceGeneration ?? 0,
+      preferenceGeneration,
+    );
     await store.put(meta);
     await tx.done;
   } catch {
     // Best-effort mirror after committed chrome.storage.local write:
     // next worker startup or serialized reconciliation automatically converges cacheMeta.
   }
+}
+
+function didProviderConfigChange(
+  prev: PublicProviderConfig | null,
+  next: PublicProviderConfig | null,
+): boolean {
+  if (prev === null || next === null) {
+    return prev !== next;
+  }
+  return (
+    prev.type !== next.type ||
+    prev.baseUrl !== next.baseUrl ||
+    prev.model !== next.model ||
+    prev.stripOriginHeader !== next.stripOriginHeader ||
+    prev.credentialRevision !== next.credentialRevision
+  );
 }
 
 interface StagedSlotCommit {
@@ -1126,6 +1162,9 @@ async function applyPublicSettingsPatch(
         )
       : sanitizeBudgetConfig(current.budgetConfig, DEFAULT_COST_BUDGET_CONFIG);
 
+  const prevProviderConfigGen = sanitizeNonNegativeInt(current.providerConfigGeneration, 0);
+  const prevPreferenceGen = sanitizeNonNegativeInt(current.preferenceGeneration, 0);
+
   const nextPublic: PublicSettings = {
     primaryProvider: primaryResolved.provider ?? nextPrimaryBase,
     fastTranslationProvider: fastResolved.provider,
@@ -1161,6 +1200,8 @@ async function applyPublicSettingsPatch(
         ? patch.highlightKeyPoints
         : current.highlightKeyPoints,
     profileGeneration: current.profileGeneration,
+    providerConfigGeneration: prevProviderConfigGen,
+    preferenceGeneration: prevPreferenceGen,
     showFloatingDock:
       typeof patch.showFloatingDock === 'boolean'
         ? patch.showFloatingDock
@@ -1191,9 +1232,19 @@ async function applyPublicSettingsPatch(
   const prevProfileFp = makeTranslationCacheProfile(prevEffective, current.translationStyle);
   const nextProfileFp = makeTranslationCacheProfile(nextEffective, nextPublic.translationStyle);
   const profileChanged = nextProfileFp !== prevProfileFp;
+  const providerConfigChanged =
+    didProviderConfigChange(current.primaryProvider, nextPublic.primaryProvider) ||
+    didProviderConfigChange(current.fastTranslationProvider, nextPublic.fastTranslationProvider);
+  const preferenceChanged = current.translationStyle !== nextPublic.translationStyle;
 
   if (profileChanged) {
     nextPublic.profileGeneration = current.profileGeneration + 1;
+  }
+  if (providerConfigChanged) {
+    nextPublic.providerConfigGeneration = prevProviderConfigGen + 1;
+  }
+  if (preferenceChanged) {
+    nextPublic.preferenceGeneration = prevPreferenceGen + 1;
   }
 
   const storage = getChromeLocalStorage();
@@ -1210,8 +1261,13 @@ async function applyPublicSettingsPatch(
     }
   }
 
-  if (profileChanged) {
-    await mirrorActiveProfileMetaBestEffort(nextProfileFp, nextPublic.profileGeneration);
+  if (profileChanged || providerConfigChanged || preferenceChanged) {
+    await mirrorActiveProfileMetaBestEffort(
+      nextProfileFp,
+      nextPublic.profileGeneration,
+      nextPublic.providerConfigGeneration ?? prevProviderConfigGen,
+      nextPublic.preferenceGeneration ?? prevPreferenceGen,
+    );
   }
 
   return nextPublic;
@@ -1469,6 +1525,8 @@ async function assembleFullSettings(pub: PublicSettings): Promise<Settings> {
     translationStyle: pub.translationStyle,
     highlightKeyPoints: pub.highlightKeyPoints,
     profileGeneration: pub.profileGeneration,
+    providerConfigGeneration: sanitizeNonNegativeInt(pub.providerConfigGeneration, 0),
+    preferenceGeneration: sanitizeNonNegativeInt(pub.preferenceGeneration, 0),
     showFloatingDock: pub.showFloatingDock,
     hiddenDockDomains: [...pub.hiddenDockDomains],
     floatingDockTopRatio: pub.floatingDockTopRatio,

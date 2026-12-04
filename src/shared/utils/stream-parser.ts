@@ -5,6 +5,7 @@ import type {
   ParsedWordPayload,
 } from '../types/messages';
 import type { SentencePuzzle } from '../types/puzzle';
+import type { SectionAlignmentSource } from '../types/quality';
 import {
   validateFollowUpMeta,
   validateImitationFeedbackMeta,
@@ -156,6 +157,281 @@ function parseTopLevelJsonArray(text: string): unknown[] | null {
   }
 }
 
+const BRACKETED_SECTION_LINE_REGEX = /^\[(\d+)\]\s+(.*)$/;
+const PLAIN_NUMBERED_LINE_REGEX = /^(\d+)[.)、]\s+(.*)$/;
+
+export interface ParsedSectionEntry {
+  text: string;
+  alignmentSource: SectionAlignmentSource;
+  lateDuplicateConflict?: boolean;
+}
+
+export type DetailedBatchParseResult = Record<number, ParsedSectionEntry>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeBatchItemText(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const validated = validatePositionalBatchTranslations([value], 1);
+  return validated?.[0] ?? null;
+}
+
+function parseKeyedSectionIndex(rawId: unknown, expectedCount: number): number | null {
+  let sectionNumber: number;
+  if (typeof rawId === 'number') {
+    if (!Number.isInteger(rawId)) {
+      return null;
+    }
+    sectionNumber = rawId;
+  } else if (typeof rawId === 'string') {
+    const match = rawId.trim().match(/^(?:P)?(\d+)$/i);
+    if (!match) {
+      return null;
+    }
+    sectionNumber = Number(match[1]);
+    if (!Number.isSafeInteger(sectionNumber)) {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  if (sectionNumber < 1 || sectionNumber > expectedCount) {
+    return null;
+  }
+  return sectionNumber - 1;
+}
+
+function parseKeyedJsonBatchTranslations(
+  parsedArray: readonly unknown[],
+  expectedCount: number,
+): DetailedBatchParseResult | null {
+  if (parsedArray.length === 0 || expectedCount <= 0) {
+    return null;
+  }
+  if (expectedCount === 1 && parsedArray.length !== 1) {
+    return null;
+  }
+
+  const seenIndices = new Set<number>();
+  const result: DetailedBatchParseResult = {};
+
+  for (let i = 0; i < parsedArray.length; i += 1) {
+    const entry = parsedArray[i];
+    if (!isPlainObject(entry)) {
+      return null;
+    }
+    const rawId = Object.prototype.hasOwnProperty.call(entry, 'id') ? entry.id : undefined;
+    const idx = parseKeyedSectionIndex(rawId, expectedCount);
+    if (idx === null || seenIndices.has(idx)) {
+      return null;
+    }
+
+    const rawText =
+      Object.prototype.hasOwnProperty.call(entry, 'text') && entry.text !== undefined
+        ? entry.text
+        : Object.prototype.hasOwnProperty.call(entry, 'translation')
+          ? entry.translation
+          : undefined;
+    const text = sanitizeBatchItemText(rawText);
+    if (!text) {
+      return null;
+    }
+
+    seenIndices.add(idx);
+    result[idx] = { text, alignmentSource: 'keyed_json' };
+  }
+
+  return seenIndices.size > 0 ? result : null;
+}
+
+function countInRangeHeaders(
+  lines: readonly string[],
+  regex: RegExp,
+  expectedCount: number,
+): Map<number, number> {
+  const counts = new Map<number, number>();
+  for (const line of lines) {
+    const match = line.match(regex);
+    if (!match) continue;
+    const num = Number(match[1]);
+    if (num >= 1 && num <= expectedCount) {
+      counts.set(num, (counts.get(num) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function hasDuplicateCounts(counts: ReadonlyMap<number, number>): boolean {
+  for (const count of counts.values()) {
+    if (count > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function tryGroupNumberedSections(
+  lines: readonly string[],
+  regex: RegExp,
+  expectedCount: number,
+  options: { requireUniqueNumbers: boolean; strictSequence: boolean },
+): string[] | null {
+  if (options.requireUniqueNumbers) {
+    const counts = countInRangeHeaders(lines, regex, expectedCount);
+    if ((counts.get(1) ?? 0) !== 1 || hasDuplicateCounts(counts)) {
+      return null;
+    }
+  }
+
+  const groupLines: string[][] = [];
+  let nextExpected = 1;
+
+  for (const line of lines) {
+    const match = line.match(regex);
+    if (match) {
+      const num = Number(match[1]);
+      if (nextExpected <= expectedCount && num === nextExpected) {
+        groupLines.push([match[2].trimEnd()]);
+        nextExpected += 1;
+        continue;
+      }
+      if (options.strictSequence) {
+        return null;
+      }
+    }
+
+    if (groupLines.length > 0) {
+      const trimmedLine = line.trimEnd();
+      if (trimmedLine.length > 0) {
+        groupLines[groupLines.length - 1].push(trimmedLine);
+      }
+    }
+  }
+
+  if (groupLines.length === 0) {
+    return null;
+  }
+  const trimmed = groupLines
+    .slice(0, expectedCount)
+    .map((group) => group.join('\n').trim());
+  if (trimmed.every((item) => item.length === 0)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function toDetailedEntryMap(
+  items: readonly string[],
+  limit: number,
+  alignmentSource: SectionAlignmentSource,
+): DetailedBatchParseResult {
+  const result: DetailedBatchParseResult = {};
+  for (let i = 0; i < items.length && i < limit; i += 1) {
+    const text = items[i]?.trim();
+    if (text) {
+      result[i] = { text, alignmentSource };
+    }
+  }
+  return result;
+}
+
+export function parseBatchTranslationsDetailed(
+  raw: string,
+  expectedCount: number,
+): DetailedBatchParseResult {
+  const limit = Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
+  if (limit <= 0) return {};
+  const unwrapped = stripOuterWrappers(raw).trim();
+  if (!unwrapped) return {};
+
+  const parsedArray = parseTopLevelJsonArray(unwrapped);
+
+  if (limit === 1) {
+    if (parsedArray !== null) {
+      const keyed = parseKeyedJsonBatchTranslations(parsedArray, 1);
+      if (keyed !== null) {
+        return keyed;
+      }
+      if (parsedArray.length === 1) {
+        const singleFromJson = sanitizeBatchItemText(parsedArray[0]);
+        if (singleFromJson) {
+          return { 0: { text: singleFromJson, alignmentSource: 'single_item' } };
+        }
+      }
+      return {};
+    }
+
+    const single = unwrapped.replace(/^\[1\]\s+/, '').trim();
+    return single ? { 0: { text: single, alignmentSource: 'single_item' } } : {};
+  }
+
+  if (parsedArray !== null) {
+    const keyed = parseKeyedJsonBatchTranslations(parsedArray, limit);
+    if (keyed !== null) {
+      return keyed;
+    }
+    if (parsedArray.some((entry) => isPlainObject(entry))) {
+      return {};
+    }
+    const slots = validatePositionalBatchTranslations(parsedArray, limit);
+    if (!slots) {
+      return {};
+    }
+    const positionalResult: DetailedBatchParseResult = {};
+    for (let i = 0; i < slots.length; i += 1) {
+      const text = slots[i];
+      if (text) {
+        positionalResult[i] = { text, alignmentSource: 'positional_json' };
+      }
+    }
+    return positionalResult;
+  }
+
+  const lines = unwrapped.split(/\r?\n/);
+
+  const bracketed = tryGroupNumberedSections(lines, BRACKETED_SECTION_LINE_REGEX, limit, {
+    requireUniqueNumbers: true,
+    strictSequence: true,
+  });
+  if (bracketed && bracketed.length > 0) {
+    return toDetailedEntryMap(bracketed, limit, 'numbered_list');
+  }
+
+  const plainNumbered = tryGroupNumberedSections(lines, PLAIN_NUMBERED_LINE_REGEX, limit, {
+    requireUniqueNumbers: true,
+    strictSequence: true,
+  });
+  if (plainNumbered && plainNumbered.length > 0) {
+    return toDetailedEntryMap(plainNumbered, limit, 'numbered_list');
+  }
+
+  if (
+    hasDuplicateCounts(countInRangeHeaders(lines, BRACKETED_SECTION_LINE_REGEX, limit)) ||
+    hasDuplicateCounts(countInRangeHeaders(lines, PLAIN_NUMBERED_LINE_REGEX, limit))
+  ) {
+    return {};
+  }
+
+  const paragraphs = unwrapped
+    .split(/\r?\n\s*\r?\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paragraphs.length >= limit) {
+    return toDetailedEntryMap(paragraphs.slice(0, limit), limit, 'line_split');
+  }
+
+  const nonEmptyLines = lines.map((line) => line.trim()).filter(Boolean);
+  return toDetailedEntryMap(nonEmptyLines.slice(0, limit), limit, 'line_split');
+}
+
 export function parseBatchTranslations(raw: string, expectedCount: number): string[] {
   if (expectedCount <= 0) return [];
   const unwrapped = stripOuterWrappers(raw).trim();
@@ -166,6 +442,20 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
   // Preserve positional slot alignment so an invalid early element never shifts later indices (F-008).
   const parsedArray = parseTopLevelJsonArray(unwrapped);
   if (parsedArray !== null) {
+    const keyed = parseKeyedJsonBatchTranslations(parsedArray, expectedCount);
+    if (keyed !== null) {
+      let maxIdx = -1;
+      for (const key of Object.keys(keyed)) {
+        const idx = Number(key);
+        if (idx > maxIdx) maxIdx = idx;
+      }
+      if (maxIdx < 0) return [];
+      const mapped = new Array<string>(maxIdx + 1).fill('');
+      for (const [key, entry] of Object.entries(keyed)) {
+        mapped[Number(key)] = entry.text;
+      }
+      return mapped;
+    }
     const slots = validatePositionalBatchTranslations(parsedArray, expectedCount);
     return slots ? slots.map((slot) => slot ?? '') : [];
   }
@@ -181,73 +471,27 @@ export function parseBatchTranslations(raw: string, expectedCount: number): stri
   // Prefer unambiguous bracketed [k] headers first; for plain "k." headers, reject ambiguous
   // unindented sublists where ANY in-range section number repeats (F-003 / F-009).
   const lines = unwrapped.split(/\r?\n/);
-  const tryGroupByPattern = (
-    regex: RegExp,
-    requireUniqueNumbers: boolean,
-  ): string[] | null => {
-    if (requireUniqueNumbers) {
-      const counts = new Map<number, number>();
-      for (const line of lines) {
-        const m = line.match(regex);
-        if (!m) continue;
-        const num = Number(m[1]);
-        if (num >= 1 && num <= expectedCount) {
-          counts.set(num, (counts.get(num) ?? 0) + 1);
-        }
-      }
-      if ((counts.get(1) ?? 0) !== 1) return null;
-      for (const c of counts.values()) {
-        if (c > 1) return null;
-      }
-    }
 
-    const groupLines: string[][] = [];
-    let nextExpected = 1;
-
-    for (const line of lines) {
-      const m = line.match(regex);
-      if (m && nextExpected <= expectedCount && Number(m[1]) === nextExpected) {
-        groupLines.push([m[2].trimEnd()]);
-        nextExpected += 1;
-      } else if (groupLines.length > 0) {
-        const trimmedLine = line.trimEnd();
-        if (trimmedLine.length > 0) {
-          groupLines[groupLines.length - 1].push(trimmedLine);
-        }
-      }
-    }
-
-    if (groupLines.length === 0) return null;
-    const trimmed = groupLines
-      .slice(0, expectedCount)
-      .map((group) => group.join('\n').trim());
-    if (trimmed.every((item) => item.length === 0)) return null;
-    return trimmed;
-  };
-
-  const bracketed = tryGroupByPattern(/^\[(\d+)\]\s+(.*)$/, false);
+  const bracketed = tryGroupNumberedSections(lines, BRACKETED_SECTION_LINE_REGEX, expectedCount, {
+    requireUniqueNumbers: false,
+    strictSequence: false,
+  });
   if (bracketed && bracketed.length > 0) {
     return bracketed;
   }
 
-  const plainNumbered = tryGroupByPattern(/^(\d+)[.)、]\s+(.*)$/, true);
+  const plainNumbered = tryGroupNumberedSections(lines, PLAIN_NUMBERED_LINE_REGEX, expectedCount, {
+    requireUniqueNumbers: true,
+    strictSequence: false,
+  });
   if (plainNumbered && plainNumbered.length > 0) {
     return plainNumbered;
   }
 
   // F-003 + F-009: Reject ambiguous responses where ANY unindented in-range plain section number
   // (1..expectedCount) repeats BEFORE running either the blank-line or single-line heuristic fallback.
-  const plainCounts = new Map<number, number>();
-  for (const line of lines) {
-    const m = line.match(/^(\d+)[.)、]\s+/);
-    if (!m) continue;
-    const num = Number(m[1]);
-    if (num >= 1 && num <= expectedCount) {
-      plainCounts.set(num, (plainCounts.get(num) ?? 0) + 1);
-      if ((plainCounts.get(num) ?? 0) > 1) {
-        return [];
-      }
-    }
+  if (hasDuplicateCounts(countInRangeHeaders(lines, PLAIN_NUMBERED_LINE_REGEX, expectedCount))) {
+    return [];
   }
 
   // Fallback for blank-line-separated paragraphs before falling back to single lines
@@ -601,12 +845,14 @@ function createSectionMarkerRegex(): RegExp {
 export interface SectionedTranslationPushResult {
   completed: Readonly<Record<number, string>>;
   newlyCompleted: Array<{ index: number; text: string }>;
+  newlyConflicted: number[];
   partial?: { index: number; text: string };
 }
 
 export interface SectionedTranslationIncrementalPushResult {
   completed: Readonly<Record<number, string>>;
   newlyCompleted: Array<{ index: number; text: string }>;
+  newlyConflicted: number[];
   partialIndex: number | null;
   partialLength: number;
   readPartialText: () => string;
@@ -648,6 +894,7 @@ type PreambleStage =
 export class SectionedTranslationStreamParser {
   private readonly expectedCount: number;
   private readonly seenIndices = new Set<number>();
+  private readonly conflictedIndices = new Set<number>();
   private readonly completed: Record<number, string> = {};
   private readonly unconfirmedClosed: Record<number, string> = {};
   private activeIndex: number | null = null;
@@ -684,11 +931,16 @@ export class SectionedTranslationStreamParser {
       Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
   }
 
+  getConflictedIndices(): ReadonlySet<number> {
+    return this.conflictedIndices;
+  }
+
   pushIncremental(chunk: string): SectionedTranslationIncrementalPushResult {
     if (this.expectedCount <= 0) {
       return {
         completed: this.completed,
         newlyCompleted: [],
+        newlyConflicted: [],
         partialIndex: null,
         partialLength: 0,
         readPartialText: () => '',
@@ -696,11 +948,12 @@ export class SectionedTranslationStreamParser {
     }
 
     const newlyCompleted: Array<{ index: number; text: string }> = [];
+    const newlyConflicted: number[] = [];
     if (chunk.length > 0) {
       if (!this.foundValidMarker) {
         this.fallbackRawChunks.push(chunk);
       }
-      this.consumeChunk(chunk, newlyCompleted);
+      this.consumeChunk(chunk, newlyCompleted, newlyConflicted);
     }
 
     const partialIndex =
@@ -714,6 +967,7 @@ export class SectionedTranslationStreamParser {
     return {
       completed: this.completed,
       newlyCompleted,
+      newlyConflicted,
       partialIndex,
       partialLength,
       readPartialText: () =>
@@ -731,6 +985,7 @@ export class SectionedTranslationStreamParser {
         return {
           completed: step.completed,
           newlyCompleted: step.newlyCompleted,
+          newlyConflicted: step.newlyConflicted,
           partial: { index: step.partialIndex, text: partialText },
         };
       }
@@ -739,6 +994,7 @@ export class SectionedTranslationStreamParser {
     return {
       completed: step.completed,
       newlyCompleted: step.newlyCompleted,
+      newlyConflicted: step.newlyConflicted,
     };
   }
 
@@ -768,25 +1024,53 @@ export class SectionedTranslationStreamParser {
     return result;
   }
 
+  finalizeDetailed(options?: SectionedTranslationFinalizeOptions): DetailedBatchParseResult {
+    if (this.expectedCount <= 0) {
+      return {};
+    }
+
+    if (options?.truncated === true) {
+      return buildSectionMarkerDetailedResult(this.completed, this.conflictedIndices);
+    }
+
+    if (!this.foundValidMarker) {
+      return finalizeSectionedTranslationDetailed(
+        this.fallbackRawChunks.join(''),
+        this.expectedCount,
+      );
+    }
+
+    const combined: Record<number, string> = { ...this.unconfirmedClosed, ...this.completed };
+    if (this.activeIndex !== null) {
+      const body = this.closeActiveSection(true);
+      if (body) {
+        combined[this.activeIndex] = body;
+      }
+    }
+
+    return buildSectionMarkerDetailedResult(combined, this.conflictedIndices);
+  }
+
   private consumeChunk(
     chunk: string,
     newlyCompleted: Array<{ index: number; text: string }>,
+    newlyConflicted: number[],
   ): void {
     let pos = 0;
 
     while (pos < chunk.length) {
       if (this.preambleStage === 'scanning') {
-        this.feedSectionText(chunk, pos, newlyCompleted);
+        this.feedSectionText(chunk, pos, newlyCompleted, newlyConflicted);
         return;
       }
 
       if (this.preambleStage === 'leading_ws_or_fence') {
-        pos = this.consumeLeadingWsOrFence(chunk, pos, newlyCompleted);
+        pos = this.consumeLeadingWsOrFence(chunk, pos, newlyCompleted, newlyConflicted);
         continue;
       }
 
       if (this.preambleStage === 'leading_wrappers') {
-        pos = this.consumeLeadingWrappers(chunk, pos, newlyCompleted);
+        pos = this.consumeLeadingWrappers(chunk, pos, newlyCompleted, newlyConflicted);
         continue;
       }
 
@@ -805,6 +1089,7 @@ export class SectionedTranslationStreamParser {
     chunk: string,
     startPos: number,
     newlyCompleted: Array<{ index: number; text: string }>,
+    newlyConflicted: number[],
   ): number {
     let pos = startPos;
 
@@ -835,7 +1120,7 @@ export class SectionedTranslationStreamParser {
         this.fenceBuf = '';
         this.hasLeadingFence = false;
         this.preambleStage = 'scanning';
-        this.feedSectionText(replay, 0, newlyCompleted);
+        this.feedSectionText(replay, 0, newlyCompleted, newlyConflicted);
         return pos;
       }
 
@@ -878,7 +1163,7 @@ export class SectionedTranslationStreamParser {
       this.fenceSawCr = false;
       this.hasLeadingFence = false;
       this.preambleStage = 'scanning';
-      this.feedSectionText(replay, 0, newlyCompleted);
+      this.feedSectionText(replay, 0, newlyCompleted, newlyConflicted);
       return pos;
     }
 
@@ -889,6 +1174,7 @@ export class SectionedTranslationStreamParser {
     chunk: string,
     startPos: number,
     newlyCompleted: Array<{ index: number; text: string }>,
+    newlyConflicted: number[],
   ): number {
     let pos = startPos;
 
@@ -941,7 +1227,7 @@ export class SectionedTranslationStreamParser {
       const replay = this.preambleTagBuf;
       this.preambleTagBuf = '';
       this.preambleStage = 'scanning';
-      this.feedSectionText(replay, 0, newlyCompleted);
+      this.feedSectionText(replay, 0, newlyCompleted, newlyConflicted);
       return pos;
     }
 
@@ -972,6 +1258,7 @@ export class SectionedTranslationStreamParser {
     text: string,
     startPos: number,
     newlyCompleted: Array<{ index: number; text: string }>,
+    newlyConflicted: number[],
   ): void {
     let pos = startPos;
     const len = text.length;
@@ -1135,7 +1422,7 @@ export class SectionedTranslationStreamParser {
       if (ch === '>') {
         const idx = this.markerNum - 1;
         this.clearPendingLine();
-        this.handleMarker(idx, newlyCompleted);
+        this.handleMarker(idx, newlyCompleted, newlyConflicted);
         this.lineState = LINE_STATE.AFTER_MARKER_WS;
         pos += 1;
         continue;
@@ -1242,9 +1529,16 @@ export class SectionedTranslationStreamParser {
   private handleMarker(
     idx: number,
     newlyCompleted: Array<{ index: number; text: string }>,
+    newlyConflicted: number[],
   ): void {
-    const isValidNextMarker =
-      idx >= 0 && idx < this.expectedCount && !this.seenIndices.has(idx);
+    const isInRange = idx >= 0 && idx < this.expectedCount;
+    const isDuplicateInRange = isInRange && this.seenIndices.has(idx);
+    const isValidNextMarker = isInRange && !isDuplicateInRange;
+
+    if (isDuplicateInRange && !this.conflictedIndices.has(idx)) {
+      this.conflictedIndices.add(idx);
+      newlyConflicted.push(idx);
+    }
 
     // Close any currently open active section first.
     if (this.activeIndex !== null) {
@@ -1533,46 +1827,94 @@ export function parseSectionedTranslationStream(
   return { completed };
 }
 
-export function finalizeSectionedTranslationStream(
-  raw: string,
-  expectedCount: number,
-): Record<number, string> {
-  if (expectedCount <= 0) return {};
-
-  const cleaned = stripOuterWrappers(raw).trim();
+function scanSectionMarkers(
+  cleaned: string,
+  limit: number,
+): {
+  foundValidMarker: boolean;
+  sections: Record<number, string>;
+  conflictedIndices: Set<number>;
+} {
   const matches = Array.from(cleaned.matchAll(createSectionMarkerRegex()));
-  const result: Record<number, string> = {};
+  const sections: Record<number, string> = {};
   const seenIndices = new Set<number>();
+  const conflictedIndices = new Set<number>();
   let foundValidMarker = false;
 
-  for (let i = 0; i < matches.length; i++) {
+  for (let i = 0; i < matches.length; i += 1) {
     const match = matches[i];
     const idx = Number(match[1]) - 1;
-    if (idx < 0 || idx >= expectedCount) continue;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= limit) continue;
     foundValidMarker = true;
-    if (seenIndices.has(idx)) continue;
+    if (seenIndices.has(idx)) {
+      conflictedIndices.add(idx);
+      continue;
+    }
     seenIndices.add(idx);
     const start = (match.index ?? 0) + match[0].length;
     const end =
       i + 1 < matches.length ? (matches[i + 1].index ?? cleaned.length) : cleaned.length;
     const body = stripSectionWrappers(cleaned.slice(start, end));
     if (body) {
-      result[idx] = body;
+      sections[idx] = body;
     }
   }
 
+  return { foundValidMarker, sections, conflictedIndices };
+}
+
+function buildSectionMarkerDetailedResult(
+  sections: Readonly<Record<number, string>>,
+  conflictedIndices: ReadonlySet<number>,
+): DetailedBatchParseResult {
+  const result: DetailedBatchParseResult = {};
+  for (const [key, text] of Object.entries(sections)) {
+    const idx = Number(key);
+    result[idx] = conflictedIndices.has(idx)
+      ? { text, alignmentSource: 'section_marker', lateDuplicateConflict: true }
+      : { text, alignmentSource: 'section_marker' };
+  }
+  return result;
+}
+
+export function finalizeSectionedTranslationStream(
+  raw: string,
+  expectedCount: number,
+): Record<number, string> {
+  const limit = Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
+  if (limit <= 0) return {};
+
+  const cleaned = stripOuterWrappers(raw).trim();
+  const { foundValidMarker, sections } = scanSectionMarkers(cleaned, limit);
   if (foundValidMarker) {
-    return result;
+    return sections;
   }
 
-  const fallback = parseBatchTranslations(cleaned, expectedCount);
-  for (let i = 0; i < fallback.length && i < expectedCount; i++) {
+  const result: Record<number, string> = {};
+  const fallback = parseBatchTranslations(cleaned, limit);
+  for (let i = 0; i < fallback.length && i < limit; i += 1) {
     const text = fallback[i]?.trim();
     if (text) {
       result[i] = text;
     }
   }
   return result;
+}
+
+export function finalizeSectionedTranslationDetailed(
+  raw: string,
+  expectedCount: number,
+): DetailedBatchParseResult {
+  const limit = Number.isFinite(expectedCount) && expectedCount > 0 ? Math.floor(expectedCount) : 0;
+  if (limit <= 0) return {};
+
+  const cleaned = stripOuterWrappers(raw).trim();
+  const { foundValidMarker, sections, conflictedIndices } = scanSectionMarkers(cleaned, limit);
+  if (foundValidMarker) {
+    return buildSectionMarkerDetailedResult(sections, conflictedIndices);
+  }
+
+  return parseBatchTranslationsDetailed(cleaned, limit);
 }
 
 export function parseSentencePuzzle(raw: string, sentenceId: string): SentencePuzzle | null {

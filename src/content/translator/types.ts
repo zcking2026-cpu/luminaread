@@ -1,4 +1,11 @@
-import type { PageTranslationMode } from '../../shared/types/messages';
+import type {
+  BatchProgressEventMeta,
+  PageTranslationMode,
+} from '../../shared/types/messages';
+import type {
+  AcceptanceTier,
+  TranslationQualityStatus,
+} from '../../shared/types/quality';
 import type {
   BilingualStyle,
   TranslationMarkupFormat,
@@ -14,6 +21,7 @@ export type BatchProgressCallback = (
   text: string,
   done: boolean,
   markupFormat?: TranslationMarkupFormat,
+  meta?: BatchProgressEventMeta,
 ) => void;
 
 export interface ForcedRetranslateIntent {
@@ -40,6 +48,9 @@ export type BatchTranslateReturn =
   | {
       translations: string[];
       markupFormats?: Array<TranslationMarkupFormat | undefined>;
+      acceptanceTiers?: Array<AcceptanceTier | undefined>;
+      qualityStatuses?: Array<TranslationQualityStatus | undefined>;
+      effectiveStyles?: Array<TranslationStyle | undefined>;
     };
 
 export interface BatchUsageCallbackPayload {
@@ -70,6 +81,7 @@ export interface BilingualTranslatorOptions {
   onRestoreStateChange?: (state: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
   onBatchSettled?: (info: BatchUsageCallbackPayload) => void;
   getPageUrl?: () => string;
+  requireTrustedRetryEvents?: boolean;
 }
 
 export interface RestoreState {
@@ -82,11 +94,20 @@ export interface RenderTranslationState {
   streaming: boolean;
   isError: boolean;
   enableHighlights?: boolean;
+  provisional?: boolean;
+  acceptanceTier?: AcceptanceTier;
+  qualityStatus?: TranslationQualityStatus;
+  conciseFallback?: boolean;
+  retryable?: boolean;
+  onRetry?: (ev: MouseEvent) => void;
 }
 
 export interface CachedTranslationEntry {
   text: string;
   markupFormat?: TranslationMarkupFormat;
+  acceptanceTier?: AcceptanceTier;
+  qualityStatus?: TranslationQualityStatus;
+  conciseFallback?: boolean;
 }
 
 export interface NestingPlacement {

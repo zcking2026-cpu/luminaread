@@ -13,13 +13,17 @@ import {
   parseFollowUpMeta,
   parseImitationFeedbackMeta,
   parseBatchTranslations,
+  parseBatchTranslationsDetailed,
   parseSectionedTranslationStream,
   finalizeSectionedTranslationStream,
+  finalizeSectionedTranslationDetailed,
   createSectionedTranslationParser,
   shouldEmitPartialProgress,
   stripStreamingOuterWrappers,
   stripQuickTranslateWrappers,
   parseSentencePuzzle,
+  type DetailedBatchParseResult,
+  type ParsedSectionEntry,
 } from '../../src/shared/utils/stream-parser';
 import {
   sanitizeBoundedProse,
@@ -30,6 +34,7 @@ import {
   validateSentencePuzzleOutput,
   validateWordAnalysisOutput,
 } from '../../src/shared/validation/llm-output-schemas';
+import { evaluateSectionAcceptance } from '../../src/shared/validation/translation-quality';
 
 describe('stream-parser (tolerant streaming & JSON extraction)', () => {
   it('hides delimiter and trailing JSON during live streaming prose', () => {
@@ -1086,5 +1091,281 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
         'sent_xss',
       ),
     ).toBeNull();
+  });
+});
+
+describe('F-004 authoritative source-ID parsing & late duplicate conflict demotion', () => {
+  it('parses valid keyed JSON arrays as keyed_json (accepted) and rejects duplicate, out-of-range, or malformed entries', () => {
+    const sources = [
+      'Enable strict TLS on port 443.',
+      'Check service status at https://status.example.org.',
+    ];
+    const keyedRaw = JSON.stringify([
+      { id: 'P1', text: '在端口 443 上启用严格 TLS。' },
+      { id: 'P2', text: '在 https://status.example.org 检查服务状态。' },
+    ]);
+    const parsed: DetailedBatchParseResult = parseBatchTranslationsDetailed(keyedRaw, 2);
+    expect(parsed).toEqual({
+      0: { text: '在端口 443 上启用严格 TLS。', alignmentSource: 'keyed_json' },
+      1: {
+        text: '在 https://status.example.org 检查服务状态。',
+        alignmentSource: 'keyed_json',
+      },
+    });
+
+    for (let i = 0; i < sources.length; i += 1) {
+      const entry: ParsedSectionEntry = parsed[i];
+      const acceptance = evaluateSectionAcceptance({
+        sourceText: sources[i],
+        translationText: entry.text,
+        expectedCount: 2,
+        alignmentSource: entry.alignmentSource,
+        lateDuplicateConflict: entry.lateDuplicateConflict,
+      });
+      expect(acceptance.accepted).toBe(true);
+      expect(acceptance.tier).toBe('accepted');
+      expect(acceptance.permissions).toEqual({
+        canFinalizeDom: true,
+        canWriteMemoryCache: true,
+        canWriteIdbCache: true,
+        canSeedContext: true,
+      });
+    }
+
+    // Supports numeric IDs, lowercase/bare IDs, "translation" key, out-of-order mapping, and legacy parseBatchTranslations
+    const reorderedRaw =
+      '```json\n[{"id": 2, "translation": "第二段译文\\u0000"}, {"id": "p1", "text": "  第一段译文  "}]\n```';
+    expect(parseBatchTranslationsDetailed(reorderedRaw, 2)).toEqual({
+      1: { text: '第二段译文', alignmentSource: 'keyed_json' },
+      0: { text: '第一段译文', alignmentSource: 'keyed_json' },
+    });
+    expect(parseBatchTranslations(reorderedRaw, 2)).toEqual(['第一段译文', '第二段译文']);
+
+    // Single-section keyed JSON & single string JSON array
+    expect(parseBatchTranslationsDetailed('[{"id":"P1","text":"唯一段落"}]', 1)).toEqual({
+      0: { text: '唯一段落', alignmentSource: 'keyed_json' },
+    });
+    expect(parseBatchTranslationsDetailed('["唯一段落"]', 1)).toEqual({
+      0: { text: '唯一段落', alignmentSource: 'single_item' },
+    });
+    expect(parseBatchTranslationsDetailed('[1] 带前缀单段', 1)).toEqual({
+      0: { text: '带前缀单段', alignmentSource: 'single_item' },
+    });
+    expect(parseBatchTranslationsDetailed('["一","二"]', 1)).toEqual({});
+
+    // Reject duplicate IDs (including normalized "P1" vs "1"), out-of-range IDs, empty text, and mixed entries
+    expect(
+      parseBatchTranslationsDetailed(
+        JSON.stringify([
+          { id: 'P1', text: '第一段' },
+          { id: '1', text: '重复第一段' },
+        ]),
+        2,
+      ),
+    ).toEqual({});
+    expect(
+      parseBatchTranslationsDetailed(
+        JSON.stringify([
+          { id: 'P1', text: '第一段' },
+          { id: 'P3', text: '越界段' },
+        ]),
+        2,
+      ),
+    ).toEqual({});
+    expect(
+      parseBatchTranslationsDetailed(
+        JSON.stringify([
+          { id: 'P1', text: '第一段' },
+          { id: 'P0', text: '零号越界' },
+        ]),
+        2,
+      ),
+    ).toEqual({});
+    expect(
+      parseBatchTranslationsDetailed(
+        JSON.stringify([{ id: 'P1', text: '第一段' }, '裸字符串']),
+        2,
+      ),
+    ).toEqual({});
+    expect(
+      parseBatchTranslationsDetailed(
+        JSON.stringify([
+          { id: 'P1', text: '   ' },
+          { id: 'P2', text: '第二段' },
+        ]),
+        2,
+      ),
+    ).toEqual({});
+  });
+
+  it('tags positional JSON arrays and markerless blank-line/line splits as provisional-only for expectedCount > 1', () => {
+    const sources = ['First paragraph here.', 'Second paragraph here.'];
+
+    const positional = parseBatchTranslationsDetailed('["第一段译文。", "第二段译文。"]', 2);
+    expect(positional).toEqual({
+      0: { text: '第一段译文。', alignmentSource: 'positional_json' },
+      1: { text: '第二段译文。', alignmentSource: 'positional_json' },
+    });
+    for (let i = 0; i < sources.length; i += 1) {
+      const acceptance = evaluateSectionAcceptance({
+        sourceText: sources[i],
+        translationText: positional[i].text,
+        expectedCount: 2,
+        alignmentSource: positional[i].alignmentSource,
+      });
+      expect(acceptance.accepted).toBe(false);
+      expect(acceptance.tier).toBe('provisional');
+      expect(acceptance.status).toBe('potential_ambiguity');
+      expect(acceptance.permissions.canWriteIdbCache).toBe(false);
+      expect(acceptance.permissions.canWriteMemoryCache).toBe(false);
+      expect(acceptance.permissions.canSeedContext).toBe(false);
+      expect(acceptance.issues.map((issue) => issue.code)).toContain(
+        'UNVERIFIED_POSITIONAL_ALIGNMENT',
+      );
+    }
+
+    const blankLineSplit = parseBatchTranslationsDetailed('第一段译文。\n\n第二段译文。', 2);
+    expect(blankLineSplit).toEqual({
+      0: { text: '第一段译文。', alignmentSource: 'line_split' },
+      1: { text: '第二段译文。', alignmentSource: 'line_split' },
+    });
+
+    const singleLineSplit = parseBatchTranslationsDetailed('第一段译文。\n第二段译文。', 2);
+    expect(singleLineSplit).toEqual({
+      0: { text: '第一段译文。', alignmentSource: 'line_split' },
+      1: { text: '第二段译文。', alignmentSource: 'line_split' },
+    });
+
+    for (const candidate of [blankLineSplit, singleLineSplit]) {
+      const acceptance = evaluateSectionAcceptance({
+        sourceText: sources[0],
+        translationText: candidate[0].text,
+        expectedCount: 2,
+        alignmentSource: candidate[0].alignmentSource,
+      });
+      expect(acceptance.accepted).toBe(false);
+      expect(acceptance.tier).toBe('provisional');
+      expect(acceptance.status).toBe('potential_ambiguity');
+      expect(acceptance.permissions.canWriteIdbCache).toBe(false);
+      expect(acceptance.permissions.canWriteMemoryCache).toBe(false);
+      expect(acceptance.permissions.canSeedContext).toBe(false);
+    }
+  });
+
+  it('accepts unambiguous sequential numbered lists as numbered_list and rejects duplicate or gapped bracketed/plain headers', () => {
+    const bracketed = parseBatchTranslationsDetailed('[1] 第一段译文。\n[2] 第二段译文。', 2);
+    expect(bracketed).toEqual({
+      0: { text: '第一段译文。', alignmentSource: 'numbered_list' },
+      1: { text: '第二段译文。', alignmentSource: 'numbered_list' },
+    });
+    const bracketAcceptance = evaluateSectionAcceptance({
+      sourceText: 'First paragraph.',
+      translationText: bracketed[0].text,
+      expectedCount: 2,
+      alignmentSource: bracketed[0].alignmentSource,
+    });
+    expect(bracketAcceptance.accepted).toBe(true);
+    expect(bracketAcceptance.tier).toBe('accepted');
+
+    const plainNumbered = parseBatchTranslationsDetailed('1. 第一段译文。\n2. 第二段译文。', 2);
+    expect(plainNumbered).toEqual({
+      0: { text: '第一段译文。', alignmentSource: 'numbered_list' },
+      1: { text: '第二段译文。', alignmentSource: 'numbered_list' },
+    });
+
+    // Strict uniqueness: duplicate in-range [k] or k. is rejected before line_split
+    expect(parseBatchTranslationsDetailed('[1] 第一段\n[1] 重复第一段\n[2] 第二段', 2)).toEqual({});
+    expect(parseBatchTranslationsDetailed('[1] 第一段\n[2] 第一子项\n[2] 第二段', 2)).toEqual({});
+    expect(parseBatchTranslationsDetailed('1. 第一段\n2. 子项\n2. 第二段', 2)).toEqual({});
+
+    // Gaps or extra sequential headers must never qualify as authoritative numbered_list
+    const gappedBracket = parseBatchTranslationsDetailed('[1] 第一段\n[3] 第三段', 3);
+    expect(Object.values(gappedBracket).every((entry) => entry.alignmentSource !== 'numbered_list')).toBe(
+      true,
+    );
+    const extraBracket = parseBatchTranslationsDetailed('[1] 第一段\n[2] 第二段\n[3] 第三段', 2);
+    expect(Object.values(extraBracket).every((entry) => entry.alignmentSource !== 'numbered_list')).toBe(
+      true,
+    );
+  });
+
+  it('tracks late duplicate <<<Pk>>> marker conflicts across streaming, finalized, and truncated outputs and demotes acceptance to provisional', () => {
+    const parser = createSectionedTranslationParser(2);
+
+    const step1 = parser.push('<<<P1>>>\n第一段');
+    expect(step1.newlyCompleted).toEqual([]);
+    expect(step1.newlyConflicted).toEqual([]);
+    expect(step1.partial).toEqual({ index: 0, text: '第一段' });
+
+    const step2 = parser.push('\n<<<P2>>>\n第二段');
+    expect(step2.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    expect(step2.newlyConflicted).toEqual([]);
+    expect(step2.partial).toEqual({ index: 1, text: '第二段' });
+
+    const step3 = parser.push('\n<<<P1>>>\n冲突重复\n');
+    expect(step3.newlyCompleted).toEqual([]);
+    expect(step3.newlyConflicted).toEqual([0]);
+    expect(step3.completed).toEqual({ 0: '第一段' });
+    expect(step3.partial).toBeUndefined();
+    expect(Array.from(parser.getConflictedIndices())).toEqual([0]);
+
+    // Subsequent duplicate of the same marker does not re-emit newlyConflicted
+    const step4 = parser.push('<<<P1>>>\n再次重复\n');
+    expect(step4.newlyConflicted).toEqual([]);
+
+    const detailedFinal = parser.finalizeDetailed();
+    expect(detailedFinal).toEqual({
+      0: { text: '第一段', alignmentSource: 'section_marker', lateDuplicateConflict: true },
+      1: { text: '第二段', alignmentSource: 'section_marker' },
+    });
+
+    const fullPayload = '<<<P1>>>\n第一段\n<<<P2>>>\n第二段\n<<<P1>>>\n冲突重复\n';
+    expect(finalizeSectionedTranslationDetailed(fullPayload, 2)).toEqual(detailedFinal);
+
+    // Acceptance evaluator demotes conflicted section 0 to provisional (potential_ambiguity)
+    const p1Acceptance = evaluateSectionAcceptance({
+      sourceText: 'First paragraph.',
+      translationText: detailedFinal[0].text,
+      expectedCount: 2,
+      alignmentSource: detailedFinal[0].alignmentSource,
+      lateDuplicateConflict: detailedFinal[0].lateDuplicateConflict,
+    });
+    expect(p1Acceptance.accepted).toBe(false);
+    expect(p1Acceptance.tier).toBe('provisional');
+    expect(p1Acceptance.status).toBe('potential_ambiguity');
+    expect(p1Acceptance.permissions.canWriteIdbCache).toBe(false);
+    expect(p1Acceptance.permissions.canWriteMemoryCache).toBe(false);
+    expect(p1Acceptance.permissions.canSeedContext).toBe(false);
+    expect(p1Acceptance.issues.map((issue) => issue.code)).toContain('LATE_DUPLICATE_CONFLICT');
+
+    const p2Acceptance = evaluateSectionAcceptance({
+      sourceText: 'Second paragraph.',
+      translationText: detailedFinal[1].text,
+      expectedCount: 2,
+      alignmentSource: detailedFinal[1].alignmentSource,
+      lateDuplicateConflict: detailedFinal[1].lateDuplicateConflict,
+    });
+    expect(p2Acceptance.accepted).toBe(true);
+    expect(p2Acceptance.tier).toBe('accepted');
+
+    // Truncated stream with late duplicate marker still flags lateDuplicateConflict: true on conflicted confirmed section
+    const truncatedParser = createSectionedTranslationParser(2);
+    const inc1 = truncatedParser.pushIncremental('<<<P1>>>\n第一段\n<<<P2>>>\n第二段未闭\n<<<P');
+    expect(inc1.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    expect(inc1.newlyConflicted).toEqual([]);
+    const inc2 = truncatedParser.pushIncremental('1>>>\n冲突重复');
+    expect(inc2.newlyConflicted).toEqual([0]);
+    expect(truncatedParser.finalizeDetailed({ truncated: true })).toEqual({
+      0: { text: '第一段', alignmentSource: 'section_marker', lateDuplicateConflict: true },
+    });
+
+    // Non-marker fallback inside SectionedTranslationStreamParser delegates to finalizeSectionedTranslationDetailed
+    const fallbackParser = createSectionedTranslationParser(2);
+    fallbackParser.push('["位置一", "位置二"]');
+    expect(fallbackParser.finalizeDetailed({ truncated: true })).toEqual({});
+    expect(fallbackParser.finalizeDetailed()).toEqual({
+      0: { text: '位置一', alignmentSource: 'positional_json' },
+      1: { text: '位置二', alignmentSource: 'positional_json' },
+    });
   });
 });

@@ -1486,6 +1486,26 @@ function validateSettingsPatch(raw: unknown): ValidationResult<PublicSettingsPat
   if (!profileGeneration.ok) return profileGeneration;
   if (profileGeneration.value !== undefined) out.profileGeneration = profileGeneration.value;
 
+  const providerConfigGeneration = validateOptionalFiniteNumber(
+    raw.providerConfigGeneration,
+    'patch.providerConfigGeneration',
+    { integer: true, min: 0 },
+  );
+  if (!providerConfigGeneration.ok) return providerConfigGeneration;
+  if (providerConfigGeneration.value !== undefined) {
+    out.providerConfigGeneration = providerConfigGeneration.value;
+  }
+
+  const preferenceGeneration = validateOptionalFiniteNumber(
+    raw.preferenceGeneration,
+    'patch.preferenceGeneration',
+    { integer: true, min: 0 },
+  );
+  if (!preferenceGeneration.ok) return preferenceGeneration;
+  if (preferenceGeneration.value !== undefined) {
+    out.preferenceGeneration = preferenceGeneration.value;
+  }
+
   const showFloatingDock = validateOptionalBoolean(
     raw.showFloatingDock,
     'patch.showFloatingDock',

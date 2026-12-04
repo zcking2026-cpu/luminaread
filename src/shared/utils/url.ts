@@ -101,14 +101,33 @@ export function makeProviderFingerprint(
 
 /**
  * Collision-free translation cache profile identifier:
- * - 'standard' uses bare makeProviderFingerprint(provider) for lossless DB v3 upgrade compatibility.
- * - 'concise' uses the reserved 'style:concise|' prefix strictly outside all ProviderType prefixes
- *   ('openai-compatible|', 'gemini|', 'anthropic|') so no user-configured model ID can ever alias it.
+ * - 'standard' with empty glossarySig uses bare baseFp for lossless DB v3/v4 upgrade compatibility.
+ * - Non-standard styles use the reserved `style:<style>|` prefix strictly outside all ProviderType
+ *   prefixes ('openai-compatible|', 'gemini|', 'anthropic|') so no model ID can ever alias it.
+ * - Non-empty glossarySig appends `|gloss:<sig>` for Phase 2 pre-lookup terminology isolation.
  */
+export function makeResolvedCacheProfile(identity: {
+  providerFingerprint: string;
+  effectiveStyle: TranslationStyle;
+  glossarySig?: string;
+}): string {
+  const baseFp = identity.providerFingerprint.trim();
+  const stylePart =
+    identity.effectiveStyle === 'standard'
+      ? baseFp
+      : `style:${identity.effectiveStyle}|${baseFp}`;
+  const gloss = identity.glossarySig?.trim();
+  return gloss ? `${stylePart}|gloss:${gloss}` : stylePart;
+}
+
 export function makeTranslationCacheProfile(
   provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>,
   style: TranslationStyle = 'standard',
+  glossarySig: string = '',
 ): string {
-  const baseFp = makeProviderFingerprint(provider);
-  return style === 'concise' ? `style:concise|${baseFp}` : baseFp;
+  return makeResolvedCacheProfile({
+    providerFingerprint: makeProviderFingerprint(provider),
+    effectiveStyle: style,
+    glossarySig,
+  });
 }

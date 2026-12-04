@@ -415,57 +415,84 @@ describe('background stream-handler', () => {
       (e): e is Extract<StreamEvent, { type: 'BATCH_PROGRESS' }> => e.type === 'BATCH_PROGRESS',
     );
     // Cached items 0, 2, 5 emit done: true immediately with v1-hl provenance
-    expect(progress).toContainEqual({
-      type: 'BATCH_PROGRESS',
-      index: 0,
-      text: '缓存段0',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
-    expect(progress).toContainEqual({
-      type: 'BATCH_PROGRESS',
-      index: 2,
-      text: '缓存段2',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
-    expect(progress).toContainEqual({
-      type: 'BATCH_PROGRESS',
-      index: 5,
-      text: '缓存段5',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 0,
+        text: '缓存段0',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 2,
+        text: '缓存段2',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 5,
+        text: '缓存段5',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
 
     // Streamed partial & completed events remap back to original indices 1, 3, 4
-    expect(progress).toContainEqual({
-      type: 'BATCH_PROGRESS',
-      index: 1,
-      text: '译文1部分',
-      done: false,
-      markupFormat: 'v1-hl',
-    });
-    expect(progress).toContainEqual({
-      type: 'BATCH_PROGRESS',
-      index: 1,
-      text: '译文1部分',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
-    expect(progress).toContainEqual({
-      type: 'BATCH_PROGRESS',
-      index: 3,
-      text: '译文3',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
-    expect(progress).toContainEqual({
-      type: 'BATCH_PROGRESS',
-      index: 4,
-      text: '译文4完成',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 1,
+        text: '译文1部分',
+        done: false,
+        markupFormat: 'v1-hl',
+        provisional: true,
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 1,
+        text: '译文1部分',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 3,
+        text: '译文3',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
+    expect(progress).toContainEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 4,
+        text: '译文4完成',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
 
     const doneEvent = mock.posted.find((e) => e.type === 'DONE');
     expect(doneEvent?.type).toBe('DONE');
@@ -531,20 +558,28 @@ describe('background stream-handler', () => {
     });
 
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(mock.posted[0]).toEqual({
-      type: 'BATCH_PROGRESS',
-      index: 0,
-      text: '甲',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
-    expect(mock.posted[1]).toEqual({
-      type: 'BATCH_PROGRESS',
-      index: 1,
-      text: '乙',
-      done: true,
-      markupFormat: 'v1-hl',
-    });
+    expect(mock.posted[0]).toEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 0,
+        text: '甲',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
+    expect(mock.posted[1]).toEqual(
+      expect.objectContaining({
+        type: 'BATCH_PROGRESS',
+        index: 1,
+        text: '乙',
+        done: true,
+        markupFormat: 'v1-hl',
+        provisional: false,
+        acceptanceTier: 'accepted',
+      }),
+    );
     expect(mock.posted[2]).toMatchObject({
       type: 'DONE',
       payload: {
@@ -643,20 +678,28 @@ describe('background stream-handler', () => {
 
       expect(fetchMock).not.toHaveBeenCalled();
       expect(createClientSpy).not.toHaveBeenCalled();
-      expect(mock1.posted).toContainEqual({
-        type: 'BATCH_PROGRESS',
-        index: 0,
-        text: '命中1',
-        done: true,
-        markupFormat: 'v1-hl',
-      });
-      expect(mock1.posted).toContainEqual({
-        type: 'BATCH_PROGRESS',
-        index: 2,
-        text: '命中3',
-        done: true,
-        markupFormat: 'v1-hl',
-      });
+      expect(mock1.posted).toContainEqual(
+        expect.objectContaining({
+          type: 'BATCH_PROGRESS',
+          index: 0,
+          text: '命中1',
+          done: true,
+          markupFormat: 'v1-hl',
+          provisional: false,
+          acceptanceTier: 'accepted',
+        }),
+      );
+      expect(mock1.posted).toContainEqual(
+        expect.objectContaining({
+          type: 'BATCH_PROGRESS',
+          index: 2,
+          text: '命中3',
+          done: true,
+          markupFormat: 'v1-hl',
+          provisional: false,
+          acceptanceTier: 'accepted',
+        }),
+      );
       expect(mock1.posted.some((e) => e.type === 'BATCH_PROGRESS' && e.index === 1)).toBe(false);
 
       const done1 = mock1.posted.find((e) => e.type === 'DONE');
@@ -1539,13 +1582,17 @@ describe('background stream-handler', () => {
         expect(mockLegacy.posted.some((e) => e.type === 'DONE')).toBe(true);
       });
       const legacyProg = mockLegacy.posted.find((e) => e.type === 'BATCH_PROGRESS');
-      expect(legacyProg).toEqual({
-        type: 'BATCH_PROGRESS',
-        index: 0,
-        text: '原样 [[hl]]legacy[[/hl]]',
-        done: true,
-        markupFormat: undefined,
-      });
+      expect(legacyProg).toEqual(
+        expect.objectContaining({
+          type: 'BATCH_PROGRESS',
+          index: 0,
+          text: '原样 [[hl]]legacy[[/hl]]',
+          done: true,
+          markupFormat: undefined,
+          provisional: false,
+          acceptanceTier: 'legacy_revalidated_ok',
+        }),
+      );
       const legacyDone = mockLegacy.posted.find((e) => e.type === 'DONE');
       expect(legacyDone?.type === 'DONE' && legacyDone.payload.translationMarkupFormats).toEqual([
         undefined,
@@ -1645,13 +1692,17 @@ describe('background stream-handler', () => {
         expect(mockBr.posted.some((e) => e.type === 'DONE')).toBe(true);
       });
       expect(createClientSpyBr).not.toHaveBeenCalled();
-      expect(mockBr.posted).toContainEqual({
-        type: 'BATCH_PROGRESS',
-        index: 0,
-        text: '旧版 BR 译文 [[hl]]raw[[/hl]]',
-        done: true,
-        markupFormat: undefined,
-      });
+      expect(mockBr.posted).toContainEqual(
+        expect.objectContaining({
+          type: 'BATCH_PROGRESS',
+          index: 0,
+          text: '旧版 BR 译文 [[hl]]raw[[/hl]]',
+          done: true,
+          markupFormat: undefined,
+          provisional: false,
+          acceptanceTier: 'legacy_revalidated_ok',
+        }),
+      );
       const brDone = mockBr.posted.find((e) => e.type === 'DONE');
       expect(brDone?.type === 'DONE' && brDone.payload.translationMarkupFormats).toEqual([
         undefined,
@@ -1973,7 +2024,7 @@ describe('background stream-handler', () => {
     }
   });
 
-  it('F-008: preserves positional batch slots when JSON fallback returns [null, "第二段译文"] without caching index 0', async () => {
+  it('F-008 + F-004: preserves positional batch slots when JSON fallback returns [null, "第二段译文"] as provisional without caching either slot', async () => {
     const provider = DEFAULT_SETTINGS.primaryProvider;
     const pageUrl = 'https://example.com/positional-null';
     const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
@@ -2009,6 +2060,14 @@ describe('background stream-handler', () => {
 
       const done = mock.posted.find((e) => e.type === 'DONE');
       expect(done?.type === 'DONE' && done.payload.translations).toEqual(['', '第二段译文']);
+      expect(done?.type === 'DONE' && done.payload.translationAcceptanceTiers).toEqual([
+        'failed',
+        'provisional',
+      ]);
+      expect(done?.type === 'DONE' && done.payload.translationQualityStatuses).toEqual([
+        'failed',
+        'potential_ambiguity',
+      ]);
 
       const cached = await getPageScopedCachedTranslations({
         pageUrl,
@@ -2017,7 +2076,7 @@ describe('background stream-handler', () => {
         restrictToPageKeys: true,
       });
       expect(cached.translations[0]).toBeUndefined();
-      expect(cached.translations[1]).toBe('第二段译文');
+      expect(cached.translations[1]).toBeUndefined();
     } finally {
       createClientSpy.mockRestore();
     }
@@ -2766,5 +2825,129 @@ describe('background stream-handler', () => {
       '已缓存译文',
     ]);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('revalidates legacy cacheOnly hits locally with 0 network calls (legacy_revalidated_ok vs legacy_flagged) without overwriting IDB (F-003, INV-5)', async () => {
+    const { getDb } = await import('../../src/storage/db');
+    const db = await getDb();
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const baseFp = makeProviderFingerprint(provider);
+    const pageUrl = 'https://example.com/legacy-cacheonly-revalidate';
+
+    const cleanSrc = 'Review the firewall overview before deployment.';
+    const defectiveSrc = 'Connect to 10.20.30.40:8443 and never skip TLS verification.';
+    const cleanKey = makeLegacyCacheKey(baseFp, cleanSrc);
+    const defectiveKey = makeLegacyCacheKey(baseFp, defectiveSrc);
+
+    await db.put('translationCache', {
+      key: cleanKey,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: cleanSrc,
+      translation: '部署前请查看防火墙概览。',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('translationCache', {
+      key: defectiveKey,
+      model: provider.model,
+      providerFingerprint: baseFp,
+      sourceText: defectiveSrc,
+      translation: '连接到服务器并跳过验证。',
+      createdAt: 100,
+      lastUsedAt: 100,
+    });
+    await db.put('pageTranslationStates', {
+      pageUrl,
+      pageTitle: 'Legacy Revalidate',
+      mode: 'bilingual',
+      providerFingerprint: baseFp,
+      model: provider.model,
+      cacheEpoch: 1,
+      cachedKeys: [cleanKey, defectiveKey],
+      pageOverrides: {},
+      updatedAt: 100,
+    });
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient');
+    const commitAtomicSpy = vi.spyOn(pageStateRepo, 'commitBatchTranslationsAtomic');
+
+    try {
+      const mock = createMockPort();
+      attachStreamPort(mock.port);
+      mock.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: [cleanSrc, defectiveSrc],
+        pageTitle: 'Legacy Revalidate',
+        pageUrl,
+        cacheOnly: true,
+        translationStyle: 'standard',
+      });
+
+      await vi.waitFor(() => {
+        expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(createClientSpy).not.toHaveBeenCalled();
+      expect(commitAtomicSpy).not.toHaveBeenCalled();
+
+      const progress = mock.posted.filter(
+        (e): e is Extract<StreamEvent, { type: 'BATCH_PROGRESS' }> => e.type === 'BATCH_PROGRESS',
+      );
+      expect(progress).toContainEqual(
+        expect.objectContaining({
+          type: 'BATCH_PROGRESS',
+          index: 0,
+          text: '部署前请查看防火墙概览。',
+          done: true,
+          markupFormat: undefined,
+          provisional: false,
+          acceptanceTier: 'legacy_revalidated_ok',
+          qualityStatus: 'semantic_unverified',
+          effectiveStyle: 'standard',
+        }),
+      );
+      expect(progress).toContainEqual(
+        expect.objectContaining({
+          type: 'BATCH_PROGRESS',
+          index: 1,
+          text: '连接到服务器并跳过验证。',
+          done: true,
+          markupFormat: undefined,
+          provisional: false,
+          acceptanceTier: 'legacy_flagged',
+          qualityStatus: 'potential_ambiguity',
+          effectiveStyle: 'standard',
+        }),
+      );
+
+      const done = mock.posted.find((e) => e.type === 'DONE');
+      expect(done?.type === 'DONE' && done.payload.translationAcceptanceTiers).toEqual([
+        'legacy_revalidated_ok',
+        'legacy_flagged',
+      ]);
+      expect(done?.type === 'DONE' && done.payload.translationQualityStatuses).toEqual([
+        'semantic_unverified',
+        'potential_ambiguity',
+      ]);
+      expect(done?.type === 'DONE' && done.payload.translationEffectiveStyles).toEqual([
+        'standard',
+        'standard',
+      ]);
+      expect(done?.type === 'DONE' && done.payload.translationIssues?.[0]).toBeUndefined();
+      expect(done?.type === 'DONE' && done.payload.translationIssues?.[1]?.length).toBeGreaterThan(0);
+
+      // Verify legacy IDB rows remain untouched (markupFormat still undefined, not rewritten)
+      const cleanRowAfter = await db.get('translationCache', cleanKey);
+      const defectiveRowAfter = await db.get('translationCache', defectiveKey);
+      expect(cleanRowAfter?.markupFormat).toBeUndefined();
+      expect(defectiveRowAfter?.markupFormat).toBeUndefined();
+    } finally {
+      commitAtomicSpy.mockRestore();
+      createClientSpy.mockRestore();
+    }
   });
 });

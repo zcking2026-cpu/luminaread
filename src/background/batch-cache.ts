@@ -1,10 +1,12 @@
 import type {
   ProviderConfig,
+  ResolvedTranslationIdentity,
   TranslationMarkupFormat,
   TranslationStyle,
 } from '../shared/types/settings';
 import {
   makeProviderFingerprint,
+  makeResolvedCacheProfile,
   makeTranslationCacheProfile,
   normalizePageUrl,
 } from '../shared/utils/url';
@@ -30,6 +32,9 @@ export interface PreparedBatchTranslation {
   translationStyle: TranslationStyle;
   cachedMap: Record<number, string>;
   markupFormats: Record<number, TranslationMarkupFormat | undefined>;
+  effectiveStyles: Record<number, TranslationStyle>;
+  legacyFlags: Record<number, boolean>;
+  resolvedIdentities: Record<number, ResolvedTranslationIdentity>;
   hitKeys: string[];
   hitCount: number;
   savedEstimatedTokens: number;
@@ -42,6 +47,15 @@ export interface PreparedBatchTranslation {
   rejectedError?: string;
 }
 
+function extractModelFromProviderFingerprint(providerFp: string, fallbackModel: string): string {
+  const firstPipe = providerFp.indexOf('|');
+  if (firstPipe < 0) return fallbackModel;
+  const secondPipe = providerFp.indexOf('|', firstPipe + 1);
+  if (secondPipe < 0) return fallbackModel;
+  const extracted = providerFp.slice(secondPipe + 1).trim();
+  return extracted || fallbackModel;
+}
+
 /**
  * Fallback writer for un-attributed batch translations (empty pageUrl) that still
  * scopes translationCache entries by collision-free cache profile, guards against
@@ -49,7 +63,13 @@ export interface PreparedBatchTranslation {
  */
 export async function putProviderScopedCacheEntries(
   provider: ProviderKeyInfo,
-  entries: Array<{ sourceText: string; translation: string; legacyText?: string }>,
+  entries: Array<{
+    sourceText: string;
+    translation: string;
+    legacyText?: string;
+    resolvedIdentity?: ResolvedTranslationIdentity;
+    markupFormat?: TranslationMarkupFormat;
+  }>,
   startGlobalClearVersion: number,
   now: number = Date.now(),
   options?: {
@@ -58,6 +78,7 @@ export async function putProviderScopedCacheEntries(
   },
 ): Promise<boolean> {
   const style: TranslationStyle = provider.translationStyle === 'concise' ? 'concise' : 'standard';
+  const baseFp = makeProviderFingerprint(provider);
   const profileFp = makeTranslationCacheProfile(provider, style);
   const modelName = provider.model.trim();
   const entryMarkupFormat: TranslationMarkupFormat | undefined =
@@ -68,6 +89,8 @@ export async function putProviderScopedCacheEntries(
       sourceText: normalizeSourceText(e.sourceText),
       translation: e.translation.trim(),
       legacyText: e.legacyText,
+      resolvedIdentity: e.resolvedIdentity,
+      markupFormat: e.markupFormat,
     }))
     .filter((e) => e.sourceText.length > 0 && e.translation.length > 0);
 
@@ -100,21 +123,36 @@ export async function putProviderScopedCacheEntries(
   }
 
   for (const item of normalizedEntries) {
+    const resId = item.resolvedIdentity;
+    const itemStyle: TranslationStyle = resId ? resId.effectiveStyle : style;
+    const itemBaseFp = resId ? resId.providerFingerprint.trim() : baseFp;
+    const itemGlossarySig = resId ? resId.glossarySig.trim() : '';
+    const itemProfileFp = resId
+      ? makeResolvedCacheProfile({
+          effectiveStyle: itemStyle,
+          providerFingerprint: itemBaseFp,
+          glossarySig: itemGlossarySig,
+        })
+      : profileFp;
+    const itemMarkup = item.markupFormat !== undefined ? item.markupFormat : entryMarkupFormat;
     const key = resolveWriteCacheKey({
-      profileFp,
+      profileFp: itemProfileFp,
       normSourceText: item.sourceText,
       rawSourceText: item.rawSourceText,
       legacyText: item.legacyText,
-      style,
+      style: itemStyle,
     });
     const existing = await store.get(key);
     await store.put({
       key,
-      model: modelName,
-      providerFingerprint: profileFp,
+      model: extractModelFromProviderFingerprint(itemBaseFp, modelName),
+      providerFingerprint: itemProfileFp,
+      effectiveStyle: itemStyle,
+      baseProviderFingerprint: itemBaseFp,
+      glossarySig: itemGlossarySig,
       sourceText: item.sourceText,
       translation: item.translation,
-      ...(entryMarkupFormat ? { markupFormat: entryMarkupFormat } : {}),
+      ...(itemMarkup ? { markupFormat: itemMarkup } : {}),
       createdAt: existing?.createdAt ?? now,
       lastUsedAt: now,
     });
@@ -176,6 +214,9 @@ export async function prepareBatchTranslation(params: {
         translationStyle: resolvedStyle,
         cachedMap: {},
         markupFormats: {},
+        effectiveStyles: {},
+        legacyFlags: {},
+        resolvedIdentities: {},
         hitKeys: [],
         hitCount: 0,
         savedEstimatedTokens: 0,
@@ -222,6 +263,9 @@ export async function prepareBatchTranslation(params: {
 
     let cachedMap: Record<number, string> = {};
     let markupFormats: Record<number, TranslationMarkupFormat | undefined> = {};
+    let effectiveStyles: Record<number, TranslationStyle> = {};
+    let legacyFlags: Record<number, boolean> = {};
+    let resolvedIdentities: Record<number, ResolvedTranslationIdentity> = {};
     let hitKeys: string[] = [];
     let hitCount = 0;
 
@@ -239,6 +283,9 @@ export async function prepareBatchTranslation(params: {
       }).catch(() => ({
         translations: {} as Record<number, string>,
         markupFormats: {} as Record<number, TranslationMarkupFormat | undefined>,
+        effectiveStyles: {} as Record<number, TranslationStyle>,
+        legacyFlags: {} as Record<number, boolean>,
+        resolvedIdentities: {} as Record<number, ResolvedTranslationIdentity>,
         hitKeys: [] as string[],
         hitCount: 0,
         matchesActiveProvider: true,
@@ -246,6 +293,9 @@ export async function prepareBatchTranslation(params: {
       if (params.signal?.aborted) return null;
       cachedMap = lookup.translations;
       markupFormats = lookup.markupFormats;
+      effectiveStyles = lookup.effectiveStyles;
+      legacyFlags = lookup.legacyFlags;
+      resolvedIdentities = lookup.resolvedIdentities;
       hitKeys = lookup.hitKeys;
       hitCount = lookup.hitCount;
     }
@@ -276,6 +326,9 @@ export async function prepareBatchTranslation(params: {
       translationStyle: resolvedStyle,
       cachedMap,
       markupFormats,
+      effectiveStyles,
+      legacyFlags,
+      resolvedIdentities,
       hitKeys,
       hitCount,
       savedEstimatedTokens,
@@ -299,7 +352,13 @@ export async function commitBatchCache(params: {
   provider: ProviderConfig;
   translationStyle?: TranslationStyle;
   hitKeys: string[];
-  newEntries: Array<{ sourceText: string; translation: string; legacyText?: string }>;
+  newEntries: Array<{
+    sourceText: string;
+    translation: string;
+    legacyText?: string;
+    resolvedIdentity?: ResolvedTranslationIdentity;
+    markupFormat?: TranslationMarkupFormat;
+  }>;
   bypassCache: boolean;
   epochSnap: CacheEpochSnapshot | null;
 }): Promise<void> {

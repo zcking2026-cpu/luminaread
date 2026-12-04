@@ -22,9 +22,14 @@ import {
   makeLegacyCacheKey,
   makeModernCacheKey,
 } from '../../src/storage/translation-cache-repo';
-import { putProviderScopedCacheEntries } from '../../src/background/batch-cache';
+import {
+  commitBatchCache,
+  prepareBatchTranslation,
+  putProviderScopedCacheEntries,
+} from '../../src/background/batch-cache';
 import {
   makeProviderFingerprint,
+  makeResolvedCacheProfile,
   makeTranslationCacheProfile,
 } from '../../src/shared/utils/url';
 
@@ -2302,5 +2307,245 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
       expect(plainLookup.markupFormats[0]).toBe('v1-hl');
       expect(plainLookup.hitKeys).toEqual([stdKey]);
     }
+  });
+
+  it('stores mixed-identity entries in resolved key without polluting concise key, restores per-slot identities, and fences/cleans on clear (F-007, INV-4, INV-5)', async () => {
+    const db = await getDb();
+    const fastProvider = {
+      type: 'openai-compatible' as const,
+      baseUrl: 'https://fast-endpoint.example/v1',
+      model: 'fast-mini',
+    };
+    const primaryProvider = {
+      type: 'openai-compatible' as const,
+      baseUrl: 'https://primary-endpoint.example/v1',
+      model: 'primary-flagship',
+    };
+    const fastConcise = { ...fastProvider, translationStyle: 'concise' as const };
+    const fastFp = makeProviderFingerprint(fastProvider);
+    const primaryFp = makeProviderFingerprint(primaryProvider);
+    const fastConciseProfile = makeTranslationCacheProfile(fastProvider, 'concise');
+    const primaryStandardProfile = makeResolvedCacheProfile({
+      effectiveStyle: 'standard',
+      providerFingerprint: primaryFp,
+      glossarySig: '',
+    });
+
+    const pageUrl = 'https://docs.example.com/mixed-identity';
+    const otherPageUrl = 'https://docs.example.com/mixed-identity-other';
+
+    const textConcise = 'Short concise paragraph.';
+    const textEscalated = 'Complex paragraph escalated after concise fallback.';
+
+    const requestedConciseKey0 = makeCacheKey(fastConciseProfile, textConcise);
+    const pollutedConciseKey1 = makeCacheKey(fastConciseProfile, textEscalated);
+    const resolvedPrimaryStdKey1 = makeCacheKey(primaryStandardProfile, textEscalated);
+
+    const snap1 = await getCacheEpochSnapshot(pageUrl, 'concise');
+    const commit1 = await commitBatchTranslationsAtomic({
+      pageUrl,
+      pageTitle: 'Mixed Identity Page',
+      provider: fastConcise,
+      hitKeys: [],
+      newEntries: [
+        { sourceText: textConcise, translation: '简短精简译文。' },
+        {
+          sourceText: textEscalated,
+          translation: '复杂段落回退升级后的标准主模型译文。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: primaryFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      startGlobalClearVersion: snap1.startGlobalClearVersion,
+      startNextEpoch: snap1.startNextEpoch,
+      startPageEpoch: snap1.startPageEpoch,
+      startStyleEpoch: snap1.startStyleEpoch,
+      now: 100,
+    });
+    expect(commit1.committed).toBe(true);
+    expect(commit1.cachedKeysCount).toBe(2);
+
+    // 1. Item 1 is stored under primary+standard's cache key (NOT polluting fast+concise key!)
+    expect(await db.get('translationCache', pollutedConciseKey1)).toBeUndefined();
+    const storedUniform0 = await db.get('translationCache', requestedConciseKey0);
+    expect(storedUniform0?.translation).toBe('简短精简译文。');
+    expect(storedUniform0?.effectiveStyle).toBe('concise');
+    expect(storedUniform0?.baseProviderFingerprint).toBe(fastFp);
+    expect(storedUniform0?.glossarySig).toBe('');
+
+    const storedEscalated1 = await db.get('translationCache', resolvedPrimaryStdKey1);
+    expect(storedEscalated1?.translation).toBe('复杂段落回退升级后的标准主模型译文。');
+    expect(storedEscalated1?.providerFingerprint).toBe(primaryStandardProfile);
+    expect(storedEscalated1?.effectiveStyle).toBe('standard');
+    expect(storedEscalated1?.baseProviderFingerprint).toBe(primaryFp);
+    expect(storedEscalated1?.glossarySig).toBe('');
+    expect(storedEscalated1?.model).toBe(primaryProvider.model);
+
+    // Page state snapshot counts BOTH uniform and mixed-identity live cache entries
+    const stateSnap = await getPageTranslationState(pageUrl, fastConcise);
+    expect(stateSnap?.hasLiveCache).toBe(true);
+    expect(stateSnap?.liveCacheCount).toBe(2);
+
+    // 2. restrictToPageKeys: true on concise restores BOTH item 0 and item 1 with accurate per-slot identities
+    const restored = await getPageScopedCachedTranslations({
+      pageUrl,
+      provider: fastConcise,
+      texts: [textConcise, textEscalated],
+      restrictToPageKeys: true,
+      now: 200,
+    });
+    expect(restored.matchesActiveProvider).toBe(true);
+    expect(restored.hitCount).toBe(2);
+    expect(restored.translations).toEqual({
+      0: '简短精简译文。',
+      1: '复杂段落回退升级后的标准主模型译文。',
+    });
+    expect(restored.markupFormats).toEqual({
+      0: 'v1-hl',
+      1: 'v1-hl',
+    });
+    expect(restored.legacyFlags).toEqual({
+      0: false,
+      1: false,
+    });
+    expect(restored.effectiveStyles).toEqual({
+      0: 'concise',
+      1: 'standard',
+    });
+    expect(restored.resolvedIdentities).toEqual({
+      0: {
+        effectiveStyle: 'concise',
+        providerFingerprint: fastFp,
+        glossarySig: '',
+      },
+      1: {
+        effectiveStyle: 'standard',
+        providerFingerprint: primaryFp,
+        glossarySig: '',
+      },
+    });
+    expect(restored.hitKeys).toEqual([requestedConciseKey0, resolvedPrimaryStdKey1]);
+
+    // 3. Another page referencing the same mixed-identity key preserves it when page 1 clears,
+    //    and once unreferenced, clearing concise cleans up the mixed-identity key and fences delayed pre-clear commits (INV-4)
+    const snapOther = await getCacheEpochSnapshot(otherPageUrl, 'concise');
+    await commitBatchTranslationsAtomic({
+      pageUrl: otherPageUrl,
+      pageTitle: 'Other Mixed Page',
+      provider: fastConcise,
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: textEscalated,
+          translation: '复杂段落回退升级后的标准主模型译文。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: primaryFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      startGlobalClearVersion: snapOther.startGlobalClearVersion,
+      startNextEpoch: snapOther.startNextEpoch,
+      startPageEpoch: snapOther.startPageEpoch,
+      startStyleEpoch: snapOther.startStyleEpoch,
+      now: 250,
+    });
+
+    const preClearSnap = await getCacheEpochSnapshot(pageUrl, 'concise');
+    const clear1 = await clearPageTranslationCache(pageUrl, {
+      now: 300,
+      targetBaseProviderFp: fastFp,
+      translationStyle: 'concise',
+    });
+    // requestedConciseKey0 was unique to pageUrl -> deleted; resolvedPrimaryStdKey1 still referenced by otherPageUrl -> preserved!
+    expect(clear1.clearedCount).toBe(1);
+    expect(await db.get('translationCache', requestedConciseKey0)).toBeUndefined();
+    expect((await db.get('translationCache', resolvedPrimaryStdKey1))?.translation).toBe(
+      '复杂段落回退升级后的标准主模型译文。',
+    );
+
+    // Delayed pre-clear commit captured before clear1 MUST be rejected (INV-4)
+    const staleMixedCommit = await commitBatchTranslationsAtomic({
+      pageUrl,
+      pageTitle: 'Mixed Identity Page',
+      provider: fastConcise,
+      hitKeys: [],
+      newEntries: [
+        {
+          sourceText: textEscalated,
+          translation: '过期延迟写入。',
+          resolvedIdentity: {
+            effectiveStyle: 'standard',
+            providerFingerprint: primaryFp,
+            glossarySig: '',
+          },
+        },
+      ],
+      bypassCache: false,
+      startGlobalClearVersion: preClearSnap.startGlobalClearVersion,
+      startNextEpoch: preClearSnap.startNextEpoch,
+      startPageEpoch: preClearSnap.startPageEpoch,
+      startStyleEpoch: preClearSnap.startStyleEpoch,
+      now: 350,
+    });
+    expect(staleMixedCommit).toEqual({ committed: false, cachedKeysCount: 0 });
+    expect((await db.get('translationCache', resolvedPrimaryStdKey1))?.translation).toBe(
+      '复杂段落回退升级后的标准主模型译文。',
+    );
+
+    // Now clear otherPageUrl (now unreferenced by any page) -> deletes the mixed-identity key from translationCache!
+    const clearOther = await clearPageTranslationCache(otherPageUrl, {
+      now: 400,
+      targetBaseProviderFp: fastFp,
+      translationStyle: 'concise',
+    });
+    expect(clearOther.clearedCount).toBe(1);
+    expect(await db.get('translationCache', resolvedPrimaryStdKey1)).toBeUndefined();
+
+    // Verify batch-cache wrappers (putProviderScopedCacheEntries + prepareBatchTranslation + commitBatchCache)
+    // preserve resolvedIdentity and forward effectiveStyles / legacyFlags / resolvedIdentities cleanly.
+    const glossaryId = {
+      effectiveStyle: 'standard' as const,
+      providerFingerprint: primaryFp,
+      glossarySig: 'gloss-abc',
+    };
+    const glossaryProfile = makeResolvedCacheProfile(glossaryId);
+    const glossaryText = 'Term-aware paragraph.';
+    const glossaryKey = makeCacheKey(glossaryProfile, glossaryText);
+    const meta = await db.get('cacheMeta', 'singleton');
+    const wroteUnattributed = await putProviderScopedCacheEntries(
+      fastConcise,
+      [
+        {
+          sourceText: glossaryText,
+          translation: '术语感知译文。',
+          resolvedIdentity: glossaryId,
+        },
+      ],
+      meta?.globalClearVersion ?? 0,
+      500,
+      { startProfileGeneration: meta?.activeProfileGeneration },
+    );
+    expect(wroteUnattributed).toBe(true);
+    expect((await db.get('translationCache', glossaryKey))?.providerFingerprint).toBe(glossaryProfile);
+    expect((await db.get('translationCache', glossaryKey))?.glossarySig).toBe('gloss-abc');
+
+    const prepEmpty = await prepareBatchTranslation({
+      texts: [textConcise],
+      pageUrl: 'https://docs.example.com/prep-bypass',
+      provider: { ...fastProvider, id: 'fast', name: 'Fast', apiKey: '', stripOriginHeader: false },
+      translationStyle: 'concise',
+      bypassCache: true,
+    });
+    expect(prepEmpty?.effectiveStyles).toEqual({});
+    expect(prepEmpty?.legacyFlags).toEqual({});
+    expect(prepEmpty?.resolvedIdentities).toEqual({});
+    expect(commitBatchCache).toBeTypeOf('function');
   });
 });

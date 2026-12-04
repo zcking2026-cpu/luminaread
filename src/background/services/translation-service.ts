@@ -15,21 +15,26 @@ import type {
   StreamEvent,
   StreamRequest,
 } from '../../shared/types/messages';
+import type { AcceptanceTier, QualityIssue, TranslationQualityStatus } from '../../shared/types/quality';
 import type {
   ProviderConfig,
   PublicSettings,
+  ResolvedTranslationIdentity,
   TranslationMarkupFormat,
   TranslationStyle,
 } from '../../shared/types/settings';
 import type { UsageLogEntry } from '../../shared/types/usage';
 import {
   createSectionedTranslationParser,
-  finalizeSectionedTranslationStream,
   shouldEmitPartialProgress,
   stripQuickTranslateWrappers,
 } from '../../shared/utils/stream-parser';
 import { makeProviderFingerprint, normalizePageUrl } from '../../shared/utils/url';
-import { LLM_STREAM_TIMEOUT_MS } from '../../shared/validation/limits';
+import {
+  LLM_STREAM_TIMEOUT_MS,
+  MAX_RECOVERY_BUDGET_MS,
+} from '../../shared/validation/limits';
+import { evaluateSectionAcceptance } from '../../shared/validation/translation-quality';
 import {
   clearAllTranslationCache,
   clearPageTranslationCache,
@@ -47,6 +52,14 @@ import {
 } from '../../storage/settings-store';
 import { commitBatchCache, prepareBatchTranslation } from '../batch-cache';
 import { buildEffectiveBatchContext } from '../batch-context';
+import {
+  evaluateBatchParsedSections,
+  evaluateLegacyCachedSection,
+  executeBoundedRecoveryAttempt,
+  resolveRecoveryProvider,
+  selectRecoveryCandidates,
+  type SectionEvaluationOutcome,
+} from '../batch-recovery';
 import {
   admitBillableSend,
   resolveTaskMaxOutputTokens,
@@ -121,24 +134,239 @@ function matchesExpectedProfile(
   return true;
 }
 
-function emitCachedBatchProgress(
-  texts: string[],
-  cachedMap: Record<number, string>,
-  markupFormats: Record<number, TranslationMarkupFormat | undefined>,
-  safePost: (event: StreamEvent) => void,
-): void {
-  for (let i = 0; i < texts.length; i++) {
-    const cached = cachedMap[i];
-    if (cached) {
-      safePost({
-        type: 'BATCH_PROGRESS',
-        index: i,
-        text: cached,
-        done: true,
-        markupFormat: markupFormats[i],
-      });
+interface EvaluatedCacheHits {
+  finalTranslations: string[];
+  finalMarkupFormats: Array<TranslationMarkupFormat | undefined>;
+  finalAcceptanceTiers: Array<AcceptanceTier | undefined>;
+  finalQualityStatuses: Array<TranslationQualityStatus | undefined>;
+  finalEffectiveStyles: Array<TranslationStyle | undefined>;
+  finalIssues: Array<QualityIssue[] | undefined>;
+  seedableCachedMap: Record<number, string>;
+  hasAnyEvaluation: boolean;
+}
+
+function evaluateCachedBatchHits(params: {
+  texts: string[];
+  translations: Record<number, string>;
+  markupFormats: Record<number, TranslationMarkupFormat | undefined>;
+  effectiveStyles: Record<number, TranslationStyle>;
+  legacyFlags: Record<number, boolean>;
+  requestedStyle: TranslationStyle;
+}): EvaluatedCacheHits {
+  const len = params.texts.length;
+  const finalTranslations = new Array<string>(len).fill('');
+  const finalMarkupFormats = new Array<TranslationMarkupFormat | undefined>(len).fill(undefined);
+  const finalAcceptanceTiers = new Array<AcceptanceTier | undefined>(len).fill(undefined);
+  const finalQualityStatuses = new Array<TranslationQualityStatus | undefined>(len).fill(undefined);
+  const finalEffectiveStyles = new Array<TranslationStyle | undefined>(len).fill(undefined);
+  const finalIssues = new Array<QualityIssue[] | undefined>(len).fill(undefined);
+  const seedableCachedMap: Record<number, string> = {};
+  let hasAnyEvaluation = false;
+
+  for (let i = 0; i < len; i += 1) {
+    const cached = params.translations[i];
+    if (!cached) continue;
+    hasAnyEvaluation = true;
+    const isLegacy = params.legacyFlags[i] ?? params.markupFormats[i] === undefined;
+    const effectiveStyle = params.effectiveStyles[i] ?? params.requestedStyle;
+    const evalRes = evaluateLegacyCachedSection(
+      params.texts[i] ?? '',
+      cached,
+      effectiveStyle,
+      isLegacy,
+    );
+    finalTranslations[i] = cached;
+    finalMarkupFormats[i] = params.markupFormats[i];
+    finalAcceptanceTiers[i] = evalRes.tier;
+    finalQualityStatuses[i] = evalRes.status;
+    finalEffectiveStyles[i] = effectiveStyle;
+    if (evalRes.issues.length > 0) {
+      finalIssues[i] = evalRes.issues;
+    }
+    if (evalRes.permissions.canSeedContext) {
+      seedableCachedMap[i] = cached;
     }
   }
+
+  return {
+    finalTranslations,
+    finalMarkupFormats,
+    finalAcceptanceTiers,
+    finalQualityStatuses,
+    finalEffectiveStyles,
+    finalIssues,
+    seedableCachedMap,
+    hasAnyEvaluation,
+  };
+}
+
+function emitEvaluatedCachedProgress(
+  evaluated: EvaluatedCacheHits,
+  requestedStyle: TranslationStyle,
+  safePost: (event: StreamEvent) => void,
+): void {
+  for (let i = 0; i < evaluated.finalTranslations.length; i += 1) {
+    const text = evaluated.finalTranslations[i];
+    const tier = evaluated.finalAcceptanceTiers[i];
+    if (!text || tier === undefined) continue;
+    const effectiveStyle = evaluated.finalEffectiveStyles[i] ?? requestedStyle;
+    const isConciseFallback = effectiveStyle === 'standard' && requestedStyle === 'concise';
+    safePost({
+      type: 'BATCH_PROGRESS',
+      index: i,
+      text,
+      done: true,
+      markupFormat: evaluated.finalMarkupFormats[i],
+      provisional: false,
+      acceptanceTier: tier,
+      qualityStatus: evaluated.finalQualityStatuses[i],
+      effectiveStyle,
+      ...(isConciseFallback ? { conciseFallback: true } : {}),
+    });
+  }
+}
+
+function buildKnownGoodTranslations(
+  seedableCachedMap: Readonly<Record<number, string>>,
+  missingIndices: readonly number[],
+  outcomes: Readonly<Record<number, SectionEvaluationOutcome>>,
+): Record<number, string> {
+  const knownGood: Record<number, string> = { ...seedableCachedMap };
+  for (let localIdx = 0; localIdx < missingIndices.length; localIdx += 1) {
+    const outcome = outcomes[localIdx];
+    if (outcome && outcome.result.permissions.canSeedContext && outcome.text.trim()) {
+      knownGood[missingIndices[localIdx]] = outcome.text;
+    }
+  }
+  return knownGood;
+}
+
+interface CacheableBatchEntry {
+  sourceText: string;
+  translation: string;
+  legacyText?: string;
+  resolvedIdentity: ResolvedTranslationIdentity;
+  markupFormat?: TranslationMarkupFormat;
+}
+
+function collectAcceptedCacheEntries(params: {
+  missingTexts: readonly string[];
+  missingIndices: readonly number[];
+  outcomes: Readonly<Record<number, SectionEvaluationOutcome>>;
+  missingLegacyTexts?: ReadonlyArray<string | undefined>;
+  reqLegacyTexts?: ReadonlyArray<string | undefined>;
+}): CacheableBatchEntry[] {
+  const entries: CacheableBatchEntry[] = [];
+  for (let localIdx = 0; localIdx < params.missingTexts.length; localIdx += 1) {
+    const outcome = params.outcomes[localIdx];
+    if (!outcome || !outcome.result.permissions.canWriteIdbCache) {
+      continue;
+    }
+    const trimmedText = outcome.text.trim();
+    if (!trimmedText) continue;
+    const origIdx = params.missingIndices[localIdx];
+    const legacyText = params.missingLegacyTexts?.[localIdx] ?? params.reqLegacyTexts?.[origIdx];
+    entries.push({
+      sourceText: params.missingTexts[localIdx],
+      translation: outcome.text,
+      ...(legacyText !== undefined ? { legacyText } : {}),
+      resolvedIdentity: {
+        effectiveStyle: outcome.effectiveStyle,
+        providerFingerprint: outcome.providerFingerprint,
+        glossarySig: '',
+      },
+      ...(outcome.markupFormat ? { markupFormat: outcome.markupFormat } : {}),
+    });
+  }
+  return entries;
+}
+
+async function runSingleRoundBatchRecovery(params: {
+  outcomes: Record<number, SectionEvaluationOutcome>;
+  allTexts: string[];
+  seedableCachedMap: Readonly<Record<number, string>>;
+  missingIndices: readonly number[];
+  missingTexts: readonly string[];
+  contextBefore?: string;
+  pageUrl: string;
+  pageTitle: string;
+  requestedStyle: TranslationStyle;
+  activeSlot: 'primary' | 'fast';
+  activeProvider: ProviderConfig;
+  budgetConfig: PublicSettings['budgetConfig'];
+  customPricing: PublicSettings['customModelPricing'];
+  tabId?: number;
+  signal: AbortSignal;
+  providerConfirmedTerminal: boolean;
+  unknownOutcome: boolean;
+  isTruncated: boolean;
+  recoveryStartedAtMs: number;
+  maxBudgetMs: number;
+  parentOperationId?: string;
+  ensureCurrent: () => Promise<boolean>;
+}): Promise<{ usagePersisted: boolean; abortedOrStale: boolean }> {
+  const { missingRecoveryIndices, conciseFallbackIndices } = selectRecoveryCandidates({
+    outcomes: params.outcomes,
+    totalMissingCount: params.missingTexts.length,
+    requestedStyle: params.requestedStyle,
+    providerConfirmedTerminal: params.providerConfirmedTerminal,
+    unknownOutcome: params.unknownOutcome,
+    isTruncated: params.isTruncated,
+    elapsedMs: Math.max(0, Date.now() - params.recoveryStartedAtMs),
+  });
+
+  if (conciseFallbackIndices.length === 0 && missingRecoveryIndices.length === 0) {
+    return { usagePersisted: true, abortedOrStale: false };
+  }
+
+  const hasConciseFallback = conciseFallbackIndices.length > 0;
+  const recoveryLocalIndices = hasConciseFallback
+    ? Array.from(new Set([...conciseFallbackIndices, ...missingRecoveryIndices])).sort(
+        (a, b) => a - b,
+      )
+    : missingRecoveryIndices;
+  const recoveryStyle: TranslationStyle = hasConciseFallback ? 'standard' : params.requestedStyle;
+  const isConciseFallback = hasConciseFallback && params.requestedStyle === 'concise';
+  const recoveryProvider = await resolveRecoveryProvider(params.activeSlot, params.activeProvider);
+  const knownGoodTranslations = buildKnownGoodTranslations(
+    params.seedableCachedMap,
+    params.missingIndices,
+    params.outcomes,
+  );
+  const items = recoveryLocalIndices.map((localIdx) => ({
+    localIndex: localIdx,
+    originalIndex: params.missingIndices[localIdx],
+    sourceText: params.missingTexts[localIdx],
+  }));
+
+  const recoveryRes = await executeBoundedRecoveryAttempt({
+    items,
+    allTexts: params.allTexts,
+    knownGoodTranslations,
+    contextBefore: params.contextBefore,
+    pageUrl: params.pageUrl,
+    pageTitle: params.pageTitle,
+    recoveryStyle,
+    isConciseFallback,
+    recoveryProvider,
+    budgetConfig: params.budgetConfig,
+    customPricing: params.customPricing,
+    tabId: params.tabId,
+    signal: params.signal,
+    startedAtMs: params.recoveryStartedAtMs,
+    maxBudgetMs: params.maxBudgetMs,
+    parentOperationId: params.parentOperationId,
+    ensureCurrent: params.ensureCurrent,
+  });
+
+  for (const [localIdxKey, recoveredOutcome] of Object.entries(recoveryRes.recoveredOutcomes)) {
+    params.outcomes[Number(localIdxKey)] = recoveredOutcome;
+  }
+
+  return {
+    usagePersisted: recoveryRes.usagePersisted ?? true,
+    abortedOrStale: Boolean(recoveryRes.abortedOrStale),
+  };
 }
 
 async function ensureStreamDocCurrent(session: StreamSessionContext): Promise<boolean> {
@@ -248,13 +476,17 @@ async function handleTranslateBatchRpc(
   if (staleBeforeLlm) {
     return staleBeforeLlm;
   }
+  const tabId = ctx.kind === 'content' || ctx.kind === 'study' ? ctx.tabId : undefined;
+  const batchStartedAtMs = Date.now();
   const providerOrigin = new URL(provider.baseUrl).origin;
   let taskResult: {
     raw: string;
     usage: TokenUsage;
     usageBreakdown?: TokenUsageBreakdown;
     finishReason: LlmFinishReason;
+    providerConfirmedTerminal: boolean;
     attemptId: string;
+    taskId: string;
   };
   try {
     taskResult = await defaultTaskManager.runManagedTask<{
@@ -262,11 +494,13 @@ async function handleTranslateBatchRpc(
       usage: TokenUsage;
       usageBreakdown?: TokenUsageBreakdown;
       finishReason: LlmFinishReason;
+      providerConfirmedTerminal: boolean;
       attemptId: string;
+      taskId: string;
     }>(
       {
         kind: 'batch',
-        tabId: ctx.kind === 'content' || ctx.kind === 'study' ? ctx.tabId : undefined,
+        tabId,
         origin: providerOrigin,
         timeoutMs: LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS,
       },
@@ -279,11 +513,19 @@ async function handleTranslateBatchRpc(
         if (task.signal.aborted) {
           throw new LlmError('ABORTED', '翻译任务已取消。');
         }
+        const hitEval = evaluateCachedBatchHits({
+          texts: message.texts,
+          translations: prepared.cachedMap,
+          markupFormats: prepared.markupFormats,
+          effectiveStyles: prepared.effectiveStyles,
+          legacyFlags: prepared.legacyFlags,
+          requestedStyle: prepared.translationStyle,
+        });
         const effectiveContextBefore = buildEffectiveBatchContext(
           message.contextBefore,
           message.texts,
           prepared.missingIndices,
-          prepared.cachedMap,
+          hitEval.seedableCachedMap,
         );
         const messages = buildSectionedBatchMessages(
           prepared.missingTexts,
@@ -315,6 +557,7 @@ async function handleTranslateBatchRpc(
         const client = createLlmClient(provider);
         let capturedRawUsage: RawUsage | null = null;
         let capturedFinish: LlmFinishReason = 'unknown';
+        let providerConfirmedTerminal = false;
         let attemptSettled = false;
         let handedOff = false;
         try {
@@ -328,6 +571,9 @@ async function handleTranslateBatchRpc(
             onFinish: (reason) => {
               capturedFinish = reason;
             },
+            onProviderTerminalConfirmed: () => {
+              providerConfirmedTerminal = true;
+            },
           });
           handedOff = true;
           return {
@@ -335,7 +581,9 @@ async function handleTranslateBatchRpc(
             usage: res.usage,
             usageBreakdown: extractUsageBreakdown(capturedRawUsage),
             finishReason: capturedFinish,
+            providerConfirmedTerminal,
             attemptId: decision.attemptId,
+            taskId: String(task.id),
           };
         } catch (err) {
           if (err instanceof LlmError && err.partialUsage) {
@@ -351,6 +599,7 @@ async function handleTranslateBatchRpc(
               savedEstimatedTokens: prepared.savedEstimatedTokens,
               partialOrFailed: true,
               attemptId: decision.attemptId,
+              taskId: String(task.id),
             });
             attemptSettled = true;
           } else if (prepared.hitCount > 0) {
@@ -365,6 +614,7 @@ async function handleTranslateBatchRpc(
               savedEstimatedTokens: prepared.savedEstimatedTokens,
               partialOrFailed: true,
               attemptId: decision.attemptId,
+              taskId: String(task.id),
             });
             attemptSettled = true;
           }
@@ -387,25 +637,30 @@ async function handleTranslateBatchRpc(
     throw err;
   }
 
-  const { raw, usage, usageBreakdown, finishReason, attemptId } = taskResult;
+  const {
+    raw,
+    usage,
+    usageBreakdown,
+    finishReason,
+    providerConfirmedTerminal,
+    attemptId,
+    taskId,
+  } = taskResult;
   let usageSettled = false;
   try {
     const isTruncated = isTruncatedFinish(finishReason);
-    const finalMap = isTruncated
-      ? (() => {
-          const parser = createSectionedTranslationParser(prepared.missingTexts.length);
-          parser.pushIncremental(raw);
-          return parser.finalize({ truncated: true });
-        })()
-      : finalizeSectionedTranslationStream(raw, prepared.missingTexts.length);
-    const newlyTranslated: Array<{ sourceText: string; translation: string }> = [];
-
-    for (let localIdx = 0; localIdx < prepared.missingTexts.length; localIdx++) {
-      const text = finalMap[localIdx];
-      if (!text) continue;
-      prepared.finalTranslations[prepared.missingIndices[localIdx]] = text;
-      newlyTranslated.push({ sourceText: prepared.missingTexts[localIdx], translation: text });
-    }
+    const parser = createSectionedTranslationParser(prepared.missingTexts.length);
+    parser.pushIncremental(raw);
+    const parsedEntries = parser.finalizeDetailed({ truncated: isTruncated });
+    const providerBaseFp = makeProviderFingerprint(provider);
+    const outcomes = evaluateBatchParsedSections({
+      sourceTexts: prepared.missingTexts,
+      parsedEntries,
+      expectedCount: prepared.missingTexts.length,
+      style: prepared.translationStyle,
+      providerFingerprint: providerBaseFp,
+      isTruncated,
+    });
 
     await persistUsage({
       pageUrl,
@@ -418,20 +673,92 @@ async function handleTranslateBatchRpc(
       cacheHitCount: prepared.hitCount,
       savedEstimatedTokens: prepared.savedEstimatedTokens,
       attemptId,
+      taskId,
       ...(isTruncated ? { partialOrFailed: true } : {}),
     });
     usageSettled = true;
 
-    await commitBatchCache({
+    const staleBeforeRecovery = await requireContentDocCurrent(ctx);
+    if (staleBeforeRecovery) {
+      return staleBeforeRecovery;
+    }
+
+    const hitEval = evaluateCachedBatchHits({
+      texts: message.texts,
+      translations: prepared.cachedMap,
+      markupFormats: prepared.markupFormats,
+      effectiveStyles: prepared.effectiveStyles,
+      legacyFlags: prepared.legacyFlags,
+      requestedStyle: prepared.translationStyle,
+    });
+    const recoveryStartedAtMs = Date.now();
+    const rpcSignal = new AbortController().signal;
+    const recoveryRes = await runSingleRoundBatchRecovery({
+      outcomes,
+      allTexts: message.texts,
+      seedableCachedMap: hitEval.seedableCachedMap,
+      missingIndices: prepared.missingIndices,
+      missingTexts: prepared.missingTexts,
+      contextBefore: message.contextBefore,
       pageUrl,
       pageTitle: message.pageTitle,
-      provider,
-      translationStyle: prepared.translationStyle,
-      hitKeys: prepared.hitKeys,
-      newEntries: newlyTranslated,
-      bypassCache,
-      epochSnap: prepared.epochSnap,
+      requestedStyle: prepared.translationStyle,
+      activeSlot: slotName,
+      activeProvider: provider,
+      budgetConfig: pub.budgetConfig,
+      customPricing: pub.customModelPricing,
+      tabId,
+      signal: rpcSignal,
+      providerConfirmedTerminal,
+      unknownOutcome: Boolean(usage.unknownOutcome),
+      isTruncated,
+      recoveryStartedAtMs,
+      maxBudgetMs: Math.min(
+        MAX_RECOVERY_BUDGET_MS,
+        Math.max(0, batchStartedAtMs + LLM_STREAM_TIMEOUT_MS - recoveryStartedAtMs),
+      ),
+      parentOperationId: attemptId,
+      ensureCurrent: async () => (await requireContentDocCurrent(ctx)) === null,
     });
+
+    if (recoveryRes.abortedOrStale) {
+      const staleAfterRecovery = await requireContentDocCurrent(ctx);
+      if (staleAfterRecovery) {
+        return staleAfterRecovery;
+      }
+    }
+
+    const staleBeforeCommit = await requireContentDocCurrent(ctx);
+    if (staleBeforeCommit) {
+      return staleBeforeCommit;
+    }
+
+    for (let localIdx = 0; localIdx < prepared.missingTexts.length; localIdx += 1) {
+      const outcome = outcomes[localIdx];
+      const origIdx = prepared.missingIndices[localIdx];
+      prepared.finalTranslations[origIdx] =
+        !outcome || outcome.result.tier === 'failed' ? '' : outcome.text;
+    }
+
+    const newlyTranslated = collectAcceptedCacheEntries({
+      missingTexts: prepared.missingTexts,
+      missingIndices: prepared.missingIndices,
+      outcomes,
+      missingLegacyTexts: prepared.missingLegacyTexts,
+    });
+
+    if (newlyTranslated.length > 0 || prepared.hitKeys.length > 0) {
+      await commitBatchCache({
+        pageUrl,
+        pageTitle: message.pageTitle,
+        provider,
+        translationStyle: prepared.translationStyle,
+        hitKeys: prepared.hitKeys,
+        newEntries: newlyTranslated,
+        bypassCache,
+        epochSnap: prepared.epochSnap,
+      });
+    }
 
     return { ok: true, data: prepared.finalTranslations };
   } finally {
@@ -638,6 +965,9 @@ export async function handleTranslateBatchStream(
     }).catch(() => ({
       translations: {} as Record<number, string>,
       markupFormats: {} as Record<number, TranslationMarkupFormat | undefined>,
+      effectiveStyles: {} as Record<number, TranslationStyle>,
+      legacyFlags: {} as Record<number, boolean>,
+      resolvedIdentities: {} as Record<number, ResolvedTranslationIdentity>,
       hitKeys: [] as string[],
       hitCount: 0,
       matchesActiveProvider: false,
@@ -645,18 +975,15 @@ export async function handleTranslateBatchStream(
 
     if (!(await ensureStreamDocCurrent(session))) return;
 
-    const finalTranslations: string[] = new Array(req.texts.length).fill('');
-    const finalMarkupFormats: Array<TranslationMarkupFormat | undefined> = new Array(
-      req.texts.length,
-    ).fill(undefined);
-    for (let i = 0; i < req.texts.length; i++) {
-      const cached = lookup.translations[i];
-      if (cached) {
-        finalTranslations[i] = cached;
-        finalMarkupFormats[i] = lookup.markupFormats[i];
-      }
-    }
-    emitCachedBatchProgress(req.texts, lookup.translations, lookup.markupFormats, session.safePost);
+    const evaluatedHits = evaluateCachedBatchHits({
+      texts: req.texts,
+      translations: lookup.translations,
+      markupFormats: lookup.markupFormats,
+      effectiveStyles: lookup.effectiveStyles,
+      legacyFlags: lookup.legacyFlags,
+      requestedStyle,
+    });
+    emitEvaluatedCachedProgress(evaluatedHits, requestedStyle, session.safePost);
 
     let usage: UsageLogEntry | undefined;
     let usagePersisted: boolean | undefined;
@@ -690,8 +1017,16 @@ export async function handleTranslateBatchStream(
       type: 'DONE',
       payload: {
         fullProse: '',
-        translations: finalTranslations,
-        translationMarkupFormats: finalMarkupFormats,
+        translations: evaluatedHits.finalTranslations,
+        translationMarkupFormats: evaluatedHits.finalMarkupFormats,
+        ...(evaluatedHits.hasAnyEvaluation
+          ? {
+              translationAcceptanceTiers: evaluatedHits.finalAcceptanceTiers,
+              translationQualityStatuses: evaluatedHits.finalQualityStatuses,
+              translationEffectiveStyles: evaluatedHits.finalEffectiveStyles,
+              translationIssues: evaluatedHits.finalIssues,
+            }
+          : {}),
         ...(usage !== undefined ? { usage, usagePersisted } : {}),
       },
     });
@@ -699,6 +1034,7 @@ export async function handleTranslateBatchStream(
   }
 
   // Branch B: Live / forced retranslate
+  const batchStartedAtMs = Date.now();
   const slotName = pub.fastTranslationProvider ? 'fast' : 'primary';
   const translationProvider: ProviderConfig | null = await session.resolveLiveProvider(slotName);
   if (!translationProvider) return;
@@ -736,15 +1072,33 @@ export async function handleTranslateBatchStream(
     translationStyle,
     cachedMap,
     markupFormats,
+    effectiveStyles,
+    legacyFlags,
     hitKeys,
     hitCount,
     savedEstimatedTokens,
-    finalTranslations,
-    finalMarkupFormats,
     missingIndices,
     missingTexts,
     missingLegacyTexts,
   } = prepared;
+
+  const evaluatedHits = evaluateCachedBatchHits({
+    texts: req.texts,
+    translations: cachedMap,
+    markupFormats,
+    effectiveStyles,
+    legacyFlags,
+    requestedStyle: translationStyle,
+  });
+  const {
+    finalTranslations,
+    finalMarkupFormats,
+    finalAcceptanceTiers,
+    finalQualityStatuses,
+    finalEffectiveStyles,
+    finalIssues,
+    seedableCachedMap,
+  } = evaluatedHits;
 
   session.setUsageMeta({
     cacheHitCount: hitCount,
@@ -753,7 +1107,7 @@ export async function handleTranslateBatchStream(
 
   if (missingTexts.length === 0) {
     if (!(await ensureStreamDocCurrent(session))) return;
-    emitCachedBatchProgress(req.texts, cachedMap, markupFormats, session.safePost);
+    emitEvaluatedCachedProgress(evaluatedHits, translationStyle, session.safePost);
 
     if (hitKeys.length > 0) {
       await commitBatchCache({
@@ -787,6 +1141,10 @@ export async function handleTranslateBatchStream(
         fullProse: '',
         translations: finalTranslations,
         translationMarkupFormats: finalMarkupFormats,
+        translationAcceptanceTiers: finalAcceptanceTiers,
+        translationQualityStatuses: finalQualityStatuses,
+        translationEffectiveStyles: finalEffectiveStyles,
+        translationIssues: finalIssues,
         usage: persistedInfo.usage,
         usagePersisted: persistedInfo.usagePersisted,
       },
@@ -803,7 +1161,7 @@ export async function handleTranslateBatchStream(
     req.contextBefore,
     req.texts,
     missingIndices,
-    cachedMap,
+    seedableCachedMap,
   );
   const messages = buildSectionedBatchMessages(
     missingTexts,
@@ -821,100 +1179,211 @@ export async function handleTranslateBatchStream(
   });
   if (!admitted) return;
 
-  emitCachedBatchProgress(req.texts, cachedMap, markupFormats, session.safePost);
+  emitEvaluatedCachedProgress(evaluatedHits, translationStyle, session.safePost);
 
   const translationClient = createLlmClient(translationProvider);
-  const emittedCompleted = new Set<number>();
+  const providerBaseFp = makeProviderFingerprint(translationProvider);
+  const lastEmittedDoneState = new Map<
+    number,
+    {
+      text: string;
+      provisional: boolean;
+      tier: AcceptanceTier;
+      status: TranslationQualityStatus;
+      effectiveStyle: TranslationStyle;
+      conciseFallback: boolean;
+    }
+  >();
+  const conflictedLocalSet = new Set<number>();
   const lastPartialLenByLocal = new Map<number, number>();
   const sectionParser = createSectionedTranslationParser(missingTexts.length);
   let capturedRawUsage: RawUsage | null = null;
   let finishReason: LlmFinishReason = 'unknown';
+  let providerConfirmedTerminal = false;
   let sawDelta = false;
 
-  const { text: fullRaw, usage } = await translationClient.streamChatWithUsage(messages, {
-    signal,
-    temperature: 0.2,
-    maxTokens: admitted.maxOutputTokens,
-    onUsage: (u) => {
-      capturedRawUsage = u;
-    },
-    onFinish: (reason) => {
-      finishReason = reason;
-    },
-    onDelta: (chunk) => {
-      sawDelta = true;
-      const parsed = sectionParser.pushIncremental(chunk);
+  let fullRaw = '';
+  let usage: TokenUsage;
+  try {
+    const streamRes = await translationClient.streamChatWithUsage(messages, {
+      signal,
+      temperature: 0.2,
+      maxTokens: admitted.maxOutputTokens,
+      onUsage: (u) => {
+        capturedRawUsage = u;
+      },
+      onFinish: (reason) => {
+        finishReason = reason;
+      },
+      onProviderTerminalConfirmed: () => {
+        providerConfirmedTerminal = true;
+      },
+      onDelta: (chunk) => {
+        sawDelta = true;
+        const parsed = sectionParser.pushIncremental(chunk);
 
-      for (const item of parsed.newlyCompleted) {
-        const localIdx = item.index;
-        if (!emittedCompleted.has(localIdx)) {
-          emittedCompleted.add(localIdx);
-          const origIdx = missingIndices[localIdx];
-          finalTranslations[origIdx] = item.text;
-          finalMarkupFormats[origIdx] = 'v1-hl';
-          session.safePost({
-            type: 'BATCH_PROGRESS',
-            index: origIdx,
-            text: item.text,
-            done: true,
-            markupFormat: 'v1-hl',
-          });
-        }
-      }
-
-      if (parsed.partialIndex !== null && !emittedCompleted.has(parsed.partialIndex)) {
-        const prevLen = lastPartialLenByLocal.get(parsed.partialIndex);
-        if (shouldEmitPartialProgress(parsed.partialLength, prevLen)) {
-          const partialText = parsed.readPartialText();
-          if (partialText) {
-            lastPartialLenByLocal.set(parsed.partialIndex, partialText.length);
+        for (const conflictLocalIdx of parsed.newlyConflicted) {
+          conflictedLocalSet.add(conflictLocalIdx);
+          const prevEmitted = lastEmittedDoneState.get(conflictLocalIdx);
+          const conflictedText = parsed.completed[conflictLocalIdx] ?? prevEmitted?.text ?? '';
+          if (conflictedText || prevEmitted) {
+            const origIdx = missingIndices[conflictLocalIdx];
+            lastEmittedDoneState.set(conflictLocalIdx, {
+              text: conflictedText,
+              provisional: true,
+              tier: 'provisional',
+              status: 'potential_ambiguity',
+              effectiveStyle: translationStyle,
+              conciseFallback: false,
+            });
             session.safePost({
               type: 'BATCH_PROGRESS',
-              index: missingIndices[parsed.partialIndex],
-              text: partialText,
-              done: false,
+              index: origIdx,
+              text: conflictedText,
+              done: true,
               markupFormat: 'v1-hl',
+              provisional: true,
+              acceptanceTier: 'provisional',
+              qualityStatus: 'potential_ambiguity',
+              effectiveStyle: translationStyle,
             });
           }
         }
+
+        for (const item of parsed.newlyCompleted) {
+          const localIdx = item.index;
+          if (lastEmittedDoneState.has(localIdx)) continue;
+          const origIdx = missingIndices[localIdx];
+          const isConflicted =
+            conflictedLocalSet.has(localIdx) || sectionParser.getConflictedIndices().has(localIdx);
+          const evalRes = evaluateSectionAcceptance({
+            sourceText: missingTexts[localIdx] ?? '',
+            translationText: item.text,
+            expectedCount: missingTexts.length,
+            style: translationStyle,
+            alignmentSource: 'section_marker',
+            lateDuplicateConflict: isConflicted,
+          });
+          if (evalRes.accepted && !isConflicted) {
+            lastEmittedDoneState.set(localIdx, {
+              text: item.text,
+              provisional: false,
+              tier: 'accepted',
+              status: evalRes.status,
+              effectiveStyle: translationStyle,
+              conciseFallback: false,
+            });
+            session.safePost({
+              type: 'BATCH_PROGRESS',
+              index: origIdx,
+              text: item.text,
+              done: true,
+              markupFormat: 'v1-hl',
+              provisional: false,
+              acceptanceTier: 'accepted',
+              qualityStatus: evalRes.status,
+              effectiveStyle: translationStyle,
+            });
+          } else if (item.text.trim().length > 0) {
+            lastEmittedDoneState.set(localIdx, {
+              text: item.text,
+              provisional: true,
+              tier: 'provisional',
+              status: evalRes.status,
+              effectiveStyle: translationStyle,
+              conciseFallback: false,
+            });
+            session.safePost({
+              type: 'BATCH_PROGRESS',
+              index: origIdx,
+              text: item.text,
+              done: true,
+              markupFormat: 'v1-hl',
+              provisional: true,
+              acceptanceTier: 'provisional',
+              qualityStatus: evalRes.status,
+              effectiveStyle: translationStyle,
+            });
+          }
+        }
+
+        if (parsed.partialIndex !== null && !lastEmittedDoneState.has(parsed.partialIndex)) {
+          const prevLen = lastPartialLenByLocal.get(parsed.partialIndex);
+          if (shouldEmitPartialProgress(parsed.partialLength, prevLen)) {
+            const partialText = parsed.readPartialText();
+            if (partialText) {
+              lastPartialLenByLocal.set(parsed.partialIndex, partialText.length);
+              session.safePost({
+                type: 'BATCH_PROGRESS',
+                index: missingIndices[parsed.partialIndex],
+                text: partialText,
+                done: false,
+                markupFormat: 'v1-hl',
+                provisional: true,
+              });
+            }
+          }
+        }
+      },
+    });
+    fullRaw = streamRes.text;
+    usage = streamRes.usage;
+  } catch (streamErr) {
+    const isAbortError =
+      signal.aborted || (streamErr instanceof LlmError && streamErr.code === 'ABORTED');
+    if (!isAbortError && sawDelta) {
+      const rescuedParsed = sectionParser.finalizeDetailed({ truncated: true });
+      if (Object.keys(rescuedParsed).length > 0) {
+        const rescuedOutcomes = evaluateBatchParsedSections({
+          sourceTexts: missingTexts,
+          parsedEntries: rescuedParsed,
+          expectedCount: missingTexts.length,
+          style: translationStyle,
+          providerFingerprint: providerBaseFp,
+          isTruncated: true,
+        });
+        const rescuedEntries = collectAcceptedCacheEntries({
+          missingTexts,
+          missingIndices,
+          outcomes: rescuedOutcomes,
+          missingLegacyTexts,
+          reqLegacyTexts: req.legacyTexts,
+        });
+        if (rescuedEntries.length > 0) {
+          const canRescueCommit =
+            !signal.aborted &&
+            (ctx.kind !== 'content' || (await requireContentDocCurrent(ctx)) === null);
+          if (canRescueCommit) {
+            await commitBatchCache({
+              pageUrl,
+              pageTitle: req.pageTitle,
+              provider: translationProvider,
+              translationStyle,
+              hitKeys,
+              newEntries: rescuedEntries,
+              bypassCache: Boolean(req.bypassCache),
+              epochSnap,
+            }).catch(() => {});
+          }
+        }
       }
-    },
-  });
+    }
+    throw streamErr;
+  }
 
   if (!sawDelta && fullRaw) {
     sectionParser.pushIncremental(fullRaw);
   }
   const isTruncated = isTruncatedFinish(finishReason);
-  const finalMap = sectionParser.finalize({ truncated: isTruncated });
-  const newlyTranslated: Array<{
-    sourceText: string;
-    translation: string;
-    legacyText?: string;
-  }> = [];
-
-  for (let localIdx = 0; localIdx < missingTexts.length; localIdx++) {
-    const text = finalMap[localIdx];
-    if (!text) continue;
-    const origIdx = missingIndices[localIdx];
-    finalTranslations[origIdx] = text;
-    finalMarkupFormats[origIdx] = 'v1-hl';
-    const legacyText = missingLegacyTexts?.[localIdx] ?? req.legacyTexts?.[origIdx];
-    newlyTranslated.push({
-      sourceText: missingTexts[localIdx],
-      translation: text,
-      ...(legacyText !== undefined ? { legacyText } : {}),
-    });
-    if (!emittedCompleted.has(localIdx)) {
-      emittedCompleted.add(localIdx);
-      session.safePost({
-        type: 'BATCH_PROGRESS',
-        index: origIdx,
-        text,
-        done: true,
-        markupFormat: 'v1-hl',
-      });
-    }
-  }
+  const parsedEntries = sectionParser.finalizeDetailed({ truncated: isTruncated });
+  const outcomes = evaluateBatchParsedSections({
+    sourceTexts: missingTexts,
+    parsedEntries,
+    expectedCount: missingTexts.length,
+    style: translationStyle,
+    providerFingerprint: providerBaseFp,
+    isTruncated,
+  });
 
   // Always persist spent tokens before emitting DONE, even if epoch changed
   const persisted = await persistUsage({
@@ -932,17 +1401,126 @@ export async function handleTranslateBatchStream(
   });
   const persistedInfo = session.setSettledUsage(persisted);
   if (session.abortEarly(persistedInfo)) return;
+  if (!(await ensureStreamDocCurrent(session))) return;
 
-  await commitBatchCache({
+  const recoveryStartedAtMs = Date.now();
+  const recoveryRes = await runSingleRoundBatchRecovery({
+    outcomes,
+    allTexts: req.texts,
+    seedableCachedMap,
+    missingIndices,
+    missingTexts,
+    contextBefore: req.contextBefore,
     pageUrl,
     pageTitle: req.pageTitle,
-    provider: translationProvider,
-    translationStyle,
-    hitKeys,
-    newEntries: newlyTranslated,
-    bypassCache: Boolean(req.bypassCache),
-    epochSnap,
+    requestedStyle: translationStyle,
+    activeSlot: slotName,
+    activeProvider: translationProvider,
+    budgetConfig: pub.budgetConfig,
+    customPricing: pub.customModelPricing,
+    tabId: ctx.kind === 'content' || ctx.kind === 'study' ? ctx.tabId : undefined,
+    signal,
+    providerConfirmedTerminal,
+    unknownOutcome: Boolean(usage.unknownOutcome),
+    isTruncated,
+    recoveryStartedAtMs,
+    maxBudgetMs: Math.min(
+      MAX_RECOVERY_BUDGET_MS,
+      Math.max(0, batchStartedAtMs + LLM_STREAM_TIMEOUT_MS - recoveryStartedAtMs),
+    ),
+    parentOperationId: admitted.attemptId,
+    ensureCurrent: async () =>
+      !signal.aborted &&
+      (ctx.kind !== 'content' || (await requireContentDocCurrent(ctx)) === null),
   });
+
+  if (recoveryRes.abortedOrStale) {
+    if (session.abortEarly(persistedInfo)) return;
+    if (!(await ensureStreamDocCurrent(session))) return;
+  }
+
+  for (let localIdx = 0; localIdx < missingTexts.length; localIdx += 1) {
+    const outcome = outcomes[localIdx];
+    const origIdx = missingIndices[localIdx];
+    const tier = outcome.result.tier;
+    const status = outcome.result.status;
+    finalAcceptanceTiers[origIdx] = tier;
+    finalQualityStatuses[origIdx] = status;
+    finalEffectiveStyles[origIdx] = outcome.effectiveStyle;
+    if (outcome.result.issues.length > 0) {
+      finalIssues[origIdx] = outcome.result.issues;
+    }
+
+    const prevEmitted = lastEmittedDoneState.get(localIdx);
+
+    if (tier === 'failed') {
+      finalTranslations[origIdx] = '';
+      finalMarkupFormats[origIdx] = undefined;
+      if (!prevEmitted || prevEmitted.provisional || prevEmitted.tier !== 'failed' || prevEmitted.text !== '') {
+        session.safePost({
+          type: 'BATCH_PROGRESS',
+          index: origIdx,
+          text: '',
+          done: true,
+          markupFormat: undefined,
+          provisional: false,
+          acceptanceTier: 'failed',
+          qualityStatus: status,
+          effectiveStyle: outcome.effectiveStyle,
+        });
+      }
+      continue;
+    }
+
+    const isProvisional = tier === 'provisional';
+    finalTranslations[origIdx] = outcome.text;
+    finalMarkupFormats[origIdx] = outcome.markupFormat;
+
+    const needsProgressEmit =
+      !prevEmitted ||
+      prevEmitted.provisional !== isProvisional ||
+      prevEmitted.tier !== tier ||
+      prevEmitted.status !== status ||
+      prevEmitted.text !== outcome.text ||
+      prevEmitted.effectiveStyle !== outcome.effectiveStyle ||
+      prevEmitted.conciseFallback !== outcome.conciseFallback;
+
+    if (needsProgressEmit) {
+      session.safePost({
+        type: 'BATCH_PROGRESS',
+        index: origIdx,
+        text: outcome.text,
+        done: true,
+        markupFormat: outcome.markupFormat,
+        provisional: isProvisional,
+        acceptanceTier: tier,
+        qualityStatus: status,
+        effectiveStyle: outcome.effectiveStyle,
+        ...(outcome.conciseFallback ? { conciseFallback: true } : {}),
+      });
+    }
+  }
+
+  const newlyTranslated = collectAcceptedCacheEntries({
+    missingTexts,
+    missingIndices,
+    outcomes,
+    missingLegacyTexts,
+    reqLegacyTexts: req.legacyTexts,
+  });
+
+  if (newlyTranslated.length > 0 || hitKeys.length > 0) {
+    await commitBatchCache({
+      pageUrl,
+      pageTitle: req.pageTitle,
+      provider: translationProvider,
+      translationStyle,
+      hitKeys,
+      newEntries: newlyTranslated,
+      bypassCache: Boolean(req.bypassCache),
+      epochSnap,
+    });
+  }
 
   if (session.abortEarly(persistedInfo)) return;
 
@@ -952,8 +1530,12 @@ export async function handleTranslateBatchStream(
       fullProse: fullRaw,
       translations: finalTranslations,
       translationMarkupFormats: finalMarkupFormats,
+      translationAcceptanceTiers: finalAcceptanceTiers,
+      translationQualityStatuses: finalQualityStatuses,
+      translationEffectiveStyles: finalEffectiveStyles,
+      translationIssues: finalIssues,
       usage: persistedInfo.usage,
-      usagePersisted: persistedInfo.usagePersisted,
+      usagePersisted: persistedInfo.usagePersisted && recoveryRes.usagePersisted,
     },
   });
 }

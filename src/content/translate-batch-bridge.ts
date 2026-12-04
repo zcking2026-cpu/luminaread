@@ -1,4 +1,5 @@
 import { openBgStream } from '../shared/messaging';
+import type { BatchProgressEventMeta } from '../shared/types/messages';
 import type { BatchUsageCallbackPayload, BilingualTranslatorOptions } from './bilingual-translator';
 
 export interface TranslateBatchBridgeOptions {
@@ -60,7 +61,33 @@ export function createTranslateBatchStreamBridge(
           onDelta() {},
           onBatchProgress(ev) {
             if (settled || signal.aborted) return;
-            onProgress(ev.index, ev.text, ev.done, ev.markupFormat ?? undefined);
+            const meta: BatchProgressEventMeta = {};
+            let hasMeta = false;
+            if (ev.provisional !== undefined) {
+              meta.provisional = ev.provisional;
+              hasMeta = true;
+            }
+            if (ev.acceptanceTier !== undefined) {
+              meta.acceptanceTier = ev.acceptanceTier;
+              hasMeta = true;
+            }
+            if (ev.qualityStatus !== undefined) {
+              meta.qualityStatus = ev.qualityStatus;
+              hasMeta = true;
+            }
+            if (ev.effectiveStyle !== undefined) {
+              meta.effectiveStyle = ev.effectiveStyle;
+              hasMeta = true;
+            }
+            if (ev.conciseFallback !== undefined) {
+              meta.conciseFallback = ev.conciseFallback;
+              hasMeta = true;
+            }
+            if (hasMeta) {
+              onProgress(ev.index, ev.text, ev.done, ev.markupFormat ?? undefined, meta);
+            } else {
+              onProgress(ev.index, ev.text, ev.done, ev.markupFormat ?? undefined);
+            }
           },
           onDone(payload) {
             if (settled) return;
@@ -73,6 +100,27 @@ export function createTranslateBatchStreamBridge(
             resolve({
               translations: payload.translations ?? [],
               markupFormats: payload.translationMarkupFormats?.map((fmt) => fmt ?? undefined),
+              ...(payload.translationAcceptanceTiers
+                ? {
+                    acceptanceTiers: payload.translationAcceptanceTiers.map(
+                      (tier) => tier ?? undefined,
+                    ),
+                  }
+                : {}),
+              ...(payload.translationQualityStatuses
+                ? {
+                    qualityStatuses: payload.translationQualityStatuses.map(
+                      (status) => status ?? undefined,
+                    ),
+                  }
+                : {}),
+              ...(payload.translationEffectiveStyles
+                ? {
+                    effectiveStyles: payload.translationEffectiveStyles.map(
+                      (style) => style ?? undefined,
+                    ),
+                  }
+                : {}),
             });
           },
           onError(err) {

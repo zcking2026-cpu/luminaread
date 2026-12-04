@@ -1,3 +1,8 @@
+import type { BatchProgressEventMeta } from '../../shared/types/messages';
+import type {
+  AcceptanceTier,
+  TranslationQualityStatus,
+} from '../../shared/types/quality';
 import type { TranslationMarkupFormat, TranslationStyle } from '../../shared/types/settings';
 import { normalizePageUrl } from '../../shared/utils/url';
 import {
@@ -7,6 +12,10 @@ import {
   MAX_CACHE_LOOKUP_ITEM_CHARS,
   MAX_PAGE_TITLE_CHARS,
 } from '../../shared/validation/limits';
+import {
+  evaluateSectionAcceptance,
+  getAcceptancePermissions,
+} from '../../shared/validation/translation-quality';
 import {
   buildPrecedingDomContext,
   collectReadableBlocks,
@@ -23,6 +32,7 @@ import {
 import type { DomRenderer } from './dom-renderer';
 import type { TranslationMemoryCache } from './memory-cache';
 import {
+  clearRenderedSource,
   clearTrackedSource,
   MISSING_TRANSLATION_MESSAGE,
   setRenderedSource,
@@ -191,8 +201,17 @@ interface SplitBlockState {
   results: string[];
   done: boolean[];
   formats: Array<TranslationMarkupFormat | undefined>;
+  metas: Array<BatchProgressEventMeta | undefined>;
+  accepted: boolean[];
   doneCount: number;
   isSplit: boolean;
+}
+
+interface SplitRepairState {
+  revision: string;
+  chunks: string[];
+  acceptedResults: Array<string | null>;
+  acceptedFormats: Array<TranslationMarkupFormat | undefined>;
 }
 
 interface WorkChunkItem {
@@ -200,6 +219,146 @@ interface WorkChunkItem {
   chunkIdx: number;
   text: string;
   legacyText?: string;
+}
+
+interface ResolvedAcceptance {
+  tier: AcceptanceTier;
+  status: TranslationQualityStatus;
+  provisional: boolean;
+  conciseFallback: boolean;
+  canWriteMemoryCache: boolean;
+  canSeedContext: boolean;
+}
+
+function buildDoneMeta(
+  tier: AcceptanceTier | undefined,
+  status: TranslationQualityStatus | undefined,
+  effectiveStyle: TranslationStyle | undefined,
+  requestedStyle: TranslationStyle,
+): BatchProgressEventMeta | undefined {
+  if (tier === undefined && status === undefined && effectiveStyle === undefined) {
+    return undefined;
+  }
+  const conciseFallback = effectiveStyle === 'standard' && requestedStyle === 'concise';
+  return {
+    ...(tier !== undefined ? { acceptanceTier: tier } : {}),
+    ...(tier === 'provisional' ? { provisional: true } : {}),
+    ...(status !== undefined ? { qualityStatus: status } : {}),
+    ...(effectiveStyle !== undefined ? { effectiveStyle } : {}),
+    ...(conciseFallback ? { conciseFallback: true } : {}),
+  };
+}
+
+function isDemotionMeta(meta?: BatchProgressEventMeta): boolean {
+  return Boolean(
+    meta?.provisional === true ||
+      meta?.acceptanceTier === 'provisional' ||
+      meta?.acceptanceTier === 'failed' ||
+      meta?.acceptanceTier === 'legacy_flagged' ||
+      meta?.qualityStatus === 'potential_ambiguity' ||
+      meta?.qualityStatus === 'failed',
+  );
+}
+
+function resolveAcceptanceDecision(params: {
+  sourceText: string;
+  trimmedText: string;
+  resolvedFormat: TranslationMarkupFormat | undefined;
+  effectiveStyle: TranslationStyle;
+  isCacheOnlyLookup: boolean;
+  meta?: BatchProgressEventMeta;
+}): ResolvedAcceptance {
+  const { sourceText, trimmedText, resolvedFormat, effectiveStyle, isCacheOnlyLookup, meta } =
+    params;
+
+  const conciseFallback = Boolean(
+    meta?.conciseFallback ||
+      (meta?.effectiveStyle === 'standard' && effectiveStyle === 'concise'),
+  );
+
+  if (meta?.provisional === true || meta?.acceptanceTier === 'provisional') {
+    const perms = getAcceptancePermissions('provisional');
+    return {
+      tier: 'provisional',
+      status: meta?.qualityStatus ?? 'potential_ambiguity',
+      provisional: true,
+      conciseFallback,
+      canWriteMemoryCache: perms.canWriteMemoryCache,
+      canSeedContext: perms.canSeedContext,
+    };
+  }
+
+  if (meta?.acceptanceTier !== undefined) {
+    const tier = meta.acceptanceTier;
+    const perms = getAcceptancePermissions(tier);
+    const defaultStatus: TranslationQualityStatus =
+      tier === 'failed'
+        ? 'failed'
+        : tier === 'legacy_flagged'
+          ? 'potential_ambiguity'
+          : 'semantic_unverified';
+    return {
+      tier,
+      status: meta.qualityStatus ?? defaultStatus,
+      provisional: false,
+      conciseFallback,
+      canWriteMemoryCache: perms.canWriteMemoryCache,
+      canSeedContext: perms.canSeedContext,
+    };
+  }
+
+  if (meta?.qualityStatus === 'failed') {
+    const perms = getAcceptancePermissions('failed');
+    return {
+      tier: 'failed',
+      status: 'failed',
+      provisional: false,
+      conciseFallback,
+      canWriteMemoryCache: perms.canWriteMemoryCache,
+      canSeedContext: perms.canSeedContext,
+    };
+  }
+
+  if (meta?.qualityStatus === 'potential_ambiguity') {
+    const perms = getAcceptancePermissions('provisional');
+    return {
+      tier: 'provisional',
+      status: 'potential_ambiguity',
+      provisional: true,
+      conciseFallback,
+      canWriteMemoryCache: perms.canWriteMemoryCache,
+      canSeedContext: perms.canSeedContext,
+    };
+  }
+
+  if (isCacheOnlyLookup && resolvedFormat === undefined && trimmedText.length > 0) {
+    const localResult = evaluateSectionAcceptance({
+      sourceText,
+      translationText: trimmedText,
+      expectedCount: 1,
+      style: effectiveStyle,
+      alignmentSource: 'legacy_cache',
+      isLegacyCacheRead: true,
+    });
+    return {
+      tier: localResult.tier,
+      status: localResult.status,
+      provisional: false,
+      conciseFallback,
+      canWriteMemoryCache: localResult.permissions.canWriteMemoryCache,
+      canSeedContext: localResult.permissions.canSeedContext,
+    };
+  }
+
+  const perms = getAcceptancePermissions('accepted');
+  return {
+    tier: 'accepted',
+    status: meta?.qualityStatus ?? 'semantic_unverified',
+    provisional: false,
+    conciseFallback,
+    canWriteMemoryCache: perms.canWriteMemoryCache,
+    canSeedContext: perms.canSeedContext,
+  };
 }
 
 function resolveProgressMarkupFormat(
@@ -265,20 +424,27 @@ function createSplitBlockState(origIdx: number, chunks: string[], isSplit: boole
     results: new Array<string>(chunks.length).fill(''),
     done: new Array<boolean>(chunks.length).fill(false),
     formats: new Array<TranslationMarkupFormat | undefined>(chunks.length).fill(undefined),
+    metas: new Array<BatchProgressEventMeta | undefined>(chunks.length).fill(undefined),
+    accepted: new Array<boolean>(chunks.length).fill(false),
     doneCount: 0,
     isSplit,
   };
 }
 
 /**
- * Executes single, cacheOnly structured-split, and live split translation batches
- * while upholding session/cache epoch fencing, strict size limits, and post-batch recovery.
+ * Executes single, cacheOnly structured-split, live split translation batches, and fragment repair
+ * while upholding session/cache epoch fencing, 5-tier acceptance gating, and post-batch recovery.
  */
 export class BatchExecutor {
   private readonly deps: BatchExecutorDeps;
+  private splitRepairStateByElement = new WeakMap<HTMLElement, SplitRepairState>();
 
   constructor(deps: BatchExecutorDeps) {
     this.deps = deps;
+  }
+
+  resetRepairState(): void {
+    this.splitRepairStateByElement = new WeakMap<HTMLElement, SplitRepairState>();
   }
 
   private isEnabled(): boolean {
@@ -297,6 +463,9 @@ export class BatchExecutor {
   ): Promise<{
     translations: string[];
     markupFormats?: Array<TranslationMarkupFormat | undefined>;
+    acceptanceTiers?: Array<AcceptanceTier | undefined>;
+    qualityStatuses?: Array<TranslationQualityStatus | undefined>;
+    effectiveStyles?: Array<TranslationStyle | undefined>;
   }> {
     const { config } = this.deps;
     const rawResult = config.translateBatchStream
@@ -310,7 +479,13 @@ export class BatchExecutor {
       : await config.translateBatch!(callTexts, ctx.capturedTitle, ctx.signal, callOptions);
     return Array.isArray(rawResult)
       ? { translations: rawResult, markupFormats: undefined }
-      : { translations: rawResult.translations, markupFormats: rawResult.markupFormats };
+      : {
+          translations: rawResult.translations,
+          markupFormats: rawResult.markupFormats,
+          acceptanceTiers: rawResult.acceptanceTiers,
+          qualityStatuses: rawResult.qualityStatuses,
+          effectiveStyles: rawResult.effectiveStyles,
+        };
   }
 
   private finalizeBlock(
@@ -318,15 +493,25 @@ export class BatchExecutor {
     idx: number,
     rawText: string,
     resolvedFormat: TranslationMarkupFormat | undefined,
-    opts?: { cacheable?: boolean; treatEmptyAsCacheMiss?: boolean },
+    opts?: {
+      cacheable?: boolean;
+      treatEmptyAsCacheMiss?: boolean;
+      isCacheOnlyLookup?: boolean;
+      meta?: BatchProgressEventMeta;
+      fromDone?: boolean;
+    },
   ): boolean {
     const { state, memoryCache, renderer } = this.deps;
     const el = ctx.batch[idx];
-    if (!el || ctx.completedIndices.has(idx)) return false;
-    ctx.completedIndices.add(idx);
-    state.inFlightSet.delete(el);
+    const demotion = isDemotionMeta(opts?.meta);
+    if (!el || (ctx.completedIndices.has(idx) && !demotion)) return false;
+
+    const wasPreviouslyCompleted = ctx.completedIndices.has(idx);
 
     if (!isEligibleReadableElement(el)) {
+      ctx.completedIndices.add(idx);
+      state.inFlightSet.delete(el);
+      this.splitRepairStateByElement.delete(el);
       renderer.removeBlockAndResetSource(el);
       clearTrackedSource(state, el);
       return false;
@@ -334,55 +519,203 @@ export class BatchExecutor {
 
     const liveRevision = getElementSourceSnapshot(el, state.sessionTranslationStyle).revision;
     const trimmed = rawText.trim();
-    const enableHighlights = resolvedFormat === 'v1-hl';
+    const treatEmptyAsCacheMiss = opts?.treatEmptyAsCacheMiss ?? ctx.isCacheOnly;
+    const isCacheOnlyLookup = opts?.isCacheOnlyLookup ?? ctx.isCacheOnly;
 
-    if (trimmed) {
-      if (opts?.cacheable !== false) {
-        memoryCache.set(
+    if (!trimmed) {
+      if (demotion && wasPreviouslyCompleted && ctx.batchCacheGen === memoryCache.getGeneration()) {
+        memoryCache.delete(
           ctx.texts[idx],
           ctx.legacyIdentities[idx],
           state.sessionTranslationStyle,
-          { text: trimmed, markupFormat: resolvedFormat },
-          ctx.batchCacheGen,
         );
       }
+      ctx.completedIndices.add(idx);
+      state.inFlightSet.delete(el);
+      clearRenderedSource(state, el);
+
+      if (treatEmptyAsCacheMiss) {
+        if (!state.uncachedRestoredSet.has(el)) {
+          state.uncachedRestoredSet.add(el);
+          return true;
+        }
+        return false;
+      }
+
+      ctx.hadError = true;
+      if (
+        state.sourceRevisionByElement.get(el) === ctx.batchRevisions[idx] &&
+        liveRevision === ctx.batchRevisions[idx]
+      ) {
+        renderer.renderTranslation(
+          el,
+          MISSING_TRANSLATION_MESSAGE,
+          {
+            loading: false,
+            streaming: false,
+            isError: true,
+            enableHighlights: false,
+            acceptanceTier: 'failed',
+            qualityStatus: 'failed',
+            retryable: true,
+            onRetry: () => this.retryBlock(el),
+          },
+          state.mode,
+        );
+      }
+      return false;
+    }
+
+    const decision = resolveAcceptanceDecision({
+      sourceText: ctx.texts[idx],
+      trimmedText: trimmed,
+      resolvedFormat,
+      effectiveStyle: ctx.effectiveStyle,
+      isCacheOnlyLookup,
+      meta: opts?.meta,
+    });
+
+    if (
+      (decision.provisional || decision.tier === 'failed' || decision.tier === 'legacy_flagged') &&
+      ctx.batchCacheGen === memoryCache.getGeneration()
+    ) {
+      memoryCache.delete(
+        ctx.texts[idx],
+        ctx.legacyIdentities[idx],
+        state.sessionTranslationStyle,
+      );
+    }
+
+    if (decision.tier === 'failed') {
+      if (isCacheOnlyLookup) {
+        if (treatEmptyAsCacheMiss) {
+          ctx.completedIndices.add(idx);
+          state.inFlightSet.delete(el);
+          clearRenderedSource(state, el);
+          if (!state.uncachedRestoredSet.has(el)) {
+            state.uncachedRestoredSet.add(el);
+            return true;
+          }
+        }
+        return false;
+      }
+
+      ctx.completedIndices.add(idx);
+      state.inFlightSet.delete(el);
+      clearRenderedSource(state, el);
+      ctx.hadError = true;
+      if (
+        state.sourceRevisionByElement.get(el) === ctx.batchRevisions[idx] &&
+        liveRevision === ctx.batchRevisions[idx]
+      ) {
+        renderer.renderTranslation(
+          el,
+          MISSING_TRANSLATION_MESSAGE,
+          {
+            loading: false,
+            streaming: false,
+            isError: true,
+            enableHighlights: false,
+            acceptanceTier: 'failed',
+            qualityStatus: decision.status,
+            conciseFallback: decision.conciseFallback,
+            retryable: true,
+            onRetry: () => this.retryBlock(el),
+          },
+          state.mode,
+        );
+      }
+      return false;
+    }
+
+    if (decision.provisional) {
+      ctx.completedIndices.delete(idx);
+      if (opts?.fromDone) {
+        state.inFlightSet.delete(el);
+      }
+      clearRenderedSource(state, el);
+
       if (
         state.sourceRevisionByElement.get(el) !== ctx.batchRevisions[idx] ||
         liveRevision !== ctx.batchRevisions[idx]
       ) {
         return false;
       }
-      const restoreChanged = state.uncachedRestoredSet.delete(el);
-      setRenderedSource(state, el, ctx.texts[idx], ctx.batchRevisions[idx]);
       renderer.renderTranslation(
         el,
         trimmed,
-        { loading: false, streaming: false, isError: false, enableHighlights },
+        {
+          loading: false,
+          streaming: false,
+          isError: false,
+          enableHighlights: resolvedFormat === 'v1-hl',
+          provisional: true,
+          acceptanceTier: 'provisional',
+          qualityStatus: decision.status,
+          conciseFallback: decision.conciseFallback,
+          retryable: true,
+          onRetry: () => this.retryBlock(el),
+        },
         state.mode,
       );
-      return restoreChanged;
-    }
-
-    if (opts?.treatEmptyAsCacheMiss ?? ctx.isCacheOnly) {
-      if (!state.uncachedRestoredSet.has(el)) {
-        state.uncachedRestoredSet.add(el);
-        return true;
-      }
       return false;
     }
 
-    if (
-      state.sourceRevisionByElement.get(el) === ctx.batchRevisions[idx] &&
-      liveRevision === ctx.batchRevisions[idx]
-    ) {
-      renderer.renderTranslation(
-        el,
-        MISSING_TRANSLATION_MESSAGE,
-        { loading: false, streaming: false, isError: true, enableHighlights: false },
-        state.mode,
+    ctx.completedIndices.add(idx);
+    state.inFlightSet.delete(el);
+    const enableHighlights = resolvedFormat === 'v1-hl';
+
+    if (opts?.cacheable !== false && decision.canWriteMemoryCache) {
+      memoryCache.set(
+        ctx.texts[idx],
+        ctx.legacyIdentities[idx],
+        state.sessionTranslationStyle,
+        {
+          text: trimmed,
+          markupFormat: resolvedFormat,
+          acceptanceTier: decision.tier,
+          qualityStatus: decision.status,
+          conciseFallback: decision.conciseFallback,
+        },
+        ctx.batchCacheGen,
       );
     }
-    return false;
+
+    if (
+      state.sourceRevisionByElement.get(el) !== ctx.batchRevisions[idx] ||
+      liveRevision !== ctx.batchRevisions[idx]
+    ) {
+      return false;
+    }
+
+    const restoreChanged = state.uncachedRestoredSet.delete(el);
+    if (decision.canSeedContext) {
+      setRenderedSource(state, el, ctx.texts[idx], ctx.batchRevisions[idx]);
+    } else {
+      clearRenderedSource(state, el);
+    }
+
+    const needsRetry =
+      decision.tier === 'legacy_flagged' || decision.status === 'potential_ambiguity';
+
+    renderer.renderTranslation(
+      el,
+      trimmed,
+      {
+        loading: false,
+        streaming: false,
+        isError: false,
+        enableHighlights,
+        provisional: false,
+        acceptanceTier: decision.tier,
+        qualityStatus: decision.status,
+        conciseFallback: decision.conciseFallback,
+        retryable: needsRetry,
+        ...(needsRetry ? { onRetry: () => this.retryBlock(el) } : {}),
+      },
+      state.mode,
+    );
+    return restoreChanged;
   }
 
   private renderStreamingBlock(
@@ -440,11 +773,17 @@ export class BatchExecutor {
       };
 
       try {
-        const { translations, markupFormats: subMarkupFormats } = await this.invokeProvider(
+        const {
+          translations,
+          markupFormats: subMarkupFormats,
+          acceptanceTiers: subAcceptanceTiers,
+          qualityStatuses: subQualityStatuses,
+          effectiveStyles: subEffectiveStyles,
+        } = await this.invokeProvider(
           ctx,
           subTexts,
           (...progressArgs) => {
-            const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+            const [subIdx, text, done, progressMarkupFormat, progressMeta] = progressArgs;
             if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
             const origIdx = subIndices[subIdx];
             if (origIdx === undefined || !done) return;
@@ -456,6 +795,8 @@ export class BatchExecutor {
             if (
               this.finalizeBlock(ctx, origIdx, text, resolvedFormat, {
                 treatEmptyAsCacheMiss: opts.treatEmptyAsCacheMiss,
+                isCacheOnlyLookup: true,
+                meta: progressMeta,
               })
             ) {
               emitRestoreState();
@@ -468,13 +809,24 @@ export class BatchExecutor {
 
         let subRestoreChanged = false;
         subIndices.forEach((origIdx, subIdx) => {
-          if (ctx.completedIndices.has(origIdx)) return;
+          const doneMeta = buildDoneMeta(
+            subAcceptanceTiers?.[subIdx],
+            subQualityStatuses?.[subIdx],
+            subEffectiveStyles?.[subIdx],
+            ctx.effectiveStyle,
+          );
+          if (ctx.completedIndices.has(origIdx) && !isDemotionMeta(doneMeta)) return;
           const translated = translations[subIdx] ?? '';
-          if (translated.trim().length === 0 && !opts.acceptEmptyWhen(origIdx)) return;
+          if (translated.trim().length === 0 && !opts.acceptEmptyWhen(origIdx) && !isDemotionMeta(doneMeta)) {
+            return;
+          }
           const resolvedFormat = resolveArrayMarkupFormat(subMarkupFormats, subIdx);
           if (
             this.finalizeBlock(ctx, origIdx, translated, resolvedFormat, {
               treatEmptyAsCacheMiss: opts.treatEmptyAsCacheMiss,
+              isCacheOnlyLookup: true,
+              meta: doneMeta,
+              fromDone: true,
             })
           ) {
             subRestoreChanged = true;
@@ -500,6 +852,7 @@ export class BatchExecutor {
     const { state, renderer, emitRestoreState, onUnobserveElement, onTeardownIneligible } =
       this.deps;
     ctx.completedIndices.add(origIdx);
+    this.splitRepairStateByElement.delete(el);
     const restoreChanged = onTeardownIneligible
       ? onTeardownIneligible(el)
       : teardownTrackedElement(state, renderer, el, onUnobserveElement);
@@ -547,6 +900,9 @@ export class BatchExecutor {
             streaming: false,
             isError: false,
             enableHighlights: cached.markupFormat === 'v1-hl',
+            acceptanceTier: cached.acceptanceTier,
+            qualityStatus: cached.qualityStatus,
+            conciseFallback: cached.conciseFallback,
           },
           state.mode,
         );
@@ -685,7 +1041,7 @@ export class BatchExecutor {
   }
 
   private async runDirectBatch(ctx: BatchRunContext): Promise<void> {
-    const { emitRestoreState } = this.deps;
+    const { state, emitRestoreState } = this.deps;
 
     let survivingIndices: number[];
     let callTexts: string[];
@@ -718,18 +1074,17 @@ export class BatchExecutor {
       );
     }
 
-    const { translations, markupFormats: batchMarkupFormats } = await this.invokeProvider(
+    const {
+      translations,
+      markupFormats: batchMarkupFormats,
+      acceptanceTiers: batchAcceptanceTiers,
+      qualityStatuses: batchQualityStatuses,
+      effectiveStyles: batchEffectiveStyles,
+    } = await this.invokeProvider(
       ctx,
       callTexts,
-      (
-        ...progressArgs: [
-          index: number,
-          text: string,
-          done: boolean,
-          markupFormat?: TranslationMarkupFormat,
-        ]
-      ) => {
-        const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+      (...progressArgs: Parameters<BatchProgressCallback>) => {
+        const [subIdx, text, done, progressMarkupFormat, progressMeta] = progressArgs;
         const origIdx = survivingIndices[subIdx];
         if (origIdx === undefined || !this.isSessionActive(ctx.gen, ctx.signal) || !ctx.batch[origIdx]) {
           return;
@@ -740,7 +1095,12 @@ export class BatchExecutor {
           progressMarkupFormat,
         );
         if (done) {
-          if (this.finalizeBlock(ctx, origIdx, text, resolvedFormat)) {
+          if (
+            this.finalizeBlock(ctx, origIdx, text, resolvedFormat, {
+              meta: progressMeta,
+              isCacheOnlyLookup: ctx.isCacheOnly,
+            })
+          ) {
             emitRestoreState();
           }
           return;
@@ -754,10 +1114,28 @@ export class BatchExecutor {
 
     let restoreStateChanged = false;
     survivingIndices.forEach((origIdx, subIdx) => {
-      if (ctx.completedIndices.has(origIdx)) return;
+      const doneMeta = buildDoneMeta(
+        batchAcceptanceTiers?.[subIdx],
+        batchQualityStatuses?.[subIdx],
+        batchEffectiveStyles?.[subIdx],
+        ctx.effectiveStyle,
+      );
+      if (ctx.completedIndices.has(origIdx) && !isDemotionMeta(doneMeta)) {
+        return;
+      }
       const resolvedFormat = resolveArrayMarkupFormat(batchMarkupFormats, subIdx);
-      if (this.finalizeBlock(ctx, origIdx, translations[subIdx] ?? '', resolvedFormat)) {
+      if (
+        this.finalizeBlock(ctx, origIdx, translations[subIdx] ?? '', resolvedFormat, {
+          meta: doneMeta,
+          isCacheOnlyLookup: ctx.isCacheOnly,
+          fromDone: true,
+        })
+      ) {
         restoreStateChanged = true;
+      }
+      const el = ctx.batch[origIdx];
+      if (el) {
+        state.inFlightSet.delete(el);
       }
     });
     if (restoreStateChanged) {
@@ -765,26 +1143,78 @@ export class BatchExecutor {
     }
   }
 
-  private finalizeCacheSplitState(ctx: BatchRunContext, state: SplitBlockState): boolean {
-    if (ctx.completedIndices.has(state.origIdx) || state.doneCount < state.chunks.length) {
+  private finalizeCacheSplitState(ctx: BatchRunContext, splitState: SplitBlockState): boolean {
+    if (ctx.completedIndices.has(splitState.origIdx) || splitState.doneCount < splitState.chunks.length) {
       return false;
     }
     const allNonEmpty =
-      state.results.length === state.chunks.length &&
-      state.results.every((part) => Boolean(part && part.trim().length > 0));
+      splitState.results.length === splitState.chunks.length &&
+      splitState.results.every((part) => Boolean(part && part.trim().length > 0));
     if (!allNonEmpty) {
-      return this.finalizeBlock(ctx, state.origIdx, '', undefined, {
+      return this.finalizeBlock(ctx, splitState.origIdx, '', undefined, {
         cacheable: false,
         treatEmptyAsCacheMiss: true,
+        isCacheOnlyLookup: true,
       });
     }
-    const assembled = state.results.map((part) => part.trim()).join('\n');
+
+    const chunkDecisions = splitState.chunks.map((chunkSource, i) =>
+      resolveAcceptanceDecision({
+        sourceText: chunkSource,
+        trimmedText: splitState.results[i].trim(),
+        resolvedFormat: splitState.formats[i],
+        effectiveStyle: ctx.effectiveStyle,
+        isCacheOnlyLookup: true,
+        meta: splitState.metas[i],
+      }),
+    );
+
+    if (chunkDecisions.some((d) => d.tier === 'failed')) {
+      return this.finalizeBlock(ctx, splitState.origIdx, '', undefined, {
+        cacheable: false,
+        treatEmptyAsCacheMiss: true,
+        isCacheOnlyLookup: true,
+      });
+    }
+
+    let aggregateMeta: BatchProgressEventMeta;
+    if (chunkDecisions.some((d) => d.provisional)) {
+      aggregateMeta = {
+        provisional: true,
+        acceptanceTier: 'provisional',
+        qualityStatus: 'potential_ambiguity',
+      };
+    } else if (chunkDecisions.some((d) => d.tier === 'legacy_flagged')) {
+      aggregateMeta = {
+        acceptanceTier: 'legacy_flagged',
+        qualityStatus: 'potential_ambiguity',
+      };
+    } else if (chunkDecisions.some((d) => d.tier === 'legacy_revalidated_ok')) {
+      aggregateMeta = {
+        acceptanceTier: 'legacy_revalidated_ok',
+        qualityStatus: chunkDecisions.some((d) => d.status === 'potential_ambiguity')
+          ? 'potential_ambiguity'
+          : 'semantic_unverified',
+      };
+    } else {
+      aggregateMeta = {
+        acceptanceTier: 'accepted',
+        qualityStatus: chunkDecisions.some((d) => d.status === 'potential_ambiguity')
+          ? 'potential_ambiguity'
+          : 'semantic_unverified',
+      };
+    }
+
+    const assembled = splitState.results.map((part) => part.trim()).join('\n');
     const allV1Hl =
-      state.formats.length === state.chunks.length &&
-      state.formats.every((fmt) => fmt === 'v1-hl');
-    return this.finalizeBlock(ctx, state.origIdx, assembled, allV1Hl ? 'v1-hl' : undefined, {
+      splitState.formats.length === splitState.chunks.length &&
+      splitState.formats.every((fmt) => fmt === 'v1-hl');
+    return this.finalizeBlock(ctx, splitState.origIdx, assembled, allV1Hl ? 'v1-hl' : undefined, {
       cacheable: true,
       treatEmptyAsCacheMiss: true,
+      isCacheOnlyLookup: true,
+      meta: aggregateMeta,
+      fromDone: true,
     });
   }
 
@@ -842,11 +1272,17 @@ export class BatchExecutor {
         translationStyle: ctx.effectiveStyle,
       };
 
-      const { translations, markupFormats: subMarkupFormats } = await this.invokeProvider(
+      const {
+        translations,
+        markupFormats: subMarkupFormats,
+        acceptanceTiers: subAcceptanceTiers,
+        qualityStatuses: subQualityStatuses,
+        effectiveStyles: subEffectiveStyles,
+      } = await this.invokeProvider(
         ctx,
         subTexts,
         (...progressArgs) => {
-          const [subIdx, text, done, progressMarkupFormat] = progressArgs;
+          const [subIdx, text, done, progressMarkupFormat, progressMeta] = progressArgs;
           if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
           const item = subBatch[subIdx];
           if (!item || !done) return;
@@ -857,6 +1293,7 @@ export class BatchExecutor {
             progressArgs.length,
             progressMarkupFormat,
           );
+          splitState.metas[item.chunkIdx] = progressMeta;
           splitState.done[item.chunkIdx] = true;
           splitState.doneCount += 1;
           if (this.finalizeCacheSplitState(ctx, splitState)) {
@@ -872,11 +1309,20 @@ export class BatchExecutor {
       let subRestoreChanged = false;
       subBatch.forEach((item, subIdx) => {
         const splitState = cacheSplitStates.get(item.origIdx);
-        if (!splitState || splitState.done[item.chunkIdx]) return;
+        const doneMeta = buildDoneMeta(
+          subAcceptanceTiers?.[subIdx],
+          subQualityStatuses?.[subIdx],
+          subEffectiveStyles?.[subIdx],
+          ctx.effectiveStyle,
+        );
+        if (!splitState || (splitState.done[item.chunkIdx] && !isDemotionMeta(doneMeta))) return;
         splitState.results[item.chunkIdx] = (translations[subIdx] ?? '').trim();
         splitState.formats[item.chunkIdx] = resolveArrayMarkupFormat(subMarkupFormats, subIdx);
-        splitState.done[item.chunkIdx] = true;
-        splitState.doneCount += 1;
+        splitState.metas[item.chunkIdx] = doneMeta;
+        if (!splitState.done[item.chunkIdx]) {
+          splitState.done[item.chunkIdx] = true;
+          splitState.doneCount += 1;
+        }
         touchedStates.add(splitState);
       });
       for (const splitState of touchedStates) {
@@ -890,8 +1336,35 @@ export class BatchExecutor {
     }
   }
 
-  private applyLiveSplitBlockState(ctx: BatchRunContext, blockState: SplitBlockState): boolean {
-    if (ctx.completedIndices.has(blockState.origIdx)) return false;
+  private saveSplitRepairState(ctx: BatchRunContext, blockState: SplitBlockState): void {
+    const { state } = this.deps;
+    const el = ctx.batch[blockState.origIdx];
+    if (!el || !blockState.isSplit) return;
+    if (state.sourceRevisionByElement.get(el) !== ctx.batchRevisions[blockState.origIdx]) return;
+    const hasAccepted = blockState.accepted.some(Boolean);
+    const hasUnaccepted = blockState.accepted.some((ok) => !ok);
+    if (!hasAccepted || !hasUnaccepted) {
+      this.splitRepairStateByElement.delete(el);
+      return;
+    }
+    this.splitRepairStateByElement.set(el, {
+      revision: ctx.batchRevisions[blockState.origIdx],
+      chunks: [...blockState.chunks],
+      acceptedResults: blockState.chunks.map((_, i) =>
+        blockState.accepted[i] ? blockState.results[i].trim() : null,
+      ),
+      acceptedFormats: blockState.chunks.map((_, i) =>
+        blockState.accepted[i] ? blockState.formats[i] : undefined,
+      ),
+    });
+  }
+
+  private applyLiveSplitBlockState(
+    ctx: BatchRunContext,
+    blockState: SplitBlockState,
+    allowDemotion = false,
+  ): boolean {
+    if (ctx.completedIndices.has(blockState.origIdx) && !allowDemotion) return false;
     const assembled = blockState.results
       .map((part) => part.trim())
       .filter((part) => part.length > 0)
@@ -903,22 +1376,79 @@ export class BatchExecutor {
       populatedFormats.length > 0 && populatedFormats.every((fmt) => fmt === 'v1-hl');
 
     if (blockState.doneCount >= blockState.chunks.length) {
-      const allNonEmpty =
-        blockState.results.length === blockState.chunks.length &&
-        blockState.results.every((part) => Boolean(part && part.trim().length > 0));
-      if (!allNonEmpty) {
-        ctx.hadError = true;
-        return this.finalizeBlock(ctx, blockState.origIdx, '', undefined, {
-          cacheable: false,
-          treatEmptyAsCacheMiss: false,
-        });
+      if (allowDemotion) {
+        ctx.completedIndices.delete(blockState.origIdx);
+        if (ctx.batchCacheGen === this.deps.memoryCache.getGeneration()) {
+          this.deps.memoryCache.delete(
+            ctx.texts[blockState.origIdx],
+            ctx.legacyIdentities[blockState.origIdx],
+            this.deps.state.sessionTranslationStyle,
+          );
+        }
       }
+      const allAccepted =
+        blockState.results.length === blockState.chunks.length &&
+        blockState.chunks.every(
+          (_, i) => blockState.accepted[i] && blockState.results[i].trim().length > 0,
+        );
+      if (!allAccepted) {
+        this.saveSplitRepairState(ctx, blockState);
+        const hasHardFailure = blockState.chunks.some(
+          (_, i) =>
+            !blockState.accepted[i] &&
+            (blockState.results[i].trim().length === 0 ||
+              blockState.metas[i]?.acceptanceTier === 'failed'),
+        );
+        if (hasHardFailure) {
+          ctx.hadError = true;
+          return this.finalizeBlock(ctx, blockState.origIdx, '', undefined, {
+            cacheable: false,
+            treatEmptyAsCacheMiss: false,
+          });
+        }
+        return this.finalizeBlock(
+          ctx,
+          blockState.origIdx,
+          assembled,
+          enableHighlights ? 'v1-hl' : undefined,
+          {
+            cacheable: false,
+            treatEmptyAsCacheMiss: false,
+            meta: {
+              provisional: true,
+              acceptanceTier: 'provisional',
+              qualityStatus: 'potential_ambiguity',
+            },
+            fromDone: true,
+          },
+        );
+      }
+
+      const el = ctx.batch[blockState.origIdx];
+      if (el) {
+        this.splitRepairStateByElement.delete(el);
+      }
+      const anyConciseFallback = blockState.metas.some((m) =>
+        Boolean(
+          m?.conciseFallback ||
+            (m?.effectiveStyle === 'standard' && ctx.effectiveStyle === 'concise'),
+        ),
+      );
       return this.finalizeBlock(
         ctx,
         blockState.origIdx,
         assembled,
         enableHighlights ? 'v1-hl' : undefined,
-        { cacheable: true, treatEmptyAsCacheMiss: false },
+        {
+          cacheable: true,
+          treatEmptyAsCacheMiss: false,
+          meta: {
+            acceptanceTier: 'accepted',
+            qualityStatus: 'semantic_unverified',
+            ...(anyConciseFallback ? { conciseFallback: true } : {}),
+          },
+          fromDone: true,
+        },
       );
     }
 
@@ -928,9 +1458,256 @@ export class BatchExecutor {
     return false;
   }
 
-  private async runLiveSplitBatch(ctx: BatchRunContext): Promise<void> {
+  private async executeLiveChunkSubBatches(
+    ctx: BatchRunContext,
+    blockStates: Map<number, SplitBlockState>,
+    workItems: WorkChunkItem[],
+    initialDidReschedule = false,
+  ): Promise<void> {
     const { state, config, emitRestoreState, onDrainQueue } = this.deps;
+    let didRescheduleAfterAwait = initialDidReschedule;
+    const subBatches = packBoundedSubBatches(workItems);
 
+    const persistPartialSplitRepairStates = (): void => {
+      for (const blockState of blockStates.values()) {
+        if (blockState.isSplit && !ctx.completedIndices.has(blockState.origIdx)) {
+          this.saveSplitRepairState(ctx, blockState);
+        }
+      }
+    };
+
+    for (let subBatchIdx = 0; subBatchIdx < subBatches.length; subBatchIdx += 1) {
+      if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
+      const subBatch = subBatches[subBatchIdx];
+      const verdictByOrigIdx = new Map<number, boolean>();
+      const survivingSubBatch: WorkChunkItem[] = [];
+      const survivingElements: HTMLElement[] = [];
+      const seenElements = new Set<number>();
+
+      for (const item of subBatch) {
+        let valid = verdictByOrigIdx.get(item.origIdx);
+        if (valid === undefined) {
+          const verdict = this.revalidateLiveItem(ctx, item.origIdx);
+          valid = verdict === 'valid';
+          if (verdict === 'rescheduled') {
+            didRescheduleAfterAwait = true;
+          }
+          if (!valid) {
+            blockStates.delete(item.origIdx);
+            const invalidEl = ctx.batch[item.origIdx];
+            if (invalidEl) {
+              this.splitRepairStateByElement.delete(invalidEl);
+            }
+          }
+          verdictByOrigIdx.set(item.origIdx, valid);
+        }
+        if (valid) {
+          survivingSubBatch.push(item);
+          if (!seenElements.has(item.origIdx)) {
+            seenElements.add(item.origIdx);
+            survivingElements.push(ctx.batch[item.origIdx]);
+          }
+        }
+      }
+
+      if (survivingSubBatch.length === 0) {
+        continue;
+      }
+
+      if (
+        didRescheduleAfterAwait &&
+        state.pendingSet.size > 0 &&
+        state.activeBatches < config.maxConcurrent
+      ) {
+        didRescheduleAfterAwait = false;
+        onDrainQueue();
+        if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
+      }
+
+      const subTexts = survivingSubBatch.map((w) => w.text);
+      const subLegacyTexts = survivingSubBatch.map((w) => w.legacyText);
+      const freshContextBefore = this.buildLiveContextBefore(survivingElements, subTexts);
+      const subOptions = this.buildLiveCallOptions(ctx, freshContextBefore, subLegacyTexts);
+
+      let providerResult: Awaited<ReturnType<BatchExecutor['invokeProvider']>>;
+      try {
+        providerResult = await this.invokeProvider(
+          ctx,
+          subTexts,
+          (...progressArgs) => {
+            const [subIdx, text, done, progressMarkupFormat, progressMeta] = progressArgs;
+            if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
+            const item = survivingSubBatch[subIdx];
+            if (!item) return;
+            const blockState = blockStates.get(item.origIdx);
+            if (!blockState) return;
+
+            const resolvedFormat = resolveProgressMarkupFormat(
+              progressArgs.length,
+              progressMarkupFormat,
+            );
+
+            if (!blockState.isSplit) {
+              if (done) {
+                const isProvisional = Boolean(
+                  progressMeta?.provisional || progressMeta?.acceptanceTier === 'provisional',
+                );
+                blockState.results[0] = text.trim();
+                blockState.formats[0] = resolvedFormat;
+                blockState.metas[0] = progressMeta;
+                if (!isProvisional && !blockState.done[0]) {
+                  blockState.done[0] = true;
+                  blockState.doneCount = 1;
+                }
+                if (
+                  this.finalizeBlock(ctx, item.origIdx, text, resolvedFormat, {
+                    meta: progressMeta,
+                  })
+                ) {
+                  emitRestoreState();
+                }
+              } else {
+                this.renderStreamingBlock(ctx, item.origIdx, text, resolvedFormat === 'v1-hl');
+              }
+              return;
+            }
+
+            if (!done) {
+              blockState.results[item.chunkIdx] = text;
+              blockState.formats[item.chunkIdx] = resolvedFormat;
+              if (this.applyLiveSplitBlockState(ctx, blockState)) {
+                emitRestoreState();
+              }
+              return;
+            }
+
+            const isProvisional = Boolean(
+              progressMeta?.provisional || progressMeta?.acceptanceTier === 'provisional',
+            );
+            const trimmed = text.trim();
+            blockState.results[item.chunkIdx] = trimmed;
+            blockState.formats[item.chunkIdx] = resolvedFormat;
+            blockState.metas[item.chunkIdx] = progressMeta;
+            if (!isProvisional) {
+              const chunkDecision =
+                trimmed.length > 0
+                  ? resolveAcceptanceDecision({
+                      sourceText: blockState.chunks[item.chunkIdx],
+                      trimmedText: trimmed,
+                      resolvedFormat,
+                      effectiveStyle: ctx.effectiveStyle,
+                      isCacheOnlyLookup: false,
+                      meta: progressMeta,
+                    })
+                  : null;
+              blockState.accepted[item.chunkIdx] = Boolean(
+                chunkDecision && chunkDecision.tier === 'accepted',
+              );
+              if (!blockState.done[item.chunkIdx]) {
+                blockState.done[item.chunkIdx] = true;
+                blockState.doneCount += 1;
+              }
+            } else {
+              blockState.accepted[item.chunkIdx] = false;
+            }
+            if (this.applyLiveSplitBlockState(ctx, blockState, isDemotionMeta(progressMeta))) {
+              emitRestoreState();
+            }
+          },
+          subOptions,
+        );
+      } catch (err) {
+        persistPartialSplitRepairStates();
+        throw err;
+      }
+
+      if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
+
+      const {
+        translations,
+        markupFormats: subMarkupFormats,
+        acceptanceTiers: subAcceptanceTiers,
+        qualityStatuses: subQualityStatuses,
+        effectiveStyles: subEffectiveStyles,
+      } = providerResult;
+
+      const touchedSplitStates = new Set<SplitBlockState>();
+      const demotedSplitStates = new Set<SplitBlockState>();
+      let subRestoreChanged = false;
+
+      survivingSubBatch.forEach((item, subIdx) => {
+        const blockState = blockStates.get(item.origIdx);
+        const doneMeta = buildDoneMeta(
+          subAcceptanceTiers?.[subIdx],
+          subQualityStatuses?.[subIdx],
+          subEffectiveStyles?.[subIdx],
+          ctx.effectiveStyle,
+        );
+        const demoteDone = isDemotionMeta(doneMeta);
+        if (!blockState || (blockState.done[item.chunkIdx] && !demoteDone)) return;
+        const resolvedFormat = resolveArrayMarkupFormat(subMarkupFormats, subIdx);
+        const translated = (translations[subIdx] ?? '').trim();
+        blockState.results[item.chunkIdx] = translated;
+        blockState.formats[item.chunkIdx] = resolvedFormat;
+        blockState.metas[item.chunkIdx] = doneMeta;
+        if (!blockState.done[item.chunkIdx]) {
+          blockState.done[item.chunkIdx] = true;
+          blockState.doneCount += 1;
+        }
+
+        if (!blockState.isSplit) {
+          if (
+            this.finalizeBlock(ctx, item.origIdx, translated, resolvedFormat, {
+              meta: doneMeta,
+              fromDone: true,
+            })
+          ) {
+            subRestoreChanged = true;
+          }
+          const el = ctx.batch[item.origIdx];
+          if (el) {
+            state.inFlightSet.delete(el);
+          }
+        } else {
+          const chunkDecision =
+            translated.length > 0
+              ? resolveAcceptanceDecision({
+                  sourceText: blockState.chunks[item.chunkIdx],
+                  trimmedText: translated,
+                  resolvedFormat,
+                  effectiveStyle: ctx.effectiveStyle,
+                  isCacheOnlyLookup: false,
+                  meta: doneMeta,
+                })
+              : null;
+          blockState.accepted[item.chunkIdx] = Boolean(
+            chunkDecision && chunkDecision.tier === 'accepted',
+          );
+          if (demoteDone) {
+            demotedSplitStates.add(blockState);
+          }
+          touchedSplitStates.add(blockState);
+        }
+      });
+
+      for (const blockState of touchedSplitStates) {
+        if (
+          this.applyLiveSplitBlockState(
+            ctx,
+            blockState,
+            demotedSplitStates.has(blockState),
+          )
+        ) {
+          subRestoreChanged = true;
+        }
+      }
+      if (subRestoreChanged) {
+        emitRestoreState();
+      }
+    }
+  }
+
+  private async runLiveSplitBatch(ctx: BatchRunContext): Promise<void> {
     if (!ctx.isBypass) {
       const longCacheIndices: number[] = [];
       for (let i = 0; i < ctx.batch.length; i += 1) {
@@ -987,135 +1764,128 @@ export class BatchExecutor {
       }
     }
 
-    const subBatches = packBoundedSubBatches(workItems);
-    for (let subBatchIdx = 0; subBatchIdx < subBatches.length; subBatchIdx += 1) {
-      if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
-      const subBatch = subBatches[subBatchIdx];
-      const verdictByOrigIdx = new Map<number, boolean>();
-      const survivingSubBatch: WorkChunkItem[] = [];
-      const survivingElements: HTMLElement[] = [];
-      const seenElements = new Set<number>();
+    await this.executeLiveChunkSubBatches(ctx, blockStates, workItems, didRescheduleAfterAwait);
+  }
 
-      for (const item of subBatch) {
-        let valid = verdictByOrigIdx.get(item.origIdx);
-        if (valid === undefined) {
-          const verdict = this.revalidateLiveItem(ctx, item.origIdx);
-          valid = verdict === 'valid';
-          if (verdict === 'rescheduled') {
-            didRescheduleAfterAwait = true;
-          }
-          if (!valid) {
-            blockStates.delete(item.origIdx);
-          }
-          verdictByOrigIdx.set(item.origIdx, valid);
-        }
-        if (valid) {
-          survivingSubBatch.push(item);
-          if (!seenElements.has(item.origIdx)) {
-            seenElements.add(item.origIdx);
-            survivingElements.push(ctx.batch[item.origIdx]);
-          }
-        }
-      }
+  private async runSplitFragmentRepair(
+    el: HTMLElement,
+    liveSnap: SourceSnapshot,
+    repairState: SplitRepairState,
+  ): Promise<void> {
+    const ctx = this.createBatchRunContext(
+      [el],
+      [liveSnap.formattedText],
+      [liveSnap.legacyIdentity],
+      [liveSnap.revision],
+      { bypassCache: true },
+    );
 
-      if (survivingSubBatch.length === 0) {
-        continue;
-      }
+    const blockState: SplitBlockState = {
+      origIdx: 0,
+      chunks: [...repairState.chunks],
+      results: repairState.chunks.map((_, i) => repairState.acceptedResults[i] ?? ''),
+      done: repairState.acceptedResults.map((r) => r !== null),
+      formats: [...repairState.acceptedFormats],
+      metas: repairState.acceptedResults.map((r) =>
+        r !== null ? ({ acceptanceTier: 'accepted' } satisfies BatchProgressEventMeta) : undefined,
+      ),
+      accepted: repairState.acceptedResults.map((r) => r !== null),
+      doneCount: repairState.acceptedResults.filter((r) => r !== null).length,
+      isSplit: true,
+    };
 
-      if (
-        didRescheduleAfterAwait &&
-        state.pendingSet.size > 0 &&
-        state.activeBatches < config.maxConcurrent
-      ) {
-        didRescheduleAfterAwait = false;
-        onDrainQueue();
-        if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
-      }
-
-      const subTexts = survivingSubBatch.map((w) => w.text);
-      const subLegacyTexts = survivingSubBatch.map((w) => w.legacyText);
-      const freshContextBefore = this.buildLiveContextBefore(survivingElements, subTexts);
-      const subOptions = this.buildLiveCallOptions(ctx, freshContextBefore, subLegacyTexts);
-
-      const { translations, markupFormats: subMarkupFormats } = await this.invokeProvider(
-        ctx,
-        subTexts,
-        (...progressArgs) => {
-          const [subIdx, text, done, progressMarkupFormat] = progressArgs;
-          if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
-          const item = survivingSubBatch[subIdx];
-          if (!item) return;
-          const blockState = blockStates.get(item.origIdx);
-          if (!blockState) return;
-
-          const resolvedFormat = resolveProgressMarkupFormat(
-            progressArgs.length,
-            progressMarkupFormat,
-          );
-
-          if (!blockState.isSplit) {
-            if (done) {
-              blockState.results[0] = text.trim();
-              blockState.formats[0] = resolvedFormat;
-              if (!blockState.done[0]) {
-                blockState.done[0] = true;
-                blockState.doneCount = 1;
-              }
-              if (this.finalizeBlock(ctx, item.origIdx, text, resolvedFormat)) {
-                emitRestoreState();
-              }
-            } else {
-              this.renderStreamingBlock(ctx, item.origIdx, text, resolvedFormat === 'v1-hl');
-            }
-            return;
-          }
-
-          blockState.results[item.chunkIdx] = done ? text.trim() : text;
-          blockState.formats[item.chunkIdx] = resolvedFormat;
-          if (done && !blockState.done[item.chunkIdx]) {
-            blockState.done[item.chunkIdx] = true;
-            blockState.doneCount += 1;
-          }
-          if (this.applyLiveSplitBlockState(ctx, blockState)) {
-            emitRestoreState();
-          }
-        },
-        subOptions,
-      );
-
-      if (!this.isSessionActive(ctx.gen, ctx.signal)) return;
-
-      const touchedSplitStates = new Set<SplitBlockState>();
-      let subRestoreChanged = false;
-
-      survivingSubBatch.forEach((item, subIdx) => {
-        const blockState = blockStates.get(item.origIdx);
-        if (!blockState || blockState.done[item.chunkIdx]) return;
-        const resolvedFormat = resolveArrayMarkupFormat(subMarkupFormats, subIdx);
-        const translated = translations[subIdx] ?? '';
-        blockState.results[item.chunkIdx] = translated.trim();
-        blockState.formats[item.chunkIdx] = resolvedFormat;
-        blockState.done[item.chunkIdx] = true;
-        blockState.doneCount += 1;
-
-        if (!blockState.isSplit) {
-          if (this.finalizeBlock(ctx, item.origIdx, translated, resolvedFormat)) {
-            subRestoreChanged = true;
-          }
-        } else {
-          touchedSplitStates.add(blockState);
-        }
-      });
-
-      for (const blockState of touchedSplitStates) {
-        if (this.applyLiveSplitBlockState(ctx, blockState)) {
-          subRestoreChanged = true;
-        }
-      }
-      if (subRestoreChanged) {
-        emitRestoreState();
+    const workItems: WorkChunkItem[] = [];
+    for (let chunkIdx = 0; chunkIdx < repairState.chunks.length; chunkIdx += 1) {
+      if (repairState.acceptedResults[chunkIdx] === null) {
+        workItems.push({ origIdx: 0, chunkIdx, text: repairState.chunks[chunkIdx] });
       }
     }
+
+    await this.runManagedBatchContext(ctx, async () => {
+      await this.executeLiveChunkSubBatches(ctx, new Map([[0, blockState]]), workItems);
+    });
+  }
+
+  retryBlock(el: HTMLElement): void {
+    const { state, config, memoryCache, renderer } = this.deps;
+    if (!this.isEnabled() || !state.controller || !el.isConnected) return;
+
+    if (!isEligibleReadableElement(el)) {
+      const restoreChanged = this.deps.onTeardownIneligible
+        ? this.deps.onTeardownIneligible(el)
+        : teardownTrackedElement(state, renderer, el, this.deps.onUnobserveElement);
+      this.splitRepairStateByElement.delete(el);
+      if (restoreChanged && state.restoreCacheOnly) {
+        this.deps.emitRestoreState();
+      }
+      return;
+    }
+
+    const liveUrl = normalizePageUrl(config.getPageUrl());
+    if (state.sessionPageUrl && liveUrl && liveUrl !== state.sessionPageUrl) {
+      this.deps.onNavigationMismatch();
+      return;
+    }
+
+    if (state.inFlightSet.has(el)) return;
+
+    const liveSnap = getElementSourceSnapshot(el, state.sessionTranslationStyle);
+    if (!liveSnap.formattedText || !isTranslatableElementText(el, liveSnap.formattedText)) {
+      const restoreChanged = this.deps.onTeardownIneligible
+        ? this.deps.onTeardownIneligible(el)
+        : teardownTrackedElement(state, renderer, el, this.deps.onUnobserveElement);
+      this.splitRepairStateByElement.delete(el);
+      if (restoreChanged && state.restoreCacheOnly) {
+        this.deps.emitRestoreState();
+      }
+      return;
+    }
+
+    this.deps.onRescheduleChanged?.(el);
+    state.pendingSet.delete(el);
+    setTrackedSource(state, el, liveSnap.formattedText, liveSnap.revision);
+    memoryCache.delete(
+      liveSnap.formattedText,
+      liveSnap.legacyIdentity,
+      state.sessionTranslationStyle,
+    );
+
+    const repairState = this.splitRepairStateByElement.get(el);
+    if (
+      repairState &&
+      repairState.revision === liveSnap.revision &&
+      repairState.acceptedResults.some((r) => r !== null) &&
+      repairState.acceptedResults.some((r) => r === null)
+    ) {
+      state.inFlightSet.add(el);
+      renderer.renderTranslation(
+        el,
+        TRANSLATING_PLACEHOLDER,
+        { loading: true, streaming: false, isError: false },
+        state.mode,
+      );
+      void this.runSplitFragmentRepair(el, liveSnap, repairState);
+      return;
+    }
+
+    this.splitRepairStateByElement.delete(el);
+    renderer.renderTranslation(
+      el,
+      TRANSLATING_PLACEHOLDER,
+      { loading: true, streaming: false, isError: false },
+      state.mode,
+    );
+
+    if (state.restoreCacheOnly || state.activeBatches < config.maxConcurrent) {
+      state.bypassElements.delete(el);
+      state.inFlightSet.add(el);
+      void this.runBatch([el], { bypassCache: true });
+      return;
+    }
+
+    state.bypassElements.add(el);
+    state.pendingSet.add(el);
+    this.deps.onDrainQueue();
   }
 
   private recheckAfterBatch(ctx: BatchRunContext): void {
@@ -1127,6 +1897,7 @@ export class BatchExecutor {
       const el = ctx.batch[i];
       if (state.inFlightSet.has(el) || state.pendingSet.has(el)) continue;
       if (!isEligibleReadableElement(el)) {
+        this.splitRepairStateByElement.delete(el);
         renderer.removeBlockAndResetSource(el);
         clearTrackedSource(state, el);
         onUnobserveElement(el);
@@ -1143,6 +1914,7 @@ export class BatchExecutor {
       } = getElementSourceSnapshot(el, state.sessionTranslationStyle);
       if (!latestText || !isTranslatableElementText(el, latestText)) {
         // Remove stuck loading placeholder and clear tracking + observedSet so identical text can recover (A -> empty -> A)
+        this.splitRepairStateByElement.delete(el);
         renderer.removeBlockAndResetSource(el);
         clearTrackedSource(state, el);
         onUnobserveElement(el);
@@ -1155,6 +1927,7 @@ export class BatchExecutor {
       if (latestRevision === state.renderedRevisionByElement.get(el)) continue;
       if (latestRevision === ctx.batchRevisions[i]) continue;
 
+      this.splitRepairStateByElement.delete(el);
       const cachedLatest = memoryCache.get(
         latestText,
         latestLegacy,
@@ -1174,6 +1947,9 @@ export class BatchExecutor {
             streaming: false,
             isError: false,
             enableHighlights: cachedLatest.markupFormat === 'v1-hl',
+            acceptanceTier: cachedLatest.acceptanceTier,
+            qualityStatus: cachedLatest.qualityStatus,
+            conciseFallback: cachedLatest.conciseFallback,
           },
           state.mode,
         );
@@ -1200,34 +1976,20 @@ export class BatchExecutor {
     }
   }
 
-  async runBatch(
+  private createBatchRunContext(
     batch: HTMLElement[],
+    texts: string[],
+    legacyIdentities: Array<string | undefined>,
+    batchRevisions: string[],
     batchOpts: { cacheOnly?: boolean; bypassCache?: boolean },
-  ): Promise<void> {
-    const { state, config, memoryCache, renderer, emitRestoreState } = this.deps;
-    if (!this.isEnabled() || !state.controller) return;
+  ): BatchRunContext {
+    const { state, config, memoryCache } = this.deps;
     const liveUrl = normalizePageUrl(config.getPageUrl());
-    if (state.sessionPageUrl && liveUrl && liveUrl !== state.sessionPageUrl) {
-      this.deps.onNavigationMismatch();
-      return;
-    }
-
     const gen = state.sessionGeneration;
     const batchCacheGen = memoryCache.getGeneration();
-    const signal = state.controller.signal;
+    const signal = state.controller!.signal;
     const capturedPageUrl = state.sessionPageUrl || liveUrl;
     const capturedTitle = (document.title || '').slice(0, MAX_PAGE_TITLE_CHARS);
-    const texts = batch.map((el) => extractFormattedSourceText(el));
-    const legacyIdentities = batch.map((el, i) =>
-      getLegacySourceIdentity(el, texts[i], state.sessionTranslationStyle),
-    );
-    const batchRevisions = batch.map((_, i) =>
-      makeSourceRevisionKey(texts[i], legacyIdentities[i]),
-    );
-    batch.forEach((el, i) => {
-      setTrackedSource(state, el, texts[i], batchRevisions[i]);
-    });
-
     const isCacheOnly = Boolean(batchOpts.cacheOnly);
     const isBypass = Boolean(batchOpts.bypassCache);
     const forcedIntent = isBypass ? state.forcedRetranslateIntent : null;
@@ -1253,7 +2015,7 @@ export class BatchExecutor {
         : {}),
     };
 
-    const ctx: BatchRunContext = {
+    return {
       batch,
       texts,
       legacyIdentities,
@@ -1273,29 +2035,19 @@ export class BatchExecutor {
       requestOptions,
       hadError: false,
     };
+  }
+
+  private async runManagedBatchContext(
+    ctx: BatchRunContext,
+    executeFn: () => Promise<void>,
+  ): Promise<void> {
+    const { state, renderer, emitRestoreState } = this.deps;
+    const { gen, signal, batch, batchRevisions, isCacheOnly } = ctx;
 
     state.activeBatches += 1;
 
     try {
-      const totalBatchChars = texts.reduce((sum, t) => sum + t.length, 0);
-      const splitTarget = Math.min(LONG_BLOCK_SPLIT_TARGET, MAX_BATCH_ITEM_CHARS);
-      const hasLongBlock = texts.some(
-        (t) => t.length > splitTarget || t.length > MAX_BATCH_ITEM_CHARS,
-      );
-      const hasOversizedCacheBlock = texts.some((t) => t.length > MAX_CACHE_LOOKUP_ITEM_CHARS);
-      const exceedsLiveLimits =
-        !isCacheOnly &&
-        (hasLongBlock || texts.length > MAX_BATCH_TEXTS || totalBatchChars > MAX_BATCH_TOTAL_CHARS);
-      const needsStructuredCacheLookup =
-        isCacheOnly && (hasLongBlock || hasOversizedCacheBlock || texts.length > MAX_BATCH_TEXTS);
-
-      if (!exceedsLiveLimits && !needsStructuredCacheLookup) {
-        await this.runDirectBatch(ctx);
-      } else if (needsStructuredCacheLookup) {
-        await this.runStructuredCacheLookup(ctx, splitTarget);
-      } else {
-        await this.runLiveSplitBatch(ctx);
-      }
+      await executeFn();
     } catch (err) {
       if (!this.isSessionActive(gen, signal)) return;
       ctx.hadError = true;
@@ -1313,7 +2065,16 @@ export class BatchExecutor {
           renderer.renderTranslation(
             el,
             `翻译暂不可用：${msg}`,
-            { loading: false, streaming: false, isError: true, enableHighlights: false },
+            {
+              loading: false,
+              streaming: false,
+              isError: true,
+              enableHighlights: false,
+              acceptanceTier: 'failed',
+              qualityStatus: 'failed',
+              retryable: true,
+              onRetry: () => this.retryBlock(el),
+            },
             state.mode,
           );
         }
@@ -1333,5 +2094,60 @@ export class BatchExecutor {
         }
       }
     }
+  }
+
+  async runBatch(
+    batch: HTMLElement[],
+    batchOpts: { cacheOnly?: boolean; bypassCache?: boolean },
+  ): Promise<void> {
+    const { state, config } = this.deps;
+    if (!this.isEnabled() || !state.controller) return;
+    const liveUrl = normalizePageUrl(config.getPageUrl());
+    if (state.sessionPageUrl && liveUrl && liveUrl !== state.sessionPageUrl) {
+      this.deps.onNavigationMismatch();
+      return;
+    }
+
+    const texts = batch.map((el) => extractFormattedSourceText(el));
+    const legacyIdentities = batch.map((el, i) =>
+      getLegacySourceIdentity(el, texts[i], state.sessionTranslationStyle),
+    );
+    const batchRevisions = batch.map((_, i) =>
+      makeSourceRevisionKey(texts[i], legacyIdentities[i]),
+    );
+    batch.forEach((el, i) => {
+      setTrackedSource(state, el, texts[i], batchRevisions[i]);
+    });
+
+    const ctx = this.createBatchRunContext(
+      batch,
+      texts,
+      legacyIdentities,
+      batchRevisions,
+      batchOpts,
+    );
+
+    await this.runManagedBatchContext(ctx, async () => {
+      const totalBatchChars = texts.reduce((sum, t) => sum + t.length, 0);
+      const splitTarget = Math.min(LONG_BLOCK_SPLIT_TARGET, MAX_BATCH_ITEM_CHARS);
+      const hasLongBlock = texts.some(
+        (t) => t.length > splitTarget || t.length > MAX_BATCH_ITEM_CHARS,
+      );
+      const hasOversizedCacheBlock = texts.some((t) => t.length > MAX_CACHE_LOOKUP_ITEM_CHARS);
+      const exceedsLiveLimits =
+        !ctx.isCacheOnly &&
+        (hasLongBlock || texts.length > MAX_BATCH_TEXTS || totalBatchChars > MAX_BATCH_TOTAL_CHARS);
+      const needsStructuredCacheLookup =
+        ctx.isCacheOnly &&
+        (hasLongBlock || hasOversizedCacheBlock || texts.length > MAX_BATCH_TEXTS);
+
+      if (!exceedsLiveLimits && !needsStructuredCacheLookup) {
+        await this.runDirectBatch(ctx);
+      } else if (needsStructuredCacheLookup) {
+        await this.runStructuredCacheLookup(ctx, splitTarget);
+      } else {
+        await this.runLiveSplitBatch(ctx);
+      }
+    });
   }
 }

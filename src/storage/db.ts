@@ -13,7 +13,11 @@ import {
 } from '../shared/types/learning';
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { ReviewLog, SentenceEntry, WordEntry } from '../shared/types/models';
-import type { TranslationMarkupFormat, TranslationStyle } from '../shared/types/settings';
+import type {
+  ResolvedTranslationIdentity,
+  TranslationMarkupFormat,
+  TranslationStyle,
+} from '../shared/types/settings';
 import type { PricingStatus } from '../shared/types/pricing';
 import type { UsageKindTotals, UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
 import { normalizePageUrl } from '../shared/utils/url';
@@ -29,11 +33,19 @@ export interface TranslationCacheEntry {
   key: string;
   model: string;
   providerFingerprint?: string;
+  effectiveStyle?: TranslationStyle;
+  baseProviderFingerprint?: string;
+  glossarySig?: string;
   sourceText: string;
   translation: string;
   markupFormat?: TranslationMarkupFormat;
   createdAt: number;
   lastUsedAt: number;
+}
+
+export interface ResolvedBucketEntry extends ResolvedTranslationIdentity {
+  key: string;
+  markupFormat?: TranslationMarkupFormat;
 }
 
 export interface CacheMetaRecord {
@@ -46,6 +58,8 @@ export interface CacheMetaRecord {
   evictedClearedStyleEpochWatermark?: number;
   activeProfileFingerprint?: string;
   activeProfileGeneration?: number;
+  activeProviderConfigGeneration?: number;
+  activePreferenceGeneration?: number;
 }
 
 export interface StyleCacheBucket {
@@ -53,6 +67,7 @@ export interface StyleCacheBucket {
   cachedKeys: string[];
   pageOverrides: Record<string, string>;
   overrideMarkupFormats?: Record<string, TranslationMarkupFormat>;
+  resolvedEntries?: Record<string, ResolvedBucketEntry>;
   updatedAt: number;
 }
 

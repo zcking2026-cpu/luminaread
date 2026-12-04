@@ -43,6 +43,12 @@ export type TranslationStyle = 'standard' | 'concise';
 export type TranslationMarkupFormat = 'v1-hl';
 export type UnpricedBudgetPolicy = 'allow_with_token_limit' | 'block_when_usd_cap_set';
 
+export interface ResolvedTranslationIdentity {
+  effectiveStyle: TranslationStyle;
+  providerFingerprint: string;
+  glossarySig: string;
+}
+
 export interface CostBudgetConfig {
   enabled: boolean;
   dailyLimitUsd: number | null;
@@ -81,6 +87,8 @@ export interface Settings {
   translationStyle: TranslationStyle;
   highlightKeyPoints: boolean;
   profileGeneration: number;
+  providerConfigGeneration?: number;
+  preferenceGeneration?: number;
   showFloatingDock: boolean;
   hiddenDockDomains: string[];
   floatingDockTopRatio: number;
@@ -102,6 +110,8 @@ export interface PublicSettings {
   translationStyle: TranslationStyle;
   highlightKeyPoints: boolean;
   profileGeneration: number;
+  providerConfigGeneration?: number;
+  preferenceGeneration?: number;
   showFloatingDock: boolean;
   hiddenDockDomains: string[];
   floatingDockTopRatio: number;
@@ -121,6 +131,8 @@ export interface AdminSettingsView extends PublicSettings {
 export interface ContentPublicSettings {
   settingsSyncVersion: number;
   profileGeneration: number;
+  providerConfigGeneration?: number;
+  preferenceGeneration?: number;
   activeProviderFingerprint: string;
   activeModelLabel: string;
   autoSaveLookups: boolean;
@@ -292,6 +304,8 @@ export const DEFAULT_SETTINGS: Settings = {
   translationStyle: 'standard',
   highlightKeyPoints: true,
   profileGeneration: 0,
+  providerConfigGeneration: 0,
+  preferenceGeneration: 0,
   showFloatingDock: true,
   hiddenDockDomains: [],
   floatingDockTopRatio: 0.72,
@@ -323,6 +337,8 @@ export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
   translationStyle: 'standard',
   highlightKeyPoints: true,
   profileGeneration: 0,
+  providerConfigGeneration: 0,
+  preferenceGeneration: 0,
   showFloatingDock: true,
   hiddenDockDomains: [],
   floatingDockTopRatio: 0.72,

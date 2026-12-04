@@ -87,6 +87,7 @@ export function renderInlineHighlightedText(
 export interface DomRendererOptions {
   style: BilingualStyle;
   highlightKeyPoints: boolean;
+  requireTrustedRetryEvents?: boolean;
   onFinalizedRender?: (text: string) => void;
   onBlockRemoved?: (sourceEl: HTMLElement) => void;
 }
@@ -99,12 +100,14 @@ export class DomRenderer {
   private readonly injectedBySource = new Map<HTMLElement, HTMLElement>();
   private style: BilingualStyle;
   private highlightKeyPoints: boolean;
+  private readonly requireTrustedRetryEvents: boolean;
   private readonly onFinalizedRender?: (text: string) => void;
   private readonly onBlockRemoved?: (sourceEl: HTMLElement) => void;
 
   constructor(options: DomRendererOptions) {
     this.style = options.style;
     this.highlightKeyPoints = options.highlightKeyPoints;
+    this.requireTrustedRetryEvents = options.requireTrustedRetryEvents ?? true;
     this.onFinalizedRender = options.onFinalizedRender;
     this.onBlockRemoved = options.onBlockRemoved;
   }
@@ -144,12 +147,20 @@ export class DomRenderer {
     const isLoading = block.dataset.lrLoading === 'true';
     const isStreaming = block.dataset.lrStreaming === 'true';
     const isError = block.dataset.lrError === 'true';
+    const isProvisional =
+      block.dataset.lrProvisional === 'true' ||
+      block.dataset.lrAcceptanceTier === 'provisional';
+    const isBlockedTier =
+      block.dataset.lrAcceptanceTier === 'failed' ||
+      block.dataset.lrAcceptanceTier === 'legacy_flagged';
     const isNested = block.parentElement === sourceEl;
     const effectiveMode: 'bilingual' | 'chinese' =
       mode === 'chinese' &&
       !isLoading &&
       !isStreaming &&
       !isError &&
+      !isProvisional &&
+      !isBlockedTier &&
       !(hasEmbeddedMedia(sourceEl) && !isNested) &&
       !hasOperableInlineControl(sourceEl)
         ? 'chinese'
@@ -223,6 +234,62 @@ export class DomRenderer {
     }
   }
 
+  private createRetryButton(label: string, onRetry: (ev: MouseEvent) => void): HTMLButtonElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'lr-block-retry-btn';
+    btn.dataset.lrAction = 'retry-block';
+    btn.textContent = label;
+    btn.addEventListener('click', (ev: MouseEvent) => {
+      if (this.requireTrustedRetryEvents && !ev.isTrusted) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      onRetry(ev);
+    });
+    return btn;
+  }
+
+  private appendBlockActions(block: HTMLElement, state: RenderTranslationState): void {
+    if (state.loading || state.streaming) return;
+
+    if (state.isError) {
+      if (!state.onRetry) return;
+      const actions = document.createElement('span');
+      actions.className = 'lr-block-actions';
+      actions.appendChild(this.createRetryButton('重试此段', state.onRetry));
+      block.appendChild(actions);
+      return;
+    }
+
+    const isLegacyFlagged = state.acceptanceTier === 'legacy_flagged';
+    const isAmbiguous =
+      state.provisional === true ||
+      state.acceptanceTier === 'provisional' ||
+      state.qualityStatus === 'potential_ambiguity';
+
+    if (!isLegacyFlagged && !isAmbiguous) return;
+
+    const actions = document.createElement('span');
+    actions.className = 'lr-block-actions';
+    const badge = document.createElement('span');
+    badge.className = 'lr-quality-badge';
+    if (isLegacyFlagged) {
+      badge.dataset.lrBadge = 'legacy_flagged';
+      badge.textContent = '历史译文待复核';
+    } else {
+      badge.dataset.lrBadge =
+        state.acceptanceTier === 'provisional' ? 'provisional' : 'potential_ambiguity';
+      badge.textContent = '对齐待确认';
+    }
+    actions.appendChild(badge);
+    if (state.onRetry) {
+      actions.appendChild(this.createRetryButton('重译此段', state.onRetry));
+    }
+    block.appendChild(actions);
+  }
+
   renderTranslation(
     sourceEl: HTMLElement,
     text: string,
@@ -266,11 +333,40 @@ export class DomRenderer {
     block.dataset.lrLoading = state.loading ? 'true' : 'false';
     block.dataset.lrStreaming = state.streaming ? 'true' : 'false';
     block.dataset.lrError = state.isError ? 'true' : 'false';
+    if (state.provisional) {
+      block.dataset.lrProvisional = 'true';
+    } else {
+      delete block.dataset.lrProvisional;
+    }
+    if (state.acceptanceTier) {
+      block.dataset.lrAcceptanceTier = state.acceptanceTier;
+    } else {
+      delete block.dataset.lrAcceptanceTier;
+    }
+    if (state.qualityStatus) {
+      block.dataset.lrQualityStatus = state.qualityStatus;
+    } else {
+      delete block.dataset.lrQualityStatus;
+    }
+    if (state.conciseFallback) {
+      block.dataset.lrConciseFallback = 'true';
+    } else {
+      delete block.dataset.lrConciseFallback;
+    }
     renderInlineHighlightedText(block, text, {
       enableHighlights: state.enableHighlights ?? true,
       streaming: state.streaming,
     });
-    if (!state.loading && !state.streaming && !state.isError) {
+    this.appendBlockActions(block, state);
+    const canSeedGlossary =
+      !state.loading &&
+      !state.streaming &&
+      !state.isError &&
+      !state.provisional &&
+      state.acceptanceTier !== 'provisional' &&
+      state.acceptanceTier !== 'failed' &&
+      state.acceptanceTier !== 'legacy_flagged';
+    if (canSeedGlossary) {
       this.onFinalizedRender?.(text);
     }
     this.applyModeToBlock(sourceEl, block, mode);

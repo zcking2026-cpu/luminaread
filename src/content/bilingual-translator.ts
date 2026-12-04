@@ -61,6 +61,7 @@ export class BilingualTranslator {
     this.renderer = new DomRenderer({
       style: this.state.style,
       highlightKeyPoints: this.state.highlightKeyPoints,
+      requireTrustedRetryEvents: options.requireTrustedRetryEvents,
       onFinalizedRender: (text) => {
         this.memoryCache.recordGlossaryTerms(text);
       },
@@ -223,6 +224,10 @@ export class BilingualTranslator {
         block.dataset.lrLoading === 'false' &&
         block.dataset.lrStreaming === 'false' &&
         block.dataset.lrError === 'false' &&
+        block.dataset.lrProvisional !== 'true' &&
+        block.dataset.lrAcceptanceTier !== 'provisional' &&
+        block.dataset.lrAcceptanceTier !== 'legacy_flagged' &&
+        block.dataset.lrAcceptanceTier !== 'failed' &&
         Boolean(currentSnapshot.formattedText) &&
         currentSnapshot.revision === renderedRevision;
       if (!isFinalized) {
@@ -268,6 +273,10 @@ export class BilingualTranslator {
 
   clearMemoryCache(): void {
     this.memoryCache.clear();
+  }
+
+  retryElement(el: HTMLElement): void {
+    this.batchExecutor.retryBlock(el);
   }
 
   resetForNavigation(): void {
@@ -317,6 +326,7 @@ export class BilingualTranslator {
     this.state.renderedRevisionByElement = new WeakMap<HTMLElement, string>();
     this.state.bypassElements = new WeakSet<HTMLElement>();
     this.state.activeBatches = 0;
+    this.batchExecutor.resetRepairState();
     this.renderer.cleanupAll();
   }
 }

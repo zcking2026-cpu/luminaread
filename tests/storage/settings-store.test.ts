@@ -1,15 +1,23 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { PUBLIC_SETTINGS_STORAGE_KEY } from '../../src/shared/types/settings';
 import { validateRuntimeRequest } from '../../src/shared/validation/runtime-schemas';
+import { resetDbForTest } from '../../src/storage/db';
+import {
+  getCacheEpochSnapshot,
+  reconcileActiveProfileMetaLocked,
+} from '../../src/storage/page-state-repo';
 import {
   loadPublicSettings,
   loadSettings,
+  projectContentSettings,
   resetSettingsStoreForTest,
   resolveRuntimeProviderConfig,
+  savePublicSettings,
   saveSettings,
   setDockDomainHidden,
   setFloatingDockTopRatio,
   setShowFloatingDock,
+  setTranslationStyle,
 } from '../../src/storage/settings-store';
 
 describe('settings-store defaults, Magpie migration, sanitization, and serialized saves', () => {
@@ -321,5 +329,125 @@ describe('settings-store defaults, Magpie migration, sanitization, and serialize
 
     const loadedFull = await loadSettings();
     expect(loadedFull.customModelPricing).toEqual(detailedPricing);
+  });
+
+  it('tracks providerConfigGeneration and preferenceGeneration independently across style, provider, credential, and sanitization paths (F-007)', async () => {
+    await resetDbForTest();
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: store[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(store, obj);
+          }),
+        },
+      },
+    });
+
+    const initial = await loadPublicSettings();
+    expect(initial.providerConfigGeneration).toBe(0);
+    expect(initial.preferenceGeneration).toBe(0);
+    expect(initial.profileGeneration).toBe(0);
+
+    const initialContent = projectContentSettings(initial, 'https://example.com');
+    expect(initialContent.providerConfigGeneration).toBe(0);
+    expect(initialContent.preferenceGeneration).toBe(0);
+
+    // 1. Changing translationStyle increments preferenceGeneration (and profileGeneration) WITHOUT incrementing providerConfigGeneration
+    const concisePub = await setTranslationStyle('concise');
+    expect(concisePub.translationStyle).toBe('concise');
+    expect(concisePub.preferenceGeneration).toBe(1);
+    expect(concisePub.providerConfigGeneration).toBe(0);
+    expect(concisePub.profileGeneration).toBe(1);
+
+    // No-op style save does NOT increment any generation
+    const conciseNoop = await setTranslationStyle('concise');
+    expect(conciseNoop.preferenceGeneration).toBe(1);
+    expect(conciseNoop.providerConfigGeneration).toBe(0);
+    expect(conciseNoop.profileGeneration).toBe(1);
+
+    // Switching style back via savePublicSettings increments preferenceGeneration again, still keeping providerConfigGeneration = 0
+    const backToStd = await savePublicSettings({
+      translationStyle: 'standard',
+      preferenceGeneration: 0, // caller cannot downgrade
+      providerConfigGeneration: 99, // caller cannot forge
+    });
+    expect(backToStd.preferenceGeneration).toBe(2);
+    expect(backToStd.providerConfigGeneration).toBe(0);
+    expect(backToStd.profileGeneration).toBe(2);
+
+    // 2. Changing primaryProvider config (model / baseUrl / credentialRevision / stripOriginHeader / type)
+    //    increments providerConfigGeneration WITHOUT incrementing preferenceGeneration
+    const afterPrimaryModel = await savePublicSettings({
+      primaryProvider: { model: 'gpt-4o' },
+    });
+    expect(afterPrimaryModel.providerConfigGeneration).toBe(1);
+    expect(afterPrimaryModel.preferenceGeneration).toBe(2);
+    expect(afterPrimaryModel.profileGeneration).toBe(3);
+
+    const afterPrimaryKey = await savePublicSettings({
+      primaryApiKeyAction: { mode: 'replace', apiKey: 'sk-test-secret-1234' },
+    });
+    expect(afterPrimaryKey.providerConfigGeneration).toBe(2);
+    expect(afterPrimaryKey.preferenceGeneration).toBe(2);
+
+    // 3. Enabling fastTranslationProvider, changing primaryProvider while fast is active, and disabling fast
+    //    all increment providerConfigGeneration independently without touching preferenceGeneration
+    const afterEnableFast = await savePublicSettings({
+      fastTranslationProvider: {
+        id: 'fast',
+        name: 'Fast',
+        type: 'openai-compatible',
+        baseUrl: 'https://fast.example.com/v1',
+        model: 'fast-model',
+        stripOriginHeader: false,
+      },
+    });
+    expect(afterEnableFast.providerConfigGeneration).toBe(3);
+    expect(afterEnableFast.preferenceGeneration).toBe(2);
+    expect(afterEnableFast.profileGeneration).toBe(4);
+
+    // Changing primaryProvider while fastTranslationProvider is active bumps providerConfigGeneration even though profileGeneration stays 4!
+    const afterPrimaryWhileFast = await savePublicSettings({
+      primaryProvider: { model: 'gpt-4.1' },
+    });
+    expect(afterPrimaryWhileFast.providerConfigGeneration).toBe(4);
+    expect(afterPrimaryWhileFast.preferenceGeneration).toBe(2);
+    expect(afterPrimaryWhileFast.profileGeneration).toBe(4);
+
+    const reconciled = await reconcileActiveProfileMetaLocked();
+    expect(reconciled.activeProviderConfigGeneration).toBe(4);
+    expect(reconciled.activePreferenceGeneration).toBe(2);
+    expect(reconciled.activeProfileGeneration).toBe(4);
+
+    const snap = await getCacheEpochSnapshot('https://example.com/gen-check', 'standard');
+    expect(snap.startProviderConfigGeneration).toBe(4);
+    expect(snap.startPreferenceGeneration).toBe(2);
+
+    // Full settings + content projection carry both independent generations
+    const fullSettings = await loadSettings();
+    expect(fullSettings.providerConfigGeneration).toBe(4);
+    expect(fullSettings.preferenceGeneration).toBe(2);
+    const projectedContent = projectContentSettings(afterPrimaryWhileFast, 'https://example.com');
+    expect(projectedContent.providerConfigGeneration).toBe(4);
+    expect(projectedContent.preferenceGeneration).toBe(2);
+
+    // Disabling fastTranslationProvider (nullability change) increments providerConfigGeneration
+    const afterDisableFast = await savePublicSettings({
+      fastTranslationProvider: null,
+    });
+    expect(afterDisableFast.providerConfigGeneration).toBe(5);
+    expect(afterDisableFast.preferenceGeneration).toBe(2);
+
+    // Sanitizes corrupted negative/NaN stored generation values
+    store[PUBLIC_SETTINGS_STORAGE_KEY] = {
+      ...(store[PUBLIC_SETTINGS_STORAGE_KEY] as Record<string, unknown>),
+      providerConfigGeneration: -3,
+      preferenceGeneration: Number.NaN,
+    };
+    const sanitized = await loadPublicSettings();
+    expect(sanitized.providerConfigGeneration).toBe(0);
+    expect(sanitized.preferenceGeneration).toBe(0);
   });
 });

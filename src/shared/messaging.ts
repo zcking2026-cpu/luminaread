@@ -1,6 +1,7 @@
 import type { UsageLogEntry } from './types/usage';
 import type { TranslationMarkupFormat } from './types/settings';
 import type {
+  BatchProgressEventMeta,
   RuntimeRequest,
   RuntimeResponse,
   StreamDonePayload,
@@ -25,12 +26,14 @@ export async function sendBgMessage<T = unknown>(req: RuntimeRequest): Promise<T
 
 export interface BgStreamHandlers {
   onDelta: (prose: string) => void;
-  onBatchProgress?: (ev: {
-    index: number;
-    text: string;
-    done: boolean;
-    markupFormat?: TranslationMarkupFormat;
-  }) => void;
+  onBatchProgress?: (
+    ev: {
+      index: number;
+      text: string;
+      done: boolean;
+      markupFormat?: TranslationMarkupFormat;
+    } & BatchProgressEventMeta,
+  ) => void;
   onDone: (payload: StreamDonePayload) => void;
   onError: (err: {
     message: string;
@@ -67,6 +70,11 @@ export const openBgStream: OpenStreamFn = (req, handlers) => {
         text: ev.text,
         done: ev.done,
         markupFormat: ev.markupFormat,
+        ...(ev.provisional !== undefined ? { provisional: ev.provisional } : {}),
+        ...(ev.acceptanceTier !== undefined ? { acceptanceTier: ev.acceptanceTier } : {}),
+        ...(ev.qualityStatus !== undefined ? { qualityStatus: ev.qualityStatus } : {}),
+        ...(ev.effectiveStyle !== undefined ? { effectiveStyle: ev.effectiveStyle } : {}),
+        ...(ev.conciseFallback !== undefined ? { conciseFallback: ev.conciseFallback } : {}),
       });
     } else if (ev.type === 'DONE') {
       closed = true;

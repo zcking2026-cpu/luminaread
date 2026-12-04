@@ -62,6 +62,18 @@ export class TranslationMemoryCache {
     return true;
   }
 
+  delete(
+    formattedText: string,
+    legacyIdentity: string | undefined,
+    translationStyle: TranslationStyle,
+  ): boolean {
+    const key = makeMemoryCacheKey(
+      formattedText,
+      translationStyle === 'standard' ? legacyIdentity : undefined,
+    );
+    return this.cache.delete(key);
+  }
+
   clear(): number {
     this.cacheGeneration += 1;
     this.cache.clear();
