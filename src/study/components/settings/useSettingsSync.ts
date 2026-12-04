@@ -600,6 +600,7 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
   };
 
   const handlePersistScopedPreferencesChange = (next: boolean) => {
+    saveSeqRef.current += 1;
     setSettings((prev) => ({
       ...prev,
       persistScopedPreferences: next,

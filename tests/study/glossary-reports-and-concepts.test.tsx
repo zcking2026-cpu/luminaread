@@ -744,6 +744,7 @@ describe('Phase 5 & Phase 7 Wave 2 Quiet Study UI', () => {
       expect(proactiveCheckbox.checked).toBe(true);
       fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
       await waitFor(() => {
+        expect(screen.getByText('配置已保存并同步到本地请求规则。')).toBeInTheDocument();
         const saveCall = sendMessageMock.mock.calls.find(
           (call) =>
             (call[0] as { type?: string; patch?: PublicSettingsPatch })?.type === 'SAVE_SETTINGS' &&
@@ -754,7 +755,7 @@ describe('Phase 5 & Phase 7 Wave 2 Quiet Study UI', () => {
 
       // Disabling persistScopedPreferences immediately clears remaining scoped entries
       fireEvent.click(persistCheckbox);
-      await waitFor(() => {
+      await waitFor(async () => {
         expect(persistCheckbox.checked).toBe(false);
         expect(screen.queryByText('https://blog.example.org/post-1')).not.toBeInTheDocument();
         expect(screen.getByText('暂无已保存的站点级或文章级偏好。')).toBeInTheDocument();
@@ -762,6 +763,12 @@ describe('Phase 5 & Phase 7 Wave 2 Quiet Study UI', () => {
           type: 'SAVE_SETTINGS',
           patch: { persistScopedPreferences: false },
         });
+        const persisted = (await handleRuntimeMessage(
+          { type: 'GET_ADMIN_SETTINGS' },
+          TRUSTED_STUDY_SENDER,
+        )) as { ok: true; data: AdminSettingsView };
+        expect(persisted.ok).toBe(true);
+        expect(persisted.data.persistScopedPreferences).toBe(false);
       });
 
       // Confirm persisted admin settings reflect both changes

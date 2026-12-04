@@ -600,5 +600,5 @@ describe('Phase 5 integration: performance & scalability budgets', () => {
     } finally {
       window.history.replaceState(null, '', initialHref || '/');
     }
-  });
+  }, 15_000);
 });

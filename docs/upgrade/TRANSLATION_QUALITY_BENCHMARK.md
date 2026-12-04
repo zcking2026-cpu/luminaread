@@ -3,7 +3,7 @@
 - **Corpus Version**: `1.0.0` (frozen `2026-12-04`)
 - **Single Source of Truth**: [translation-quality.ts](../../src/shared/validation/translation-quality.ts)
 - **Corpus File**: [corpus.json](../../benchmarks/translation-quality/corpus.json)
-- **Generated At**: `2026-12-04T07:25:03.285Z`
+- **Generated At**: `2026-12-04T10:44:48.916Z`
 - **Node Runtime**: `v24.20.0`
 
 > [!IMPORTANT]

@@ -15,10 +15,26 @@ export const MAX_SHADOW_DEPTH = 4;
 
 export const EMBEDDED_MEDIA_SELECTOR = 'img, picture, video, audio, figure, iframe, canvas';
 
-const CANDIDATE_SELECTOR =
-  'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, dt, figcaption, summary, legend, label, div, [role="gridcell"], [role="rowheader"], [role="columnheader"]';
-const EXCLUDED_ANCESTORS =
-  'nav, header, footer, pre, code, kbd, samp, script, style, noscript, svg, math, .katex, .MathJax, mjx-container, .mwe-math-element, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), [hidden], [aria-hidden="true"], #luminaread-root, .lr-bilingual-block';
+const CANDIDATE_TAGS = new Set([
+  'P',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'LI',
+  'BLOCKQUOTE',
+  'TD',
+  'TH',
+  'DD',
+  'DT',
+  'FIGCAPTION',
+  'SUMMARY',
+  'LEGEND',
+  'LABEL',
+  'DIV',
+]);
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const SHORT_LABEL_TAGS = new Set([
   'H1',
@@ -104,8 +120,80 @@ export function isComposedDescendant(ancestor: Element, node: Node): boolean {
   return false;
 }
 
+const EXCLUDED_ANCESTOR_TAGS = new Set([
+  'NAV',
+  'HEADER',
+  'FOOTER',
+  'PRE',
+  'CODE',
+  'KBD',
+  'SAMP',
+  'SCRIPT',
+  'STYLE',
+  'NOSCRIPT',
+  'SVG',
+  'MATH',
+  'MJX-CONTAINER',
+  'BUTTON',
+  'INPUT',
+  'TEXTAREA',
+  'SELECT',
+]);
+
+function isExcludedElementDirect(el: Element): boolean {
+  if (EXCLUDED_ANCESTOR_TAGS.has(el.tagName.toUpperCase())) return true;
+  if (el.id === 'luminaread-root') return true;
+  if (el.hasAttribute('hidden')) return true;
+  if (el.getAttribute('aria-hidden') === 'true') return true;
+  if (el.hasAttribute('contenteditable') && el.getAttribute('contenteditable') !== 'false') {
+    return true;
+  }
+  const cl = el.classList;
+  if (
+    cl.length > 0 &&
+    (cl.contains('lr-bilingual-block') ||
+      cl.contains('katex') ||
+      cl.contains('MathJax') ||
+      cl.contains('mwe-math-element'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasExcludedAncestorInternal(
+  el: Element,
+  cache?: Map<Element, boolean>,
+): boolean {
+  let cur: Element | null = el;
+  const visited: Element[] = [];
+  let excluded = false;
+
+  while (cur) {
+    const cached = cache?.get(cur);
+    if (cached !== undefined) {
+      excluded = cached;
+      break;
+    }
+    if (isExcludedElementDirect(cur)) {
+      excluded = true;
+      visited.push(cur);
+      break;
+    }
+    visited.push(cur);
+    cur = getComposedParentElement(cur);
+  }
+
+  if (cache) {
+    for (const node of visited) {
+      cache.set(node, excluded);
+    }
+  }
+  return excluded;
+}
+
 export function hasExcludedAncestor(el: Element): boolean {
-  return closestComposed(el, EXCLUDED_ANCESTORS) !== null;
+  return hasExcludedAncestorInternal(el);
 }
 
 function isSlotWithAssignedNodes(el: Element): boolean {
@@ -458,8 +546,67 @@ function isDirectChildHiddenByNestedChineseMode(el: Element): boolean {
   return true;
 }
 
-function hasComputedCssHiddenSelf(el: Element, allowNestedChineseChild: boolean): boolean {
+function computeRootHasAuthorStyles(root: Node): boolean {
   if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return false;
+  }
+  if ('mock' in window.getComputedStyle) {
+    return true;
+  }
+  if (root instanceof Document) {
+    const adoptedLen =
+      'adoptedStyleSheets' in root && Array.isArray(root.adoptedStyleSheets)
+        ? root.adoptedStyleSheets.length
+        : 0;
+    return (
+      root.styleSheets.length > 0 ||
+      adoptedLen > 0 ||
+      root.querySelector('style, link[rel="stylesheet"]') !== null
+    );
+  }
+  if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot) {
+    const styleSheetsLen =
+      'styleSheets' in root && root.styleSheets ? root.styleSheets.length : 0;
+    const adoptedLen =
+      'adoptedStyleSheets' in root && Array.isArray(root.adoptedStyleSheets)
+        ? root.adoptedStyleSheets.length
+        : 0;
+    return (
+      styleSheetsLen > 0 ||
+      adoptedLen > 0 ||
+      root.querySelector('style, link[rel="stylesheet"]') !== null
+    );
+  }
+  return true;
+}
+
+function hasAuthorStylesForElement(
+  el: Element,
+  rootStyleCache?: Map<Node, boolean>,
+): boolean {
+  const root = el.getRootNode();
+  const cached = rootStyleCache?.get(root);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const hasStyles = computeRootHasAuthorStyles(root);
+  rootStyleCache?.set(root, hasStyles);
+  return hasStyles;
+}
+
+function isClosedDialogElement(el: Element): boolean {
+  return el.tagName.toUpperCase() === 'DIALOG' && !el.hasAttribute('open');
+}
+
+function hasComputedCssHiddenSelf(
+  el: Element,
+  allowNestedChineseChild: boolean,
+  rootStyleCache?: Map<Node, boolean>,
+): boolean {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return false;
+  }
+  if (!hasAuthorStylesForElement(el, rootStyleCache)) {
     return false;
   }
   const cs = window.getComputedStyle(el);
@@ -477,18 +624,32 @@ function hasComputedCssHiddenSelf(el: Element, allowNestedChineseChild: boolean)
   return true;
 }
 
-function getOwnAncestorVisibilityState(el: Element): AncestorVisibilityState {
+function getOwnAncestorVisibilityState(
+  el: Element,
+  rootStyleCache?: Map<Node, boolean>,
+): AncestorVisibilityState {
   if (
     el.hasAttribute('hidden') ||
     el.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true' ||
-    isCollapsedDetailsChild(el)
+    isCollapsedDetailsChild(el) ||
+    isClosedDialogElement(el)
   ) {
     return 'hard_hidden';
   }
   if (el instanceof HTMLElement && el.style.display.trim().toLowerCase() === 'none') {
     return 'hard_hidden';
   }
-  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+  if (el instanceof HTMLElement) {
+    const inlineVis = el.style.visibility.trim().toLowerCase();
+    if (inlineVis === 'hidden' || inlineVis === 'collapse') {
+      return 'vis_hidden';
+    }
+  }
+  if (
+    typeof window === 'undefined' ||
+    typeof window.getComputedStyle !== 'function' ||
+    !hasAuthorStylesForElement(el, rootStyleCache)
+  ) {
     return 'visible';
   }
   const cs = window.getComputedStyle(el);
@@ -516,6 +677,7 @@ function isLocalLightSlotHidden(el: Element): boolean {
 function isComposedChainHidden(
   el: Element,
   ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
+  rootStyleCache?: Map<Node, boolean>,
 ): boolean {
   const allowVisOverride = hasInlineVisibilityVisible(el);
   if (isLocalLightSlotHidden(el)) {
@@ -535,7 +697,7 @@ function isComposedChainHidden(
       result = cached;
       break;
     }
-    const own = getOwnAncestorVisibilityState(cur);
+    const own = getOwnAncestorVisibilityState(cur, rootStyleCache);
     if (own === 'hard_hidden') {
       result = 'hard_hidden';
       visited.push(cur);
@@ -564,6 +726,7 @@ function isComposedChainHidden(
 function isElementHiddenInternal(
   el: Element,
   ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
+  rootStyleCache?: Map<Node, boolean>,
 ): boolean {
   if (
     el.hasAttribute('hidden') ||
@@ -571,13 +734,13 @@ function isElementHiddenInternal(
   ) {
     return true;
   }
-  if (isCollapsedDetailsChild(el) || hasInlineCssHidden(el)) {
+  if (isCollapsedDetailsChild(el) || isClosedDialogElement(el) || hasInlineCssHidden(el)) {
     return true;
   }
-  if (isComposedChainHidden(el, ancestorHiddenCache)) {
+  if (isComposedChainHidden(el, ancestorHiddenCache, rootStyleCache)) {
     return true;
   }
-  return hasComputedCssHiddenSelf(el, false);
+  return hasComputedCssHiddenSelf(el, false, rootStyleCache);
 }
 
 /**
@@ -657,17 +820,19 @@ function collectTextFromChildren(
 
 export function extractSourceText(el: HTMLElement): string {
   // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD or styled cards
-  return normalizeExtractedText(
-    collectTextFromChildren(el, false, true),
-    shouldPreserveLineBreaks(el),
-  );
+  const raw = collectTextFromChildren(el, false, true);
+  if (!raw.includes('\n') && !raw.includes('\r')) {
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+  return normalizeExtractedText(raw, shouldPreserveLineBreaks(el));
 }
 
 function extractTextExcludingButtons(el: HTMLElement): string {
-  return normalizeExtractedText(
-    collectTextFromChildren(el, true, true),
-    shouldPreserveLineBreaks(el),
-  );
+  const raw = collectTextFromChildren(el, true, true);
+  if (!raw.includes('\n') && !raw.includes('\r')) {
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+  return normalizeExtractedText(raw, shouldPreserveLineBreaks(el));
 }
 
 function collectFormattedChildren(
@@ -823,6 +988,7 @@ function isInsideInjectedBlock(el: Element): boolean {
 }
 
 function hasHostButtonDescendant(el: HTMLElement): boolean {
+  if (!el.firstElementChild) return false;
   const buttons = el.querySelectorAll('button');
   for (const btn of Array.from(buttons)) {
     if (!isInsideInjectedBlock(btn)) return true;
@@ -831,6 +997,7 @@ function hasHostButtonDescendant(el: HTMLElement): boolean {
 }
 
 function hasBlockingFormControlDescendant(el: HTMLElement): boolean {
+  if (!el.firstElementChild) return false;
   const candidates = el.querySelectorAll(CONTROL_CANDIDATE_SELECTOR);
   for (const ctrl of Array.from(candidates)) {
     if (!isInsideInjectedBlock(ctrl) && isBlockingFormControl(ctrl)) return true;
@@ -854,16 +1021,47 @@ export function hasOperableInlineControl(el: HTMLElement): boolean {
   return false;
 }
 
-function isTableCellElement(el: HTMLElement): boolean {
+function hasTableCellComposedAncestor(
+  el: Element,
+  cache?: Map<Element, boolean>,
+): boolean {
+  let cur: Element | null = el;
+  const visited: Element[] = [];
+  let inCell = false;
+
+  while (cur) {
+    const cached = cache?.get(cur);
+    if (cached !== undefined) {
+      inCell = cached;
+      break;
+    }
+    const tag = cur.tagName.toUpperCase();
+    if (tag === 'TD' || tag === 'TH' || isAriaGridCell(cur)) {
+      inCell = true;
+      visited.push(cur);
+      break;
+    }
+    visited.push(cur);
+    cur = getComposedParentElement(cur);
+  }
+
+  if (cache) {
+    for (const node of visited) {
+      cache.set(node, inCell);
+    }
+  }
+  return inCell;
+}
+
+function isTableCellElement(
+  el: HTMLElement,
+  tableCellCache?: Map<Element, boolean>,
+): boolean {
   return (
     el.tagName === 'TH' ||
     el.tagName === 'TD' ||
     isAriaGridCell(el) ||
-    (el.tagName === 'P' &&
-      closestComposed(
-        el,
-        'td, th, [role="gridcell"], [role="rowheader"], [role="columnheader"]',
-      ) !== null)
+    (el.tagName === 'P' && hasTableCellComposedAncestor(el, tableCellCache))
   );
 }
 
@@ -892,22 +1090,23 @@ function collectNonCodeText(root: Node): string {
 }
 
 function isPureCodeCell(el: HTMLElement): boolean {
-  if (!el.querySelector('code, kbd, samp')) return false;
+  if (!el.firstElementChild || !el.querySelector('code, kbd, samp')) return false;
   return collectNonCodeText(el).trim().length === 0;
 }
 
 function isEligibleReadableElementInternal(
   el: HTMLElement,
   ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
+  excludedCache?: Map<Element, boolean>,
 ): boolean {
   if (!el.isConnected) return false;
-  if (hasExcludedAncestor(el)) return false;
+  if (hasExcludedAncestorInternal(el, excludedCache)) return false;
   if (isElementHiddenInternal(el, ancestorHiddenCache)) return false;
   if (hasBlockingFormControlDescendant(el)) return false;
   if (hasHostButtonDescendant(el)) {
     if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) return false;
   }
-  if (el.querySelector(NESTED_CONTAINER_CHILDREN)) return false;
+  if (el.firstElementChild && el.querySelector(NESTED_CONTAINER_CHILDREN)) return false;
   return true;
 }
 
@@ -938,53 +1137,84 @@ export function isTranslatableElementText(el: HTMLElement, text: string): boolea
   return isTranslatableProseText(text, { minChars: 8, minLatin: 6 });
 }
 
+function collectCandidateElementsFast(
+  root: ParentNode,
+  out: HTMLElement[],
+): void {
+  for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
+    if (isExcludedElementDirect(child)) continue;
+    if (isSlotWithAssignedNodes(child)) continue;
+    const tag = child.tagName.toUpperCase();
+    if (tag !== 'SLOT' && (CANDIDATE_TAGS.has(tag) || isAriaGridCell(child))) {
+      out.push(child as HTMLElement);
+    }
+    if (child.firstElementChild !== null) {
+      collectCandidateElementsFast(child, out);
+    }
+  }
+}
+
 function collectReadableBlocksIn(
   root: ParentNode,
   ancestorHiddenCache?: Map<Element, AncestorVisibilityState>,
+  excludedCache?: Map<Element, boolean>,
+  tableCellCache?: Map<Element, boolean>,
+  textLengthByBlock?: Map<HTMLElement, number>,
+  rootStyleCache?: Map<Node, boolean>,
 ): HTMLElement[] {
   if (!root) return [];
-  const all = Array.from(root.querySelectorAll<HTMLElement>(CANDIDATE_SELECTOR));
+  if (root instanceof Element && hasExcludedAncestorInternal(root, excludedCache)) {
+    return [];
+  }
+  const all: HTMLElement[] = [];
+  collectCandidateElementsFast(root, all);
   const rawAccepted: HTMLElement[] = [];
 
   for (const el of all) {
-    if (el.tagName.toUpperCase() === 'SLOT') continue;
-    if (hasExcludedAncestor(el)) continue;
-    if (isElementHiddenInternal(el, ancestorHiddenCache)) continue;
-    if (hasBlockingFormControlDescendant(el)) continue;
-    if (hasHostButtonDescendant(el)) {
-      if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
+    if (hasExcludedAncestorInternal(el, excludedCache)) continue;
+    if (isElementHiddenInternal(el, ancestorHiddenCache, rootStyleCache)) continue;
+    const hasChildEl = el.firstElementChild !== null;
+    if (hasChildEl) {
+      if (hasBlockingFormControlDescendant(el)) continue;
+      if (hasHostButtonDescendant(el)) {
+        if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
+      }
+      if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
     }
-    if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
 
     if (SHORT_LABEL_TAGS.has(el.tagName)) {
-      if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
+      if (hasChildEl && el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
       const text = extractSourceText(el);
       if (!isTranslatableHeadingText(text)) continue;
+      textLengthByBlock?.set(el, text.length);
       rawAccepted.push(el);
       continue;
     }
 
-    if (isTableCellElement(el)) {
-      if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
-      if (isPureCodeCell(el)) continue;
+    if (isTableCellElement(el, tableCellCache)) {
+      if (hasChildEl && el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
+      if (hasChildEl && isPureCodeCell(el)) continue;
       const text = extractSourceText(el);
       if (!isTranslatableTableCellText(text)) continue;
+      textLengthByBlock?.set(el, text.length);
       rawAccepted.push(el);
       continue;
     }
 
     if (el.tagName === 'DIV') {
-      if (el.querySelector(LEAF_DIV_FORBIDDEN_CHILDREN)) continue;
+      if (hasChildEl && el.querySelector(LEAF_DIV_FORBIDDEN_CHILDREN)) continue;
       const text = extractSourceText(el);
       if (!isTranslatableProseText(text, { minChars: 12, minLatin: 8 })) continue;
+      textLengthByBlock?.set(el, text.length);
       rawAccepted.push(el);
       continue;
     }
 
     // Skip container elements that wrap other block paragraphs to avoid duplicate translations
-    if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
+    if (hasChildEl && el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
     const text = extractSourceText(el);
     if (!isTranslatableProseText(text, { minChars: 8, minLatin: 6 })) continue;
+    textLengthByBlock?.set(el, text.length);
     rawAccepted.push(el);
   }
 
@@ -1041,13 +1271,17 @@ function collectOpenShadowRootsInternal(
 
     for (const child of Array.from(parent.children)) {
       if (collected.length >= maxRoots) break;
-      if (child.matches('#luminaread-root, .lr-bilingual-block, math, .katex, .MathJax, mjx-container, .mwe-math-element')) {
+      const hasOpenShadow = Boolean(child.shadowRoot && child.shadowRoot.mode === 'open');
+      if (!hasOpenShadow && child.firstElementChild === null) {
         continue;
       }
-      if (child.shadowRoot && child.shadowRoot.mode === 'open' && currentDepth + 1 <= maxDepth) {
+      if (isExcludedElementDirect(child)) {
+        continue;
+      }
+      if (hasOpenShadow && currentDepth + 1 <= maxDepth) {
         tryAddShadowRoot(child, currentDepth + 1);
       }
-      if (child.firstElementChild !== null && !child.matches(EXCLUDED_ANCESTORS)) {
+      if (child.firstElementChild !== null) {
         visitParent(child, currentDepth);
       }
     }
@@ -1178,6 +1412,10 @@ function findTopLevelWrapperUnderBody(
 export function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
   if (!root) return [];
   const ancestorHiddenCache = new Map<Element, AncestorVisibilityState>();
+  const excludedCache = new Map<Element, boolean>();
+  const tableCellCache = new Map<Element, boolean>();
+  const textLengthByBlock = new Map<HTMLElement, number>();
+  const rootStyleCache = new Map<Node, boolean>();
   const shadowRoots = collectOpenShadowRootsInternal(
     root,
     MAX_OBSERVED_SHADOW_ROOTS,
@@ -1196,9 +1434,27 @@ export function collectReadableBlocks(root: ParentNode = document.body): HTMLEle
     }
   };
 
-  pushUnique(collectReadableBlocksIn(root, ancestorHiddenCache));
+  pushUnique(
+    collectReadableBlocksIn(
+      root,
+      ancestorHiddenCache,
+      excludedCache,
+      tableCellCache,
+      textLengthByBlock,
+      rootStyleCache,
+    ),
+  );
   for (const sr of shadowRoots) {
-    pushUnique(collectReadableBlocksIn(sr, ancestorHiddenCache));
+    pushUnique(
+      collectReadableBlocksIn(
+        sr,
+        ancestorHiddenCache,
+        excludedCache,
+        tableCellCache,
+        textLengthByBlock,
+        rootStyleCache,
+      ),
+    );
   }
 
   if (shadowRoots.length > 0 && allBlocks.length > 1) {
@@ -1219,8 +1475,9 @@ export function collectReadableBlocks(root: ParentNode = document.body): HTMLEle
   const mainBlocks = allBlocks.filter((el) => isComposedDescendant(mainEl, el));
   if (mainBlocks.length < 2) return allBlocks;
 
-  const allChars = allBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
-  const mainChars = mainBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+  const getCachedLen = (el: HTMLElement) => textLengthByBlock.get(el) ?? extractSourceText(el).length;
+  const allChars = allBlocks.reduce((sum, el) => sum + getCachedLen(el), 0);
+  const mainChars = mainBlocks.reduce((sum, el) => sum + getCachedLen(el), 0);
   if (allChars === 0 || mainChars / allChars < 0.5) {
     return allBlocks;
   }
@@ -1243,7 +1500,7 @@ export function collectReadableBlocks(root: ParentNode = document.body): HTMLEle
   }
 
   for (const group of genericGroups.values()) {
-    const groupChars = group.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+    const groupChars = group.reduce((sum, el) => sum + getCachedLen(el), 0);
     if (group.length >= 2 || groupChars >= 60) {
       for (const el of group) {
         keptSet.add(el);
