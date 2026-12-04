@@ -7,7 +7,8 @@ import {
   getContentRuntimeState,
   teardownContentRuntime,
 } from '../../src/content/index';
-import type { ContentCommand, PageStateResponse } from '../../src/shared/types/messages';
+import { openBgStream, sendBgMessage } from '../../src/shared/messaging';
+import type { ContentCommand, PageStateResponse, StreamEvent } from '../../src/shared/types/messages';
 import type { ContentPublicSettings } from '../../src/shared/types/settings';
 
 const EXT_ID = 'luminaread-runtime-test-ext';
@@ -529,5 +530,221 @@ describe('content runtime lifecycle & security (src/content/index.ts)', () => {
     expect(settingsCallCount).toBe(settingsCountAfterTeardown);
     expect(scanVocabCallCount).toBe(scanCountAfterTeardown);
     expect(document.querySelectorAll('.lr-encounter-mark')).toHaveLength(0);
+  });
+
+  it('auto-re-enrolls live content documents via coalesced GET_PUBLIC_SETTINGS on STALE_DOCUMENT for RPC and streams, while failing closed when re-enrollment fails or aborted', async () => {
+    // 1. sendBgMessage recovers from STALE_DOCUMENT via a single coalesced GET_PUBLIC_SETTINGS
+    let enrolled = false;
+    let reEnrollCalls = 0;
+    let stateCalls = 0;
+    let resolveReEnroll!: (val: unknown) => void;
+
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        reEnrollCalls += 1;
+        return new Promise((resolve) => {
+          resolveReEnroll = (val) => {
+            enrolled = true;
+            resolve(val);
+          };
+        });
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') {
+        stateCalls += 1;
+        if (!enrolled) {
+          return Promise.resolve({
+            ok: false,
+            code: 'STALE_DOCUMENT',
+            error: '当前页面文档已过期，请刷新页面后重试。',
+          });
+        }
+        return Promise.resolve({ ok: true, data: { mode: 'bilingual' } });
+      }
+      return Promise.resolve({ ok: true, data: null });
+    });
+
+    const p1 = sendBgMessage<{ mode: string }>({
+      type: 'GET_PAGE_TRANSLATION_STATE',
+      pageUrl: window.location.href,
+    });
+    const p2 = sendBgMessage<{ mode: string }>({
+      type: 'GET_PAGE_TRANSLATION_STATE',
+      pageUrl: window.location.href,
+    });
+
+    await vi.waitFor(() => {
+      expect(reEnrollCalls).toBe(1);
+    });
+    resolveReEnroll({ ok: true, data: DEFAULT_CONTENT_PUBLIC_SETTINGS });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ mode: 'bilingual' });
+    expect(r2).toEqual({ mode: 'bilingual' });
+    expect(reEnrollCalls).toBe(1);
+    expect(stateCalls).toBe(4);
+
+    // 2. openBgStream recovers from STALE_DOCUMENT before progress (single retry) and coalesces concurrent streams
+    enrolled = false;
+    reEnrollCalls = 0;
+    let portConnectCount = 0;
+
+    const connectMock = vi.fn(() => {
+      portConnectCount += 1;
+      const msgListeners: Array<(ev: StreamEvent) => void> = [];
+      const disconnectListeners: Array<() => void> = [];
+      const portObj = {
+        onMessage: { addListener: (fn: (ev: StreamEvent) => void) => msgListeners.push(fn) },
+        onDisconnect: { addListener: (fn: () => void) => disconnectListeners.push(fn) },
+        disconnect: vi.fn(),
+        postMessage: vi.fn(() => {
+          queueMicrotask(() => {
+            if (!enrolled) {
+              msgListeners.forEach((fn) =>
+                fn({
+                  type: 'ERROR',
+                  code: 'STALE_DOCUMENT',
+                  error: '当前页面文档已过期，请刷新页面后重试。',
+                }),
+              );
+            } else {
+              msgListeners.forEach((fn) =>
+                fn({
+                  type: 'DONE',
+                  payload: { fullProse: '', translations: ['重校验成功'] },
+                }),
+              );
+            }
+          });
+        }),
+      };
+      return portObj;
+    });
+
+    (chrome.runtime as unknown as { connect: typeof connectMock }).connect = connectMock;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        reEnrollCalls += 1;
+        enrolled = true;
+        return Promise.resolve({ ok: true, data: DEFAULT_CONTENT_PUBLIC_SETTINGS });
+      }
+      return Promise.resolve({ ok: true, data: null });
+    });
+
+    const streamDone = vi.fn();
+    const streamErr = vi.fn();
+    openBgStream(
+      {
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Hello world'],
+        pageTitle: 'Test',
+        pageUrl: window.location.href,
+        expectedPageUrl: window.location.href,
+      },
+      {
+        onDelta: () => {},
+        onDone: streamDone,
+        onError: streamErr,
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(streamDone).toHaveBeenCalledTimes(1);
+    });
+    expect(streamErr).not.toHaveBeenCalled();
+    expect(reEnrollCalls).toBe(1);
+    expect(portConnectCount).toBe(2);
+
+    // 3. Truly stale / revoked document fails closed cleanly after 1 re-enroll attempt (no loop)
+    enrolled = false;
+    reEnrollCalls = 0;
+    portConnectCount = 0;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        reEnrollCalls += 1;
+        return Promise.resolve({
+          ok: false,
+          code: 'STALE_DOCUMENT',
+          error: '当前页面文档已过期，请刷新页面后重试。',
+        });
+      }
+      return Promise.resolve({
+        ok: false,
+        code: 'STALE_DOCUMENT',
+        error: '当前页面文档已过期，请刷新页面后重试。',
+      });
+    });
+
+    const staleStreamErr = vi.fn();
+    openBgStream(
+      {
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Stale text'],
+        pageTitle: 'Test',
+        pageUrl: window.location.href,
+        expectedPageUrl: window.location.href,
+      },
+      {
+        onDelta: () => {},
+        onDone: vi.fn(),
+        onError: staleStreamErr,
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(staleStreamErr).toHaveBeenCalledTimes(1);
+    });
+    expect(staleStreamErr).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'STALE_DOCUMENT' }),
+    );
+    expect(reEnrollCalls).toBe(1);
+    expect(portConnectCount).toBe(1);
+
+    await expect(
+      sendBgMessage({ type: 'GET_PAGE_TRANSLATION_STATE', pageUrl: window.location.href }),
+    ).rejects.toMatchObject({ code: 'STALE_DOCUMENT' });
+    expect(reEnrollCalls).toBe(2);
+
+    // 4. Aborting a stream while re-enrollment is in flight neither reconnects nor fires onError
+    reEnrollCalls = 0;
+    portConnectCount = 0;
+    let resolveAbortedReEnroll!: (val: unknown) => void;
+    sendMessageMock.mockImplementation((req: { type: string }) => {
+      if (req.type === 'GET_PUBLIC_SETTINGS') {
+        reEnrollCalls += 1;
+        return new Promise((resolve) => {
+          resolveAbortedReEnroll = resolve;
+        });
+      }
+      return Promise.resolve({ ok: true, data: null });
+    });
+
+    const abortedErr = vi.fn();
+    const abortedDone = vi.fn();
+    const handle = openBgStream(
+      {
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Will abort'],
+        pageTitle: 'Test',
+        pageUrl: window.location.href,
+        expectedPageUrl: window.location.href,
+      },
+      {
+        onDelta: () => {},
+        onDone: abortedDone,
+        onError: abortedErr,
+      },
+    );
+
+    await vi.waitFor(() => {
+      expect(reEnrollCalls).toBe(1);
+    });
+    handle.abort();
+    resolveAbortedReEnroll({ ok: true, data: DEFAULT_CONTENT_PUBLIC_SETTINGS });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(portConnectCount).toBe(1);
+    expect(abortedErr).not.toHaveBeenCalled();
+    expect(abortedDone).not.toHaveBeenCalled();
   });
 });
