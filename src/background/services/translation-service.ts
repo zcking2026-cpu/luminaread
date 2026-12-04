@@ -8,6 +8,7 @@ import {
   type TokenUsageBreakdown,
 } from '../../llm/types';
 import { AppError } from '../../shared/errors';
+import type { GlossaryDomain } from '../../shared/types/context';
 import type {
   ContentPageTranslationStateView,
   RuntimeRequest,
@@ -15,7 +16,12 @@ import type {
   StreamEvent,
   StreamRequest,
 } from '../../shared/types/messages';
-import type { AcceptanceTier, QualityIssue, TranslationQualityStatus } from '../../shared/types/quality';
+import type {
+  AcceptanceTier,
+  ConfirmedTermExpectation,
+  QualityIssue,
+  TranslationQualityStatus,
+} from '../../shared/types/quality';
 import type {
   ProviderConfig,
   PublicSettings,
@@ -24,6 +30,7 @@ import type {
   TranslationStyle,
 } from '../../shared/types/settings';
 import type { UsageLogEntry } from '../../shared/types/usage';
+import type { TermPair } from '../../shared/utils/glossary';
 import {
   createSectionedTranslationParser,
   shouldEmitPartialProgress,
@@ -50,7 +57,11 @@ import {
   resolveRuntimeProviderConfig,
   runSerializedProfileOp,
 } from '../../storage/settings-store';
-import { commitBatchCache, prepareBatchTranslation } from '../batch-cache';
+import {
+  commitBatchCache,
+  prepareBatchTranslation,
+  resolveBatchGlossaryMetadata,
+} from '../batch-cache';
 import { buildEffectiveBatchContext } from '../batch-context';
 import {
   evaluateBatchParsedSections,
@@ -152,6 +163,7 @@ function evaluateCachedBatchHits(params: {
   effectiveStyles: Record<number, TranslationStyle>;
   legacyFlags: Record<number, boolean>;
   requestedStyle: TranslationStyle;
+  confirmedTermsByIndex?: Record<number, readonly ConfirmedTermExpectation[]>;
 }): EvaluatedCacheHits {
   const len = params.texts.length;
   const finalTranslations = new Array<string>(len).fill('');
@@ -174,6 +186,7 @@ function evaluateCachedBatchHits(params: {
       cached,
       effectiveStyle,
       isLegacy,
+      params.confirmedTermsByIndex?.[i],
     );
     finalTranslations[i] = cached;
     finalMarkupFormats[i] = params.markupFormats[i];
@@ -249,12 +262,27 @@ interface CacheableBatchEntry {
   markupFormat?: TranslationMarkupFormat;
 }
 
+function buildMissingConfirmedTermsByLocal(
+  missingIndices: readonly number[],
+  confirmedTermsByIndex: Record<number, readonly ConfirmedTermExpectation[]>,
+): Record<number, readonly ConfirmedTermExpectation[]> {
+  const out: Record<number, readonly ConfirmedTermExpectation[]> = {};
+  for (let localIdx = 0; localIdx < missingIndices.length; localIdx += 1) {
+    const expected = confirmedTermsByIndex[missingIndices[localIdx]];
+    if (expected && expected.length > 0) {
+      out[localIdx] = expected;
+    }
+  }
+  return out;
+}
+
 function collectAcceptedCacheEntries(params: {
   missingTexts: readonly string[];
   missingIndices: readonly number[];
   outcomes: Readonly<Record<number, SectionEvaluationOutcome>>;
   missingLegacyTexts?: ReadonlyArray<string | undefined>;
   reqLegacyTexts?: ReadonlyArray<string | undefined>;
+  glossarySigs?: Readonly<Record<number, string>>;
 }): CacheableBatchEntry[] {
   const entries: CacheableBatchEntry[] = [];
   for (let localIdx = 0; localIdx < params.missingTexts.length; localIdx += 1) {
@@ -273,7 +301,7 @@ function collectAcceptedCacheEntries(params: {
       resolvedIdentity: {
         effectiveStyle: outcome.effectiveStyle,
         providerFingerprint: outcome.providerFingerprint,
-        glossarySig: '',
+        glossarySig: params.glossarySigs?.[origIdx] ?? '',
       },
       ...(outcome.markupFormat ? { markupFormat: outcome.markupFormat } : {}),
     });
@@ -303,6 +331,9 @@ async function runSingleRoundBatchRecovery(params: {
   recoveryStartedAtMs: number;
   maxBudgetMs: number;
   parentOperationId?: string;
+  confirmedTermsByIndex?: Record<number, readonly ConfirmedTermExpectation[]>;
+  articleDomain?: GlossaryDomain;
+  resolvedTerms?: readonly TermPair[];
   ensureCurrent: () => Promise<boolean>;
 }): Promise<{ usagePersisted: boolean; abortedOrStale: boolean }> {
   const { missingRecoveryIndices, conciseFallbackIndices } = selectRecoveryCandidates({
@@ -356,6 +387,9 @@ async function runSingleRoundBatchRecovery(params: {
     startedAtMs: params.recoveryStartedAtMs,
     maxBudgetMs: params.maxBudgetMs,
     parentOperationId: params.parentOperationId,
+    confirmedTermsByIndex: params.confirmedTermsByIndex,
+    articleDomain: params.articleDomain,
+    resolvedTerms: params.resolvedTerms,
     ensureCurrent: params.ensureCurrent,
   });
 
@@ -428,6 +462,7 @@ async function handleTranslateBatchRpc(
   const prepared = (await prepareBatchTranslation({
     texts: message.texts,
     pageUrl,
+    pageTitle: message.pageTitle,
     provider,
     translationStyle,
     bypassCache,
@@ -457,6 +492,8 @@ async function handleTranslateBatchRpc(
         newEntries: [],
         bypassCache: false,
         epochSnap: prepared.epochSnap,
+        startGlossaryRevision: prepared.glossaryRevision,
+        articleDomain: prepared.articleDomain,
       });
       await persistUsage({
         pageUrl,
@@ -520,12 +557,21 @@ async function handleTranslateBatchRpc(
           effectiveStyles: prepared.effectiveStyles,
           legacyFlags: prepared.legacyFlags,
           requestedStyle: prepared.translationStyle,
+          confirmedTermsByIndex: prepared.confirmedTermsByIndex,
         });
         const effectiveContextBefore = buildEffectiveBatchContext(
           message.contextBefore,
           message.texts,
           prepared.missingIndices,
           hitEval.seedableCachedMap,
+          undefined,
+          {
+            layers: {
+              articleDomain: prepared.articleDomain,
+              pageTopic: message.pageTitle,
+            },
+            resolvedTerms: prepared.matchedTerms,
+          },
         );
         const messages = buildSectionedBatchMessages(
           prepared.missingTexts,
@@ -653,6 +699,10 @@ async function handleTranslateBatchRpc(
     parser.pushIncremental(raw);
     const parsedEntries = parser.finalizeDetailed({ truncated: isTruncated });
     const providerBaseFp = makeProviderFingerprint(provider);
+    const missingConfirmedTermsByLocal = buildMissingConfirmedTermsByLocal(
+      prepared.missingIndices,
+      prepared.confirmedTermsByIndex,
+    );
     const outcomes = evaluateBatchParsedSections({
       sourceTexts: prepared.missingTexts,
       parsedEntries,
@@ -660,6 +710,7 @@ async function handleTranslateBatchRpc(
       style: prepared.translationStyle,
       providerFingerprint: providerBaseFp,
       isTruncated,
+      confirmedTermsByIndex: missingConfirmedTermsByLocal,
     });
 
     await persistUsage({
@@ -690,6 +741,7 @@ async function handleTranslateBatchRpc(
       effectiveStyles: prepared.effectiveStyles,
       legacyFlags: prepared.legacyFlags,
       requestedStyle: prepared.translationStyle,
+      confirmedTermsByIndex: prepared.confirmedTermsByIndex,
     });
     const recoveryStartedAtMs = Date.now();
     const rpcSignal = new AbortController().signal;
@@ -718,6 +770,9 @@ async function handleTranslateBatchRpc(
         Math.max(0, batchStartedAtMs + LLM_STREAM_TIMEOUT_MS - recoveryStartedAtMs),
       ),
       parentOperationId: attemptId,
+      confirmedTermsByIndex: prepared.confirmedTermsByIndex,
+      articleDomain: prepared.articleDomain,
+      resolvedTerms: prepared.matchedTerms,
       ensureCurrent: async () => (await requireContentDocCurrent(ctx)) === null,
     });
 
@@ -745,6 +800,7 @@ async function handleTranslateBatchRpc(
       missingIndices: prepared.missingIndices,
       outcomes,
       missingLegacyTexts: prepared.missingLegacyTexts,
+      glossarySigs: prepared.glossarySigs,
     });
 
     if (newlyTranslated.length > 0 || prepared.hitKeys.length > 0) {
@@ -757,6 +813,8 @@ async function handleTranslateBatchRpc(
         newEntries: newlyTranslated,
         bypassCache,
         epochSnap: prepared.epochSnap,
+        startGlossaryRevision: prepared.glossaryRevision,
+        articleDomain: prepared.articleDomain,
       });
     }
 
@@ -956,11 +1014,21 @@ export async function handleTranslateBatchStream(
       }
     }
 
+    const glossaryMeta = await resolveBatchGlossaryMetadata({
+      texts: req.texts,
+      pageUrl,
+      pageTitle: req.pageTitle,
+      style: requestedStyle,
+      inferredTermSnapshot: req.inferredTermSnapshot,
+      articleDomain: req.articleDomain,
+    });
+
     const lookup = await getPageScopedCachedTranslations({
       pageUrl,
       provider: { ...pubTranslationProvider, translationStyle: requestedStyle },
       texts: req.texts,
       legacyTexts: req.legacyTexts,
+      glossarySigs: glossaryMeta.glossarySigs,
       restrictToPageKeys: true,
     }).catch(() => ({
       translations: {} as Record<number, string>,
@@ -982,6 +1050,7 @@ export async function handleTranslateBatchStream(
       effectiveStyles: lookup.effectiveStyles,
       legacyFlags: lookup.legacyFlags,
       requestedStyle,
+      confirmedTermsByIndex: glossaryMeta.confirmedTermsByIndex,
     });
     emitEvaluatedCachedProgress(evaluatedHits, requestedStyle, session.safePost);
 
@@ -1044,12 +1113,15 @@ export async function handleTranslateBatchStream(
     texts: req.texts,
     legacyTexts: req.legacyTexts,
     pageUrl,
+    pageTitle: req.pageTitle,
     provider: translationProvider,
     translationStyle: req.translationStyle,
     bypassCache: Boolean(req.bypassCache),
     expectedPageUrl: req.expectedPageUrl,
     expectedProviderFingerprint: req.expectedProviderFingerprint,
     expectedProfileGeneration: req.expectedProfileGeneration,
+    inferredTermSnapshot: req.inferredTermSnapshot,
+    articleDomain: req.articleDomain,
     signal,
   });
   if (session.abortEarly()) return;
@@ -1080,6 +1152,11 @@ export async function handleTranslateBatchStream(
     missingIndices,
     missingTexts,
     missingLegacyTexts,
+    glossaryRevision,
+    glossarySigs,
+    confirmedTermsByIndex,
+    matchedTerms,
+    articleDomain,
   } = prepared;
 
   const evaluatedHits = evaluateCachedBatchHits({
@@ -1089,6 +1166,7 @@ export async function handleTranslateBatchStream(
     effectiveStyles,
     legacyFlags,
     requestedStyle: translationStyle,
+    confirmedTermsByIndex,
   });
   const {
     finalTranslations,
@@ -1119,6 +1197,9 @@ export async function handleTranslateBatchStream(
         newEntries: [],
         bypassCache: false,
         epochSnap,
+        startGlossaryRevision: glossaryRevision,
+        inferredTermSnapshot: req.inferredTermSnapshot,
+        articleDomain,
       });
     }
 
@@ -1157,11 +1238,23 @@ export async function handleTranslateBatchStream(
   if (!(await ensureStreamDocCurrent(session))) return;
   if (!session.acquireStreamSlot(translationProvider)) return;
 
+  const missingConfirmedTermsByLocal = buildMissingConfirmedTermsByLocal(
+    missingIndices,
+    confirmedTermsByIndex,
+  );
   const effectiveContextBefore = buildEffectiveBatchContext(
     req.contextBefore,
     req.texts,
     missingIndices,
     seedableCachedMap,
+    undefined,
+    {
+      layers: {
+        articleDomain,
+        pageTopic: req.pageTitle,
+      },
+      resolvedTerms: matchedTerms,
+    },
   );
   const messages = buildSectionedBatchMessages(
     missingTexts,
@@ -1256,6 +1349,7 @@ export async function handleTranslateBatchStream(
           const origIdx = missingIndices[localIdx];
           const isConflicted =
             conflictedLocalSet.has(localIdx) || sectionParser.getConflictedIndices().has(localIdx);
+          const expectedTerms = missingConfirmedTermsByLocal[localIdx];
           const evalRes = evaluateSectionAcceptance({
             sourceText: missingTexts[localIdx] ?? '',
             translationText: item.text,
@@ -1263,6 +1357,7 @@ export async function handleTranslateBatchStream(
             style: translationStyle,
             alignmentSource: 'section_marker',
             lateDuplicateConflict: isConflicted,
+            ...(expectedTerms && expectedTerms.length > 0 ? { confirmedTerms: expectedTerms } : {}),
           });
           if (evalRes.accepted && !isConflicted) {
             lastEmittedDoneState.set(localIdx, {
@@ -1341,6 +1436,7 @@ export async function handleTranslateBatchStream(
           style: translationStyle,
           providerFingerprint: providerBaseFp,
           isTruncated: true,
+          confirmedTermsByIndex: missingConfirmedTermsByLocal,
         });
         const rescuedEntries = collectAcceptedCacheEntries({
           missingTexts,
@@ -1348,6 +1444,7 @@ export async function handleTranslateBatchStream(
           outcomes: rescuedOutcomes,
           missingLegacyTexts,
           reqLegacyTexts: req.legacyTexts,
+          glossarySigs,
         });
         if (rescuedEntries.length > 0) {
           const canRescueCommit =
@@ -1363,6 +1460,9 @@ export async function handleTranslateBatchStream(
               newEntries: rescuedEntries,
               bypassCache: Boolean(req.bypassCache),
               epochSnap,
+              startGlossaryRevision: glossaryRevision,
+              inferredTermSnapshot: req.inferredTermSnapshot,
+              articleDomain,
             }).catch(() => {});
           }
         }
@@ -1383,6 +1483,7 @@ export async function handleTranslateBatchStream(
     style: translationStyle,
     providerFingerprint: providerBaseFp,
     isTruncated,
+    confirmedTermsByIndex: missingConfirmedTermsByLocal,
   });
 
   // Always persist spent tokens before emitting DONE, even if epoch changed
@@ -1429,6 +1530,9 @@ export async function handleTranslateBatchStream(
       Math.max(0, batchStartedAtMs + LLM_STREAM_TIMEOUT_MS - recoveryStartedAtMs),
     ),
     parentOperationId: admitted.attemptId,
+    confirmedTermsByIndex,
+    articleDomain,
+    resolvedTerms: matchedTerms,
     ensureCurrent: async () =>
       !signal.aborted &&
       (ctx.kind !== 'content' || (await requireContentDocCurrent(ctx)) === null),
@@ -1507,6 +1611,7 @@ export async function handleTranslateBatchStream(
     outcomes,
     missingLegacyTexts,
     reqLegacyTexts: req.legacyTexts,
+    glossarySigs,
   });
 
   if (newlyTranslated.length > 0 || hitKeys.length > 0) {
@@ -1519,6 +1624,9 @@ export async function handleTranslateBatchStream(
       newEntries: newlyTranslated,
       bypassCache: Boolean(req.bypassCache),
       epochSnap,
+      startGlossaryRevision: glossaryRevision,
+      inferredTermSnapshot: req.inferredTermSnapshot,
+      articleDomain,
     });
   }
 

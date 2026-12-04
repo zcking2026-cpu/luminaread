@@ -123,9 +123,9 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
     });
     v2.close();
 
-    expect(DB_VERSION).toBe(4);
+    expect(DB_VERSION).toBe(5);
     const db = await getDb();
-    expect(db.version).toBe(4);
+    expect(db.version).toBe(DB_VERSION);
     expect(db.objectStoreNames.contains('cacheMeta')).toBe(true);
     expect(db.objectStoreNames.contains('pageTranslationStates')).toBe(true);
     expect(db.objectStoreNames.contains('usageRollups')).toBe(true);
@@ -172,7 +172,7 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     const recovered = await getDb();
-    expect(recovered.version).toBe(4);
+    expect(recovered.version).toBe(DB_VERSION);
     expect(recovered.objectStoreNames.contains('pageTranslationStates')).toBe(true);
   });
 
@@ -2560,21 +2560,22 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
     expect(commitBatchCache).toBeTypeOf('function');
   });
 
-  it('Batch 1.4 (F-006): isolates cache profiles, independent styleBuckets, scoped clears, and profile reconciliation across all 4 styles (standard, concise, faithful, plain)', async () => {
-    // 1. Collision-free cache profiles across all 4 enabled styles and all 3 provider types
+  it('Batch 1.4 / 2.3 (F-006): isolates cache profiles, independent styleBuckets, scoped clears, and profile reconciliation across all 5 styles (standard, concise, faithful, plain, professional)', async () => {
+    // 1. Collision-free cache profiles across all 5 enabled styles and all 3 provider types
     for (const type of ['openai-compatible', 'anthropic', 'gemini'] as const) {
       const base = { type, baseUrl: 'https://api.example.com/v1', model: 'model-a' };
       const baseFp = makeProviderFingerprint(base);
       const profiles = ENABLED_TRANSLATION_STYLES.map((style) =>
         makeTranslationCacheProfile(base, style),
       );
-      expect(new Set(profiles).size).toBe(4);
+      expect(new Set(profiles).size).toBe(5);
       expect(makeTranslationCacheProfile(base, 'standard')).toBe(baseFp);
       expect(makeTranslationCacheProfile(base, 'concise')).toBe(`style:concise|${baseFp}`);
       expect(makeTranslationCacheProfile(base, 'faithful')).toBe(`style:faithful|${baseFp}`);
       expect(makeTranslationCacheProfile(base, 'plain')).toBe(`style:plain|${baseFp}`);
+      expect(makeTranslationCacheProfile(base, 'professional')).toBe(`style:professional|${baseFp}`);
 
-      for (const nonStd of ['concise', 'faithful', 'plain'] as const) {
+      for (const nonStd of ['concise', 'faithful', 'plain', 'professional'] as const) {
         const sneaky = {
           type,
           baseUrl: 'https://api.example.com/v1',
@@ -2586,7 +2587,7 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
       }
     }
 
-    // 2. Commit all 4 styles independently on the same page and verify zero cross-style leakage
+    // 2. Commit all 5 styles independently on the same page and verify zero cross-style leakage
     const db = await getDb();
     const pageUrl = 'https://docs.example.com/four-styles';
     const otherPageUrl = 'https://docs.example.com/four-styles-other';
@@ -2599,6 +2600,7 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
       concise: '精简版：没中止时，临时出错最多重试 3 次。',
       faithful: '忠实严谨版：除非被中止，否则调度器对瞬时故障最多重试 3 次。',
       plain: '通俗易懂版：只要没有手动取消，系统遇到临时出错时会自动重新尝试，最多试 3 次。',
+      professional: '专业领域版：调度器会在未中止的情况下对瞬时故障最多重试 3 次。',
     };
 
     let ts = 100;
@@ -2718,8 +2720,8 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
     });
     expect(otherFaithfulLookup.translations).toEqual({ 0: expectedByStyle.faithful });
 
-    // Remaining styles ('standard', 'concise', 'plain') on pageUrl remain 100% intact
-    for (const survivingStyle of ['standard', 'concise', 'plain'] as const) {
+    // Remaining styles ('standard', 'concise', 'plain', 'professional') on pageUrl remain 100% intact
+    for (const survivingStyle of ['standard', 'concise', 'plain', 'professional'] as const) {
       const survivingSnap = await getPageTranslationState(pageUrl, {
         ...providerA,
         translationStyle: survivingStyle,

@@ -595,7 +595,7 @@ describe('FloatingDock', () => {
     }
   });
 
-  it('renders all 4 Phase 1 translation styles, shows 忠/俗 dock tags when active, triggers onSelectTranslationStyle, and gates F-006 modes', () => {
+  it('renders all 5 Phase 2 translation styles (including 专业), shows 忠/俗/专 dock tags when active, triggers onSelectTranslationStyle, and gates Phase 4 modes', () => {
     const onSelectTranslationStyle = vi.fn();
     const { rerender, props } = renderDock({
       mode: 'off',
@@ -607,27 +607,31 @@ describe('FloatingDock', () => {
     // Collapsed mode='off' hides style tag
     expect(document.querySelector('.lr-dock-style-tag')).toBeNull();
 
-    // Active mode shows 忠 for faithful and 俗 for plain, and hides tag for standard
+    // Active mode shows 忠 for faithful, 俗 for plain, 专 for professional, and hides tag for standard
     rerender(<FloatingDock {...props} mode="bilingual" translationStyle="faithful" />);
     expect(document.querySelector('.lr-dock-style-tag')?.textContent).toBe('忠');
 
     rerender(<FloatingDock {...props} mode="chinese" translationStyle="plain" />);
     expect(document.querySelector('.lr-dock-style-tag')?.textContent).toBe('俗');
 
+    rerender(<FloatingDock {...props} mode="bilingual" translationStyle="professional" />);
+    expect(document.querySelector('.lr-dock-style-tag')?.textContent).toBe('专');
+
     rerender(<FloatingDock {...props} mode="bilingual" translationStyle="standard" />);
     expect(document.querySelector('.lr-dock-style-tag')).toBeNull();
 
-    // Expand panel and verify exact 4 Phase 1 styles and F-006 gating
+    // Expand panel and verify exact 5 enabled styles and F-006 gating for Phase 4 learning/quick_summary
     fireEvent.click(screen.getByRole('button', { name: /展开/ }));
     const styleGroup = screen.getByRole('group', { name: '译文风格切换' });
     const styleButtons = Array.from(styleGroup.querySelectorAll('button'));
-    expect(styleButtons.map((btn) => btn.textContent)).toEqual(['标准', '精简', '忠实', '通俗']);
+    expect(styleButtons.map((btn) => btn.textContent)).toEqual(['标准', '精简', '忠实', '通俗', '专业']);
     expect(screen.getByRole('button', { name: '标准' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: '忠实' })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('button', { name: '通俗' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: '专业' })).toHaveAttribute('aria-pressed', 'false');
 
-    // Gated Phase 2/4 modes (professional, learning, quick_summary) must NOT be exposed (F-006)
-    expect(styleGroup.textContent).not.toMatch(/专业|学习|速读|professional|learning|quick_summary/i);
+    // Gated Phase 4 modes (learning, quick_summary) must NOT be exposed in translation style switcher (F-006)
+    expect(styleGroup.textContent).not.toMatch(/学习|速读|learning|quick_summary/i);
 
     fireEvent.click(screen.getByRole('button', { name: '忠实' }));
     expect(onSelectTranslationStyle).toHaveBeenNthCalledWith(1, 'faithful');
@@ -635,8 +639,40 @@ describe('FloatingDock', () => {
     fireEvent.click(screen.getByRole('button', { name: '通俗' }));
     expect(onSelectTranslationStyle).toHaveBeenNthCalledWith(2, 'plain');
 
-    rerender(<FloatingDock {...props} mode="bilingual" translationStyle="faithful" />);
-    expect(screen.getByRole('button', { name: '忠实' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: '专业' }));
+    expect(onSelectTranslationStyle).toHaveBeenNthCalledWith(3, 'professional');
+
+    rerender(<FloatingDock {...props} mode="bilingual" translationStyle="professional" />);
+    expect(screen.getByRole('button', { name: '专业' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: '标准' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('renders 快速摘要 button when onOpenArticleSummary is provided, enforces trusted events, and closes dock popover on click', () => {
+    const onOpenArticleSummary = vi.fn();
+    const { rerender, props } = renderDock({
+      requireTrustedEvents: true,
+      onOpenArticleSummary,
+    });
+
+    // Without onOpenArticleSummary, button is omitted
+    const { unmount } = renderDock({ requireTrustedEvents: false });
+    fireEvent.click(screen.getAllByRole('button', { name: /展开/ })[1]);
+    expect(screen.queryByRole('button', { name: '快速摘要' })).not.toBeInTheDocument();
+    unmount();
+
+    // Open popover in permissible test mode, then re-enable requireTrustedEvents=true -> untrusted click rejected
+    rerender(<FloatingDock {...props} requireTrustedEvents={false} />);
+    fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    expect(screen.getByRole('button', { name: '快速摘要' })).toBeInTheDocument();
+
+    rerender(<FloatingDock {...props} requireTrustedEvents={true} />);
+    fireEvent.click(screen.getByRole('button', { name: '快速摘要' }));
+    expect(onOpenArticleSummary).not.toHaveBeenCalled();
+
+    // Trusted / permitted click invokes onOpenArticleSummary and closes popover
+    rerender(<FloatingDock {...props} requireTrustedEvents={false} />);
+    fireEvent.click(screen.getByRole('button', { name: '快速摘要' }));
+    expect(onOpenArticleSummary).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });

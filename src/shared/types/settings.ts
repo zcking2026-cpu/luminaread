@@ -41,16 +41,18 @@ export type ThemePreference = 'system' | 'light' | 'dark';
 export type BilingualStyle = 'subtle' | 'bordered';
 
 /**
- * Phase 1 Batch 1.4 enabled translation styles (F-006):
- * - 'professional' is gated on Phase 2 Batch 2.3 (domain glossary ready)
- * - 'learning' is gated on Phase 4 Batch 4.1 (annotated display mode ready)
- * - 'quick_summary' is gated on Phase 2 Batch 2.2 (dedicated SUMMARIZE_ARTICLE flow)
+ * Enabled translation styles (F-006):
+ * - Phase 1 Batch 1.4: 'standard', 'concise', 'faithful', 'plain'
+ * - Phase 2 Batch 2.3: 'professional' unlocked alongside persistent domain + user glossary
+ * - 'learning' stays gated on Phase 4 Batch 4.1 (annotated display mode ready)
+ * - 'quick_summary' uses dedicated SUMMARIZE_ARTICLE flow (never TRANSLATE_BATCH)
  */
 export const ENABLED_TRANSLATION_STYLES = [
   'standard',
   'concise',
   'faithful',
   'plain',
+  'professional',
 ] as const;
 
 export type TranslationStyle = (typeof ENABLED_TRANSLATION_STYLES)[number];
@@ -103,6 +105,13 @@ export const TRANSLATION_STYLE_OPTIONS: ReadonlyArray<{
     dockTag: '俗',
     label: '通俗易懂版（自然大白话、完整保留全部事实）',
     description: '把专业或长难句拆成清晰易懂的中文，完整保留全部细节与事实。',
+  },
+  {
+    value: 'professional',
+    shortLabel: '专业',
+    dockTag: '专',
+    label: '专业领域版（严格执行领域与自定义术语规范）',
+    description: '结合安全/AI/系统/学术/法律术语表与用户确认术语，保持全文专业一致性。',
   },
 ];
 

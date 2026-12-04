@@ -391,7 +391,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
 
     const db = await getDb();
     expect(db.version).toBe(DB_VERSION);
-    expect(DB_VERSION).toBe(4);
+    expect(DB_VERSION).toBe(5);
 
     // Every v1/v2/v3/v4 store exists cleanly
     for (const storeName of [
@@ -537,7 +537,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     v2.close();
 
     const db = await getDb();
-    expect(db.version).toBe(4);
+    expect(db.version).toBe(DB_VERSION);
     expect(db.objectStoreNames.contains('cacheMeta')).toBe(true);
     expect(db.objectStoreNames.contains('pageTranslationStates')).toBe(true);
     expect(db.objectStoreNames.contains('usageRollups')).toBe(true);
@@ -782,7 +782,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
 
     // Upgrade to v4
     const db = await getDb();
-    expect(db.version).toBe(4);
+    expect(db.version).toBe(DB_VERSION);
 
     // Verify exact primary keys for multi-sense word items (BOTH kept distinct!)
     const itemSec1Key = `word_sense:${multiSenseWord.id}:${senseSec1.senseId}`;
@@ -1015,7 +1015,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
 
     // Retry getDb() after restoring put -> self-heals cleanly to v4 with 100% of records present
     const recovered = await getDb();
-    expect(recovered.version).toBe(4);
+    expect(recovered.version).toBe(DB_VERSION);
     expect(await recovered.count('learningItems')).toBe(4); // 3 senses + 1 sentence
     expect(await recovered.count('learningSources')).toBe(2); // heal.example.com/a + /b
     expect(await recovered.count('learningEvents')).toBe(1);
@@ -1094,7 +1094,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
       const db = await getDb({ openTimeoutMs: 20 });
       elapsedMs = performance.now() - start;
 
-      expect(db.version).toBe(4);
+      expect(db.version).toBe(DB_VERSION);
       expect(elapsedMs).toBeGreaterThanOrEqual(35);
       expect(await db.count('learningItems')).toBe(250);
     } finally {
@@ -1136,7 +1136,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     try {
       const unblockedDb = await getDb({ openTimeoutMs: 80 });
       expect(blockingNotified).toBe(true);
-      expect(unblockedDb.version).toBe(4);
+      expect(unblockedDb.version).toBe(DB_VERSION);
       expect(await unblockedDb.count('learningItems')).toBe(1);
     } finally {
       IDBObjectStore.prototype.put = originalPut;
@@ -1176,7 +1176,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     await new Promise((resolve) => setTimeout(resolve, 25));
 
     const recovered = await getDb();
-    expect(recovered.version).toBe(4);
+    expect(recovered.version).toBe(DB_VERSION);
     expect(await recovered.count('learningItems')).toBe(1);
     expect(
       await recovered.get('learningItems', makeWordSenseItemId('w-blocked', 's-blocked')),
@@ -1295,7 +1295,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     const db = await getDb();
     const elapsedMs = performance.now() - start;
 
-    expect(db.version).toBe(4);
+    expect(db.version).toBe(DB_VERSION);
     expect(elapsedMs).toBeLessThan(5_000);
 
     const allWordItems = await db.getAllFromIndex('learningItems', 'by-kind', 'word_sense');
@@ -1685,7 +1685,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     v3.close();
 
     const db = await getDb();
-    expect(db.version).toBe(4);
+    expect(db.version).toBe(DB_VERSION);
     const itemA = await db.get('learningItems', makeWordSenseItemId('a:b', 'c'));
     const itemB = await db.get('learningItems', makeWordSenseItemId('a', 'b:c'));
     expect(itemA?.lemma).toBe('alpha');
@@ -3917,7 +3917,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     v3.close();
 
     const db = await getDb();
-    expect(db.version).toBe(4);
+    expect(db.version).toBe(DB_VERSION);
     const rawItem1 = await db.get('learningItems', makeWordSenseItemId('w-f008-ts', 's-f008-1'));
     expect(rawItem1?.wordCreatedAt).toBe(1_000);
     expect(rawItem1?.wordUpdatedAt).toBe(9_000);
@@ -4081,7 +4081,7 @@ describe('Phase 4 IndexedDB v1/v2/v3 -> v4 migration drills & ExportBundle v2 ro
     v3.close();
 
     const migratedDb = await getDb();
-    expect(migratedDb.version).toBe(4);
+    expect(migratedDb.version).toBe(DB_VERSION);
     const migratedEvents = await listLearningEvents();
     expect(migratedEvents).toHaveLength(1);
     expect(migratedEvents[0]).toMatchObject({

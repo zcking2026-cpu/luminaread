@@ -1,12 +1,20 @@
+import type { ArticleContextLayers } from '../shared/types/context';
 import {
   extractTermPairs,
   formatTermsContextLine,
   selectRelevantTerms,
   type TermPair,
 } from '../shared/utils/glossary';
+import { MAX_BATCH_CONTEXT_CHARS } from '../shared/validation/limits';
 
 const DEFAULT_MAX_CONTEXT_CHARS = 950;
 const MAX_SNIPPET_CHARS = 220;
+
+export interface BuildBatchContextOptions {
+  layers?: ArticleContextLayers;
+  resolvedTerms?: readonly TermPair[];
+  maxTerms?: number;
+}
 
 function compactSnippet(raw: string, maxChars: number = MAX_SNIPPET_CHARS): string {
   const cleaned = raw
@@ -21,36 +29,81 @@ function compactSnippet(raw: string, maxChars: number = MAX_SNIPPET_CHARS): stri
   return `${cut.trimEnd()}…`;
 }
 
+function normalizeGlossaryMapKey(en: string): string {
+  return en.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function addGlossaryTermIfAbsent(glossary: Map<string, TermPair>, en: string, zh: string): boolean {
+  const cleanEn = en.trim().replace(/\s+/g, ' ');
+  const cleanZh = zh.trim();
+  if (!cleanEn || !cleanZh) return false;
+  const key = normalizeGlossaryMapKey(cleanEn);
+  if (glossary.has(key)) return false;
+  glossary.set(key, { en: cleanEn, zh: cleanZh });
+  return true;
+}
+
 function parseExistingTermsLine(line: string, glossary: Map<string, TermPair>): void {
   const body = line.slice('[Terms]'.length).trim();
   if (!body) return;
   for (const part of body.split(';')) {
     const idx = part.indexOf('=>');
     if (idx <= 0) continue;
-    const en = part.slice(0, idx).trim();
-    const zh = part.slice(idx + 2).trim();
-    if (!en || !zh) continue;
-    const key = en.toLowerCase();
-    if (!glossary.has(key)) {
-      glossary.set(key, { en, zh });
-    }
+    addGlossaryTermIfAbsent(glossary, part.slice(0, idx), part.slice(idx + 2));
   }
 }
 
+function buildPageLayerLine(layers?: ArticleContextLayers): string | undefined {
+  if (!layers) return undefined;
+  const parts: string[] = [];
+  if (layers.articleDomain) {
+    parts.push(`领域: ${compactSnippet(layers.articleDomain, 40)}`);
+  }
+  const topic = layers.pageTopic ? compactSnippet(layers.pageTopic, 100) : '';
+  if (topic) {
+    parts.push(`主题: ${topic}`);
+  }
+  if (parts.length === 0) return undefined;
+  return `[Page] ${parts.join(' | ')}`;
+}
+
+function appendLinesWithinBudget(
+  out: string[],
+  lines: readonly string[],
+  maxTotalChars: number,
+  currentTotal: number,
+): number {
+  let total = currentTotal;
+  for (const line of lines) {
+    const sep = out.length > 0 ? 1 : 0;
+    const remaining = maxTotalChars - total - sep;
+    if (remaining <= 20) break;
+    const fitted = line.length <= remaining ? line : compactSnippet(line, remaining);
+    if (!fitted) continue;
+    out.push(fitted);
+    total += sep + fitted.length;
+  }
+  return total;
+}
+
 /**
- * Merges DOM-derived preceding page context (`contextBefore`) with any cached blocks (both source
- * English and cached Chinese translations) in the current batch (`allTexts`) that were omitted
- * from `missingTexts`, preserving headings, immediate antecedents, previous Chinese continuity,
- * and established article-wide terminology.
+ * Merges 5-layer article context (Page -> Section -> Paragraph -> Terminology -> User Preference)
+ * with DOM-derived preceding context (`contextBefore`) and cached blocks in the current batch
+ * (`allTexts`), seeding authoritative `options.resolvedTerms` first so lower-confidence inferred
+ * terms can never overwrite confirmed or domain terminology.
  */
 export function buildEffectiveBatchContext(
   contextBefore: string | undefined,
   allTexts: string[],
   missingIndices: number[],
   cachedTranslations?: Readonly<Record<number, string | undefined>>,
-  maxChars: number = DEFAULT_MAX_CONTEXT_CHARS,
+  maxChars?: number,
+  options?: BuildBatchContextOptions,
 ): string | undefined {
   if (missingIndices.length === 0) return undefined;
+
+  const effectiveMaxChars =
+    maxChars ?? (options !== undefined ? MAX_BATCH_CONTEXT_CHARS : DEFAULT_MAX_CONTEXT_CHARS);
 
   const baseLines = (contextBefore ?? '')
     .split(/\r?\n/)
@@ -61,8 +114,13 @@ export function buildEffectiveBatchContext(
   const firstMissing = missingIndices[0];
   const missingTexts = missingIndices.map((idx) => allTexts[idx] ?? '');
 
-  // Harvest established terminology from DOM [Terms] line + any cached Chinese translations in this batch
+  // Seed authoritative resolvedTerms FIRST so DOM/cached inferred terms can never overwrite them.
   const glossary = new Map<string, TermPair>();
+  if (options?.resolvedTerms) {
+    for (const pair of options.resolvedTerms) {
+      addGlossaryTermIfAbsent(glossary, pair.en, pair.zh);
+    }
+  }
   for (const line of baseLines) {
     if (line.startsWith('[Terms]')) {
       parseExistingTermsLine(line, glossary);
@@ -75,9 +133,7 @@ export function buildEffectiveBatchContext(
       const zh = cachedTranslations[i];
       if (!zh) continue;
       for (const pair of extractTermPairs(zh)) {
-        const key = pair.en.toLowerCase();
-        if (!glossary.has(key)) {
-          glossary.set(key, pair);
+        if (addGlossaryTermIfAbsent(glossary, pair.en, pair.zh)) {
           addedCachedTerms = true;
         }
       }
@@ -121,56 +177,110 @@ export function buildEffectiveBatchContext(
     }
   }
 
-  let merged: string[];
-  if (leadingCachedLines.length === 0 && interiorCachedLines.length === 0 && !addedCachedTerms) {
-    merged = baseLines;
-  } else {
-    const headingLines = baseLines.filter((l) => l.startsWith('[Heading]'));
-    const prevEnBaseLines = baseLines.filter((l) => l.startsWith('[Prev]'));
-    const prevZhBaseLines = baseLines.filter((l) => l.startsWith('[Prev ZH]'));
-    const otherBaseLines = baseLines.filter(
-      (l) =>
-        !l.startsWith('[Heading]') &&
-        !l.startsWith('[Prev]') &&
-        !l.startsWith('[Prev ZH]') &&
-        !l.startsWith('[Terms]'),
-    );
+  const hasOptionsPayload = Boolean(
+    options &&
+      (options.layers !== undefined ||
+        (options.resolvedTerms !== undefined && options.resolvedTerms.length > 0) ||
+        options.maxTerms !== undefined),
+  );
 
-    const combinedPrevEn = [...prevEnBaseLines, ...leadingCachedLines].slice(-2);
-    const prevZhLines = leadingCachedZhLine
-      ? [leadingCachedZhLine]
-      : leadingCachedLines.length === 0
-        ? prevZhBaseLines.slice(-1)
-        : [];
-
-    const termsLine =
-      glossary.size > 0
-        ? formatTermsContextLine(selectRelevantTerms(glossary, missingTexts, 8), 260)
-        : '';
-
-    merged = [
-      ...headingLines,
-      ...combinedPrevEn,
-      ...prevZhLines,
-      ...otherBaseLines,
-      ...interiorCachedLines,
-      ...(termsLine ? [termsLine] : []),
-    ];
+  if (
+    !hasOptionsPayload &&
+    leadingCachedLines.length === 0 &&
+    interiorCachedLines.length === 0 &&
+    !addedCachedTerms
+  ) {
+    if (baseLines.length === 0) return undefined;
+    const out: string[] = [];
+    appendLinesWithinBudget(out, baseLines, effectiveMaxChars, 0);
+    return out.length > 0 ? out.join('\n') : undefined;
   }
 
-  if (merged.length === 0) return undefined;
+  const layers = options?.layers;
+  const pageLayerLine = buildPageLayerLine(layers);
+  const basePageLines = baseLines.filter((l) => l.startsWith('[Page]'));
+  const pageLines = pageLayerLine ? [pageLayerLine] : basePageLines;
+
+  const headingLines = baseLines.filter((l) => l.startsWith('[Heading]'));
+  const extraHeading = layers?.sectionHeading ? compactSnippet(layers.sectionHeading, 120) : '';
+  if (
+    extraHeading &&
+    !headingLines.some((h) => h.slice('[Heading]'.length).trim() === extraHeading)
+  ) {
+    headingLines.push(`[Heading] ${extraHeading}`);
+  }
+  const sectionBaseLines = baseLines.filter((l) => l.startsWith('[Section]'));
+  const sectionPathSnippet = layers?.sectionPath ? compactSnippet(layers.sectionPath, 160) : '';
+  if (
+    sectionPathSnippet &&
+    !sectionBaseLines.some((s) => s.slice('[Section]'.length).trim() === sectionPathSnippet)
+  ) {
+    sectionBaseLines.push(`[Section] ${sectionPathSnippet}`);
+  }
+  const sectionLines = [...headingLines, ...sectionBaseLines];
+
+  const prevEnBaseLines = baseLines.filter((l) => l.startsWith('[Prev]'));
+  const prevZhBaseLines = baseLines.filter((l) => l.startsWith('[Prev ZH]'));
+  const otherBaseLines = baseLines.filter(
+    (l) =>
+      !l.startsWith('[Page]') &&
+      !l.startsWith('[Heading]') &&
+      !l.startsWith('[Section]') &&
+      !l.startsWith('[Prev]') &&
+      !l.startsWith('[Prev ZH]') &&
+      !l.startsWith('[Terms]') &&
+      !l.startsWith('[Pref]'),
+  );
+
+  const combinedPrevEn = [...prevEnBaseLines, ...leadingCachedLines].slice(-2);
+  const prevZhLines = leadingCachedZhLine
+    ? [leadingCachedZhLine]
+    : leadingCachedLines.length === 0
+      ? prevZhBaseLines.slice(-1)
+      : [];
+  const paragraphLines = [
+    ...combinedPrevEn,
+    ...prevZhLines,
+    ...otherBaseLines,
+    ...interiorCachedLines,
+  ];
+
+  const maxTerms = options?.maxTerms ?? (options !== undefined ? 12 : 8);
+  const termsLineBudget = options !== undefined ? 380 : 260;
+  const termsLine =
+    glossary.size > 0
+      ? formatTermsContextLine(selectRelevantTerms(glossary, missingTexts, maxTerms), termsLineBudget)
+      : '';
+
+  const basePrefLines = baseLines.filter((l) => l.startsWith('[Pref]'));
+  const prefNote = layers?.userPreferenceNote
+    ? compactSnippet(layers.userPreferenceNote, 160)
+    : '';
+  const userPrefLines = prefNote ? [`[Pref] ${prefNote}`] : basePrefLines;
+
+  const headLines = [...pageLines, ...sectionLines];
+  const tailLines = [...(termsLine ? [termsLine] : []), ...userPrefLines];
+
+  if (headLines.length === 0 && paragraphLines.length === 0 && tailLines.length === 0) {
+    return undefined;
+  }
 
   const out: string[] = [];
-  let total = 0;
-  for (const line of merged) {
-    const sep = out.length > 0 ? 1 : 0;
-    const remaining = maxChars - total - sep;
-    if (remaining <= 20) break;
-    const fitted = line.length <= remaining ? line : compactSnippet(line, remaining);
-    if (!fitted) continue;
-    out.push(fitted);
-    total += sep + fitted.length;
-  }
+  let total = appendLinesWithinBudget(out, headLines, effectiveMaxChars, 0);
+
+  // Reserve bounded budget for Terminology & User layers so verbose paragraph antecedents never starve them
+  const tailNaturalLen = tailLines.reduce(
+    (sum, line, idx) => sum + line.length + (idx > 0 || out.length > 0 ? 1 : 0),
+    0,
+  );
+  const tailReserved =
+    tailLines.length === 0
+      ? 0
+      : Math.min(tailNaturalLen, Math.floor(effectiveMaxChars * 0.45));
+  const middleBudget = Math.max(total, effectiveMaxChars - tailReserved);
+
+  total = appendLinesWithinBudget(out, paragraphLines, middleBudget, total);
+  appendLinesWithinBudget(out, tailLines, effectiveMaxChars, total);
 
   return out.length > 0 ? out.join('\n') : undefined;
 }

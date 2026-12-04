@@ -11,6 +11,11 @@ import {
   type LearningItem,
   type LearningSource,
 } from '../shared/types/learning';
+import type {
+  TranslationErrorReportRecord,
+  TranslationRevisionRecord,
+  UserGlossaryEntry,
+} from '../shared/types/context';
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { ReviewLog, SentenceEntry, WordEntry } from '../shared/types/models';
 import type {
@@ -25,7 +30,7 @@ import { normalizePageUrl } from '../shared/utils/url';
 export type { UsageLogEntry, UsageRequestKind };
 
 export const DB_NAME = 'luminaread-db';
-export const DB_VERSION = 4;
+export const DB_VERSION = 5;
 export const DB_UPGRADE_BLOCKED_CODE = 'DB_UPGRADE_BLOCKED';
 export const DEFAULT_DB_OPEN_TIMEOUT_MS = 5000;
 
@@ -60,6 +65,7 @@ export interface CacheMetaRecord {
   activeProfileGeneration?: number;
   activeProviderConfigGeneration?: number;
   activePreferenceGeneration?: number;
+  glossaryRevision?: number;
 }
 
 export interface StyleCacheBucket {
@@ -188,6 +194,8 @@ export interface LuminaSchema extends DBSchema {
       'by-sourceId': string;
       'by-dueAt': number;
       'by-updatedAt': number;
+      'by-wordId': string;
+      'by-dedupeKey': string;
     };
   };
   learningSources: {
@@ -204,6 +212,33 @@ export interface LuminaSchema extends DBSchema {
       'by-itemId': string;
       'by-reviewedAt': number;
       'by-targetId': string;
+    };
+  };
+  userGlossary: {
+    key: string;
+    value: UserGlossaryEntry;
+    indexes: {
+      'by-sourceTerm': string;
+      'by-scopeKey': string;
+      'by-domain': string;
+      'by-updatedAt': number;
+    };
+  };
+  translationRevisions: {
+    key: string;
+    value: TranslationRevisionRecord;
+    indexes: {
+      'by-pageUrl': string;
+      'by-updatedAt': number;
+    };
+  };
+  translationErrorReports: {
+    key: string;
+    value: TranslationErrorReportRecord;
+    indexes: {
+      'by-pageUrl': string;
+      'by-category': string;
+      'by-createdAt': number;
     };
   };
 }
@@ -567,6 +602,36 @@ function applySchemaUpgrade(
 
     if (oldVersion > 0) {
       backfillV3ToV4Native(rawTx, onAbortError);
+    }
+  }
+
+  if (oldVersion < 5) {
+    if (!db.objectStoreNames.contains('userGlossary')) {
+      const glossaryStore = db.createObjectStore('userGlossary', { keyPath: 'id' });
+      glossaryStore.createIndex('by-sourceTerm', 'normalizedSourceTerm', { unique: false });
+      glossaryStore.createIndex('by-scopeKey', 'scopeKey', { unique: false });
+      glossaryStore.createIndex('by-domain', 'domain', { unique: false });
+      glossaryStore.createIndex('by-updatedAt', 'updatedAt', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('translationRevisions')) {
+      const revisionStore = db.createObjectStore('translationRevisions', { keyPath: 'id' });
+      revisionStore.createIndex('by-pageUrl', 'pageUrl', { unique: false });
+      revisionStore.createIndex('by-updatedAt', 'updatedAt', { unique: false });
+    }
+    if (!db.objectStoreNames.contains('translationErrorReports')) {
+      const reportStore = db.createObjectStore('translationErrorReports', { keyPath: 'id' });
+      reportStore.createIndex('by-pageUrl', 'pageUrl', { unique: false });
+      reportStore.createIndex('by-category', 'category', { unique: false });
+      reportStore.createIndex('by-createdAt', 'createdAt', { unique: false });
+    }
+    if (db.objectStoreNames.contains('learningItems')) {
+      const itemStore = rawTx.objectStore('learningItems');
+      if (!itemStore.indexNames.contains('by-wordId')) {
+        itemStore.createIndex('by-wordId', 'wordId', { unique: false });
+      }
+      if (!itemStore.indexNames.contains('by-dedupeKey')) {
+        itemStore.createIndex('by-dedupeKey', 'dedupeKey', { unique: false });
+      }
     }
   }
 }

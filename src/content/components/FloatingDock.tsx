@@ -28,6 +28,7 @@ export interface FloatingDockProps {
   onToggleHighlightKeyPoints?: (enabled: boolean) => void;
   onContinueLive: () => void;
   onRetranslate: () => void;
+  onOpenArticleSummary?: () => void;
   onHideOnSite: () => void;
   onDragCommit: (topRatio: number) => void;
   onExpandChange?: (expanded: boolean) => void;
@@ -108,6 +109,7 @@ export function FloatingDock({
   onToggleHighlightKeyPoints,
   onContinueLive,
   onRetranslate,
+  onOpenArticleSummary,
   onHideOnSite,
   onDragCommit,
   onExpandChange,
@@ -354,6 +356,13 @@ export function FloatingDock({
     onRetranslate();
   };
 
+  const handleOpenSummaryClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
+    setExpandedWithNotify(false);
+    onOpenArticleSummary?.();
+  };
+
   const handleHideClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
     if (!isAllowedEvent(e, requireTrustedEvents)) return;
@@ -528,6 +537,16 @@ export function FloatingDock({
           </div>
 
           <div className="lr-dock-actions">
+            {onOpenArticleSummary && (
+              <button
+                type="button"
+                className="lr-btn lr-dock-action-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleOpenSummaryClick}
+              >
+                快速摘要
+              </button>
+            )}
             <button
               type="button"
               className="lr-btn lr-dock-action-btn"

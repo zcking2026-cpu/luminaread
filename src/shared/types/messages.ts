@@ -1,3 +1,12 @@
+import type {
+  ArticleExcerptManifestItem,
+  ArticleSummaryResult,
+  GlossaryDomain,
+  GlossaryScope,
+  InferredTermSnapshot,
+  UserGlossaryEntryInput,
+} from './context';
+export type { ArticleExcerptManifestItem };
 import type { ImitationRecord } from './learning';
 import type {
   FollowUpMessage,
@@ -48,13 +57,6 @@ export interface ParsedSentencePayload {
 export interface FollowUpMeta {
   keyTakeaway?: string;
   relatedTerms?: string[];
-}
-
-export interface ArticleExcerptManifestItem {
-  excerptId: string;
-  blockId: string;
-  text: string;
-  sourceRevision: number;
 }
 
 export type ImitationVerdict = 'natural' | 'mostly_natural' | 'needs_revision';
@@ -272,7 +274,11 @@ export type RuntimeRequest =
   | { type: 'SET_HIGHLIGHT_KEY_POINTS'; enabled: boolean }
   | { type: 'SET_PREFERRED_TRANSLATION_MODE'; mode: 'bilingual' | 'chinese' }
   | { type: 'SET_SITE_AUTO_ATTACH'; allSites?: boolean; origin?: string; enabled?: boolean }
-  | { type: 'GET_PERMISSION_STATE'; targetTabId?: number };
+  | { type: 'GET_PERMISSION_STATE'; targetTabId?: number }
+  | { type: 'LIST_GLOSSARY_ENTRIES'; scope?: GlossaryScope; domain?: GlossaryDomain; pageUrl?: string }
+  | { type: 'UPSERT_GLOSSARY_ENTRY'; input: UserGlossaryEntryInput }
+  | { type: 'DELETE_GLOSSARY_ENTRY'; id: string }
+  | { type: 'GET_GLOSSARY_SNAPSHOT'; pageUrl?: string };
 
 export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }
@@ -307,6 +313,7 @@ export type ContentCommand =
       documentToken?: string;
     }
   | { type: 'PUBLIC_SETTINGS_UPDATED'; settings: ContentPublicSettings }
+  | { type: 'GLOSSARY_UPDATED'; glossaryRevision: number; affectedTerms: string[] }
   | { type: 'PING_CONTENT_READY'; expectedUrl?: string; documentToken?: string }
   | { type: 'TEARDOWN_CONTENT_INSTANCE'; reason: 'permission_revoked' | 'disabled' };
 
@@ -378,6 +385,22 @@ export type StreamRequest =
       translationStyle?: TranslationStyle;
       expectedProviderFingerprint?: string;
       expectedProfileGeneration?: number;
+      glossaryRevision?: number;
+      inferredTermSnapshot?: InferredTermSnapshot;
+      articleDomain?: GlossaryDomain;
+    }
+  | {
+      kind: 'SUMMARIZE_ARTICLE';
+      pageTitle: string;
+      sourceUrl?: string;
+      expectedPageUrl?: string;
+      articleNavigationGeneration?: number;
+      domain?: GlossaryDomain;
+      outlineHeadings: string[];
+      excerpts: ArticleExcerptManifestItem[];
+      coveredBlockCount: number;
+      totalEligibleBlockCount: number;
+      coverageMode: 'full' | 'sampled_partial';
     }
   | {
       kind: 'QUICK_TRANSLATE';
@@ -395,6 +418,7 @@ export interface StreamDonePayload {
   puzzle?: SentencePuzzle | null;
   puzzlePersisted?: boolean;
   followUpMeta?: FollowUpMeta;
+  articleSummary?: ArticleSummaryResult;
   imitationMeta?: ImitationFeedbackMeta;
   imitationPersisted?: boolean;
   persistedImitation?: ImitationRecord;

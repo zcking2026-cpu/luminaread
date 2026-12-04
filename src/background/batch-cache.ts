@@ -1,3 +1,9 @@
+import type {
+  GlossaryDomain,
+  GlossarySnapshot,
+  InferredTermSnapshot,
+} from '../shared/types/context';
+import type { ConfirmedTermExpectation } from '../shared/types/quality';
 import {
   normalizeTranslationStyle,
   type ProviderConfig,
@@ -5,6 +11,11 @@ import {
   type TranslationMarkupFormat,
   type TranslationStyle,
 } from '../shared/types/settings';
+import { detectArticleDomain } from '../shared/utils/domain-glossary';
+import {
+  resolveEffectiveGlossaryForText,
+  type TermPair,
+} from '../shared/utils/glossary';
 import {
   makeProviderFingerprint,
   makeResolvedCacheProfile,
@@ -12,6 +23,7 @@ import {
   normalizePageUrl,
 } from '../shared/utils/url';
 import { getDb } from '../storage/db';
+import { getGlossarySnapshotForPage } from '../storage/glossary-repo';
 import { makePublicProviderFingerprint, runSerializedProfileOp } from '../storage/settings-store';
 import {
   type CacheEpochSnapshot,
@@ -27,6 +39,15 @@ import {
   resolveWriteCacheKey,
 } from '../storage/translation-cache-repo';
 import { computeSavedEstimatedTokens } from './usage-accounting';
+
+export interface BatchGlossaryMetadata {
+  glossaryRevision: number;
+  glossarySnapshot: GlossarySnapshot;
+  articleDomain: GlossaryDomain;
+  glossarySigs: Record<number, string>;
+  confirmedTermsByIndex: Record<number, readonly ConfirmedTermExpectation[]>;
+  matchedTerms: TermPair[];
+}
 
 export interface PreparedBatchTranslation {
   epochSnap: CacheEpochSnapshot | null;
@@ -44,8 +65,84 @@ export interface PreparedBatchTranslation {
   missingIndices: number[];
   missingTexts: string[];
   missingLegacyTexts?: Array<string | undefined>;
+  glossaryRevision: number;
+  glossarySigs: Record<number, string>;
+  confirmedTermsByIndex: Record<number, readonly ConfirmedTermExpectation[]>;
+  matchedTerms: TermPair[];
+  articleDomain: GlossaryDomain;
   rejectedCode?: 'PAGE_MISMATCH' | 'PROFILE_MISMATCH';
   rejectedError?: string;
+}
+
+export function resolveHttpSiteOrigin(rawUrl: string | undefined): string | undefined {
+  const trimmed = rawUrl?.trim() ?? '';
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
+      return undefined;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolves per-paragraph effective glossary signatures, confirmed expectations, matched prompt terms,
+ * and article domain BEFORE any IDB cache lookup or LLM invocation (`F-008`).
+ */
+export async function resolveBatchGlossaryMetadata(params: {
+  texts: readonly string[];
+  pageUrl: string;
+  pageTitle?: string;
+  style: TranslationStyle;
+  inferredTermSnapshot?: InferredTermSnapshot;
+  articleDomain?: GlossaryDomain;
+}): Promise<BatchGlossaryMetadata> {
+  const glossarySnapshot = await getGlossarySnapshotForPage(params.pageUrl || undefined).catch(
+    () => ({ glossaryRevision: 0, entries: [] }),
+  );
+  const siteOrigin = resolveHttpSiteOrigin(params.pageUrl);
+  const articleDomain: GlossaryDomain =
+    params.articleDomain ??
+    detectArticleDomain(params.pageTitle ?? '', params.texts.slice(0, 4).join('\n'));
+  const includeBuiltinDomain = params.style === 'professional';
+
+  const glossarySigs: Record<number, string> = {};
+  const confirmedTermsByIndex: Record<number, readonly ConfirmedTermExpectation[]> = {};
+  const matchedTermsMap = new Map<string, TermPair>();
+
+  for (let i = 0; i < params.texts.length; i += 1) {
+    const resolved = resolveEffectiveGlossaryForText({
+      text: params.texts[i] ?? '',
+      userEntries: glossarySnapshot.entries,
+      inferredTerms: params.inferredTermSnapshot?.terms,
+      pageUrl: params.pageUrl,
+      siteOrigin,
+      domain: articleDomain,
+      includeBuiltinDomain,
+    });
+    glossarySigs[i] = resolved.glossarySig;
+    if (resolved.confirmedExpectations.length > 0) {
+      confirmedTermsByIndex[i] = resolved.confirmedExpectations;
+    }
+    for (const pair of resolved.matchedTerms) {
+      const key = pair.en.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (!matchedTermsMap.has(key)) {
+        matchedTermsMap.set(key, pair);
+      }
+    }
+  }
+
+  return {
+    glossaryRevision: glossarySnapshot.glossaryRevision,
+    glossarySnapshot,
+    articleDomain,
+    glossarySigs,
+    confirmedTermsByIndex,
+    matchedTerms: Array.from(matchedTermsMap.values()),
+  };
 }
 
 function extractModelFromProviderFingerprint(providerFp: string, fallbackModel: string): string {
@@ -75,6 +172,7 @@ export async function putProviderScopedCacheEntries(
   now: number = Date.now(),
   options?: {
     startProfileGeneration?: number;
+    startGlossaryRevision?: number;
     markupFormat?: TranslationMarkupFormat;
   },
 ): Promise<boolean> {
@@ -119,6 +217,14 @@ export async function putProviderScopedCacheEntries(
   }
 
   if (meta?.activeProfileFingerprint && meta.activeProfileFingerprint !== profileFp) {
+    await tx.done;
+    return false;
+  }
+
+  if (
+    options?.startGlossaryRevision !== undefined &&
+    (meta?.glossaryRevision ?? 0) !== options.startGlossaryRevision
+  ) {
     await tx.done;
     return false;
   }
@@ -187,12 +293,15 @@ export async function prepareBatchTranslation(params: {
   texts: string[];
   legacyTexts?: Array<string | undefined>;
   pageUrl: string;
+  pageTitle?: string;
   provider: ProviderConfig;
   translationStyle?: TranslationStyle;
   bypassCache: boolean;
   expectedPageUrl?: string;
   expectedProviderFingerprint?: string;
   expectedProfileGeneration?: number;
+  inferredTermSnapshot?: InferredTermSnapshot;
+  articleDomain?: GlossaryDomain;
   signal?: AbortSignal;
 }): Promise<PreparedBatchTranslation | null> {
   return runSerializedProfileOp(async () => {
@@ -229,6 +338,11 @@ export async function prepareBatchTranslation(params: {
         missingIndices: [],
         missingTexts: [],
         missingLegacyTexts: [],
+        glossaryRevision: 0,
+        glossarySigs: {},
+        confirmedTermsByIndex: {},
+        matchedTerms: [],
+        articleDomain: params.articleDomain ?? 'general',
         rejectedCode,
         rejectedError,
       });
@@ -265,6 +379,16 @@ export async function prepareBatchTranslation(params: {
     const epochSnap = await getCacheEpochSnapshot(params.pageUrl, resolvedStyle).catch(() => null);
     if (params.signal?.aborted) return null;
 
+    const glossaryMeta = await resolveBatchGlossaryMetadata({
+      texts: params.texts,
+      pageUrl: params.pageUrl,
+      pageTitle: params.pageTitle,
+      style: resolvedStyle,
+      inferredTermSnapshot: params.inferredTermSnapshot,
+      articleDomain: params.articleDomain,
+    });
+    if (params.signal?.aborted) return null;
+
     let cachedMap: Record<number, string> = {};
     let markupFormats: Record<number, TranslationMarkupFormat | undefined> = {};
     let effectiveStyles: Record<number, TranslationStyle> = {};
@@ -283,6 +407,7 @@ export async function prepareBatchTranslation(params: {
         provider: providerWithStyle,
         texts: params.texts,
         legacyTexts: params.legacyTexts,
+        glossarySigs: glossaryMeta.glossarySigs,
         restrictToPageKeys: false,
       }).catch(() => ({
         translations: {} as Record<number, string>,
@@ -341,6 +466,11 @@ export async function prepareBatchTranslation(params: {
       missingIndices,
       missingTexts,
       missingLegacyTexts,
+      glossaryRevision: glossaryMeta.glossaryRevision,
+      glossarySigs: glossaryMeta.glossarySigs,
+      confirmedTermsByIndex: glossaryMeta.confirmedTermsByIndex,
+      matchedTerms: glossaryMeta.matchedTerms,
+      articleDomain: glossaryMeta.articleDomain,
     };
   });
 }
@@ -348,6 +478,7 @@ export async function prepareBatchTranslation(params: {
 /**
  * Serialized final cache commit (`runSerializedProfileOp`):
  * Re-reads committed settings, reconciles cacheMeta monotonically, verifies profile + generation,
+ * enforces per-entry glossary fencing when `glossaryRevision` changed mid-flight,
  * and commits atomically inside IDB. Refuses writes fail-closed whenever snapshot or settings read fails.
  */
 export async function commitBatchCache(params: {
@@ -365,6 +496,9 @@ export async function commitBatchCache(params: {
   }>;
   bypassCache: boolean;
   epochSnap: CacheEpochSnapshot | null;
+  startGlossaryRevision?: number;
+  inferredTermSnapshot?: InferredTermSnapshot;
+  articleDomain?: GlossaryDomain;
 }): Promise<void> {
   if (!params.epochSnap) {
     return;
@@ -390,13 +524,46 @@ export async function commitBatchCache(params: {
       return;
     }
 
+    let effectiveEntries = params.newEntries;
+    let effectiveGlossaryRevision = params.startGlossaryRevision;
+    if (params.startGlossaryRevision !== undefined) {
+      const latestSnapshot = await getGlossarySnapshotForPage(params.pageUrl || undefined).catch(
+        () => null,
+      );
+      if (!latestSnapshot) {
+        return;
+      }
+      if (latestSnapshot.glossaryRevision !== params.startGlossaryRevision) {
+        const siteOrigin = resolveHttpSiteOrigin(params.pageUrl);
+        effectiveEntries = params.newEntries.filter((entry) => {
+          const entryStyle = entry.resolvedIdentity
+            ? normalizeTranslationStyle(entry.resolvedIdentity.effectiveStyle)
+            : style;
+          const latestSig = resolveEffectiveGlossaryForText({
+            text: entry.sourceText,
+            userEntries: latestSnapshot.entries,
+            inferredTerms: params.inferredTermSnapshot?.terms,
+            pageUrl: params.pageUrl,
+            siteOrigin,
+            domain: params.articleDomain,
+            includeBuiltinDomain: entryStyle === 'professional',
+          }).glossarySig;
+          return latestSig === (entry.resolvedIdentity?.glossarySig ?? '');
+        });
+        effectiveGlossaryRevision = latestSnapshot.glossaryRevision;
+        if (effectiveEntries.length === 0 && params.hitKeys.length === 0) {
+          return;
+        }
+      }
+    }
+
     if (params.pageUrl) {
       await commitBatchTranslationsAtomic({
         pageUrl: params.pageUrl,
         pageTitle: params.pageTitle,
         provider: providerWithStyle,
         hitKeys: params.hitKeys,
-        newEntries: params.newEntries,
+        newEntries: effectiveEntries,
         bypassCache: params.bypassCache,
         startGlobalClearVersion: params.epochSnap!.startGlobalClearVersion,
         startNextEpoch: params.epochSnap!.startNextEpoch,
@@ -404,19 +571,25 @@ export async function commitBatchCache(params: {
         startStyleEpoch: params.epochSnap!.startStyleEpoch,
         startProfileGeneration: params.epochSnap!.startProfileGeneration,
         startProviderFingerprint: params.epochSnap!.existingProviderFingerprint,
+        ...(effectiveGlossaryRevision !== undefined
+          ? { startGlossaryRevision: effectiveGlossaryRevision }
+          : {}),
         markupFormat: 'v1-hl',
       }).catch(() => {});
       return;
     }
 
-    if (params.newEntries.length > 0) {
+    if (effectiveEntries.length > 0) {
       await putProviderScopedCacheEntries(
         providerWithStyle,
-        params.newEntries,
+        effectiveEntries,
         params.epochSnap!.startGlobalClearVersion,
         Date.now(),
         {
           startProfileGeneration: params.epochSnap!.startProfileGeneration,
+          ...(effectiveGlossaryRevision !== undefined
+            ? { startGlossaryRevision: effectiveGlossaryRevision }
+            : {}),
           markupFormat: 'v1-hl',
         },
       ).catch(() => {});

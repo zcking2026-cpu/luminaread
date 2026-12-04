@@ -654,7 +654,7 @@ describe('PopupApp', () => {
     expect(screen.getByRole('button', { name: /译文重点标记/ })).toHaveTextContent('已开启');
   });
 
-  it('renders all 4 Phase 1 translation styles, dispatches SET_TRANSLATION_STYLE for faithful/plain, and gates F-006 modes', async () => {
+  it('renders all 5 Phase 2 translation styles (including professional), dispatches SET_TRANSLATION_STYLE, and gates Phase 4 modes', async () => {
     const baseImpl = sendMessageMock.getMockImplementation()!;
     sendMessageMock.mockImplementation(async (req: { type: string; style?: string }) => {
       if (req.type === 'SET_TRANSLATION_STYLE') {
@@ -674,8 +674,8 @@ describe('PopupApp', () => {
 
     const styleGroup = await screen.findByRole('group', { name: '译文风格' });
     const styleButtons = Array.from(styleGroup.querySelectorAll('button'));
-    expect(styleButtons.map((btn) => btn.textContent)).toEqual(['标准', '精简', '忠实', '通俗']);
-    expect(styleGroup.textContent).not.toMatch(/专业|学习|速读|professional|learning|quick_summary/i);
+    expect(styleButtons.map((btn) => btn.textContent)).toEqual(['标准', '精简', '忠实', '通俗', '专业']);
+    expect(styleGroup.textContent).not.toMatch(/学习|速读|learning|quick_summary/i);
 
     fireEvent.click(screen.getByRole('button', { name: '忠实' }));
     await waitFor(() => {
@@ -695,7 +695,16 @@ describe('PopupApp', () => {
       expect(screen.getByRole('button', { name: '通俗' })).toHaveAttribute('aria-pressed', 'true');
     });
 
-    // Live storage sync accepts valid Phase 1 styles and ignores gated/unknown values
+    fireEvent.click(screen.getByRole('button', { name: '专业' }));
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_TRANSLATION_STYLE',
+        style: 'professional',
+      });
+      expect(screen.getByRole('button', { name: '专业' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // Live storage sync accepts enabled Phase 2 styles ('faithful' / 'professional') and ignores gated/unknown values
     await act(async () => {
       for (const listener of storageListeners) {
         listener(
@@ -732,6 +741,25 @@ describe('PopupApp', () => {
         );
       }
     });
-    expect(screen.getByRole('button', { name: '忠实' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '专业' })).toHaveAttribute('aria-pressed', 'true');
+
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
+              oldValue: DEFAULT_PUBLIC_SETTINGS,
+              newValue: {
+                ...DEFAULT_PUBLIC_SETTINGS,
+                translationStyle: 'learning',
+                profileGeneration: 4,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(screen.getByRole('button', { name: '专业' })).toHaveAttribute('aria-pressed', 'true');
   });
 });

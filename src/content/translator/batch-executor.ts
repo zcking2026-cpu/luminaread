@@ -1,3 +1,7 @@
+import type {
+  GlossaryDomain,
+  InferredTermSnapshot,
+} from '../../shared/types/context';
 import type { BatchProgressEventMeta } from '../../shared/types/messages';
 import type {
   AcceptanceTier,
@@ -27,6 +31,7 @@ import {
   isTranslatableElementText,
   LONG_BLOCK_SPLIT_TARGET,
   makeSourceRevisionKey,
+  resolveBatchArticleDomain,
   splitLongBlockText,
 } from './dom-eligibility';
 import type { DomRenderer } from './dom-renderer';
@@ -191,6 +196,11 @@ interface BatchRunContext {
   readonly forcedIntent: ForcedRetranslateIntent | null;
   readonly effectiveStyle: TranslationStyle;
   readonly resolvedExpectedPageUrl: string | undefined;
+  readonly capturedGlossaryRevision: number;
+  readonly capturedInferredRevision: number;
+  readonly inferredTermSnapshot: InferredTermSnapshot;
+  readonly articleDomain: GlossaryDomain;
+  readonly itemGlossarySigs: string[];
   readonly requestOptions: BatchTranslateOptions;
   hadError: boolean;
 }
@@ -528,6 +538,7 @@ export class BatchExecutor {
           ctx.texts[idx],
           ctx.legacyIdentities[idx],
           state.sessionTranslationStyle,
+          { glossarySig: ctx.itemGlossarySigs[idx] },
         );
       }
       ctx.completedIndices.add(idx);
@@ -583,6 +594,7 @@ export class BatchExecutor {
         ctx.texts[idx],
         ctx.legacyIdentities[idx],
         state.sessionTranslationStyle,
+        { glossarySig: ctx.itemGlossarySigs[idx] },
       );
     }
 
@@ -678,6 +690,11 @@ export class BatchExecutor {
           conciseFallback: decision.conciseFallback,
         },
         ctx.batchCacheGen,
+        {
+          glossarySig: ctx.itemGlossarySigs[idx],
+          glossaryRevision: ctx.capturedGlossaryRevision,
+          inferredRevision: ctx.capturedInferredRevision,
+        },
       );
     }
 
@@ -770,6 +787,9 @@ export class BatchExecutor {
           : {}),
         translationStyle: ctx.effectiveStyle,
         ...(hasSubLegacy ? { legacyTexts: subLegacy } : {}),
+        glossaryRevision: ctx.capturedGlossaryRevision,
+        inferredTermSnapshot: ctx.inferredTermSnapshot,
+        articleDomain: ctx.articleDomain,
       };
 
       try {
@@ -883,10 +903,17 @@ export class BatchExecutor {
     }
 
     if (!ctx.isBypass) {
+      const glossarySig = memoryCache.resolveGlossarySig(
+        liveSnap.formattedText,
+        ctx.capturedPageUrl,
+        state.sessionTranslationStyle,
+        ctx.articleDomain,
+      );
       const cached = memoryCache.get(
         liveSnap.formattedText,
         liveSnap.legacyIdentity,
         state.sessionTranslationStyle,
+        { glossarySig },
       );
       if (cached) {
         setTrackedSource(state, el, liveSnap.formattedText, liveSnap.revision);
@@ -1037,6 +1064,9 @@ export class BatchExecutor {
       ...(ctx.forcedIntent?.expectedProfileGeneration !== undefined
         ? { expectedProfileGeneration: ctx.forcedIntent.expectedProfileGeneration }
         : {}),
+      glossaryRevision: ctx.capturedGlossaryRevision,
+      inferredTermSnapshot: ctx.inferredTermSnapshot,
+      articleDomain: ctx.articleDomain,
     };
   }
 
@@ -1270,6 +1300,9 @@ export class BatchExecutor {
           ? { expectedPageUrl: ctx.resolvedExpectedPageUrl }
           : {}),
         translationStyle: ctx.effectiveStyle,
+        glossaryRevision: ctx.capturedGlossaryRevision,
+        inferredTermSnapshot: ctx.inferredTermSnapshot,
+        articleDomain: ctx.articleDomain,
       };
 
       const {
@@ -1383,6 +1416,7 @@ export class BatchExecutor {
             ctx.texts[blockState.origIdx],
             ctx.legacyIdentities[blockState.origIdx],
             this.deps.state.sessionTranslationStyle,
+            { glossarySig: ctx.itemGlossarySigs[blockState.origIdx] },
           );
         }
       }
@@ -1844,10 +1878,21 @@ export class BatchExecutor {
     this.deps.onRescheduleChanged?.(el);
     state.pendingSet.delete(el);
     setTrackedSource(state, el, liveSnap.formattedText, liveSnap.revision);
+    const retryPageUrl = state.sessionPageUrl || liveUrl;
+    const retryDomain = resolveBatchArticleDomain(state.orderedReadableBlocks, [
+      liveSnap.formattedText,
+    ]);
+    const retryGlossarySig = memoryCache.resolveGlossarySig(
+      liveSnap.formattedText,
+      retryPageUrl,
+      state.sessionTranslationStyle,
+      retryDomain,
+    );
     memoryCache.delete(
       liveSnap.formattedText,
       liveSnap.legacyIdentity,
       state.sessionTranslationStyle,
+      { glossarySig: retryGlossarySig },
     );
 
     const repairState = this.splitRepairStateByElement.get(el);
@@ -1928,10 +1973,17 @@ export class BatchExecutor {
       if (latestRevision === ctx.batchRevisions[i]) continue;
 
       this.splitRepairStateByElement.delete(el);
+      const latestGlossarySig = memoryCache.resolveGlossarySig(
+        latestText,
+        ctx.capturedPageUrl,
+        state.sessionTranslationStyle,
+        ctx.articleDomain,
+      );
       const cachedLatest = memoryCache.get(
         latestText,
         latestLegacy,
         state.sessionTranslationStyle,
+        { glossarySig: latestGlossarySig },
       );
       if (cachedLatest) {
         setTrackedSource(state, el, latestText, latestRevision);
@@ -1997,6 +2049,13 @@ export class BatchExecutor {
     const resolvedExpectedPageUrl =
       forcedIntent?.expectedPageUrl ?? (capturedPageUrl ? capturedPageUrl : undefined);
     const legacyTexts = buildLegacyLookupTexts(texts, legacyIdentities, effectiveStyle);
+    const capturedGlossaryRevision = memoryCache.getGlossaryRevision();
+    const capturedInferredRevision = memoryCache.getInferredRevision();
+    const inferredTermSnapshot = memoryCache.getInferredTermSnapshot(gen);
+    const articleDomain = resolveBatchArticleDomain(state.orderedReadableBlocks, texts);
+    const itemGlossarySigs = texts.map((t) =>
+      memoryCache.resolveGlossarySig(t, capturedPageUrl, effectiveStyle, articleDomain),
+    );
 
     const requestOptions: BatchTranslateOptions = {
       ...(isCacheOnly ? { cacheOnly: true } : {}),
@@ -2013,6 +2072,9 @@ export class BatchExecutor {
       ...(forcedIntent?.expectedProfileGeneration !== undefined
         ? { expectedProfileGeneration: forcedIntent.expectedProfileGeneration }
         : {}),
+      glossaryRevision: capturedGlossaryRevision,
+      inferredTermSnapshot,
+      articleDomain,
     };
 
     return {
@@ -2032,6 +2094,11 @@ export class BatchExecutor {
       forcedIntent,
       effectiveStyle,
       resolvedExpectedPageUrl,
+      capturedGlossaryRevision,
+      capturedInferredRevision,
+      inferredTermSnapshot,
+      articleDomain,
+      itemGlossarySigs,
       requestOptions,
       hadError: false,
     };

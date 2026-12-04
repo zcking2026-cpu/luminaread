@@ -15,6 +15,7 @@ export type ContentCommandHandler = (
 export interface UseContentCommandsOptions {
   registerCommandHandler?: (handler: ContentCommandHandler) => () => void;
   onPublicSettingsUpdated: (settings: ContentPublicSettings) => void;
+  onGlossaryUpdated?: (glossaryRevision: number, affectedTerms: string[]) => void;
   onOpenDialogBubble: () => void;
   onSetTranslationMode: (mode: PageTranslationMode) => void;
   onToggleBilingual: () => PageTranslationMode;
@@ -44,6 +45,7 @@ function isExpectedUrlMismatched(msg: ContentCommand): boolean {
 export function useContentCommands({
   registerCommandHandler,
   onPublicSettingsUpdated,
+  onGlossaryUpdated,
   onOpenDialogBubble,
   onSetTranslationMode,
   onToggleBilingual,
@@ -55,6 +57,7 @@ export function useContentCommands({
 }: UseContentCommandsOptions) {
   const callbacksRef = useRef({
     onPublicSettingsUpdated,
+    onGlossaryUpdated,
     onOpenDialogBubble,
     onSetTranslationMode,
     onToggleBilingual,
@@ -66,6 +69,7 @@ export function useContentCommands({
   });
   callbacksRef.current = {
     onPublicSettingsUpdated,
+    onGlossaryUpdated,
     onOpenDialogBubble,
     onSetTranslationMode,
     onToggleBilingual,
@@ -104,6 +108,14 @@ export function useContentCommands({
         if (msg.settings && typeof msg.settings === 'object') {
           cbs.onPublicSettingsUpdated(msg.settings);
         }
+        sendResponse({ ok: true });
+        return false;
+
+      case 'GLOSSARY_UPDATED':
+        cbs.onGlossaryUpdated?.(
+          msg.glossaryRevision,
+          Array.isArray(msg.affectedTerms) ? msg.affectedTerms : [],
+        );
         sendResponse({ ok: true });
         return false;
 

@@ -1,4 +1,8 @@
 import type {
+  GlossaryDomain,
+  InferredTermSnapshot,
+} from '../../shared/types/context';
+import type {
   BatchProgressEventMeta,
   PageTranslationMode,
 } from '../../shared/types/messages';
@@ -41,6 +45,9 @@ export interface BatchTranslateOptions {
   expectedProviderFingerprint?: string;
   expectedProfileGeneration?: number;
   legacyTexts?: Array<string | undefined>;
+  glossaryRevision?: number;
+  inferredTermSnapshot?: InferredTermSnapshot;
+  articleDomain?: GlossaryDomain;
 }
 
 export type BatchTranslateReturn =
@@ -108,6 +115,10 @@ export interface CachedTranslationEntry {
   acceptanceTier?: AcceptanceTier;
   qualityStatus?: TranslationQualityStatus;
   conciseFallback?: boolean;
+  glossaryRevision?: number;
+  inferredRevision?: number;
+  glossarySig?: string;
+  sourceText?: string;
 }
 
 export interface NestingPlacement {

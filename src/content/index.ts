@@ -51,6 +51,7 @@ const QUEUEABLE_COMMANDS = new Set<ContentCommand['type']>([
   'GET_PAGE_STATE',
   'REFRESH_WORD_SCAN',
   'SET_BILINGUAL_STYLE',
+  'GLOSSARY_UPDATED',
 ]);
 
 interface QueuedCommand {
@@ -484,6 +485,14 @@ export async function bootstrapContentRuntime(): Promise<void> {
       onClearMemoryCache: () => {
         if (!isRuntimeActive()) return;
         activeTranslator.clearMemoryCache();
+      },
+      onApplyGlossarySnapshot: (snapshot) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.applyGlossarySnapshot(snapshot);
+      },
+      onGlossaryUpdated: (glossaryRevision, affectedTerms) => {
+        if (!isRuntimeActive()) return;
+        activeTranslator.handleGlossaryUpdated(glossaryRevision, affectedTerms);
       },
       onResetForNavigation: () => {
         if (!isRuntimeActive()) return;

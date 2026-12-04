@@ -15,6 +15,7 @@ export const MAX_BATCH_ITEM_CHARS = 4000;
 export const MAX_CACHE_LOOKUP_ITEM_CHARS = 24000;
 export const MAX_BATCH_TOTAL_CHARS = 16000;
 export const MAX_CONTEXT_BEFORE_CHARS = 2000;
+export const MAX_BATCH_CONTEXT_CHARS = 1300;
 
 // Page metadata & study / query text bounds
 export const MAX_PAGE_TITLE_CHARS = 200;
@@ -39,6 +40,20 @@ export const MAX_EXCERPT_MANIFEST_TOTAL_CHARS = 2_400;
 export const MAX_EXCERPT_ITEM_CHARS = 600;
 export const MAX_EXCERPT_ID_CHARS = 32;
 export const MAX_EXCERPT_BLOCK_ID_CHARS = 128;
+
+// Article summary coverage contract bounds (F-006 / F-010)
+export const MAX_ARTICLE_SUMMARY_CHARS = 8_000;
+export const MAX_ARTICLE_SUMMARY_EXCERPTS = 32;
+export const MAX_ARTICLE_SUMMARY_OUTLINE_HEADINGS = 24;
+export const MAX_ARTICLE_SUMMARY_HEADING_CHARS = 200;
+
+// Persistent user glossary & inferred snapshot bounds (F-008)
+export const MAX_GLOSSARY_ENTRIES = 2_000;
+export const MAX_GLOSSARY_TERM_CHARS = 120;
+export const MAX_GLOSSARY_TRANSLATION_CHARS = 120;
+export const MAX_GLOSSARY_ALTERNATIVES = 10;
+export const MAX_GLOSSARY_NOTES_CHARS = 500;
+export const MAX_INFERRED_TERMS_SNAPSHOT = 32;
 
 // Cost & token budget guard bounds (F-002)
 export const MAX_BUDGET_LIMIT_USD = 100_000;

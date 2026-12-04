@@ -56,6 +56,15 @@ export function createTranslateBatchStreamBridge(
           ...(options?.expectedProfileGeneration !== undefined
             ? { expectedProfileGeneration: options.expectedProfileGeneration }
             : {}),
+          ...(options?.glossaryRevision !== undefined
+            ? { glossaryRevision: options.glossaryRevision }
+            : {}),
+          ...(options?.inferredTermSnapshot !== undefined
+            ? { inferredTermSnapshot: options.inferredTermSnapshot }
+            : {}),
+          ...(options?.articleDomain !== undefined
+            ? { articleDomain: options.articleDomain }
+            : {}),
         },
         {
           onDelta() {},

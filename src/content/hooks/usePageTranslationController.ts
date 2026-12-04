@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
+import type { GlossarySnapshot } from '../../shared/types/context';
 import type { ContentPageTranslationStateView, PageTranslationMode } from '../../shared/types/messages';
 import type {
   BilingualStyle,
@@ -53,6 +54,16 @@ function isValidPageStateSnapshot(val: unknown): val is ContentPageTranslationSt
     typeof candidate.matchesActiveProvider === 'boolean' &&
     (candidate.liveCacheCount === undefined || typeof candidate.liveCacheCount === 'number') &&
     (candidate.updatedAt === undefined || typeof candidate.updatedAt === 'number')
+  );
+}
+
+function isValidGlossarySnapshot(val: unknown): val is GlossarySnapshot {
+  if (typeof val !== 'object' || val === null) return false;
+  const candidate = val as Record<string, unknown>;
+  return (
+    typeof candidate.glossaryRevision === 'number' &&
+    Number.isFinite(candidate.glossaryRevision) &&
+    Array.isArray(candidate.entries)
   );
 }
 
@@ -143,6 +154,40 @@ export function usePageTranslationController({
     [activePageUrlRef, mountedRef, pageGenerationRef],
   );
 
+  const refreshGlossarySnapshot = useCallback(
+    async (
+      targetUrl: string = activePageUrlRef.current,
+      expectedGen: number = pageGenerationRef.current,
+    ) => {
+      if (!targetUrl) return;
+      try {
+        const snapshot = await sendBgMessage<GlossarySnapshot>({
+          type: 'GET_GLOSSARY_SNAPSHOT',
+          pageUrl: targetUrl,
+        });
+        if (
+          mountedRef.current &&
+          pageGenerationRef.current === expectedGen &&
+          normalizePageUrl(window.location.href) === targetUrl &&
+          isValidGlossarySnapshot(snapshot)
+        ) {
+          translator.applyGlossarySnapshot?.(snapshot);
+        }
+      } catch {
+        // Ignore transient background errors
+      }
+    },
+    [activePageUrlRef, mountedRef, pageGenerationRef, translator],
+  );
+
+  const handleGlossaryUpdated = useCallback(
+    (glossaryRevision: number, affectedTerms: string[]) => {
+      translator.handleGlossaryUpdated?.(glossaryRevision, affectedTerms);
+      void refreshGlossarySnapshot(activePageUrlRef.current, pageGenerationRef.current);
+    },
+    [activePageUrlRef, pageGenerationRef, refreshGlossarySnapshot, translator],
+  );
+
   const loadPageStateAndUsage = useCallback(
     async (targetUrl: string, options?: { baselineIntentVersion?: number }) => {
       const startGen = pageGenerationRef.current;
@@ -161,6 +206,8 @@ export function usePageTranslationController({
         pendingAutoRestoreBaselineIntentRef.current = baselineIntent;
       }
       autoRestorePendingRef.current = true;
+
+      void refreshGlossarySnapshot(targetUrl, startGen);
 
       void sendBgMessage<PageUsageSummary>({
         type: 'GET_PAGE_USAGE',
@@ -229,6 +276,7 @@ export function usePageTranslationController({
       mountedRef,
       pageGenerationRef,
       profileVersionRef,
+      refreshGlossarySnapshot,
       settingsRef,
       translator,
     ],
@@ -603,5 +651,6 @@ export function usePageTranslationController({
     applyHighlightKeyPoints,
     applyPassiveTranslationStyle,
     clearMemoryCache,
+    handleGlossaryUpdated,
   };
 }

@@ -4442,4 +4442,100 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
 
     translator.destroy();
   });
+
+  it('F-008: forwards glossaryRevision, inferredTermSnapshot, and articleDomain while handleGlossaryUpdated selectively evicts only matching blocks', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p id="g1">Canary deployments reduce blast radius during rollout.</p>
+        <p id="g2">Database backups complete every night without downtime.</p>
+      </article>
+    `;
+
+    const seenOptions: Array<BatchTranslateOptions | undefined> = [];
+    const translateBatchStream = vi.fn(
+      async (
+        texts: string[],
+        _title: string,
+        _sig: AbortSignal,
+        onProgress: BatchProgressCallback,
+        options?: BatchTranslateOptions,
+      ) => {
+        seenOptions.push({ ...(options ?? {}) });
+        const out = texts.map((t) =>
+          t.includes('Canary')
+            ? '金丝雀发布（Canary）可降低发布风险。'
+            : '数据库备份每晚零停机完成。',
+        );
+        out.forEach((txt, idx) => onProgress(idx, txt, true, 'v1-hl'));
+        return {
+          translations: out,
+          markupFormats: out.map(() => 'v1-hl' as const),
+        };
+      },
+    );
+
+    const translator = new BilingualTranslator({ translateBatchStream, style: 'subtle' });
+    translator.applyGlossarySnapshot({
+      glossaryRevision: 2,
+      entries: [
+        {
+          id: 'g-canary',
+          sourceTerm: 'Canary',
+          normalizedSourceTerm: 'canary',
+          targetTranslation: '金丝雀发布',
+          alternatives: [],
+          domain: 'systems_engineering',
+          scope: 'global',
+          scopeKey: '',
+          source: 'user',
+          confirmed: true,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+    translator.enable();
+
+    observers[0].callback(
+      observers[0].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('.lr-bilingual-block')).toHaveLength(2);
+    });
+    expect(seenOptions[0]?.glossaryRevision).toBe(2);
+    expect(seenOptions[0]?.articleDomain).toBeDefined();
+
+    // Update glossary rev 2 -> 3 affecting ONLY 'Canary'
+    translator.handleGlossaryUpdated(3, ['Canary']);
+
+    // Disable & re-enable: g2 ('Database backups...') is served from memory cache (0 calls),
+    // while g1 ('Canary...') was selectively evicted and re-translates with glossaryRevision: 3 + inferredTermSnapshot!
+    translator.disable();
+    translator.enable();
+
+    observers[1].callback(
+      observers[1].elements.map(
+        (target) => ({ target, isIntersecting: true } as IntersectionObserverEntry),
+      ),
+      {} as IntersectionObserver,
+    );
+
+    await vi.waitFor(() => {
+      expect(translateBatchStream).toHaveBeenCalledTimes(2);
+    });
+    expect(translateBatchStream.mock.calls[1][0]).toEqual([
+      'Canary deployments reduce blast radius during rollout.',
+    ]);
+    expect(seenOptions[1]?.glossaryRevision).toBe(3);
+    expect(seenOptions[1]?.inferredTermSnapshot?.terms).toContainEqual({
+      en: 'Canary',
+      zh: '金丝雀发布',
+    });
+
+    translator.destroy();
+  });
 });

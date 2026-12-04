@@ -1,4 +1,6 @@
+import type { GlossaryDomain } from '../../shared/types/context';
 import type { TranslationStyle } from '../../shared/types/settings';
+import { detectArticleDomain } from '../../shared/utils/domain-glossary';
 import {
   formatTermsContextLine,
   selectRelevantTerms,
@@ -1037,4 +1039,22 @@ export function buildPrecedingDomContext(
     total += sep + fitted.length;
   }
   return out.length > 0 ? out.join('\n') : undefined;
+}
+
+/**
+ * Deterministically infers the active article's domain from document title and leading blocks.
+ */
+export function resolveBatchArticleDomain(
+  orderedBlocks: readonly HTMLElement[],
+  fallbackTexts?: readonly string[],
+): GlossaryDomain {
+  const title = typeof document !== 'undefined' ? document.title || '' : '';
+  const sample =
+    orderedBlocks.length > 0
+      ? orderedBlocks
+          .slice(0, 4)
+          .map((el) => extractFormattedSourceText(el))
+          .join('\n')
+      : (fallbackTexts ?? []).slice(0, 4).join('\n');
+  return detectArticleDomain(title, sample);
 }

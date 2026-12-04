@@ -12,6 +12,7 @@ import {
   isEligibleReadableElement,
   isNearViewport,
   isTranslatableElementText,
+  resolveBatchArticleDomain,
 } from './dom-eligibility';
 import type { DomRenderer } from './dom-renderer';
 import type { TranslationMemoryCache } from './memory-cache';
@@ -366,8 +367,23 @@ export class ViewportScheduler {
     );
   }
 
+  private lookupCachedEntry(formattedText: string, legacyIdentity: string | undefined) {
+    const { state, config, memoryCache } = this.deps;
+    const pageUrl = state.sessionPageUrl || normalizePageUrl(config.getPageUrl());
+    const domain = resolveBatchArticleDomain(state.orderedReadableBlocks, [formattedText]);
+    const glossarySig = memoryCache.resolveGlossarySig(
+      formattedText,
+      pageUrl,
+      state.sessionTranslationStyle,
+      domain,
+    );
+    return memoryCache.get(formattedText, legacyIdentity, state.sessionTranslationStyle, {
+      glossarySig,
+    });
+  }
+
   private handleVisibleBlock(el: HTMLElement): void {
-    const { state, memoryCache, renderer } = this.deps;
+    const { state, renderer } = this.deps;
     if (state.mode === 'off' || !el.isConnected) return;
     if (!isEligibleReadableElement(el)) {
       if (this.teardownIneligibleElement(el) && state.restoreCacheOnly) {
@@ -384,7 +400,7 @@ export class ViewportScheduler {
     if (!text) return;
     setTrackedSource(state, el, text, revision);
     if (!state.bypassElements.has(el)) {
-      const cached = memoryCache.get(text, legacyIdentity, state.sessionTranslationStyle);
+      const cached = this.lookupCachedEntry(text, legacyIdentity);
       if (cached) {
         setRenderedSource(state, el, text, revision);
         renderer.renderTranslation(
@@ -407,7 +423,7 @@ export class ViewportScheduler {
   }
 
   private fulfillPendingFromMemoryCache(skipBypass: boolean): void {
-    const { state, memoryCache, renderer, emitRestoreState } = this.deps;
+    const { state, renderer, emitRestoreState } = this.deps;
     let restoreStateChanged = false;
     for (const el of Array.from(state.pendingSet)) {
       if (skipBypass && state.bypassElements.has(el)) continue;
@@ -416,7 +432,7 @@ export class ViewportScheduler {
         state.sessionTranslationStyle,
       );
       if (!formattedText) continue;
-      const cached = memoryCache.get(formattedText, legacyIdentity, state.sessionTranslationStyle);
+      const cached = this.lookupCachedEntry(formattedText, legacyIdentity);
       if (!cached) continue;
       state.pendingSet.delete(el);
       setTrackedSource(state, el, formattedText, revision);
@@ -506,7 +522,7 @@ export class ViewportScheduler {
   }
 
   private recheckSingleSourceBlock(sourceEl: HTMLElement): void {
-    const { state, memoryCache, renderer, emitRestoreState } = this.deps;
+    const { state, renderer, emitRestoreState } = this.deps;
     if (state.mode === 'off' || !state.sourceTextByElement.has(sourceEl)) return;
     if (!isEligibleReadableElement(sourceEl)) {
       if (this.teardownIneligibleElement(sourceEl) && state.restoreCacheOnly) {
@@ -547,7 +563,7 @@ export class ViewportScheduler {
       return;
     }
 
-    const cached = memoryCache.get(nextText, nextLegacy, state.sessionTranslationStyle);
+    const cached = this.lookupCachedEntry(nextText, nextLegacy);
     if (state.restoreCacheOnly) {
       if (cached) {
         setTrackedSource(state, sourceEl, nextText, nextRevision);

@@ -1,5 +1,6 @@
 import { createLlmClient, extractUsageBreakdown } from '../../llm/client';
 import {
+  buildArticleSummaryMessages,
   buildFollowUpMessages,
   buildImitationFeedbackMessages,
   buildSentenceDissectionMessages,
@@ -9,6 +10,7 @@ import {
 import type { LlmFinishReason, RawUsage } from '../../llm/types';
 import type { ImitationRecord } from '../../shared/types/learning';
 import type {
+  ArticleExcerptManifestItem,
   RuntimeRequest,
   RuntimeResponse,
   StreamRequest,
@@ -18,6 +20,7 @@ import type {
 import type { PublicSettings } from '../../shared/types/settings';
 import type { SentencePuzzle } from '../../shared/types/puzzle';
 import {
+  MAX_META_JSON_CHARS,
   parseFollowUpMeta,
   parseImitationFeedbackMeta,
   parseSentenceAnalysis,
@@ -51,6 +54,7 @@ export type StudyStreamRequest = Extract<
       | 'WORD_LOOKUP'
       | 'SENTENCE_DISSECT'
       | 'FOLLOW_UP'
+      | 'SUMMARIZE_ARTICLE'
       | 'GENERATE_PUZZLE'
       | 'IMITATION_FEEDBACK';
   }
@@ -113,6 +117,83 @@ export async function handleStudyMessage(
 
 const MAX_FOLLOWUP_PROSE_CHARS = MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS;
 const MAX_IMITATION_PROSE_CHARS = 16_000;
+const MAX_ARTICLE_SUMMARY_PROSE_CHARS = 16_000;
+const MAX_SUMMARY_KEY_POINTS = 8;
+const MAX_SUMMARY_KEY_POINT_CHARS = 300;
+
+function parseArticleSummaryMeta(metaJson: string): { keyPoints: string[] } {
+  const trimmed = metaJson.trim();
+  if (!trimmed || trimmed.length > MAX_META_JSON_CHARS) {
+    return { keyPoints: [] };
+  }
+  const cleaned = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    const first = cleaned.indexOf('{');
+    const last = cleaned.lastIndexOf('}');
+    if (first >= 0 && last > first) {
+      try {
+        parsed = JSON.parse(cleaned.slice(first, last + 1));
+      } catch {
+        return { keyPoints: [] };
+      }
+    } else {
+      return { keyPoints: [] };
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { keyPoints: [] };
+  }
+  const proto: unknown = Object.getPrototypeOf(parsed);
+  if (proto !== Object.prototype && proto !== null) {
+    return { keyPoints: [] };
+  }
+  const rawList = Object.prototype.hasOwnProperty.call(parsed, 'keyPoints')
+    ? (parsed as { keyPoints?: unknown }).keyPoints
+    : undefined;
+  if (!Array.isArray(rawList)) {
+    return { keyPoints: [] };
+  }
+  const keyPoints: string[] = [];
+  const scanLimit = Math.min(rawList.length, 64);
+  for (let i = 0; i < scanLimit && keyPoints.length < MAX_SUMMARY_KEY_POINTS; i += 1) {
+    const item = rawList[i];
+    if (typeof item !== 'string') continue;
+    const sanitized = sanitizeBoundedProse(item, MAX_SUMMARY_KEY_POINT_CHARS);
+    if (sanitized) {
+      keyPoints.push(sanitized);
+    }
+  }
+  return { keyPoints };
+}
+
+function extractCitedExcerptIds(
+  prose: string,
+  keyPoints: readonly string[],
+  excerpts: readonly ArticleExcerptManifestItem[],
+): string[] {
+  if (excerpts.length === 0) return [];
+  const validIds = new Set(excerpts.map((e) => e.excerptId));
+  const cited = new Set<string>();
+  const scan = (text: string) => {
+    for (const match of text.matchAll(/\[([^\[\]\s]{1,32})\]/g)) {
+      const id = match[1];
+      if (validIds.has(id)) {
+        cited.add(id);
+      }
+    }
+  };
+  scan(prose);
+  for (const kp of keyPoints) {
+    scan(kp);
+  }
+  return Array.from(cited);
+}
 
 function isTruncatedFinish(reason: LlmFinishReason): boolean {
   return reason !== 'stop';
@@ -509,6 +590,101 @@ export async function handleStudyStream(
         payload: {
           fullProse: cleanProse,
           ...(followUpMeta ? { followUpMeta } : {}),
+          usage: persistedUsageInfo.usage,
+          usagePersisted: persistedUsageInfo.usagePersisted,
+        },
+      });
+      return;
+    }
+
+    case 'SUMMARIZE_ARTICLE': {
+      if (ctx.kind === 'content') {
+        const binding = await verifyContentPageBinding(ctx, req.expectedPageUrl ?? req.sourceUrl);
+        if (session.abortEarly()) return;
+        if (!binding.ok) {
+          session.emitTerminal({
+            type: 'ERROR',
+            code: binding.code,
+            error: binding.error,
+          });
+          return;
+        }
+      }
+
+      const pageUrl = session.resolveStreamPageUrl(req.sourceUrl);
+      session.setUsageMeta({
+        kind: 'SUMMARIZE_ARTICLE',
+        pageUrl,
+        pageTitle: req.pageTitle,
+      });
+
+      const primaryProvider = await session.resolveLiveProvider('primary');
+      if (!primaryProvider) return;
+      session.setUsageMeta({ provider: primaryProvider });
+
+      await ensureDnrReady(loadPublicSettings);
+      if (session.abortEarly()) return;
+      if (!session.acquireStreamSlot(primaryProvider)) return;
+
+      const messages = buildArticleSummaryMessages(req);
+      const admitted = await session.admitBudget({
+        config: pub.budgetConfig,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'SUMMARIZE_ARTICLE',
+        pageUrl,
+        messages,
+      });
+      if (!admitted) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
+      let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
+      const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
+        signal,
+        temperature: 0.25,
+        maxTokens: admitted.maxOutputTokens,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
+        },
+        onDelta: createSplitProseEmitter(session.safePost),
+      });
+
+      const { prose: rawProse, metaJson } = splitStreamProseAndMeta(fullRaw, { streaming: false });
+      const cleanProse = sanitizeBoundedProse(rawProse, MAX_ARTICLE_SUMMARY_PROSE_CHARS);
+      const { keyPoints } = metaJson ? parseArticleSummaryMeta(metaJson) : { keyPoints: [] };
+      const citedExcerptIds = extractCitedExcerptIds(cleanProse, keyPoints, req.excerpts);
+
+      const persisted = await persistUsage({
+        pageUrl,
+        pageTitle: req.pageTitle,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'SUMMARIZE_ARTICLE',
+        usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+        attemptId: admitted.attemptId,
+        ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
+      });
+      const persistedUsageInfo = session.setSettledUsage(persisted);
+      if (session.abortEarly(persistedUsageInfo)) return;
+
+      session.emitTerminal({
+        type: 'DONE',
+        payload: {
+          fullProse: cleanProse,
+          articleSummary: {
+            summaryProse: cleanProse,
+            keyPoints,
+            coveredBlockCount: req.coveredBlockCount,
+            totalEligibleBlockCount: req.totalEligibleBlockCount,
+            coverageMode: req.coverageMode,
+            sectionHeadingsCount: req.outlineHeadings.length,
+            citedExcerptIds,
+          },
           usage: persistedUsageInfo.usage,
           usagePersisted: persistedUsageInfo.usagePersisted,
         },

@@ -8,7 +8,11 @@ import {
   type TokenUsageBreakdown,
 } from '../llm/types';
 import { AppError } from '../shared/errors';
-import type { SectionAcceptanceResult } from '../shared/types/quality';
+import type { GlossaryDomain } from '../shared/types/context';
+import type {
+  ConfirmedTermExpectation,
+  SectionAcceptanceResult,
+} from '../shared/types/quality';
 import type {
   CostBudgetConfig,
   ProviderConfig,
@@ -17,6 +21,7 @@ import type {
   TranslationStyle,
 } from '../shared/types/settings';
 import type { UsageLogEntry } from '../shared/types/usage';
+import type { TermPair } from '../shared/utils/glossary';
 import {
   createSectionedTranslationParser,
   type ParsedSectionEntry,
@@ -74,6 +79,9 @@ export interface ExecuteBoundedRecoveryParams {
   startedAtMs: number;
   maxBudgetMs?: number;
   parentOperationId?: string;
+  confirmedTermsByIndex?: Record<number, readonly ConfirmedTermExpectation[]>;
+  articleDomain?: GlossaryDomain;
+  resolvedTerms?: readonly TermPair[];
   ensureCurrent: () => Promise<boolean>;
 }
 
@@ -92,11 +100,13 @@ export function evaluateBatchParsedSections(params: {
   style: TranslationStyle;
   providerFingerprint: string;
   isTruncated?: boolean;
+  confirmedTermsByIndex?: Record<number, readonly ConfirmedTermExpectation[]>;
 }): Record<number, SectionEvaluationOutcome> {
   const outcomes: Record<number, SectionEvaluationOutcome> = {};
 
   for (let i = 0; i < params.sourceTexts.length; i += 1) {
     const sourceText = params.sourceTexts[i] ?? '';
+    const confirmedTerms = params.confirmedTermsByIndex?.[i];
     const entry = params.parsedEntries[i];
     if (entry) {
       const result = evaluateSectionAcceptance({
@@ -107,6 +117,7 @@ export function evaluateBatchParsedSections(params: {
         alignmentSource: entry.alignmentSource,
         lateDuplicateConflict: entry.lateDuplicateConflict,
         isTruncatedUnclosed: false,
+        ...(confirmedTerms && confirmedTerms.length > 0 ? { confirmedTerms } : {}),
       });
       outcomes[i] = {
         index: i,
@@ -144,6 +155,7 @@ export function evaluateLegacyCachedSection(
   translationText: string,
   style: TranslationStyle,
   isLegacy: boolean,
+  confirmedTerms?: readonly ConfirmedTermExpectation[],
 ): SectionAcceptanceResult {
   return evaluateSectionAcceptance({
     sourceText,
@@ -152,6 +164,7 @@ export function evaluateLegacyCachedSection(
     style,
     alignmentSource: isLegacy ? 'legacy_cache' : 'section_marker',
     isLegacyCacheRead: isLegacy,
+    ...(confirmedTerms && confirmedTerms.length > 0 ? { confirmedTerms } : {}),
   });
 }
 
@@ -278,11 +291,24 @@ export async function executeBoundedRecoveryAttempt(
 
   const recoveryOrigIndices = params.items.map((item) => item.originalIndex);
   const recoveryTexts = params.items.map((item) => item.sourceText);
+  const hasContextOptions =
+    params.articleDomain !== undefined ||
+    (params.resolvedTerms !== undefined && params.resolvedTerms.length > 0);
   const effectiveContextBefore = buildEffectiveBatchContext(
     params.contextBefore,
     params.allTexts,
     recoveryOrigIndices,
     params.knownGoodTranslations,
+    undefined,
+    hasContextOptions
+      ? {
+          layers: {
+            ...(params.articleDomain !== undefined ? { articleDomain: params.articleDomain } : {}),
+            ...(params.pageTitle ? { pageTopic: params.pageTitle } : {}),
+          },
+          resolvedTerms: params.resolvedTerms,
+        }
+      : undefined,
   );
   const messages = buildSectionedBatchMessages(
     recoveryTexts,
@@ -411,6 +437,15 @@ export async function executeBoundedRecoveryAttempt(
     const parsedEntries = parser.finalizeDetailed({ truncated: isTruncated });
 
     const recoveryFp = makeProviderFingerprint(params.recoveryProvider);
+    const recoveryConfirmedTermsBySubIdx: Record<number, readonly ConfirmedTermExpectation[]> = {};
+    if (params.confirmedTermsByIndex) {
+      for (let subIdx = 0; subIdx < params.items.length; subIdx += 1) {
+        const expected = params.confirmedTermsByIndex[params.items[subIdx].originalIndex];
+        if (expected && expected.length > 0) {
+          recoveryConfirmedTermsBySubIdx[subIdx] = expected;
+        }
+      }
+    }
     const evaluated = evaluateBatchParsedSections({
       sourceTexts: recoveryTexts,
       parsedEntries,
@@ -418,6 +453,7 @@ export async function executeBoundedRecoveryAttempt(
       style: params.recoveryStyle,
       providerFingerprint: recoveryFp,
       isTruncated,
+      confirmedTermsByIndex: recoveryConfirmedTermsBySubIdx,
     });
 
     const persisted = await persistUsage({

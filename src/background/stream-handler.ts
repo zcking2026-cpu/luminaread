@@ -102,6 +102,7 @@ async function dispatchStreamRequest(
     case 'WORD_LOOKUP':
     case 'SENTENCE_DISSECT':
     case 'FOLLOW_UP':
+    case 'SUMMARIZE_ARTICLE':
     case 'GENERATE_PUZZLE':
     case 'IMITATION_FEEDBACK':
       await handleStudyStream(req, pub, session);

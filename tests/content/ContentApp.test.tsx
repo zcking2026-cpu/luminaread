@@ -2037,4 +2037,68 @@ describe('ContentApp controller', () => {
     expect(encounterCalls[1].clientOpId!.trim().length).toBeGreaterThan(0);
     expect(encounterCalls[1].clientOpId).not.toBe(encounterCalls[0].clientOpId);
   });
+
+  it('handles GLOSSARY_UPDATED command by forwarding targeted eviction to translator and refreshing GET_GLOSSARY_SNAPSHOT (F-008)', async () => {
+    const mockSnapshot = {
+      glossaryRevision: 4,
+      entries: [
+        {
+          id: 'g-1',
+          sourceTerm: 'Canary',
+          normalizedSourceTerm: 'canary',
+          targetTranslation: '金丝雀发布',
+          alternatives: [],
+          domain: 'general' as const,
+          scope: 'global' as const,
+          scopeKey: '',
+          source: 'user' as const,
+          confirmed: true,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    };
+
+    sendMessageMock.mockImplementation(async (req: { type: string }) => {
+      if (req.type === 'GET_GLOSSARY_SNAPSHOT') return { ok: true, data: mockSnapshot };
+      if (req.type === 'GET_PAGE_USAGE') {
+        return { ok: true, data: createEmptyPageUsageSummary(window.location.href) };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      return { ok: true, data: BASE_CONTENT_SETTINGS };
+    });
+
+    const onGlossaryUpdated = vi.fn();
+    const onApplyGlossarySnapshot = vi.fn();
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={BASE_CONTENT_SETTINGS}
+          onGlossaryUpdated={onGlossaryUpdated}
+          onApplyGlossarySnapshot={onApplyGlossarySnapshot}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    expect(onApplyGlossarySnapshot).toHaveBeenCalledWith(mockSnapshot);
+    onApplyGlossarySnapshot.mockClear();
+
+    const cmdRes = vi.fn();
+    await act(async () => {
+      dispatchCmd(
+        { type: 'GLOSSARY_UPDATED', glossaryRevision: 4, affectedTerms: ['Canary'] },
+        cmdRes,
+      );
+    });
+
+    expect(cmdRes).toHaveBeenCalledWith({ ok: true });
+    expect(onGlossaryUpdated).toHaveBeenCalledWith(4, ['Canary']);
+    expect(onApplyGlossarySnapshot).toHaveBeenCalledWith(mockSnapshot);
+  });
 });

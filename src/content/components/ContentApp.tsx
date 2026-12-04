@@ -22,6 +22,7 @@ import {
   type TranslatorCallbackProps,
 } from '../translator-port';
 import type { WordMarkClickPayload } from '../word-scanner';
+import { ArticleSummaryModal } from './ArticleSummaryModal';
 import { DialogBubble, type BubbleMode } from './DialogBubble';
 import { FloatingDock } from './FloatingDock';
 import { SelectionTrigger } from './SelectionTrigger';
@@ -73,6 +74,7 @@ export function ContentApp(props: ContentAppProps) {
   );
 
   const [selectionTrigger, setSelectionTrigger] = useState<SelectionSnapshot | null>(null);
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const [dialogState, setDialogState] = useState<{
     snapshot: SelectionSnapshot;
     mode: BubbleMode;
@@ -130,6 +132,7 @@ export function ContentApp(props: ContentAppProps) {
     void wordEncounter.refreshWordScan(activeSettings);
     setDialogState(null);
     setSelectionTrigger(null);
+    setSummaryOpen(false);
   };
 
   settingsCallbacksRef.current = {
@@ -221,6 +224,7 @@ export function ContentApp(props: ContentAppProps) {
   useContentCommands({
     registerCommandHandler,
     onPublicSettingsUpdated: settingsSync.handlePublicSettingsUpdated,
+    onGlossaryUpdated: translation.handleGlossaryUpdated,
     onOpenDialogBubble: () => {
       void openDialogFromSnapshot(captureSelectionSnapshot(document));
     },
@@ -283,6 +287,7 @@ export function ContentApp(props: ContentAppProps) {
           onToggleHighlightKeyPoints={translation.handleToggleHighlightKeyPoints}
           onContinueLive={translation.handleContinueLive}
           onRetranslate={() => void translation.handleRetranslate()}
+          onOpenArticleSummary={() => setSummaryOpen(true)}
           onHideOnSite={() => settingsSync.hideDockOnSite(nav.normalizedDomain)}
           onDragCommit={settingsSync.setFloatingDockTopRatio}
           onExpandChange={translation.handleDockExpandChange}
@@ -366,6 +371,17 @@ export function ContentApp(props: ContentAppProps) {
             void openDialogFromSnapshot(snap, 'word');
           }}
           onClose={wordEncounter.closeEncounter}
+        />
+      )}
+
+      {summaryOpen && (
+        <ArticleSummaryModal
+          openStream={(req, cbs) => (nav.syncPageUrlIfChanged() ? { abort() {} } : openBgStream(req, cbs))}
+          isPageStillCurrent={nav.isPageStillCurrent}
+          getNavigationGeneration={() => nav.pageGenerationRef.current}
+          onClose={() => setSummaryOpen(false)}
+          onOpenSettings={() => void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash: 'settings' })}
+          onUsageUpdated={translation.handleUsageUpdated}
         />
       )}
     </div>

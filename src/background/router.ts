@@ -2,6 +2,7 @@ import { toRuntimeErrorResponse } from '../shared/errors';
 import type { RuntimeResponse } from '../shared/types/messages';
 import { validateRuntimeRequest } from '../shared/validation/runtime-schemas';
 import { handleDiagnosticsMessage } from './services/diagnostics-service';
+import { handleGlossaryMessage } from './services/glossary-service';
 import { handleNotebookMessage } from './services/notebook-service';
 import {
   FORBIDDEN_RESPONSE,
@@ -117,6 +118,12 @@ export async function handleRuntimeMessage(
       case 'GET_BUDGET_STATUS':
       case 'RESET_BUDGET_COUNTER':
         return await handleUsageMessage(message, scope);
+
+      case 'LIST_GLOSSARY_ENTRIES':
+      case 'UPSERT_GLOSSARY_ENTRY':
+      case 'DELETE_GLOSSARY_ENTRY':
+      case 'GET_GLOSSARY_SNAPSHOT':
+        return await handleGlossaryMessage(message, scope);
 
       default: {
         const _exhaustive: never = message;

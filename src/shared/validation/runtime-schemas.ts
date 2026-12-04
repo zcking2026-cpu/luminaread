@@ -1,3 +1,9 @@
+import type {
+  GlossaryDomain,
+  GlossaryScope,
+  InferredTermSnapshot,
+  UserGlossaryEntryInput,
+} from '../types/context';
 import {
   makeSentenceItemId,
   makeWordSenseItemId,
@@ -57,6 +63,10 @@ import { MASTERY_MAX } from '../utils/mastery';
 import type { ModelPrice } from '../types/pricing';
 import { normalizeLemma } from '../utils/text';
 import {
+  MAX_ARTICLE_SUMMARY_CHARS,
+  MAX_ARTICLE_SUMMARY_EXCERPTS,
+  MAX_ARTICLE_SUMMARY_HEADING_CHARS,
+  MAX_ARTICLE_SUMMARY_OUTLINE_HEADINGS,
   MAX_BATCH_ITEM_CHARS,
   MAX_BATCH_TEXTS,
   MAX_BATCH_TOTAL_CHARS,
@@ -73,9 +83,14 @@ import {
   MAX_EXPORT_BUNDLE_BYTES,
   MAX_FOLLOWUP_HISTORY_TURNS,
   MAX_FOLLOWUP_TURN_CHARS,
+  MAX_GLOSSARY_ALTERNATIVES,
+  MAX_GLOSSARY_NOTES_CHARS,
+  MAX_GLOSSARY_TERM_CHARS,
+  MAX_GLOSSARY_TRANSLATION_CHARS,
   MAX_HIDDEN_DOCK_DOMAINS,
   MAX_IMPORT_SENTENCES,
   MAX_IMPORT_WORDS,
+  MAX_INFERRED_TERMS_SNAPSHOT,
   MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS,
   MAX_MANUAL_SAVE_FOLLOWUP_TURNS,
   MAX_MUTED_DOMAINS,
@@ -180,6 +195,16 @@ const UNPRICED_BUDGET_POLICIES: readonly UnpricedBudgetPolicy[] = [
   'block_when_usd_cap_set',
 ];
 const RESET_BUDGET_SCOPES: readonly ('all' | 'day' | 'page')[] = ['all', 'day', 'page'];
+const GLOSSARY_SCOPES: readonly GlossaryScope[] = ['global', 'site', 'article'];
+const GLOSSARY_DOMAINS: readonly GlossaryDomain[] = [
+  'general',
+  'cybersecurity',
+  'ai_ml',
+  'systems_engineering',
+  'academic',
+  'legal_policy',
+];
+const SUMMARY_COVERAGE_MODES: readonly ('full' | 'sampled_partial')[] = ['full', 'sampled_partial'];
 
 function ok<T>(value: T): ValidationResult<T> {
   return { ok: true, value };
@@ -1296,12 +1321,16 @@ function validateBudgetConfigPatch(
 function validateExcerptManifest(
   raw: unknown,
   field: string,
+  limits?: { maxItems?: number; maxTotalChars?: number; maxItemChars?: number },
 ): ValidationResult<ArticleExcerptManifestItem[]> {
   if (!Array.isArray(raw)) {
     return failInvalid(`字段 ${field} 必须是数组。`);
   }
-  if (raw.length > MAX_EXCERPT_MANIFEST_ITEMS) {
-    return failTooLarge(`字段 ${field} 项数超过上限（${MAX_EXCERPT_MANIFEST_ITEMS}）。`);
+  const maxItems = limits?.maxItems ?? MAX_EXCERPT_MANIFEST_ITEMS;
+  const maxTotalChars = limits?.maxTotalChars ?? MAX_EXCERPT_MANIFEST_TOTAL_CHARS;
+  const maxItemChars = limits?.maxItemChars ?? MAX_EXCERPT_ITEM_CHARS;
+  if (raw.length > maxItems) {
+    return failTooLarge(`字段 ${field} 项数超过上限（${maxItems}）。`);
   }
   const out: ArticleExcerptManifestItem[] = [];
   const seenIds = new Set<string>();
@@ -1329,15 +1358,13 @@ function validateExcerptManifest(
     if (!blockId.ok) return blockId;
 
     const text = validateString(item.text, `${itemField}.text`, {
-      maxLen: MAX_EXCERPT_ITEM_CHARS,
+      maxLen: maxItemChars,
       nonEmpty: true,
     });
     if (!text.ok) return text;
     totalChars += text.value.length;
-    if (totalChars > MAX_EXCERPT_MANIFEST_TOTAL_CHARS) {
-      return failTooLarge(
-        `字段 ${field} 总字符数超过上限（${MAX_EXCERPT_MANIFEST_TOTAL_CHARS} 字符）。`,
-      );
+    if (totalChars > maxTotalChars) {
+      return failTooLarge(`字段 ${field} 总字符数超过上限（${maxTotalChars} 字符）。`);
     }
 
     const sourceRevision = validateFiniteNumber(item.sourceRevision, `${itemField}.sourceRevision`, {
@@ -1354,6 +1381,116 @@ function validateExcerptManifest(
     });
   }
   return ok(out);
+}
+
+function validateUserGlossaryEntryInput(
+  raw: unknown,
+  field: string,
+): ValidationResult<UserGlossaryEntryInput> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const id = validateOptionalString(raw.id, `${field}.id`, {
+    maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!id.ok) return id;
+  const sourceTerm = validateString(raw.sourceTerm, `${field}.sourceTerm`, {
+    maxLen: MAX_GLOSSARY_TERM_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceTerm.ok) return sourceTerm;
+  const targetTranslation = validateString(raw.targetTranslation, `${field}.targetTranslation`, {
+    maxLen: MAX_GLOSSARY_TRANSLATION_CHARS,
+    nonEmpty: true,
+  });
+  if (!targetTranslation.ok) return targetTranslation;
+  let alternatives: string[] | undefined;
+  if (raw.alternatives !== undefined) {
+    const altRes = validateStringArray(raw.alternatives, `${field}.alternatives`, {
+      maxItems: MAX_GLOSSARY_ALTERNATIVES,
+      maxItemLen: MAX_GLOSSARY_TRANSLATION_CHARS,
+    });
+    if (!altRes.ok) return altRes;
+    alternatives = altRes.value;
+  }
+  const domain = validateOptionalEnum(raw.domain, `${field}.domain`, GLOSSARY_DOMAINS);
+  if (!domain.ok) return domain;
+  const scope = validateOptionalEnum(raw.scope, `${field}.scope`, GLOSSARY_SCOPES);
+  if (!scope.ok) return scope;
+  const scopeKey = validateOptionalString(raw.scopeKey, `${field}.scopeKey`, {
+    maxLen: MAX_URL_CHARS,
+  });
+  if (!scopeKey.ok) return scopeKey;
+  const confirmed = validateOptionalBoolean(raw.confirmed, `${field}.confirmed`);
+  if (!confirmed.ok) return confirmed;
+  const notes = validateOptionalString(raw.notes, `${field}.notes`, {
+    maxLen: MAX_GLOSSARY_NOTES_CHARS,
+  });
+  if (!notes.ok) return notes;
+
+  return ok({
+    ...(id.value !== undefined ? { id: id.value } : {}),
+    sourceTerm: sourceTerm.value,
+    targetTranslation: targetTranslation.value,
+    ...(alternatives !== undefined ? { alternatives } : {}),
+    ...(domain.value !== undefined ? { domain: domain.value } : {}),
+    ...(scope.value !== undefined ? { scope: scope.value } : {}),
+    ...(scopeKey.value !== undefined ? { scopeKey: scopeKey.value } : {}),
+    ...(confirmed.value !== undefined ? { confirmed: confirmed.value } : {}),
+    ...(notes.value !== undefined ? { notes: notes.value } : {}),
+  });
+}
+
+function validateInferredTermSnapshot(
+  raw: unknown,
+  field: string,
+): ValidationResult<InferredTermSnapshot> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const navigationGeneration = validateFiniteNumber(
+    raw.navigationGeneration,
+    `${field}.navigationGeneration`,
+    { integer: true, min: 0 },
+  );
+  if (!navigationGeneration.ok) return navigationGeneration;
+  const inferredRevision = validateFiniteNumber(
+    raw.inferredRevision,
+    `${field}.inferredRevision`,
+    { integer: true, min: 0 },
+  );
+  if (!inferredRevision.ok) return inferredRevision;
+  if (!Array.isArray(raw.terms)) {
+    return failInvalid(`字段 ${field}.terms 必须是数组。`);
+  }
+  if (raw.terms.length > MAX_INFERRED_TERMS_SNAPSHOT) {
+    return failTooLarge(`字段 ${field}.terms 项数超过上限（${MAX_INFERRED_TERMS_SNAPSHOT}）。`);
+  }
+  const terms: Array<{ en: string; zh: string }> = [];
+  for (let i = 0; i < raw.terms.length; i += 1) {
+    const rawTerm = raw.terms[i];
+    const tField = `${field}.terms[${i}]`;
+    if (!isPlainObject(rawTerm)) {
+      return failInvalid(`字段 ${tField} 必须是对象。`);
+    }
+    const en = validateString(rawTerm.en, `${tField}.en`, {
+      maxLen: MAX_GLOSSARY_TERM_CHARS,
+      nonEmpty: true,
+    });
+    if (!en.ok) return en;
+    const zh = validateString(rawTerm.zh, `${tField}.zh`, {
+      maxLen: MAX_GLOSSARY_TRANSLATION_CHARS,
+      nonEmpty: true,
+    });
+    if (!zh.ok) return zh;
+    terms.push({ en: en.value, zh: zh.value });
+  }
+  return ok({
+    navigationGeneration: navigationGeneration.value,
+    inferredRevision: inferredRevision.value,
+    terms,
+  });
 }
 
 function validateSiteAutoAttachPatch(
@@ -2511,6 +2648,45 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       });
     }
 
+    case 'LIST_GLOSSARY_ENTRIES': {
+      const scope = validateOptionalEnum(raw.scope, 'scope', GLOSSARY_SCOPES);
+      if (!scope.ok) return scope;
+      const domain = validateOptionalEnum(raw.domain, 'domain', GLOSSARY_DOMAINS);
+      if (!domain.ok) return domain;
+      const pageUrl = validateOptionalString(raw.pageUrl, 'pageUrl', { maxLen: MAX_URL_CHARS });
+      if (!pageUrl.ok) return pageUrl;
+      return ok({
+        type: 'LIST_GLOSSARY_ENTRIES',
+        ...(scope.value !== undefined ? { scope: scope.value } : {}),
+        ...(domain.value !== undefined ? { domain: domain.value } : {}),
+        ...(pageUrl.value !== undefined ? { pageUrl: pageUrl.value } : {}),
+      });
+    }
+
+    case 'UPSERT_GLOSSARY_ENTRY': {
+      const input = validateUserGlossaryEntryInput(raw.input, 'input');
+      if (!input.ok) return input;
+      return ok({ type: 'UPSERT_GLOSSARY_ENTRY', input: input.value });
+    }
+
+    case 'DELETE_GLOSSARY_ENTRY': {
+      const id = validateString(raw.id, 'id', {
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!id.ok) return id;
+      return ok({ type: 'DELETE_GLOSSARY_ENTRY', id: id.value });
+    }
+
+    case 'GET_GLOSSARY_SNAPSHOT': {
+      const pageUrl = validateOptionalString(raw.pageUrl, 'pageUrl', { maxLen: MAX_URL_CHARS });
+      if (!pageUrl.ok) return pageUrl;
+      return ok({
+        type: 'GET_GLOSSARY_SNAPSHOT',
+        ...(pageUrl.value !== undefined ? { pageUrl: pageUrl.value } : {}),
+      });
+    }
+
     default:
       return failInvalid(`未知的运行时请求类型：${type}`);
   }
@@ -2776,6 +2952,30 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
       );
       if (!expectedProfileGeneration.ok) return expectedProfileGeneration;
 
+      const glossaryRevision = validateOptionalFiniteNumber(
+        raw.glossaryRevision,
+        'glossaryRevision',
+        { integer: true, min: 0 },
+      );
+      if (!glossaryRevision.ok) return glossaryRevision;
+
+      let inferredTermSnapshot: InferredTermSnapshot | undefined;
+      if (raw.inferredTermSnapshot !== undefined) {
+        const snapRes = validateInferredTermSnapshot(
+          raw.inferredTermSnapshot,
+          'inferredTermSnapshot',
+        );
+        if (!snapRes.ok) return snapRes;
+        inferredTermSnapshot = snapRes.value;
+      }
+
+      const articleDomain = validateOptionalEnum(
+        raw.articleDomain,
+        'articleDomain',
+        GLOSSARY_DOMAINS,
+      );
+      if (!articleDomain.ok) return articleDomain;
+
       return ok({
         kind: 'TRANSLATE_BATCH',
         texts: texts.value,
@@ -2795,6 +2995,72 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         ...(expectedProfileGeneration.value !== undefined
           ? { expectedProfileGeneration: expectedProfileGeneration.value }
           : {}),
+        ...(glossaryRevision.value !== undefined ? { glossaryRevision: glossaryRevision.value } : {}),
+        ...(inferredTermSnapshot !== undefined ? { inferredTermSnapshot } : {}),
+        ...(articleDomain.value !== undefined ? { articleDomain: articleDomain.value } : {}),
+      });
+    }
+
+    case 'SUMMARIZE_ARTICLE': {
+      const pageTitle = validateString(raw.pageTitle, 'pageTitle', {
+        maxLen: MAX_PAGE_TITLE_CHARS,
+      });
+      if (!pageTitle.ok) return pageTitle;
+      const sourceUrl = validateOptionalString(raw.sourceUrl, 'sourceUrl', {
+        maxLen: MAX_URL_CHARS,
+      });
+      if (!sourceUrl.ok) return sourceUrl;
+      const expectedPageUrl = validateOptionalString(raw.expectedPageUrl, 'expectedPageUrl', {
+        maxLen: MAX_URL_CHARS,
+      });
+      if (!expectedPageUrl.ok) return expectedPageUrl;
+      const articleNavigationGeneration = validateOptionalFiniteNumber(
+        raw.articleNavigationGeneration,
+        'articleNavigationGeneration',
+        { integer: true, min: 0 },
+      );
+      if (!articleNavigationGeneration.ok) return articleNavigationGeneration;
+      const domain = validateOptionalEnum(raw.domain, 'domain', GLOSSARY_DOMAINS);
+      if (!domain.ok) return domain;
+      const outlineHeadings = validateStringArray(raw.outlineHeadings, 'outlineHeadings', {
+        maxItems: MAX_ARTICLE_SUMMARY_OUTLINE_HEADINGS,
+        maxItemLen: MAX_ARTICLE_SUMMARY_HEADING_CHARS,
+      });
+      if (!outlineHeadings.ok) return outlineHeadings;
+      const excerpts = validateExcerptManifest(raw.excerpts, 'excerpts', {
+        maxItems: MAX_ARTICLE_SUMMARY_EXCERPTS,
+        maxTotalChars: MAX_ARTICLE_SUMMARY_CHARS,
+        maxItemChars: 1200,
+      });
+      if (!excerpts.ok) return excerpts;
+      const coveredBlockCount = validateFiniteNumber(raw.coveredBlockCount, 'coveredBlockCount', {
+        integer: true,
+        min: 0,
+      });
+      if (!coveredBlockCount.ok) return coveredBlockCount;
+      const totalEligibleBlockCount = validateFiniteNumber(
+        raw.totalEligibleBlockCount,
+        'totalEligibleBlockCount',
+        { integer: true, min: 0 },
+      );
+      if (!totalEligibleBlockCount.ok) return totalEligibleBlockCount;
+      const coverageMode = validateEnum(raw.coverageMode, 'coverageMode', SUMMARY_COVERAGE_MODES);
+      if (!coverageMode.ok) return coverageMode;
+
+      return ok({
+        kind: 'SUMMARIZE_ARTICLE',
+        pageTitle: pageTitle.value,
+        ...(sourceUrl.value !== undefined ? { sourceUrl: sourceUrl.value } : {}),
+        ...(expectedPageUrl.value !== undefined ? { expectedPageUrl: expectedPageUrl.value } : {}),
+        ...(articleNavigationGeneration.value !== undefined
+          ? { articleNavigationGeneration: articleNavigationGeneration.value }
+          : {}),
+        ...(domain.value !== undefined ? { domain: domain.value } : {}),
+        outlineHeadings: outlineHeadings.value,
+        excerpts: excerpts.value,
+        coveredBlockCount: coveredBlockCount.value,
+        totalEligibleBlockCount: totalEligibleBlockCount.value,
+        coverageMode: coverageMode.value,
       });
     }
 

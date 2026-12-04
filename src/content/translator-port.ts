@@ -1,3 +1,4 @@
+import type { GlossarySnapshot } from '../shared/types/context';
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { BilingualStyle, TranslationStyle } from '../shared/types/settings';
 import type { BatchUsageCallbackPayload, ForcedRetranslateIntent } from './bilingual-translator';
@@ -35,6 +36,8 @@ export interface TranslatorPort {
     intent?: ForcedRetranslateIntent,
   ): void;
   clearMemoryCache(): void;
+  applyGlossarySnapshot?(snapshot: GlossarySnapshot): void;
+  handleGlossaryUpdated?(glossaryRevision: number, affectedTerms: string[]): void;
   resetForNavigation(): void;
   destroy?(): void;
 }
@@ -58,6 +61,8 @@ export interface TranslatorCallbackProps {
     intent?: ForcedRetranslateIntent,
   ) => void;
   onClearMemoryCache?: () => void;
+  onApplyGlossarySnapshot?: (snapshot: GlossarySnapshot) => void;
+  onGlossaryUpdated?: (glossaryRevision: number, affectedTerms: string[]) => void;
   onResetForNavigation?: () => void;
   getRestoreState?: () => TranslatorRestoreState;
   registerTranslatorCallbacks?: (cbs: TranslatorCallbacks) => () => void;
@@ -207,6 +212,24 @@ export function createTranslatorPort(
         return;
       }
       props.onClearMemoryCache?.();
+    },
+
+    applyGlossarySnapshot(snapshot: GlossarySnapshot) {
+      const props = getProps();
+      if (props.translator) {
+        props.translator.applyGlossarySnapshot?.(snapshot);
+        return;
+      }
+      props.onApplyGlossarySnapshot?.(snapshot);
+    },
+
+    handleGlossaryUpdated(glossaryRevision: number, affectedTerms: string[]) {
+      const props = getProps();
+      if (props.translator) {
+        props.translator.handleGlossaryUpdated?.(glossaryRevision, affectedTerms);
+        return;
+      }
+      props.onGlossaryUpdated?.(glossaryRevision, affectedTerms);
     },
 
     resetForNavigation() {

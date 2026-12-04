@@ -8,6 +8,7 @@ export type UsageRequestKind =
   | 'WORD_LOOKUP'
   | 'SENTENCE_DISSECT'
   | 'FOLLOW_UP'
+  | 'SUMMARIZE_ARTICLE'
   | 'GENERATE_PUZZLE'
   | 'IMITATION_FEEDBACK'
   | 'TEST_CONNECTION';

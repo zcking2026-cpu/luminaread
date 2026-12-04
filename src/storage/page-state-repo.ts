@@ -502,15 +502,27 @@ export async function getPageTranslationState(
   }
   let liveCacheCount = 0;
 
+  const expectedBaseFp = baseFp ?? state.providerFingerprint;
   for (const key of uniqueKeys) {
     if (Boolean(overrides[key])) {
       liveCacheCount += 1;
       continue;
     }
     const entry = await cacheStore.get(key);
+    const matchesSameStyleGlossaryEntry =
+      Boolean(entry?.glossarySig) &&
+      entry?.baseProviderFingerprint === expectedBaseFp &&
+      entry?.effectiveStyle === style &&
+      entry?.providerFingerprint ===
+        makeResolvedCacheProfile({
+          providerFingerprint: expectedBaseFp,
+          effectiveStyle: style,
+          glossarySig: entry.glossarySig,
+        });
     if (
       entry &&
       (entry.providerFingerprint === profileFp ||
+        matchesSameStyleGlossaryEntry ||
         Boolean(allowedResolvedFpsByKey.get(key)?.has(entry.providerFingerprint ?? '')))
     ) {
       liveCacheCount += 1;
@@ -651,6 +663,7 @@ export async function getPageScopedCachedTranslations(params: {
   provider: ProviderKeyInfo;
   texts: string[];
   legacyTexts?: Array<string | undefined>;
+  glossarySigs?: Record<number, string>;
   restrictToPageKeys: boolean;
   now?: number;
 }): Promise<{
@@ -711,6 +724,7 @@ export async function getPageScopedCachedTranslations(params: {
     key: string,
     translation: string,
     markupFormat: TranslationMarkupFormat | undefined,
+    glossarySig: string = '',
   ): void => {
     translations[index] = translation;
     markupFormats[index] = markupFormat;
@@ -719,7 +733,7 @@ export async function getPageScopedCachedTranslations(params: {
     resolvedIdentities[index] = {
       effectiveStyle: style,
       providerFingerprint: baseFp,
-      glossarySig: '',
+      glossarySig,
     };
     hitKeySet.add(key);
     hitCount += 1;
@@ -730,8 +744,17 @@ export async function getPageScopedCachedTranslations(params: {
     const norm = normalizeSourceText(rawText);
     if (!norm) continue;
 
+    const entryGlossarySig = params.glossarySigs?.[i]?.trim() ?? '';
+    const slotProfileFp = entryGlossarySig
+      ? makeResolvedCacheProfile({
+          providerFingerprint: baseFp,
+          effectiveStyle: style,
+          glossarySig: entryGlossarySig,
+        })
+      : profileFp;
+
     const requestedKey = resolveWriteCacheKey({
-      profileFp,
+      profileFp: slotProfileFp,
       normSourceText: norm,
       rawSourceText: rawText,
       legacyText: params.legacyTexts?.[i],
@@ -805,6 +828,7 @@ export async function getPageScopedCachedTranslations(params: {
           modernReadKey,
           pageOverrides[modernReadKey],
           overrideMarkupFormats[modernReadKey],
+          entryGlossarySig,
         );
         continue;
       }
@@ -813,24 +837,30 @@ export async function getPageScopedCachedTranslations(params: {
         const entry = await cacheStore.get(modernReadKey);
         if (
           entry &&
-          entry.providerFingerprint === profileFp &&
+          entry.providerFingerprint === slotProfileFp &&
           entry.sourceText === norm &&
           entry.markupFormat !== undefined
         ) {
-          recordRegularHit(i, modernReadKey, entry.translation, entry.markupFormat);
+          recordRegularHit(
+            i,
+            modernReadKey,
+            entry.translation,
+            entry.markupFormat,
+            entryGlossarySig,
+          );
           await cacheStore.put({ ...entry, lastUsedAt: now });
           continue;
         }
       }
 
       // 2. Exact legacy key ONLY for legacy provenance (markupFormat === undefined).
-      const legacyKey = makeLegacyCacheKey(profileFp, legacyNorm);
+      const legacyKey = makeLegacyCacheKey(slotProfileFp, legacyNorm);
       if (
         pageOverrides &&
         pageOverrides[legacyKey] &&
         overrideMarkupFormats?.[legacyKey] === undefined
       ) {
-        recordRegularHit(i, legacyKey, pageOverrides[legacyKey], undefined);
+        recordRegularHit(i, legacyKey, pageOverrides[legacyKey], undefined, entryGlossarySig);
         continue;
       }
 
@@ -838,28 +868,28 @@ export async function getPageScopedCachedTranslations(params: {
         const legacyEntry = await cacheStore.get(legacyKey);
         if (
           legacyEntry &&
-          legacyEntry.providerFingerprint === profileFp &&
+          legacyEntry.providerFingerprint === slotProfileFp &&
           legacyEntry.sourceText === legacyNorm &&
           legacyEntry.markupFormat === undefined
         ) {
-          recordRegularHit(i, legacyKey, legacyEntry.translation, undefined);
+          recordRegularHit(i, legacyKey, legacyEntry.translation, undefined, entryGlossarySig);
           await cacheStore.put({ ...legacyEntry, lastUsedAt: now });
         }
       }
       continue;
     }
 
-    const key = makeCacheKey(profileFp, norm);
+    const key = makeCacheKey(slotProfileFp, norm);
 
     if (pageOverrides && pageOverrides[key]) {
-      recordRegularHit(i, key, pageOverrides[key], overrideMarkupFormats?.[key]);
+      recordRegularHit(i, key, pageOverrides[key], overrideMarkupFormats?.[key], entryGlossarySig);
       continue;
     }
 
     if (!params.restrictToPageKeys || pageKeySet.has(key)) {
       const entry = await cacheStore.get(key);
-      if (entry && entry.providerFingerprint === profileFp && entry.sourceText === norm) {
-        recordRegularHit(i, key, entry.translation, entry.markupFormat);
+      if (entry && entry.providerFingerprint === slotProfileFp && entry.sourceText === norm) {
+        recordRegularHit(i, key, entry.translation, entry.markupFormat, entryGlossarySig);
         await cacheStore.put({ ...entry, lastUsedAt: now });
       }
     }
@@ -897,6 +927,8 @@ export async function commitBatchTranslationsAtomic(params: {
   startStyleEpoch?: number | null;
   startProfileGeneration?: number;
   startProviderFingerprint?: string | null;
+  startGlossaryRevision?: number;
+  reconcileGlossaryFence?: boolean;
   markupFormat?: TranslationMarkupFormat;
   maxCacheEntries?: number;
   maxPageStates?: number;
@@ -946,6 +978,25 @@ export async function commitBatchTranslationsAtomic(params: {
   if (meta.activeProfileFingerprint && meta.activeProfileFingerprint !== profileFp) {
     await tx.done;
     return { committed: false, cachedKeysCount: 0 };
+  }
+
+  const currentGlossaryRevision = meta.glossaryRevision ?? 0;
+  let effectiveNewEntries = params.newEntries;
+  if (
+    params.startGlossaryRevision !== undefined &&
+    currentGlossaryRevision !== params.startGlossaryRevision
+  ) {
+    if (!params.reconcileGlossaryFence) {
+      await tx.done;
+      return { committed: false, cachedKeysCount: 0 };
+    }
+    effectiveNewEntries = params.newEntries.filter(
+      (item) => (item.resolvedIdentity?.glossarySig ?? '').trim() === '',
+    );
+    if (effectiveNewEntries.length === 0 && params.hitKeys.length === 0) {
+      await tx.done;
+      return { committed: false, cachedKeysCount: 0 };
+    }
   }
 
   const pageClearedEpoch =
@@ -1120,27 +1171,32 @@ export async function commitBatchTranslationsAtomic(params: {
     if (hitKey) cachedKeySet.add(hitKey);
   }
 
-  for (const item of params.newEntries) {
+  for (const item of effectiveNewEntries) {
     const normText = normalizeSourceText(item.sourceText);
     const trimmedTranslation = item.translation.trim();
     if (!normText || !trimmedTranslation) continue;
 
     const itemMarkup = item.markupFormat !== undefined ? item.markupFormat : entryMarkupFormat;
+    const resId = item.resolvedIdentity;
+    const resEffectiveStyle = resId ? normalizeTranslationStyle(resId.effectiveStyle) : style;
+    const resBaseFp = resId ? resId.providerFingerprint.trim() : baseFp;
+    const resGlossarySig = resId ? resId.glossarySig.trim() : '';
+    const slotProfileFp = resGlossarySig
+      ? makeResolvedCacheProfile({
+          providerFingerprint: baseFp,
+          effectiveStyle: style,
+          glossarySig: resGlossarySig,
+        })
+      : profileFp;
     const requestedKey = resolveWriteCacheKey({
-      profileFp,
+      profileFp: slotProfileFp,
       normSourceText: normText,
       rawSourceText: item.sourceText,
       legacyText: item.legacyText,
       style,
     });
-
-    const resId = item.resolvedIdentity;
-    const resEffectiveStyle = resId ? normalizeTranslationStyle(resId.effectiveStyle) : style;
-    const resBaseFp = resId ? resId.providerFingerprint.trim() : baseFp;
-    const resGlossarySig = resId ? resId.glossarySig.trim() : '';
     const isMixedIdentity =
-      resId !== undefined &&
-      (resEffectiveStyle !== style || resBaseFp !== baseFp || resGlossarySig !== '');
+      resId !== undefined && (resEffectiveStyle !== style || resBaseFp !== baseFp);
 
     if (isMixedIdentity) {
       const resolvedIdentity: ResolvedTranslationIdentity = {
@@ -1205,10 +1261,10 @@ export async function commitBatchTranslationsAtomic(params: {
         await cacheStore.put({
           key: requestedKey,
           model: modelName,
-          providerFingerprint: profileFp,
+          providerFingerprint: slotProfileFp,
           effectiveStyle: style,
           baseProviderFingerprint: baseFp,
-          glossarySig: '',
+          glossarySig: resGlossarySig,
           sourceText: normText,
           translation: trimmedTranslation,
           ...(itemMarkup ? { markupFormat: itemMarkup } : {}),

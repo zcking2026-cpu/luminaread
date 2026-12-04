@@ -1,3 +1,4 @@
+import type { GlossarySnapshot } from '../shared/types/context';
 import type { PageTranslationMode } from '../shared/types/messages';
 import {
   normalizeTranslationStyle,
@@ -277,6 +278,14 @@ export class BilingualTranslator {
 
   clearMemoryCache(): void {
     this.memoryCache.clear();
+  }
+
+  applyGlossarySnapshot(snapshot: GlossarySnapshot): void {
+    this.memoryCache.applyGlossarySnapshot(snapshot);
+  }
+
+  handleGlossaryUpdated(glossaryRevision: number, affectedTerms: string[]): void {
+    this.memoryCache.handleGlossaryUpdated(glossaryRevision, affectedTerms);
   }
 
   retryElement(el: HTMLElement): void {
