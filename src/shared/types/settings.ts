@@ -39,7 +39,73 @@ export interface SiteAutoAttachSettings {
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type BilingualStyle = 'subtle' | 'bordered';
-export type TranslationStyle = 'standard' | 'concise';
+
+/**
+ * Phase 1 Batch 1.4 enabled translation styles (F-006):
+ * - 'professional' is gated on Phase 2 Batch 2.3 (domain glossary ready)
+ * - 'learning' is gated on Phase 4 Batch 4.1 (annotated display mode ready)
+ * - 'quick_summary' is gated on Phase 2 Batch 2.2 (dedicated SUMMARIZE_ARTICLE flow)
+ */
+export const ENABLED_TRANSLATION_STYLES = [
+  'standard',
+  'concise',
+  'faithful',
+  'plain',
+] as const;
+
+export type TranslationStyle = (typeof ENABLED_TRANSLATION_STYLES)[number];
+
+export function isValidTranslationStyle(value: unknown): value is TranslationStyle {
+  return (
+    typeof value === 'string' &&
+    (ENABLED_TRANSLATION_STYLES as readonly string[]).includes(value)
+  );
+}
+
+export function normalizeTranslationStyle(
+  value: unknown,
+  fallback: TranslationStyle = 'standard',
+): TranslationStyle {
+  return isValidTranslationStyle(value) ? value : fallback;
+}
+
+export const TRANSLATION_STYLE_OPTIONS: ReadonlyArray<{
+  value: TranslationStyle;
+  shortLabel: string;
+  dockTag: string | null;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: 'standard',
+    shortLabel: '标准',
+    dockTag: null,
+    label: '标准完整版（忠实自然完整翻译）',
+    description: '完整准确翻译每段内容，兼顾自然可读性。',
+  },
+  {
+    value: 'concise',
+    shortLabel: '精简',
+    dockTag: '简',
+    label: '精简易懂版（通俗直白、篇幅更紧凑）',
+    description: '删减冗余铺垫、用大白话讲透，受事实红线保护。',
+  },
+  {
+    value: 'faithful',
+    shortLabel: '忠实',
+    dockTag: '忠',
+    label: '忠实严谨版（逐句精准还原、零省略）',
+    description: '严格忠于原文逻辑、限定条件与术语精度，不做压缩改写。',
+  },
+  {
+    value: 'plain',
+    shortLabel: '通俗',
+    dockTag: '俗',
+    label: '通俗易懂版（自然大白话、完整保留全部事实）',
+    description: '把专业或长难句拆成清晰易懂的中文，完整保留全部细节与事实。',
+  },
+];
+
 export type TranslationMarkupFormat = 'v1-hl';
 export type UnpricedBudgetPolicy = 'allow_with_token_limit' | 'block_when_usd_cap_set';
 

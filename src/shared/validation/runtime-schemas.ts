@@ -38,6 +38,7 @@ import type {
 } from '../types/models';
 import type { PuzzleOption, PuzzleType, SentencePuzzle } from '../types/puzzle';
 import {
+  ENABLED_TRANSLATION_STYLES,
   MAX_BUDGET_WARN_RATIO,
   MIN_BUDGET_WARN_RATIO,
   type ApiKeyAction,
@@ -165,7 +166,7 @@ const THEME_VALUES: readonly ThemePreference[] = ['system', 'light', 'dark'];
 const BILINGUAL_STYLES: readonly BilingualStyle[] = ['subtle', 'bordered'];
 const PREFERRED_MODES: readonly ('bilingual' | 'chinese')[] = ['bilingual', 'chinese'];
 const PAGE_TRANSLATION_MODES: readonly PageTranslationMode[] = ['off', 'bilingual', 'chinese'];
-const TRANSLATION_STYLES: readonly TranslationStyle[] = ['standard', 'concise'];
+const TRANSLATION_STYLES: readonly TranslationStyle[] = ENABLED_TRANSLATION_STYLES;
 const STUDY_HASHES: readonly ('puzzle' | 'notebook' | 'settings')[] = [
   'puzzle',
   'notebook',

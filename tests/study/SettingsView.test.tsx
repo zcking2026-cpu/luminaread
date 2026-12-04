@@ -1753,4 +1753,60 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
       expect(screen.queryByText('$1.75')).not.toBeInTheDocument();
     });
   });
+
+  it('exposes all 4 Phase 1 translationStyle options (standard/concise/faithful/plain), syncs faithful/plain, and excludes gated F-006 modes', async () => {
+    render(<SettingsView />);
+
+    const styleSelect = (await screen.findByLabelText(/默认译文风格/)) as HTMLSelectElement;
+    const optionValues = Array.from(styleSelect.options).map((opt) => opt.value);
+    expect(optionValues).toEqual(['standard', 'concise', 'faithful', 'plain']);
+    expect(optionValues).not.toContain('professional');
+    expect(optionValues).not.toContain('learning');
+    expect(optionValues).not.toContain('quick_summary');
+
+    // User selects 'faithful' and saves
+    fireEvent.change(styleSelect, { target: { value: 'faithful' } });
+    expect(styleSelect.value).toBe('faithful');
+    fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
+    await waitFor(() => {
+      const saveCall = sendMessageMock.mock.calls.find((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCall).toBeDefined();
+      expect((saveCall![0].patch as Record<string, unknown>).translationStyle).toBe('faithful');
+    });
+
+    // External storage.onChanged syncs 'plain' live and ignores gated 'professional'
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
+              oldValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'faithful' },
+              newValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'plain', profileGeneration: 2 },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(styleSelect.value).toBe('plain');
+
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
+              oldValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'plain' },
+              newValue: {
+                ...DEFAULT_PUBLIC_SETTINGS,
+                translationStyle: 'professional',
+                profileGeneration: 3,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(styleSelect.value).toBe('plain');
+  });
 });

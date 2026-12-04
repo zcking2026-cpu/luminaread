@@ -1,5 +1,10 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { openDB, deleteDB } from 'idb';
+import {
+  ENABLED_TRANSLATION_STYLES,
+  PUBLIC_SETTINGS_STORAGE_KEY,
+  type TranslationStyle,
+} from '../../src/shared/types/settings';
 import {
   DB_NAME,
   DB_UPGRADE_BLOCKED_CODE,
@@ -15,8 +20,14 @@ import {
   getPageScopedCachedTranslations,
   getPageTranslationState,
   getTranslationCacheCount,
+  reconcileActiveProfileMetaLocked,
   savePageTranslationState,
 } from '../../src/storage/page-state-repo';
+import {
+  loadPublicSettings,
+  resetSettingsStoreForTest,
+  setTranslationStyle,
+} from '../../src/storage/settings-store';
 import {
   makeCacheKey,
   makeLegacyCacheKey,
@@ -2547,5 +2558,249 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
     expect(prepEmpty?.legacyFlags).toEqual({});
     expect(prepEmpty?.resolvedIdentities).toEqual({});
     expect(commitBatchCache).toBeTypeOf('function');
+  });
+
+  it('Batch 1.4 (F-006): isolates cache profiles, independent styleBuckets, scoped clears, and profile reconciliation across all 4 styles (standard, concise, faithful, plain)', async () => {
+    // 1. Collision-free cache profiles across all 4 enabled styles and all 3 provider types
+    for (const type of ['openai-compatible', 'anthropic', 'gemini'] as const) {
+      const base = { type, baseUrl: 'https://api.example.com/v1', model: 'model-a' };
+      const baseFp = makeProviderFingerprint(base);
+      const profiles = ENABLED_TRANSLATION_STYLES.map((style) =>
+        makeTranslationCacheProfile(base, style),
+      );
+      expect(new Set(profiles).size).toBe(4);
+      expect(makeTranslationCacheProfile(base, 'standard')).toBe(baseFp);
+      expect(makeTranslationCacheProfile(base, 'concise')).toBe(`style:concise|${baseFp}`);
+      expect(makeTranslationCacheProfile(base, 'faithful')).toBe(`style:faithful|${baseFp}`);
+      expect(makeTranslationCacheProfile(base, 'plain')).toBe(`style:plain|${baseFp}`);
+
+      for (const nonStd of ['concise', 'faithful', 'plain'] as const) {
+        const sneaky = {
+          type,
+          baseUrl: 'https://api.example.com/v1',
+          model: `model-a|style:${nonStd}`,
+        };
+        expect(makeTranslationCacheProfile(base, nonStd)).not.toBe(
+          makeTranslationCacheProfile(sneaky, 'standard'),
+        );
+      }
+    }
+
+    // 2. Commit all 4 styles independently on the same page and verify zero cross-style leakage
+    const db = await getDb();
+    const pageUrl = 'https://docs.example.com/four-styles';
+    const otherPageUrl = 'https://docs.example.com/four-styles-other';
+    const fpA = makeProviderFingerprint(providerA);
+    const sharedText = 'The scheduler retries transient failures up to 3 times unless aborted.';
+    const uniqueFaithfulText = 'Only idempotent mutations may be replayed on timeout.';
+
+    const expectedByStyle: Record<TranslationStyle, string> = {
+      standard: '标准版：调度器会在未中止的情况下对瞬时故障最多重试 3 次。',
+      concise: '精简版：没中止时，临时出错最多重试 3 次。',
+      faithful: '忠实严谨版：除非被中止，否则调度器对瞬时故障最多重试 3 次。',
+      plain: '通俗易懂版：只要没有手动取消，系统遇到临时出错时会自动重新尝试，最多试 3 次。',
+    };
+
+    let ts = 100;
+    for (const style of ENABLED_TRANSLATION_STYLES) {
+      const snap = await getCacheEpochSnapshot(pageUrl, style);
+      const entries =
+        style === 'faithful'
+          ? [
+              { sourceText: sharedText, translation: expectedByStyle[style] },
+              { sourceText: uniqueFaithfulText, translation: '忠实严谨版：仅幂等变更可在超时后重放。' },
+            ]
+          : [{ sourceText: sharedText, translation: expectedByStyle[style] }];
+      const res = await commitBatchTranslationsAtomic({
+        pageUrl,
+        pageTitle: 'Four Styles Doc',
+        provider: { ...providerA, translationStyle: style },
+        hitKeys: [],
+        newEntries: entries,
+        bypassCache: false,
+        startGlobalClearVersion: snap.startGlobalClearVersion,
+        startNextEpoch: snap.startNextEpoch,
+        startPageEpoch: snap.startPageEpoch,
+        startStyleEpoch: snap.startStyleEpoch,
+        now: ts,
+      });
+      expect(res.committed).toBe(true);
+      ts += 50;
+    }
+
+    // Stored row must retain ALL 4 independent styleBuckets (hydrateStyleBuckets never drops faithful/plain)
+    const storedRow = await db.get('pageTranslationStates', pageUrl);
+    for (const style of ENABLED_TRANSLATION_STYLES) {
+      expect(storedRow?.styleBuckets?.[style]?.cachedKeys.length).toBeGreaterThan(0);
+    }
+
+    // Each style reader hits ONLY its own translation with accurate effectiveStyle
+    for (const style of ENABLED_TRANSLATION_STYLES) {
+      const providerWithStyle = { ...providerA, translationStyle: style };
+      const stateSnap = await getPageTranslationState(pageUrl, providerWithStyle);
+      expect(stateSnap?.matchesActiveProvider).toBe(true);
+      expect(stateSnap?.hasLiveCache).toBe(true);
+      expect(stateSnap?.liveCacheCount).toBe(style === 'faithful' ? 2 : 1);
+
+      const lookup = await getPageScopedCachedTranslations({
+        pageUrl,
+        provider: providerWithStyle,
+        texts: [sharedText],
+        restrictToPageKeys: true,
+        now: ts,
+      });
+      expect(lookup.translations).toEqual({ 0: expectedByStyle[style] });
+      expect(lookup.effectiveStyles).toEqual({ 0: style });
+      expect(lookup.resolvedIdentities[0]).toEqual({
+        effectiveStyle: style,
+        providerFingerprint: fpA,
+        glossarySig: '',
+      });
+      ts += 10;
+    }
+
+    // Another page also references sharedText under 'faithful' to verify shared-key survival across style-scoped clears
+    const snapOther = await getCacheEpochSnapshot(otherPageUrl, 'faithful');
+    await commitBatchTranslationsAtomic({
+      pageUrl: otherPageUrl,
+      pageTitle: 'Other Faithful Page',
+      provider: { ...providerA, translationStyle: 'faithful' },
+      hitKeys: [makeCacheKey(makeTranslationCacheProfile(providerA, 'faithful'), sharedText)],
+      newEntries: [],
+      bypassCache: false,
+      startGlobalClearVersion: snapOther.startGlobalClearVersion,
+      startNextEpoch: snapOther.startNextEpoch,
+      startPageEpoch: snapOther.startPageEpoch,
+      startStyleEpoch: snapOther.startStyleEpoch,
+      now: ts,
+    });
+    ts += 10;
+
+    // 3. Clearing ONLY 'faithful' on pageUrl removes its unique faithful entry, preserves shared faithful key for otherPageUrl,
+    //    fences pre-clear faithful commits, and leaves 'standard', 'concise', and 'plain' 100% intact!
+    const preClearFaithfulSnap = await getCacheEpochSnapshot(pageUrl, 'faithful');
+    const clearFaithful = await clearPageTranslationCache(pageUrl, {
+      now: ts,
+      targetBaseProviderFp: fpA,
+      translationStyle: 'faithful',
+    });
+    ts += 10;
+    expect(clearFaithful.clearedCount).toBe(1);
+
+    const faithfulStateAfter = await getPageTranslationState(pageUrl, {
+      ...providerA,
+      translationStyle: 'faithful',
+    });
+    expect(faithfulStateAfter?.hasLiveCache).toBe(false);
+    expect(faithfulStateAfter?.liveCacheCount).toBe(0);
+
+    const staleFaithfulCommit = await commitBatchTranslationsAtomic({
+      pageUrl,
+      pageTitle: 'Four Styles Doc',
+      provider: { ...providerA, translationStyle: 'faithful' },
+      hitKeys: [],
+      newEntries: [{ sourceText: uniqueFaithfulText, translation: '过期忠实译文' }],
+      bypassCache: false,
+      startGlobalClearVersion: preClearFaithfulSnap.startGlobalClearVersion,
+      startNextEpoch: preClearFaithfulSnap.startNextEpoch,
+      startPageEpoch: preClearFaithfulSnap.startPageEpoch,
+      startStyleEpoch: preClearFaithfulSnap.startStyleEpoch,
+      now: ts,
+    });
+    expect(staleFaithfulCommit.committed).toBe(false);
+
+    // Other page's shared 'faithful' entry survived
+    const otherFaithfulLookup = await getPageScopedCachedTranslations({
+      pageUrl: otherPageUrl,
+      provider: { ...providerA, translationStyle: 'faithful' },
+      texts: [sharedText],
+      restrictToPageKeys: true,
+    });
+    expect(otherFaithfulLookup.translations).toEqual({ 0: expectedByStyle.faithful });
+
+    // Remaining styles ('standard', 'concise', 'plain') on pageUrl remain 100% intact
+    for (const survivingStyle of ['standard', 'concise', 'plain'] as const) {
+      const survivingSnap = await getPageTranslationState(pageUrl, {
+        ...providerA,
+        translationStyle: survivingStyle,
+      });
+      expect(survivingSnap?.hasLiveCache).toBe(true);
+      expect(survivingSnap?.liveCacheCount).toBe(1);
+
+      const survivingLookup = await getPageScopedCachedTranslations({
+        pageUrl,
+        provider: { ...providerA, translationStyle: survivingStyle },
+        texts: [sharedText],
+        restrictToPageKeys: true,
+      });
+      expect(survivingLookup.translations).toEqual({ 0: expectedByStyle[survivingStyle] });
+      expect(survivingLookup.effectiveStyles).toEqual({ 0: survivingStyle });
+    }
+
+    // 4. Unattributed fallback cache writer (putProviderScopedCacheEntries) isolates 'faithful' and 'plain' keys
+    const meta = await db.get('cacheMeta', 'singleton');
+    const unattributedText = 'Fallback unattributed paragraph for style isolation.';
+    for (const style of ['faithful', 'plain'] as const) {
+      const wrote = await putProviderScopedCacheEntries(
+        { ...providerA, translationStyle: style },
+        [{ sourceText: unattributedText, translation: `${style}-fallback-zh` }],
+        meta?.globalClearVersion ?? 0,
+        ts,
+        { startProfileGeneration: meta?.activeProfileGeneration },
+      );
+      expect(wrote).toBe(true);
+      const expectedProfile = makeTranslationCacheProfile(providerA, style);
+      const expectedKey = makeCacheKey(expectedProfile, unattributedText);
+      const stored = await db.get('translationCache', expectedKey);
+      expect(stored?.translation).toBe(`${style}-fallback-zh`);
+      expect(stored?.effectiveStyle).toBe(style);
+      expect(stored?.providerFingerprint).toBe(expectedProfile);
+      ts += 10;
+    }
+
+    // 5. settings-store setTranslationStyle + reconcileActiveProfileMetaLocked handle faithful <-> plain cleanly
+    //    without bumping providerConfigGeneration on style-only out-of-band transitions
+    const storageMap: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: storageMap[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageMap, obj);
+          }),
+        },
+      },
+    });
+    try {
+      await resetSettingsStoreForTest();
+      const faithfulSettings = await setTranslationStyle('faithful');
+      expect(faithfulSettings.translationStyle).toBe('faithful');
+      expect(faithfulSettings.preferenceGeneration).toBe(1);
+      expect(faithfulSettings.providerConfigGeneration).toBe(0);
+
+      const recFaithful = await reconcileActiveProfileMetaLocked();
+      expect(recFaithful.activeStyle).toBe('faithful');
+      expect(recFaithful.activeProfileFp.startsWith('style:faithful|')).toBe(true);
+
+      // Mutate chrome.storage.local out-of-band from 'faithful' -> 'plain' (same provider, same profileGeneration)
+      const currentStored = storageMap[PUBLIC_SETTINGS_STORAGE_KEY] as Record<string, unknown>;
+      storageMap[PUBLIC_SETTINGS_STORAGE_KEY] = {
+        ...currentStored,
+        translationStyle: 'plain',
+      };
+      const loadedPlain = await loadPublicSettings();
+      expect(loadedPlain.translationStyle).toBe('plain');
+
+      const recPlain = await reconcileActiveProfileMetaLocked();
+      expect(recPlain.activeStyle).toBe('plain');
+      expect(recPlain.activeProfileFp.startsWith('style:plain|')).toBe(true);
+      expect(recPlain.activePreferenceGeneration).toBe(recFaithful.activePreferenceGeneration + 1);
+      expect(recPlain.activeProviderConfigGeneration).toBe(
+        recFaithful.activeProviderConfigGeneration,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+      await resetSettingsStoreForTest();
+    }
   });
 });

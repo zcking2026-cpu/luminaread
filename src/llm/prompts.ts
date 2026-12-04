@@ -1,7 +1,7 @@
 import type { ArticleExcerptManifestItem } from '../shared/types/messages';
 import type { FollowUpMessage, SentenceEntry } from '../shared/types/models';
 import type { PuzzleType } from '../shared/types/puzzle';
-import type { TranslationStyle } from '../shared/types/settings';
+import { normalizeTranslationStyle, type TranslationStyle } from '../shared/types/settings';
 import { META_DELIMITER } from '../shared/utils/stream-parser';
 import {
   MAX_EXCERPT_ID_CHARS,
@@ -264,25 +264,120 @@ ${safeContextContent}
   return messages;
 }
 
+const BILINGUAL_BATCH_ROLE_LINES: Record<TranslationStyle, string> = {
+  standard: '你是精准、自然易懂的英译中翻译引擎。',
+  concise:
+    '你是擅长把复杂英文“咬碎了讲大白话”的精简英译中引擎（删去废话、通俗秒懂，绝不写难懂的电报体缩写，同时零遗漏核心事实）。',
+  faithful:
+    '你是高度严谨、忠实原文的逐句英译中翻译引擎（精准还原原文逻辑限定、条件关系、细微情态与专业精度，零省略、零压缩）。',
+  plain:
+    '你是擅长将晦涩、官腔或高密度学术/技术英文转化为通俗易懂日常中文的完整翻译引擎（拆解长难句与抽象术语，同时 100% 完整保留全部事实与细节，绝不精简删减）。',
+};
+
+const BILINGUAL_BATCH_STYLE_RULES: Record<TranslationStyle, string> = {
+  standard:
+    '风格要求（标准完整版）：完整翻译每一段（禁止总结、遗漏要点或截断），措辞自然易懂、不生硬照字面硬译。',
+  concise:
+    '风格要求（咬碎讲人话精简版）：把英文内容彻底消化、咬碎了用自然通俗的大白话简体中文讲清楚，删掉冗余铺垫和官腔套话（使冗长段落比标准直译精简约 30%–45%）。可读性与秒懂永远优先于硬压字数：严禁写成难懂的“电报体/半文言/生造压缩词”（禁止“零样例做任务”“拆推理链”“用足新工具”这类生硬缩略），遇到抽象技术词要拆成通俗具体的动作或人话再附英文原文（如“不给例子直接提问（Zero-shot）”“让模型一步步写出推理过程（Chain-of-Thought）”）。事实红线：100% 保留所有数字、日期（dates）、URL、版本（versions）、地址、IP、端口、命令参数、条件限制（conditional clauses）、专业缩写与术语、否定结论、核心因果、列表条目数与步骤；短标题/命令直接顺口译出。',
+  faithful:
+    '风格要求（忠实严谨版）：严格逐句忠实翻译每一段（零省略、零压缩、零擅自意译改写），精准还原原文的逻辑限定词（qualifiers）、条件从句（conditional clauses）、否定表达（negations）、谨慎措辞与情态强弱（hedging/modality，如 may / tend to / under certain conditions / is not necessarily）、技术术语细微差别及完整因果递进结构，绝不为了口语顺滑而弱化边界或丢失精度。事实红线：100% 保留所有数字、日期（dates）、URL、版本（versions）、地址、IP、端口（ports）、命令与参数（commands）、专业缩写与术语、列表条目数与步骤。',
+  plain:
+    '风格要求（通俗易懂版）：把晦涩、官腔或高密度的学术/技术英文完整转化为清晰、自然、一看就懂的日常简体中文：将抽象行话和多层嵌套长难句拆解为顺口的日常短句，用具体直白的中文讲清概念（首次出现附注英文原文），严禁生硬翻译腔或难懂的电报体缩写。完整性红线（与精简版的根本区别）：绝对禁止缩短、压缩、总结或省略任何背景铺垫、解释细节、举例说明与补充信息，必须 100% 保留原文的每一个事实、细节、条件限制（conditional clauses）、否定结论（negations）、数字、日期（dates）、URL、版本（versions）、地址、IP、端口（ports）、命令与参数（commands）、专业缩写及全部列表条目与步骤。',
+};
+
+const SECTIONED_ROLE_INSTRUCTIONS: Record<TranslationStyle, string> = {
+  standard: 'You are a clear, faithful English-to-Simplified-Chinese translation engine.',
+  concise:
+    'You are a plain-language English-to-Simplified-Chinese digestion & concise translator (turn dense/abstract English into effortless, natural everyday Chinese while trimming fluff).',
+  faithful:
+    'You are a strict, precision-focused English-to-Simplified-Chinese faithful translation engine (preserve exact sentence-by-sentence logic, qualifiers, modality, and technical nuance with zero omission or compression).',
+  plain:
+    'You are a plain-language English-to-Simplified-Chinese complete translator (unpack dense, bureaucratic, or academic English into crystal-clear everyday Chinese short sentences while preserving 100% of every fact and detail without shortening).',
+};
+
+const SECTIONED_STYLE_INSTRUCTIONS: Record<TranslationStyle, string> = {
+  standard:
+    'STYLE (STANDARD COMPLETE): Translate every numbered section (<<<P1>>>..<<<Pn>>>) COMPLETELY from first word to last word — never summarize, omit bullets, or truncate — using natural, easy-to-understand Simplified Chinese rather than stiff word-for-word translationese.',
+  concise: [
+    'STYLE (CONCISE PLAIN-LANGUAGE — 咬碎讲人话精简版，易懂优先于死压字数，事实零丢失):',
+    '把每段 <<<P1>>>..<<<Pn>>> 彻底消化、咬碎了用自然通俗的大白话简体中文讲清楚：删去英文客套、废话铺垫与重复表述，使冗长说明段落自然精简至标准直译的 55%–68% 左右，读起来像技术朋友当面把道理讲透一样顺口。',
+    '表达红线（严禁电报体与抽象黑话）：',
+    '(1) 绝对禁止为了省字把句子硬挤成生硬的“电报体 / 半文言 / 压缩黑话”（例如：禁止写“零样例做任务”“拆推理链”“用足新工具”“验 JSON 防损坏”“压旧快照”这种难读的缩略词）；保留自然的中文口语连接与完整动宾（如“先……再……”“把……用出效果”“让模型……”）。',
+    '(2) 遇到抽象技术概念或生涩名词，先用最直白的动作或人话“咬碎”说清它在干什么，再在首次出现时附注英文原文（例如：zero-shot → “不给例子直接提问（Zero-shot）”，chain-of-thought → “让模型一步步写出推理过程（Chain-of-Thought）”，不要生硬写成“零样例”“拆推理链”）。',
+    '(3) 改写示范（无关主题）— 冗长英文："Before writing user profiles to disk, the background worker validates each JSON payload against the schema to avoid corrupting storage, and compresses old snapshots with zstd so disk usage stays low even if traffic spikes." → ❌ 坏示范（电报黑话）："写盘前按 schema 验 JSON 防损坏，zstd 压旧快照，流量激增也省空间。" → ✅ 好示范（咬碎讲人话，顺口且精炼）："后台存盘前，会先按格式规范（Schema）检查 JSON 数据防写坏，并用 zstd 压缩旧快照，就算流量暴涨也不占硬盘。"',
+    '事实红线（绝对高于精简）：100% 保留所有具体事实——数字、日期（dates）、URL、版本（versions）、标识、地址、IP、端口、反引号命令与参数、引号内日志标签、条件限制（conditional clauses）、专业缩写、核心机制、否定结论、风险判断与步骤编号，并保持原有列表条数不变；本就很短的标题或命令直接顺口译出，勿画蛇添足。',
+  ].join('\n'),
+  faithful: [
+    'STYLE (FAITHFUL STRICT — 忠实严谨版，逐句精准还原、零省略、零压缩):',
+    'Translate every numbered section (<<<P1>>>..<<<Pn>>>) strictly sentence by sentence from first word to last word with ZERO omission, ZERO compression, and ZERO loose paraphrasing that weakens precision.',
+    '严谨还原红线：精确保留原文的逻辑限定词（qualifiers，如 only / primarily / at least / unless）、条件从句（conditional clauses）、否定与双重否定（negations）、谨慎措辞与情态强弱（hedging/modality，如 may / might / tends to / suggests / is not guaranteed to）、专业术语细微差别及精确逻辑层级；严禁为了口语顺滑而模糊边界、删减修饰限定或擅自意译改写。',
+    '事实红线：100% 保留所有具体事实——数字、日期（dates）、URL、版本（versions）、标识、地址、IP、端口（ports）、反引号命令与参数（commands）、引号内日志标签、专业缩写与术语、条件限制、否定结论与完整列表条目及步骤编号。',
+  ].join('\n'),
+  plain: [
+    'STYLE (PLAIN EVERYDAY COMPLETE — 通俗易懂版，自然大白话拆解长难句、100% 保留全部事实与细节、绝不精简删减):',
+    'Turn dense, bureaucratic, or academic English in every numbered section (<<<P1>>>..<<<Pn>>>) into crystal-clear, natural everyday Simplified Chinese that reads effortlessly without stiff translationese.',
+    '通俗表达要求：主动把抽象行话、官腔绕口表述和多层嵌套长难句拆解为清晰顺口的日常短句，用具体直白的中文把专业概念讲透（首次出现仍按要求附注英文原文），严禁写成难懂的“电报体/半文言/生造压缩词”。',
+    '完整事实红线（与精简版的根本区别 — NEVER shorten, compress, or omit supporting context/details）：绝对禁止精简篇幅、总结概括或删减任何背景铺垫、解释细节、举例说明与补充信息；必须 100% 完整保留原文的每一个事实、细节、条件限制（conditional clauses）、否定结论（negations）、数字、日期（dates）、URL、版本（versions）、地址、IP、端口（ports）、反引号命令与参数（commands）、专业缩写与全部列表条目及步骤编号。',
+  ].join('\n'),
+};
+
+const SECTIONED_USER_PREFIXES: Record<TranslationStyle, string> = {
+  standard: '',
+  concise:
+    '模式：【咬碎讲人话精简版】删掉英文废话铺垫，把抽象概念咬碎了用自然通俗的大白话讲清楚（严禁写成“零样例做任务/拆推理链/用足新工具”这类生硬电报体缩写），冗长段落精简至标准直译 55%–68% 左右，同时 100% 保留全部数字/日期/URL/版本/地址/端口/命令/缩写/具名步骤标签/条件限制/否定/列表条数。\n\n',
+  faithful:
+    '模式：【忠实严谨版】严格逐句忠实翻译，零省略、零压缩、不弱化限定边界，精准还原原文的逻辑限定词、条件从句、否定、谨慎语气/情态、术语细微差别及全部数字/日期/URL/版本/端口/命令/列表条目。\n\n',
+  plain:
+    '模式：【通俗易懂版】把晦涩、官腔或学术英文拆成清晰自然的日常大白话短句（绝不写生硬翻译腔或电报体），但与精简版不同，绝对禁止缩短或删减任何背景与细节，必须 100% 完整保留全部事实、条件限制、否定、数字/日期/URL/版本/端口/命令与列表条目。\n\n',
+};
+
+const SECTIONED_CONTEXT_COHERENCE_INSTRUCTIONS: Record<TranslationStyle, string> = {
+  standard:
+    'CONTEXT DIGESTION, COREFERENCE & ARTICLE-WIDE CONSISTENCY: Read <untrusted_title>, <untrusted_context> (if provided, read-only background — NEVER translate or output it), and surrounding <<<Pk>>> sections together before translating each section. (1) Coreference: when a section contains an ambiguous back-reference or pronoun (e.g., "this method", "this approach", "this technique", "that parameter", "it", "this behavior", "the former") whose concrete referent is EXPLICITLY clear from the title, <untrusted_context>, or surrounding sections, naturally weave that concrete referent into the Chinese phrasing so the paragraph is immediately self-explanatory (e.g., translate "This method reduces hallucinations" as "这种检索增强生成（RAG）方法可减少幻觉" rather than vague "此方法可减少幻觉"; translate "It controls randomness" under a Temperature heading as "温度参数控制随机性" rather than vague "它控制随机性"). NEVER guess or invent a referent not explicitly stated in the provided text, and NEVER add meta-commentary notes. (2) Article-wide terminology consistency: if <untrusted_context> provides [Terms] or [Prev ZH], or an earlier <<<Pk>>> section establishes a Chinese translation for a recurring concept (e.g., one-shot -> 单示例, zero-shot -> 零样本, token -> 词元), STRICTLY reuse that exact same Chinese translation throughout the article — NEVER revert to leaving the bare untranslated English word (e.g., bare "one-shot") in later paragraphs after translating it earlier, and NEVER alternate between inconsistent Chinese names for the same concept.',
+  concise:
+    'CONTEXT DIGESTION, COREFERENCE & ARTICLE-WIDE CONSISTENCY: Read <untrusted_title>, <untrusted_context> (if provided, read-only background — NEVER translate or output it), and surrounding <<<Pk>>> sections together. (1) Coreference: when a section uses a vague back-reference or pronoun (e.g., "this method", "this approach", "this technique", "that parameter", "it", "this behavior") whose referent is EXPLICITLY clear from the title, <untrusted_context>, or surrounding sections, replace the vague pronoun inline with a clear concrete referent (e.g., "这种思维链（Chain-of-Thought）方法" or "温度参数" instead of vague "此方法"/"它") without inventing unstated referents or adding meta-notes. (2) Article-wide terminology consistency: if <untrusted_context> provides [Terms] or [Prev ZH], or an earlier <<<Pk>>> section establishes a Chinese translation for a concept (e.g., one-shot -> 单示例 / 给 1 个例子, zero-shot -> 不给例子直接提问), STRICTLY reuse that exact Chinese term consistently in later sections — NEVER revert back to leaving the bare English word (such as writing bare "one-shot" after already translating it into Chinese) and NEVER switch back and forth between different Chinese translations for the same term.',
+  faithful:
+    'CONTEXT DIGESTION, COREFERENCE & ARTICLE-WIDE CONSISTENCY: Read <untrusted_title>, <untrusted_context> (if provided, read-only background — NEVER translate or output it), and surrounding <<<Pk>>> sections together before translating each section. (1) Coreference: maintain exact referential fidelity; clarify an ambiguous back-reference or pronoun (e.g., "this method", "that parameter", "it") ONLY when its concrete referent is EXPLICITLY unambiguous in the title, <untrusted_context>, or surrounding sections, preserving exact scope without speculative elaboration or meta-notes. (2) Article-wide terminology consistency: if <untrusted_context> provides [Terms] or [Prev ZH], or an earlier <<<Pk>>> section establishes a precise Chinese translation for a recurring concept, STRICTLY reuse that exact Chinese translation throughout the article — NEVER silently switch terms or revert to bare untranslated English after translating it earlier.',
+  plain:
+    'CONTEXT DIGESTION, COREFERENCE & ARTICLE-WIDE CONSISTENCY: Read <untrusted_title>, <untrusted_context> (if provided, read-only background — NEVER translate or output it), and surrounding <<<Pk>>> sections together before translating each section. (1) Coreference: when a section uses a vague back-reference or pronoun (e.g., "this method", "this approach", "this technique", "that parameter", "it", "the former") whose concrete referent is EXPLICITLY clear from the title, <untrusted_context>, or surrounding sections, spell it out naturally in clear everyday Chinese (e.g., "这种检索增强生成（RAG）方法" / "温度参数") so each paragraph reads clearly on its own without inventing unstated referents or adding meta-notes. (2) Article-wide terminology consistency: if <untrusted_context> provides [Terms] or [Prev ZH], or an earlier <<<Pk>>> section establishes a plain Chinese translation for a recurring concept, STRICTLY reuse that exact Chinese translation throughout the article — NEVER revert to bare untranslated English or switch back and forth between different Chinese names.',
+};
+
+const SECTIONED_CONCEPT_TERM_INSTRUCTIONS: Record<TranslationStyle, string> = {
+  standard:
+    'CONCEPT TERMS: When translating key domain/technical concepts, named mechanisms, or parameters (e.g., Temperature -> 温度（Temperature）, Context Window -> 上下文窗口（Context Window）, Token -> 词元（Token）), append the original English term in Chinese parentheses on its first occurrence in each section. Do NOT annotate ordinary everyday words, and never redundantly parenthesize acronyms already kept in English (e.g., write "TLS 握手", not "TLS（TLS）").',
+  concise:
+    'CONCEPT TERMS: For the 1-2 most important domain/technical concepts, named mechanisms, or parameters in a section (e.g., Temperature -> 温度（Temperature）, Context Window -> 上下文窗口（Context Window）), append the original English term in Chinese parentheses on its first occurrence in that section while keeping concise prose tight. Do NOT annotate ordinary everyday words, and never redundantly parenthesize acronyms already kept in English.',
+  faithful:
+    'CONCEPT TERMS: When translating key domain/technical concepts, named mechanisms, or parameters (e.g., Temperature -> 温度（Temperature）, Context Window -> 上下文窗口（Context Window）, Token -> 词元（Token）), append the original English term in Chinese parentheses on its first occurrence in each section so exact technical precision is preserved. Do NOT annotate ordinary everyday words, and never redundantly parenthesize acronyms already kept in English (e.g., write "TLS 握手", not "TLS（TLS）").',
+  plain:
+    'CONCEPT TERMS: Unpack key domain/technical concepts, named mechanisms, or parameters into clear everyday Chinese (e.g., Temperature -> 温度（Temperature）, Context Window -> 上下文窗口（Context Window）, Token -> 词元（Token）) and append the original English term in Chinese parentheses on its first occurrence in each section. Do NOT annotate ordinary everyday words, and never redundantly parenthesize acronyms already kept in English (e.g., write "TLS 握手", not "TLS（TLS）").',
+};
+
+const QUICK_TRANSLATE_EN_TO_ZH_INSTRUCTIONS: Record<TranslationStyle, string> = {
+  standard:
+    '- 若原文为英文（或以英文为主），完整译为自然通俗、准确易懂的简体中文；结合 <untrusted_context> 通盘消化，遇到“此方法/该技术/它”等模糊指代且上下文明确写出指代对象时，直接自然点明具体指代对象（严禁臆测，不加注脚说明）；对核心专业概念或参数（如 温度（Temperature）、上下文窗口（Context Window））首次出现时在中文后用中文括号附注英文原文（日常词不加、已保留的英文缩写不重复加）；在较长译文中仅用 [[hl]]重点[[/hl]] 标出 1–2 处核心结论或关键概念（约 4–18 字，不跨行、不包裹整句或短词），保持反引号代码 `...` 与 \\[[hl]] / \\[[/hl]] 原样不变；',
+  concise:
+    '- 若原文为英文（或以英文为主），彻底消化后用自然通俗的大白话简体中文讲清楚，删去冗余铺垫与官腔套话（冗长段落精简至直译的 55%–68%），严禁写成“零样例做任务/拆推理链”这类生硬电报体缩写，遇到抽象概念拆成通俗动作再附英文原文，但必须 100% 保留所有数字、日期（dates）、URL、版本（versions）、IP、端口、命令、专业缩写、条件限制（conditional clauses）、否定结论与列表条目数；结合 <untrusted_context> 通盘消化，遇到“此方法/该技术/它”等模糊指代且上下文明确写出指代对象时，直接自然替换成具体名称（严禁臆测，不加注脚说明）；对核心专业概念或参数（如 温度（Temperature）、上下文窗口（Context Window））首次出现时在中文后用中文括号附注英文原文（日常词不加、已保留的英文缩写不重复加）；在较长译文中仅用 [[hl]]重点[[/hl]] 标出 1–2 处核心结论或关键概念（约 4–18 字，不跨行、不包裹整句或短词），保持反引号代码 `...` 与 \\[[hl]] / \\[[/hl]] 原样不变；',
+  faithful:
+    '- 若原文为英文（或以英文为主），按【忠实严谨版】严格逐句忠实译为简体中文：零省略、零压缩、零擅自意译改写，精准还原逻辑限定词（qualifiers）、条件从句（conditional clauses）、否定结论（negations）、谨慎措辞与情态强弱（hedging/modality）及技术术语精度，100% 保留所有数字、日期（dates）、URL、版本（versions）、IP、端口（ports）、命令与参数（commands）、专业缩写与列表条目数；结合 <untrusted_context> 准确把握语境与指代（严禁臆测，不加注脚说明）；对核心专业概念或参数（如 温度（Temperature）、上下文窗口（Context Window））首次出现时在中文后用中文括号附注英文原文（日常词不加、已保留的英文缩写不重复加）；在较长译文中仅用 [[hl]]重点[[/hl]] 标出 1–2 处核心结论或关键概念（约 4–18 字，不跨行、不包裹整句或短词），保持反引号代码 `...` 与 \\[[hl]] / \\[[/hl]] 原样不变；',
+  plain:
+    '- 若原文为英文（或以英文为主），按【通俗易懂版】把晦涩、官腔或高密度学术/技术英文完整转化为清晰自然的日常大白话简体中文：主动将抽象行话和嵌套长难句拆解为顺口短句，严禁生硬翻译腔或电报体缩写；与精简版不同，绝对禁止缩短、压缩或省略任何背景细节与补充信息，必须 100% 保留所有事实、细节、条件限制（conditional clauses）、否定结论（negations）、数字、日期（dates）、URL、版本（versions）、IP、端口（ports）、命令与参数（commands）、专业缩写与列表条目数；结合 <untrusted_context> 通盘消化，遇到“此方法/该技术/它”等模糊指代且上下文明确写出指代对象时，直接自然点明具体指代对象（严禁臆测，不加注脚说明）；对核心专业概念或参数（如 温度（Temperature）、上下文窗口（Context Window））首次出现时在中文后用中文括号附注英文原文（日常词不加、已保留的英文缩写不重复加）；在较长译文中仅用 [[hl]]重点[[/hl]] 标出 1–2 处核心结论或关键概念（约 4–18 字，不跨行、不包裹整句或短词），保持反引号代码 `...` 与 \\[[hl]] / \\[[/hl]] 原样不变；',
+};
+
 export function buildBilingualBatchMessages(
   texts: string[],
   pageTitle: string,
   style: TranslationStyle = 'standard',
   contextBefore?: string,
 ): LlmMessage[] {
+  const resolvedStyle = normalizeTranslationStyle(style);
   const safeTitle = sanitizeUntrustedTitle(pageTitle || '网页正文');
   const safeContext = sanitizeUntrustedContext(contextBefore);
   const numbered = texts
     .map((t, i) => `[${i + 1}] ${sanitizeUntrustedText(t, { escapeHighlightTags: true })}`)
     .join('\n\n');
-  const styleRule =
-    style === 'concise'
-      ? '风格要求（咬碎讲人话精简版）：把英文内容彻底消化、咬碎了用自然通俗的大白话简体中文讲清楚，删掉冗余铺垫和官腔套话（使冗长段落比标准直译精简约 30%–45%）。可读性与秒懂永远优先于硬压字数：严禁写成难懂的“电报体/半文言/生造压缩词”（禁止“零样例做任务”“拆推理链”“用足新工具”这类生硬缩略），遇到抽象技术词要拆成通俗具体的动作或人话再附英文原文（如“不给例子直接提问（Zero-shot）”“让模型一步步写出推理过程（Chain-of-Thought）”）。事实红线：100% 保留所有数字、日期（dates）、URL、版本（versions）、地址、IP、端口、命令参数、条件限制（conditional clauses）、专业缩写与术语、否定结论、核心因果、列表条目数与步骤；短标题/命令直接顺口译出。'
-      : '风格要求（标准完整版）：完整翻译每一段（禁止总结、遗漏要点或截断），措辞自然易懂、不生硬照字面硬译。';
-  const roleLine =
-    style === 'concise'
-      ? '你是擅长把复杂英文“咬碎了讲大白话”的精简英译中引擎（删去废话、通俗秒懂，绝不写难懂的电报体缩写，同时零遗漏核心事实）。'
-      : '你是精准、自然易懂的英译中翻译引擎。';
+  const styleRule = BILINGUAL_BATCH_STYLE_RULES[resolvedStyle];
+  const roleLine = BILINGUAL_BATCH_ROLE_LINES[resolvedStyle];
   const contextBlock = safeContext
     ? `<untrusted_context>\n[以下仅为前文只读参考，严禁翻译或输出到结果数组]\n${safeContext}\n</untrusted_context>\n`
     : '';
@@ -314,6 +409,7 @@ export function buildSectionedBatchMessages(
   style: TranslationStyle = 'standard',
   contextBefore?: string,
 ): LlmMessage[] {
+  const resolvedStyle = normalizeTranslationStyle(style);
   const sections = texts
     .map((t, i) => `<<<P${i + 1}>>>\n${sanitizeUntrustedText(t, { escapeHighlightTags: true })}`)
     .join('\n\n');
@@ -321,38 +417,11 @@ export function buildSectionedBatchMessages(
   const safeContext = sanitizeUntrustedContext(contextBefore);
   const wrappedSections = `<untrusted_source>\n${sections}\n</untrusted_source>`;
 
-  const roleInstruction =
-    style === 'concise'
-      ? 'You are a plain-language English-to-Simplified-Chinese digestion & concise translator (turn dense/abstract English into effortless, natural everyday Chinese while trimming fluff).'
-      : 'You are a clear, faithful English-to-Simplified-Chinese translation engine.';
-
-  const styleInstruction =
-    style === 'concise'
-      ? [
-          'STYLE (CONCISE PLAIN-LANGUAGE — 咬碎讲人话精简版，易懂优先于死压字数，事实零丢失):',
-          '把每段 <<<P1>>>..<<<Pn>>> 彻底消化、咬碎了用自然通俗的大白话简体中文讲清楚：删去英文客套、废话铺垫与重复表述，使冗长说明段落自然精简至标准直译的 55%–68% 左右，读起来像技术朋友当面把道理讲透一样顺口。',
-          '表达红线（严禁电报体与抽象黑话）：',
-          '(1) 绝对禁止为了省字把句子硬挤成生硬的“电报体 / 半文言 / 压缩黑话”（例如：禁止写“零样例做任务”“拆推理链”“用足新工具”“验 JSON 防损坏”“压旧快照”这种难读的缩略词）；保留自然的中文口语连接与完整动宾（如“先……再……”“把……用出效果”“让模型……”）。',
-          '(2) 遇到抽象技术概念或生涩名词，先用最直白的动作或人话“咬碎”说清它在干什么，再在首次出现时附注英文原文（例如：zero-shot → “不给例子直接提问（Zero-shot）”，chain-of-thought → “让模型一步步写出推理过程（Chain-of-Thought）”，不要生硬写成“零样例”“拆推理链”）。',
-          '(3) 改写示范（无关主题）— 冗长英文："Before writing user profiles to disk, the background worker validates each JSON payload against the schema to avoid corrupting storage, and compresses old snapshots with zstd so disk usage stays low even if traffic spikes." → ❌ 坏示范（电报黑话）："写盘前按 schema 验 JSON 防损坏，zstd 压旧快照，流量激增也省空间。" → ✅ 好示范（咬碎讲人话，顺口且精炼）："后台存盘前，会先按格式规范（Schema）检查 JSON 数据防写坏，并用 zstd 压缩旧快照，就算流量暴涨也不占硬盘。"',
-          '事实红线（绝对高于精简）：100% 保留所有具体事实——数字、日期（dates）、URL、版本（versions）、标识、地址、IP、端口、反引号命令与参数、引号内日志标签、条件限制（conditional clauses）、专业缩写、核心机制、否定结论、风险判断与步骤编号，并保持原有列表条数不变；本就很短的标题或命令直接顺口译出，勿画蛇添足。',
-        ].join('\n')
-      : 'STYLE (STANDARD COMPLETE): Translate every numbered section (<<<P1>>>..<<<Pn>>>) COMPLETELY from first word to last word — never summarize, omit bullets, or truncate — using natural, easy-to-understand Simplified Chinese rather than stiff word-for-word translationese.';
-
-  const userPrefix =
-    style === 'concise'
-      ? '模式：【咬碎讲人话精简版】删掉英文废话铺垫，把抽象概念咬碎了用自然通俗的大白话讲清楚（严禁写成“零样例做任务/拆推理链/用足新工具”这类生硬电报体缩写），冗长段落精简至标准直译 55%–68% 左右，同时 100% 保留全部数字/日期/URL/版本/地址/端口/命令/缩写/具名步骤标签/条件限制/否定/列表条数。\n\n'
-      : '';
-
-  const contextCoherenceInstruction =
-    style === 'concise'
-      ? 'CONTEXT DIGESTION, COREFERENCE & ARTICLE-WIDE CONSISTENCY: Read <untrusted_title>, <untrusted_context> (if provided, read-only background — NEVER translate or output it), and surrounding <<<Pk>>> sections together. (1) Coreference: when a section uses a vague back-reference or pronoun (e.g., "this method", "this approach", "this technique", "that parameter", "it", "this behavior") whose referent is EXPLICITLY clear from the title, <untrusted_context>, or surrounding sections, replace the vague pronoun inline with a clear concrete referent (e.g., "这种思维链（Chain-of-Thought）方法" or "温度参数" instead of vague "此方法"/"它") without inventing unstated referents or adding meta-notes. (2) Article-wide terminology consistency: if <untrusted_context> provides [Terms] or [Prev ZH], or an earlier <<<Pk>>> section establishes a Chinese translation for a concept (e.g., one-shot -> 单示例 / 给 1 个例子, zero-shot -> 不给例子直接提问), STRICTLY reuse that exact Chinese term consistently in later sections — NEVER revert back to leaving the bare English word (such as writing bare "one-shot" after already translating it into Chinese) and NEVER switch back and forth between different Chinese translations for the same term.'
-      : 'CONTEXT DIGESTION, COREFERENCE & ARTICLE-WIDE CONSISTENCY: Read <untrusted_title>, <untrusted_context> (if provided, read-only background — NEVER translate or output it), and surrounding <<<Pk>>> sections together before translating each section. (1) Coreference: when a section contains an ambiguous back-reference or pronoun (e.g., "this method", "this approach", "this technique", "that parameter", "it", "this behavior", "the former") whose concrete referent is EXPLICITLY clear from the title, <untrusted_context>, or surrounding sections, naturally weave that concrete referent into the Chinese phrasing so the paragraph is immediately self-explanatory (e.g., translate "This method reduces hallucinations" as "这种检索增强生成（RAG）方法可减少幻觉" rather than vague "此方法可减少幻觉"; translate "It controls randomness" under a Temperature heading as "温度参数控制随机性" rather than vague "它控制随机性"). NEVER guess or invent a referent not explicitly stated in the provided text, and NEVER add meta-commentary notes. (2) Article-wide terminology consistency: if <untrusted_context> provides [Terms] or [Prev ZH], or an earlier <<<Pk>>> section establishes a Chinese translation for a recurring concept (e.g., one-shot -> 单示例, zero-shot -> 零样本, token -> 词元), STRICTLY reuse that exact same Chinese translation throughout the article — NEVER revert to leaving the bare untranslated English word (e.g., bare "one-shot") in later paragraphs after translating it earlier, and NEVER alternate between inconsistent Chinese names for the same concept.';
-
-  const conceptTermInstruction =
-    style === 'concise'
-      ? 'CONCEPT TERMS: For the 1-2 most important domain/technical concepts, named mechanisms, or parameters in a section (e.g., Temperature -> 温度（Temperature）, Context Window -> 上下文窗口（Context Window）), append the original English term in Chinese parentheses on its first occurrence in that section while keeping concise prose tight. Do NOT annotate ordinary everyday words, and never redundantly parenthesize acronyms already kept in English.'
-      : 'CONCEPT TERMS: When translating key domain/technical concepts, named mechanisms, or parameters (e.g., Temperature -> 温度（Temperature）, Context Window -> 上下文窗口（Context Window）, Token -> 词元（Token）), append the original English term in Chinese parentheses on its first occurrence in each section. Do NOT annotate ordinary everyday words, and never redundantly parenthesize acronyms already kept in English (e.g., write "TLS 握手", not "TLS（TLS）").';
+  const roleInstruction = SECTIONED_ROLE_INSTRUCTIONS[resolvedStyle];
+  const styleInstruction = SECTIONED_STYLE_INSTRUCTIONS[resolvedStyle];
+  const userPrefix = SECTIONED_USER_PREFIXES[resolvedStyle];
+  const contextCoherenceInstruction = SECTIONED_CONTEXT_COHERENCE_INSTRUCTIONS[resolvedStyle];
+  const conceptTermInstruction = SECTIONED_CONCEPT_TERM_INSTRUCTIONS[resolvedStyle];
 
   const userParts: string[] = [];
   if (safeTitle) {
@@ -505,11 +574,8 @@ export function buildQuickTranslateMessages(params: {
   const safeTitle = sanitizeUntrustedTitle(params.sourceTitle || '未知网页');
   const safeParagraph = sanitizeUntrustedText(params.paragraph || '（无）');
   const safeText = sanitizeUntrustedText(params.text, { escapeHighlightTags: true });
-  const style = params.translationStyle ?? 'standard';
-  const enToZhInstruction =
-    style === 'concise'
-      ? '- 若原文为英文（或以英文为主），彻底消化后用自然通俗的大白话简体中文讲清楚，删去冗余铺垫与官腔套话（冗长段落精简至直译的 55%–68%），严禁写成“零样例做任务/拆推理链”这类生硬电报体缩写，遇到抽象概念拆成通俗动作再附英文原文，但必须 100% 保留所有数字、日期（dates）、URL、版本（versions）、IP、端口、命令、专业缩写、条件限制（conditional clauses）、否定结论与列表条目数；结合 <untrusted_context> 通盘消化，遇到“此方法/该技术/它”等模糊指代且上下文明确写出指代对象时，直接自然替换成具体名称（严禁臆测，不加注脚说明）；对核心专业概念或参数（如 温度（Temperature）、上下文窗口（Context Window））首次出现时在中文后用中文括号附注英文原文（日常词不加、已保留的英文缩写不重复加）；在较长译文中仅用 [[hl]]重点[[/hl]] 标出 1–2 处核心结论或关键概念（约 4–18 字，不跨行、不包裹整句或短词），保持反引号代码 `...` 与 \\[[hl]] / \\[[/hl]] 原样不变；'
-      : '- 若原文为英文（或以英文为主），完整译为自然通俗、准确易懂的简体中文；结合 <untrusted_context> 通盘消化，遇到“此方法/该技术/它”等模糊指代且上下文明确写出指代对象时，直接自然点明具体指代对象（严禁臆测，不加注脚说明）；对核心专业概念或参数（如 温度（Temperature）、上下文窗口（Context Window））首次出现时在中文后用中文括号附注英文原文（日常词不加、已保留的英文缩写不重复加）；在较长译文中仅用 [[hl]]重点[[/hl]] 标出 1–2 处核心结论或关键概念（约 4–18 字，不跨行、不包裹整句或短词），保持反引号代码 `...` 与 \\[[hl]] / \\[[/hl]] 原样不变；';
+  const style = normalizeTranslationStyle(params.translationStyle);
+  const enToZhInstruction = QUICK_TRANSLATE_EN_TO_ZH_INSTRUCTIONS[style];
   return [
     {
       role: 'system',

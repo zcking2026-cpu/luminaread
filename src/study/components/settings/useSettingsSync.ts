@@ -5,6 +5,7 @@ import {
   DEFAULT_PUBLIC_SETTINGS,
   PROVIDER_PRESETS,
   PUBLIC_SETTINGS_STORAGE_KEY,
+  isValidTranslationStyle,
   type AdminSettingsView,
   type CostBudgetConfig,
   type PublicProviderConfig,
@@ -244,7 +245,7 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
         typeof rawNew.showFloatingDock === 'boolean' &&
         (rawOld === undefined || rawNew.showFloatingDock !== rawOld.showFloatingDock);
       const translationStyleRawChanged =
-        (rawNew.translationStyle === 'standard' || rawNew.translationStyle === 'concise') &&
+        isValidTranslationStyle(rawNew.translationStyle) &&
         (rawOld === undefined || rawNew.translationStyle !== rawOld.translationStyle);
       const highlightKeyPointsRawChanged =
         typeof rawNew.highlightKeyPoints === 'boolean' &&

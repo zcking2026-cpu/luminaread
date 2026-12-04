@@ -2242,7 +2242,7 @@ describe('BilingualTranslator (viewport lazy + cache + clean toggle)', () => {
         options?: {
           cacheOnly?: boolean;
           bypassCache?: boolean;
-          translationStyle?: 'standard' | 'concise';
+          translationStyle?: string;
           expectedPageUrl?: string;
           expectedProviderFingerprint?: string;
           expectedProfileGeneration?: number;

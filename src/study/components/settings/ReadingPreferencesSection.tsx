@@ -1,5 +1,9 @@
 import { useState } from 'react';
-import type { PublicSettings } from '../../../shared/types/settings';
+import {
+  TRANSLATION_STYLE_OPTIONS,
+  isValidTranslationStyle,
+  type PublicSettings,
+} from '../../../shared/types/settings';
 
 export interface ReadingPreferencesSectionProps {
   autoSaveLookups: boolean;
@@ -113,12 +117,17 @@ export function ReadingPreferencesSection({
             <select
               className="study-select"
               value={translationStyle}
-              onChange={(e) =>
-                onTranslationStyleChange(e.target.value as PublicSettings['translationStyle'])
-              }
+              onChange={(e) => {
+                if (isValidTranslationStyle(e.target.value)) {
+                  onTranslationStyleChange(e.target.value);
+                }
+              }}
             >
-              <option value="standard">标准完整版（忠实完整翻译）</option>
-              <option value="concise">精简易懂版（通俗直白、篇幅更紧凑）</option>
+              {TRANSLATION_STYLE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
           </label>
 

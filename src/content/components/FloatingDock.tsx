@@ -1,7 +1,10 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PageTranslationMode } from '../../shared/types/messages';
-import type { TranslationStyle } from '../../shared/types/settings';
+import {
+  TRANSLATION_STYLE_OPTIONS,
+  type TranslationStyle,
+} from '../../shared/types/settings';
 import { formatPricingCostLabel, formatTokenCount } from '../../shared/utils/pricing';
 import type { PageUsageSummary } from '../../shared/types/usage';
 
@@ -361,6 +364,9 @@ export function FloatingDock({
   const costLabel = formatPricingCostLabel(pageUsage.estimatedCostUsd, pageUsage.pricingStatus);
   const flipUp = effectiveTopRatio > 0.65;
   const toggleTitle = getCycleToggleTitle(mode);
+  const activeStyleOption =
+    TRANSLATION_STYLE_OPTIONS.find((item) => item.value === translationStyle) ??
+    TRANSLATION_STYLE_OPTIONS[0];
 
   return (
     <div
@@ -382,9 +388,9 @@ export function FloatingDock({
           onClick={handleToggleClick}
         >
           <span className="lr-dock-badge">{getModeBadge(mode)}</span>
-          {mode !== 'off' && translationStyle === 'concise' && (
-            <span className="lr-dock-style-tag" title="当前为精简易懂版">
-              简
+          {mode !== 'off' && activeStyleOption.dockTag !== null && (
+            <span className="lr-dock-style-tag" title={`当前为${activeStyleOption.label}`}>
+              {activeStyleOption.dockTag}
             </span>
           )}
           {hasCachedTranslations && (
@@ -448,23 +454,19 @@ export function FloatingDock({
           <div className="lr-dock-pref-row">
             <span className="lr-dock-pref-label">译文风格</span>
             <div className="lr-dock-mini-seg" role="group" aria-label="译文风格切换">
-              {(
-                [
-                  { value: 'standard', label: '标准' },
-                  { value: 'concise', label: '精简' },
-                ] as const
-              ).map((item) => {
+              {TRANSLATION_STYLE_OPTIONS.map((item) => {
                 const active = translationStyle === item.value;
                 return (
                   <button
                     key={item.value}
                     type="button"
                     className={`lr-dock-mini-btn ${active ? 'lr-dock-mini-btn--active' : ''}`}
+                    title={item.description}
                     aria-pressed={active}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={(e) => handleSelectStyle(e, item.value)}
                   >
-                    {item.label}
+                    {item.shortLabel}
                   </button>
                 );
               })}

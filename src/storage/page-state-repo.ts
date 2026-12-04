@@ -1,12 +1,15 @@
 import type { IDBPObjectStore } from 'idb';
 import type { PageTranslationMode } from '../shared/types/messages';
-import type {
-  ProviderConfig,
-  PublicProviderConfig,
-  PublicSettings,
-  ResolvedTranslationIdentity,
-  TranslationMarkupFormat,
-  TranslationStyle,
+import {
+  ENABLED_TRANSLATION_STYLES,
+  isValidTranslationStyle,
+  normalizeTranslationStyle,
+  type ProviderConfig,
+  type PublicProviderConfig,
+  type PublicSettings,
+  type ResolvedTranslationIdentity,
+  type TranslationMarkupFormat,
+  type TranslationStyle,
 } from '../shared/types/settings';
 import {
   makeProviderFingerprint,
@@ -93,7 +96,29 @@ function defaultCacheMeta(): CacheMetaRecord {
 }
 
 function resolveStyle(provider?: ProviderKeyInfo): TranslationStyle {
-  return provider?.translationStyle === 'concise' ? 'concise' : 'standard';
+  return normalizeTranslationStyle(provider?.translationStyle);
+}
+
+function parseStyleFromProfileFingerprint(profileFp: string): {
+  style: TranslationStyle;
+  baseFp: string;
+} {
+  if (profileFp.startsWith('style:')) {
+    const sepIdx = profileFp.indexOf('|');
+    if (sepIdx > 'style:'.length) {
+      const candidate = profileFp.slice('style:'.length, sepIdx);
+      if (isValidTranslationStyle(candidate)) {
+        return {
+          style: candidate,
+          baseFp: profileFp.slice(sepIdx + 1),
+        };
+      }
+    }
+  }
+  return {
+    style: 'standard',
+    baseFp: profileFp,
+  };
 }
 
 function extractModelFromProviderFingerprint(providerFp: string, fallbackModel: string): string {
@@ -196,18 +221,20 @@ export function readStyleBucket(
   };
 }
 
-function hydrateStyleBuckets(state: PageTranslationState): Partial<Record<TranslationStyle, StyleCacheBucket>> {
+function hydrateStyleBuckets(
+  state: PageTranslationState,
+): Partial<Record<TranslationStyle, StyleCacheBucket>> {
   const buckets: Partial<Record<TranslationStyle, StyleCacheBucket>> = {};
-  if (state.styleBuckets?.standard) {
-    buckets.standard = readStyleBucket(state, 'standard');
-  } else if (
-    state.providerFingerprint !== '' &&
-    ((state.cachedKeys?.length ?? 0) > 0 || Object.keys(state.pageOverrides ?? {}).length > 0)
-  ) {
-    buckets.standard = readStyleBucket(state, 'standard');
-  }
-  if (state.styleBuckets?.concise) {
-    buckets.concise = readStyleBucket(state, 'concise');
+  for (const style of ENABLED_TRANSLATION_STYLES) {
+    if (state.styleBuckets?.[style]) {
+      buckets[style] = readStyleBucket(state, style);
+    } else if (
+      style === 'standard' &&
+      state.providerFingerprint !== '' &&
+      ((state.cachedKeys?.length ?? 0) > 0 || Object.keys(state.pageOverrides ?? {}).length > 0)
+    ) {
+      buckets.standard = readStyleBucket(state, 'standard');
+    }
   }
   return buckets;
 }
@@ -310,7 +337,7 @@ async function enforceTranslationCacheCap(
 export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActiveProfile> {
   const settings = await loadPublicSettings();
   const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
-  const activeStyle = settings.translationStyle;
+  const activeStyle = normalizeTranslationStyle(settings.translationStyle);
   const activeBaseFp = makeProviderFingerprint(provider);
   const activeProfileFp = makeTranslationCacheProfile(provider, activeStyle);
   const committedGen = settings.profileGeneration;
@@ -342,12 +369,7 @@ export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActi
       dirty = true;
 
       if (prevProfile) {
-        const prevStyle: TranslationStyle = prevProfile.startsWith('style:concise|')
-          ? 'concise'
-          : 'standard';
-        const prevBaseFp = prevProfile.startsWith('style:concise|')
-          ? prevProfile.slice('style:concise|'.length)
-          : prevProfile;
+        const { style: prevStyle, baseFp: prevBaseFp } = parseStyleFromProfileFingerprint(prevProfile);
         if (prevBaseFp !== activeBaseFp) {
           meta.activeProviderConfigGeneration =
             Math.max(existingProviderConfigGen ?? 0, committedProviderConfigGen) + 1;
@@ -408,6 +430,7 @@ export async function getCacheEpochSnapshot(
   rawUrl: string,
   style: TranslationStyle = 'standard',
 ): Promise<CacheEpochSnapshot> {
+  const resolvedStyle = normalizeTranslationStyle(style);
   const pageUrl = normalizePageUrl(rawUrl);
   const db = await getDb();
   const tx = db.transaction(['cacheMeta', 'pageTranslationStates'], 'readonly');
@@ -419,9 +442,9 @@ export async function getCacheEpochSnapshot(
 
   let startStyleEpoch: number | null = null;
   if (pageState) {
-    if (pageState.styleBuckets?.[style]) {
-      startStyleEpoch = pageState.styleBuckets[style]!.cacheEpoch;
-    } else if (style === 'standard' && pageState.providerFingerprint !== '') {
+    if (pageState.styleBuckets?.[resolvedStyle]) {
+      startStyleEpoch = pageState.styleBuckets[resolvedStyle]!.cacheEpoch;
+    } else if (resolvedStyle === 'standard' && pageState.providerFingerprint !== '') {
       startStyleEpoch = pageState.cacheEpoch;
     }
   }
@@ -461,9 +484,10 @@ export async function getPageTranslationState(
   const baseFp = activeProvider ? makeProviderFingerprint(activeProvider) : undefined;
   const profileFp = activeProvider
     ? makeTranslationCacheProfile(activeProvider, style)
-    : style === 'concise'
-      ? `style:concise|${state.providerFingerprint}`
-      : state.providerFingerprint;
+    : makeResolvedCacheProfile({
+        providerFingerprint: state.providerFingerprint,
+        effectiveStyle: style,
+      });
 
   const matchesActiveProvider = baseFp ? state.providerFingerprint === baseFp : true;
   const bucket = readStyleBucket(state, style);
@@ -1111,7 +1135,7 @@ export async function commitBatchTranslationsAtomic(params: {
     });
 
     const resId = item.resolvedIdentity;
-    const resEffectiveStyle = resId ? resId.effectiveStyle : style;
+    const resEffectiveStyle = resId ? normalizeTranslationStyle(resId.effectiveStyle) : style;
     const resBaseFp = resId ? resId.providerFingerprint.trim() : baseFp;
     const resGlossarySig = resId ? resId.glossarySig.trim() : '';
     const isMixedIdentity =
@@ -1281,7 +1305,7 @@ export async function clearPageTranslationCache(
   const remainingSamePageBuckets: StyleCacheBucket[] = [];
 
   if (opts.translationStyle) {
-    const style = opts.translationStyle;
+    const style = normalizeTranslationStyle(opts.translationStyle);
     if (normUrl) {
       recordClearedStyleEpoch(
         meta,

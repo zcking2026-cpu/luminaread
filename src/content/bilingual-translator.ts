@@ -1,5 +1,9 @@
 import type { PageTranslationMode } from '../shared/types/messages';
-import type { BilingualStyle, TranslationStyle } from '../shared/types/settings';
+import {
+  normalizeTranslationStyle,
+  type BilingualStyle,
+  type TranslationStyle,
+} from '../shared/types/settings';
 import { BatchExecutor } from './translator/batch-executor';
 import {
   collectReadableBlocks,
@@ -129,7 +133,7 @@ export class BilingualTranslator {
     style: TranslationStyle,
     options?: { allowLiveFromCacheOnly?: boolean },
   ): void {
-    const normalized: TranslationStyle = style === 'concise' ? 'concise' : 'standard';
+    const normalized: TranslationStyle = normalizeTranslationStyle(style);
     const allowLiveFromCacheOnly = Boolean(options?.allowLiveFromCacheOnly);
     if (
       this.state.translationStyle === normalized &&
@@ -251,7 +255,7 @@ export class BilingualTranslator {
     intent?: ForcedRetranslateIntent,
   ): void {
     if (intent?.translationStyle) {
-      this.state.translationStyle = intent.translationStyle;
+      this.state.translationStyle = normalizeTranslationStyle(intent.translationStyle);
     }
     this.memoryCache.clear();
     this.state.restoreCacheOnly = false;

@@ -653,4 +653,85 @@ describe('PopupApp', () => {
     expect(screen.getByRole('button', { name: '精简' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: /译文重点标记/ })).toHaveTextContent('已开启');
   });
+
+  it('renders all 4 Phase 1 translation styles, dispatches SET_TRANSLATION_STYLE for faithful/plain, and gates F-006 modes', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req: { type: string; style?: string }) => {
+      if (req.type === 'SET_TRANSLATION_STYLE') {
+        return {
+          ok: true,
+          data: {
+            ...DEFAULT_PUBLIC_SETTINGS,
+            translationStyle: req.style,
+            profileGeneration: 1,
+          },
+        };
+      }
+      return baseImpl(req);
+    });
+
+    render(<PopupApp />);
+
+    const styleGroup = await screen.findByRole('group', { name: '译文风格' });
+    const styleButtons = Array.from(styleGroup.querySelectorAll('button'));
+    expect(styleButtons.map((btn) => btn.textContent)).toEqual(['标准', '精简', '忠实', '通俗']);
+    expect(styleGroup.textContent).not.toMatch(/专业|学习|速读|professional|learning|quick_summary/i);
+
+    fireEvent.click(screen.getByRole('button', { name: '忠实' }));
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_TRANSLATION_STYLE',
+        style: 'faithful',
+      });
+      expect(screen.getByRole('button', { name: '忠实' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '通俗' }));
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SET_TRANSLATION_STYLE',
+        style: 'plain',
+      });
+      expect(screen.getByRole('button', { name: '通俗' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // Live storage sync accepts valid Phase 1 styles and ignores gated/unknown values
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
+              oldValue: DEFAULT_PUBLIC_SETTINGS,
+              newValue: {
+                ...DEFAULT_PUBLIC_SETTINGS,
+                translationStyle: 'faithful',
+                profileGeneration: 2,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(screen.getByRole('button', { name: '忠实' })).toHaveAttribute('aria-pressed', 'true');
+
+    await act(async () => {
+      for (const listener of storageListeners) {
+        listener(
+          {
+            [PUBLIC_SETTINGS_STORAGE_KEY]: {
+              oldValue: DEFAULT_PUBLIC_SETTINGS,
+              newValue: {
+                ...DEFAULT_PUBLIC_SETTINGS,
+                translationStyle: 'professional',
+                profileGeneration: 3,
+              },
+            },
+          },
+          'local',
+        );
+      }
+    });
+    expect(screen.getByRole('button', { name: '忠实' })).toHaveAttribute('aria-pressed', 'true');
+  });
 });

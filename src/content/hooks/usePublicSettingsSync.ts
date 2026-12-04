@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
 import type { RuntimeRequest } from '../../shared/types/messages';
-import type {
-  BilingualStyle,
-  ContentPublicSettings,
-  TranslationStyle,
+import {
+  isValidTranslationStyle,
+  normalizeTranslationStyle,
+  type BilingualStyle,
+  type ContentPublicSettings,
+  type TranslationStyle,
 } from '../../shared/types/settings';
 
 export type SettingsSyncSource = 'push' | 'rpc';
@@ -136,10 +138,9 @@ export function usePublicSettingsSync({
           typeof rawNext.activeModelLabel === 'string'
             ? rawNext.activeModelLabel
             : prev.activeModelLabel,
-        translationStyle:
-          rawNext.translationStyle === 'concise' || rawNext.translationStyle === 'standard'
-            ? rawNext.translationStyle
-            : prev.translationStyle,
+        translationStyle: isValidTranslationStyle(rawNext.translationStyle)
+          ? rawNext.translationStyle
+          : prev.translationStyle,
         highlightKeyPoints:
           typeof rawNext.highlightKeyPoints === 'boolean'
             ? rawNext.highlightKeyPoints
@@ -349,8 +350,9 @@ export function usePublicSettingsSync({
       const committedSyncVersion =
         normalizeFiniteFloor(committed.settingsSyncVersion) ??
         settingsRef.current.settingsSyncVersion;
-      const committedStyle: TranslationStyle =
-        committed.translationStyle === 'concise' ? 'concise' : 'standard';
+      const committedStyle: TranslationStyle = normalizeTranslationStyle(
+        committed.translationStyle,
+      );
       const committedGen =
         normalizeFiniteFloor(committed.profileGeneration) ??
         settingsRef.current.profileGeneration;

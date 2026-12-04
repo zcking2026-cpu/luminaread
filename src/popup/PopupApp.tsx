@@ -8,6 +8,8 @@ import type {
 import {
   DEFAULT_PUBLIC_SETTINGS,
   PUBLIC_SETTINGS_STORAGE_KEY,
+  TRANSLATION_STYLE_OPTIONS,
+  isValidTranslationStyle,
   type AdminSettingsView,
   type PublicSettings,
   type TranslationStyle,
@@ -71,10 +73,9 @@ function mergeAdminSettings(
     hiddenDockDomains: Array.isArray(incoming.hiddenDockDomains)
       ? incoming.hiddenDockDomains
       : prev.hiddenDockDomains,
-    translationStyle:
-      incoming.translationStyle === 'concise' || incoming.translationStyle === 'standard'
-        ? incoming.translationStyle
-        : prev.translationStyle,
+    translationStyle: isValidTranslationStyle(incoming.translationStyle)
+      ? incoming.translationStyle
+      : prev.translationStyle,
     highlightKeyPoints:
       typeof incoming.highlightKeyPoints === 'boolean'
         ? incoming.highlightKeyPoints
@@ -709,22 +710,18 @@ export function PopupApp() {
           <div className="popup-pref-row">
             <span>译文风格</span>
             <div className="popup-mini-seg" role="group" aria-label="译文风格">
-              {(
-                [
-                  { style: 'standard', label: '标准' },
-                  { style: 'concise', label: '精简' },
-                ] as const
-              ).map((item) => {
-                const active = settings.translationStyle === item.style;
+              {TRANSLATION_STYLE_OPTIONS.map((item) => {
+                const active = settings.translationStyle === item.value;
                 return (
                   <button
-                    key={item.style}
+                    key={item.value}
                     type="button"
                     className={`popup-mini-btn ${active ? 'popup-mini-btn--active' : ''}`}
+                    title={item.description}
                     aria-pressed={active}
-                    onClick={() => void handleSelectTranslationStyle(item.style)}
+                    onClick={() => void handleSelectTranslationStyle(item.value)}
                   >
-                    {item.label}
+                    {item.shortLabel}
                   </button>
                 );
               })}

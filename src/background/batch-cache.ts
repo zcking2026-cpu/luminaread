@@ -1,8 +1,9 @@
-import type {
-  ProviderConfig,
-  ResolvedTranslationIdentity,
-  TranslationMarkupFormat,
-  TranslationStyle,
+import {
+  normalizeTranslationStyle,
+  type ProviderConfig,
+  type ResolvedTranslationIdentity,
+  type TranslationMarkupFormat,
+  type TranslationStyle,
 } from '../shared/types/settings';
 import {
   makeProviderFingerprint,
@@ -77,7 +78,7 @@ export async function putProviderScopedCacheEntries(
     markupFormat?: TranslationMarkupFormat;
   },
 ): Promise<boolean> {
-  const style: TranslationStyle = provider.translationStyle === 'concise' ? 'concise' : 'standard';
+  const style: TranslationStyle = normalizeTranslationStyle(provider.translationStyle);
   const baseFp = makeProviderFingerprint(provider);
   const profileFp = makeTranslationCacheProfile(provider, style);
   const modelName = provider.model.trim();
@@ -124,7 +125,9 @@ export async function putProviderScopedCacheEntries(
 
   for (const item of normalizedEntries) {
     const resId = item.resolvedIdentity;
-    const itemStyle: TranslationStyle = resId ? resId.effectiveStyle : style;
+    const itemStyle: TranslationStyle = resId
+      ? normalizeTranslationStyle(resId.effectiveStyle)
+      : style;
     const itemBaseFp = resId ? resId.providerFingerprint.trim() : baseFp;
     const itemGlossarySig = resId ? resId.glossarySig.trim() : '';
     const itemProfileFp = resId
@@ -198,8 +201,9 @@ export async function prepareBatchTranslation(params: {
     const reconciled = await reconcileActiveProfileMetaLocked().catch(() => null);
     if (params.signal?.aborted) return null;
 
-    const resolvedStyle: TranslationStyle =
-      params.translationStyle ?? reconciled?.activeStyle ?? 'standard';
+    const resolvedStyle: TranslationStyle = normalizeTranslationStyle(
+      params.translationStyle ?? reconciled?.activeStyle,
+    );
     const hasScopedIntent =
       params.expectedPageUrl !== undefined ||
       params.expectedProviderFingerprint !== undefined ||
@@ -366,7 +370,7 @@ export async function commitBatchCache(params: {
     return;
   }
 
-  const style: TranslationStyle = params.translationStyle ?? 'standard';
+  const style: TranslationStyle = normalizeTranslationStyle(params.translationStyle);
   const batchProfileFp = makeTranslationCacheProfile(params.provider, style);
   const providerWithStyle: ProviderKeyInfo = {
     ...params.provider,

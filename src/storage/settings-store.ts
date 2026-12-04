@@ -1,9 +1,11 @@
 import {
   DEFAULT_COST_BUDGET_CONFIG,
   DEFAULT_PUBLIC_SETTINGS,
+  isValidTranslationStyle,
   LEGACY_SETTINGS_STORAGE_KEY,
   MAX_BUDGET_WARN_RATIO,
   MIN_BUDGET_WARN_RATIO,
+  normalizeTranslationStyle,
   PUBLIC_SETTINGS_STORAGE_KEY,
   type AdminSettingsView,
   type ApiKeyAction,
@@ -252,10 +254,7 @@ function sanitizePreferredTranslationMode(value: unknown): 'bilingual' | 'chines
 }
 
 function sanitizeTranslationStyle(value: unknown): TranslationStyle {
-  if (value === 'concise' || value === 'standard') {
-    return value;
-  }
-  return DEFAULT_PUBLIC_SETTINGS.translationStyle;
+  return isValidTranslationStyle(value) ? value : DEFAULT_PUBLIC_SETTINGS.translationStyle;
 }
 
 function sanitizeProviderType(value: unknown, fallback: ProviderType): ProviderType {
@@ -1617,7 +1616,10 @@ export function setShowFloatingDock(show: boolean): Promise<PublicSettings> {
 }
 
 export function setTranslationStyle(style: TranslationStyle): Promise<PublicSettings> {
-  const normalized: TranslationStyle = style === 'concise' ? 'concise' : 'standard';
+  const normalized: TranslationStyle = normalizeTranslationStyle(
+    style,
+    DEFAULT_PUBLIC_SETTINGS.translationStyle,
+  );
   return runSerializedProfileOp(() =>
     applyPublicSettingsPatch(() => ({
       translationStyle: normalized,
