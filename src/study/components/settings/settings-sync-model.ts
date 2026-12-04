@@ -1,13 +1,23 @@
 import type { PermissionStateSnapshot } from '../../../shared/types/messages';
 import {
+  DEFAULT_COST_BUDGET_CONFIG,
   DEFAULT_PUBLIC_SETTINGS,
+  MAX_BUDGET_WARN_RATIO,
+  MIN_BUDGET_WARN_RATIO,
   type AdminSettingsView,
   type ApiKeyAction,
+  type CostBudgetConfig,
   type PublicProviderConfig,
   type PublicProviderPatch,
   type PublicSettings,
   type SiteAutoAttachSettings,
+  type UnpricedBudgetPolicy,
 } from '../../../shared/types/settings';
+import type { BudgetStatusSnapshot } from '../../../shared/types/usage';
+import {
+  MAX_BUDGET_LIMIT_TOKENS,
+  MAX_BUDGET_LIMIT_USD,
+} from '../../../shared/validation/limits';
 import { validateLlmBaseUrl } from '../../../shared/validation/url-security';
 
 export type LiveSyncedField =
@@ -71,6 +81,7 @@ export interface CommandShortcutInfo {
 
 export const DEFAULT_ADMIN_SETTINGS: AdminSettingsView = {
   ...DEFAULT_PUBLIC_SETTINGS,
+  budgetConfig: { ...DEFAULT_COST_BUDGET_CONFIG },
   activeProviderFingerprint: '',
   activeModelLabel: DEFAULT_PUBLIC_SETTINGS.primaryProvider.model || '未配置模型',
   storageAccessRestricted: true,
@@ -145,6 +156,92 @@ export function isPermissionStateSnapshot(value: unknown): value is PermissionSt
     value !== null &&
     'allSitesEnabled' in value &&
     'primaryProviderGranted' in value
+  );
+}
+
+function isUnpricedBudgetPolicy(value: unknown): value is UnpricedBudgetPolicy {
+  return value === 'allow_with_token_limit' || value === 'block_when_usd_cap_set';
+}
+
+function normalizeNullableLimit(
+  value: unknown,
+  fallback: number | null,
+  max: number,
+  integer: boolean,
+): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) {
+    return fallback;
+  }
+  if (integer && !Number.isInteger(value)) {
+    return fallback;
+  }
+  return value;
+}
+
+export function normalizeBudgetConfig(
+  raw?: Partial<CostBudgetConfig> | null,
+): CostBudgetConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_COST_BUDGET_CONFIG };
+  }
+  const warnRatio =
+    typeof raw.warnRatio === 'number' && Number.isFinite(raw.warnRatio)
+      ? Math.min(MAX_BUDGET_WARN_RATIO, Math.max(MIN_BUDGET_WARN_RATIO, raw.warnRatio))
+      : DEFAULT_COST_BUDGET_CONFIG.warnRatio;
+  return {
+    enabled:
+      typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_COST_BUDGET_CONFIG.enabled,
+    dailyLimitUsd: normalizeNullableLimit(
+      raw.dailyLimitUsd,
+      DEFAULT_COST_BUDGET_CONFIG.dailyLimitUsd,
+      MAX_BUDGET_LIMIT_USD,
+      false,
+    ),
+    perPageLimitUsd: normalizeNullableLimit(
+      raw.perPageLimitUsd,
+      DEFAULT_COST_BUDGET_CONFIG.perPageLimitUsd,
+      MAX_BUDGET_LIMIT_USD,
+      false,
+    ),
+    dailyLimitTokens: normalizeNullableLimit(
+      raw.dailyLimitTokens,
+      DEFAULT_COST_BUDGET_CONFIG.dailyLimitTokens,
+      MAX_BUDGET_LIMIT_TOKENS,
+      true,
+    ),
+    perPageLimitTokens: normalizeNullableLimit(
+      raw.perPageLimitTokens,
+      DEFAULT_COST_BUDGET_CONFIG.perPageLimitTokens,
+      MAX_BUDGET_LIMIT_TOKENS,
+      true,
+    ),
+    warnRatio,
+    hardBlockOnExceed:
+      typeof raw.hardBlockOnExceed === 'boolean'
+        ? raw.hardBlockOnExceed
+        : DEFAULT_COST_BUDGET_CONFIG.hardBlockOnExceed,
+    unpricedPolicy: isUnpricedBudgetPolicy(raw.unpricedPolicy)
+      ? raw.unpricedPolicy
+      : DEFAULT_COST_BUDGET_CONFIG.unpricedPolicy,
+  };
+}
+
+export function isBudgetStatusSnapshot(value: unknown): value is BudgetStatusSnapshot {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Partial<BudgetStatusSnapshot>;
+  return (
+    typeof candidate.config === 'object' &&
+    candidate.config !== null &&
+    typeof candidate.dayKey === 'string' &&
+    typeof candidate.resetEpoch === 'number' &&
+    typeof candidate.dailySpentUsd === 'number' &&
+    typeof candidate.dailySpentTokens === 'number' &&
+    typeof candidate.dailyReservedUsd === 'number' &&
+    typeof candidate.dailyReservedTokens === 'number' &&
+    typeof candidate.activeReservationCount === 'number' &&
+    Array.isArray(candidate.warningReasons) &&
+    Array.isArray(candidate.exceededReasons)
   );
 }
 

@@ -6,6 +6,7 @@ import type {
   ResolvedModelPrice,
 } from '../types/pricing';
 import type { ProviderConfig } from '../types/settings';
+import { isLocalOrPrivateHostname } from '../validation/url-security';
 import { makeProviderFingerprint } from './url';
 
 export type { ModelPrice, PageUsagePricingStatus, PricingStatus, ResolvedModelPrice };
@@ -75,39 +76,18 @@ const BUILTIN_PRICING_KEYS_BY_LENGTH = Object.keys(BUILTIN_MODEL_PRICING).sort(
   (a, b) => b.length - a.length,
 );
 
-const STRICT_DECIMAL_OCTET_REGEX = /^(?:0|[1-9]\d{0,2})$/;
 const CJK_CHAR_REGEX = /[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/g;
-
-function parseStrictIpv4Octets(hostname: string): [number, number, number, number] | null {
-  const parts = hostname.split('.');
-  if (parts.length !== 4) return null;
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (!STRICT_DECIMAL_OCTET_REGEX.test(part)) return null;
-    const num = Number(part);
-    if (!Number.isInteger(num) || num < 0 || num > 255) return null;
-    octets.push(num);
-  }
-  return [octets[0], octets[1], octets[2], octets[3]];
-}
+const UTF8_ENCODER = new TextEncoder();
 
 export function isLocalOrLanBaseUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) return false;
   try {
     const url = new URL(trimmed);
-    const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    if (hostname === 'localhost' || hostname === '::1') {
-      return true;
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return false;
     }
-    const octets = parseStrictIpv4Octets(hostname);
-    if (!octets) return false;
-    const [a, b] = octets;
-    if (a === 127) return true;
-    if (a === 10) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    return false;
+    return isLocalOrPrivateHostname(url.hostname);
   } catch {
     return false;
   }
@@ -144,6 +124,18 @@ export function estimateTextTokens(text: string): number {
 export function estimateMessagesTokens(messages: Array<{ content: string }>): number {
   if (messages.length === 0) return 0;
   return messages.reduce((sum, m) => sum + estimateTextTokens(m.content) + 4, 0) + 3;
+}
+
+export function estimateConservativePromptTokensUpperBound(
+  messages: Array<{ content: string }>,
+): number {
+  if (messages.length === 0) return 0;
+  let total = 16;
+  for (const m of messages) {
+    const bytes = UTF8_ENCODER.encode(m.content ?? '').byteLength;
+    total += Math.ceil(bytes * 0.75) + 12;
+  }
+  return Math.max(total, estimateMessagesTokens(messages));
 }
 
 export function estimateSavedParagraphTokens(sourceText: string, translation: string): number {
@@ -299,6 +291,24 @@ export function calculateUsageCostUsd(
       reasoning * reasoningRate) /
     1_000_000
   );
+}
+
+export function calculateWorstCaseUsageCostUsd(
+  promptTokens: number,
+  maxOutputTokens: number,
+  price: ModelPrice,
+): number {
+  const safePrompt = Number.isFinite(promptTokens) ? Math.max(0, promptTokens) : 0;
+  const safeOutput = Number.isFinite(maxOutputTokens) ? Math.max(0, maxOutputTokens) : 0;
+  const worstInputRate = Math.max(
+    price.inputPerMillionUsd,
+    price.cacheCreationPerMillionUsd ?? 0,
+  );
+  const worstOutputRate = Math.max(
+    price.outputPerMillionUsd,
+    price.reasoningPerMillionUsd ?? 0,
+  );
+  return (safePrompt * worstInputRate + safeOutput * worstOutputRate) / 1_000_000;
 }
 
 export function formatTokenCount(n: number): string {

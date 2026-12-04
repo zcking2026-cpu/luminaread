@@ -33,7 +33,7 @@ import { appendSentenceFollowUp, upsertSentence } from '../../storage/sentence-r
 import { loadPublicSettings } from '../../storage/settings-store';
 import { appendWordFollowUp, upsertWordSense } from '../../storage/word-repo';
 import { ensureDnrReady } from '../dnr';
-import { resolveNotebookSourceUrl } from '../trust';
+import { resolveNotebookSourceUrl, verifyContentPageBinding } from '../trust';
 import { persistUsage } from '../usage-accounting';
 import {
   issueContentSaveTokens,
@@ -115,7 +115,7 @@ const MAX_FOLLOWUP_PROSE_CHARS = MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS;
 const MAX_IMITATION_PROSE_CHARS = 16_000;
 
 function isTruncatedFinish(reason: LlmFinishReason): boolean {
-  return reason === 'length' || reason === 'content_filter';
+  return reason !== 'stop';
 }
 
 function createSplitProseEmitter(safePost: StreamSessionContext['safePost']): (chunk: string) => void {
@@ -157,20 +157,32 @@ export async function handleStudyStream(
       session.setUsageMeta({ provider: primaryProvider });
 
       await ensureDnrReady(loadPublicSettings);
+      if (session.abortEarly()) return;
       if (!session.acquireStreamSlot(primaryProvider)) return;
 
-      const primaryClient = createLlmClient(primaryProvider);
       const messages = buildWordContextMessages({
         word: req.word,
         sentence: req.sentence,
         paragraph: req.paragraph,
         sourceTitle: req.sourceTitle,
       });
+      const admitted = await session.admitBudget({
+        config: pub.budgetConfig,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'WORD_LOOKUP',
+        pageUrl,
+        messages,
+      });
+      if (!admitted) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
       const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.3,
+        maxTokens: admitted.maxOutputTokens,
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -192,6 +204,7 @@ export async function handleStudyStream(
         kind: 'WORD_LOOKUP',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
+        attemptId: admitted.attemptId,
         ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -282,19 +295,31 @@ export async function handleStudyStream(
       session.setUsageMeta({ provider: primaryProvider });
 
       await ensureDnrReady(loadPublicSettings);
+      if (session.abortEarly()) return;
       if (!session.acquireStreamSlot(primaryProvider)) return;
 
-      const primaryClient = createLlmClient(primaryProvider);
       const messages = buildSentenceDissectionMessages({
         sentence: req.sentence,
         paragraph: req.paragraph,
         sourceTitle: req.sourceTitle,
       });
+      const admitted = await session.admitBudget({
+        config: pub.budgetConfig,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'SENTENCE_DISSECT',
+        pageUrl,
+        messages,
+      });
+      if (!admitted) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
       let finishReason: LlmFinishReason = 'unknown';
       const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.3,
+        maxTokens: admitted.maxOutputTokens,
         onUsage: (u) => {
           rawUsage = u;
         },
@@ -315,6 +340,7 @@ export async function handleStudyStream(
         kind: 'SENTENCE_DISSECT',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
+        attemptId: admitted.attemptId,
         ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
@@ -379,6 +405,22 @@ export async function handleStudyStream(
     }
 
     case 'FOLLOW_UP': {
+      if (
+        ctx.kind === 'content' &&
+        (req.excerptManifest !== undefined || req.expectedPageUrl !== undefined)
+      ) {
+        const binding = await verifyContentPageBinding(ctx, req.expectedPageUrl ?? req.sourceUrl);
+        if (session.abortEarly()) return;
+        if (!binding.ok) {
+          session.emitTerminal({
+            type: 'ERROR',
+            code: binding.code,
+            error: binding.error,
+          });
+          return;
+        }
+      }
+
       const pageUrl = session.resolveStreamPageUrl(req.sourceUrl);
       session.setUsageMeta({
         kind: 'FOLLOW_UP',
@@ -391,9 +433,9 @@ export async function handleStudyStream(
       session.setUsageMeta({ provider: primaryProvider });
 
       await ensureDnrReady(loadPublicSettings);
+      if (session.abortEarly()) return;
       if (!session.acquireStreamSlot(primaryProvider)) return;
 
-      const primaryClient = createLlmClient(primaryProvider);
       const messages = buildFollowUpMessages({
         mode: req.mode,
         targetText: req.targetText,
@@ -401,13 +443,30 @@ export async function handleStudyStream(
         sourceTitle: req.sourceTitle,
         history: req.history,
         question: req.question,
+        ...(req.excerptManifest !== undefined ? { excerptManifest: req.excerptManifest } : {}),
       });
+      const admitted = await session.admitBudget({
+        config: pub.budgetConfig,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'FOLLOW_UP',
+        pageUrl,
+        messages,
+      });
+      if (!admitted) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
       const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.4,
+        maxTokens: admitted.maxOutputTokens,
         onUsage: (u) => {
           rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
         },
         onDelta: createSplitProseEmitter(session.safePost),
       });
@@ -424,6 +483,8 @@ export async function handleStudyStream(
         kind: 'FOLLOW_UP',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
+        attemptId: admitted.attemptId,
+        ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedUsageInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedUsageInfo)) return;
@@ -467,16 +528,32 @@ export async function handleStudyStream(
       session.setUsageMeta({ provider: primaryProvider });
 
       await ensureDnrReady(loadPublicSettings);
+      if (session.abortEarly()) return;
       if (!session.acquireStreamSlot(primaryProvider)) return;
 
-      const primaryClient = createLlmClient(primaryProvider);
       const messages = buildSentencePuzzleMessages(req.sentence, req.puzzleType);
+      const admitted = await session.admitBudget({
+        config: pub.budgetConfig,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'GENERATE_PUZZLE',
+        pageUrl: '',
+        messages,
+      });
+      if (!admitted) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
       const { text: raw, usage } = await primaryClient.chatWithUsage(messages, {
         signal,
         temperature: 0.45,
+        maxTokens: admitted.maxOutputTokens,
         onUsage: (u) => {
           rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
         },
       });
       const puzzle = parseSentencePuzzle(raw, req.sentence.id);
@@ -489,6 +566,7 @@ export async function handleStudyStream(
           kind: 'GENERATE_PUZZLE',
           usage,
           usageBreakdown: extractUsageBreakdown(rawUsage),
+          attemptId: admitted.attemptId,
           partialOrFailed: true,
         });
         const persistedInfo = session.setSettledUsage(persisted);
@@ -512,6 +590,8 @@ export async function handleStudyStream(
         kind: 'GENERATE_PUZZLE',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
+        attemptId: admitted.attemptId,
+        ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;
@@ -548,16 +628,32 @@ export async function handleStudyStream(
       session.setUsageMeta({ provider: primaryProvider });
 
       await ensureDnrReady(loadPublicSettings);
+      if (session.abortEarly()) return;
       if (!session.acquireStreamSlot(primaryProvider)) return;
 
-      const primaryClient = createLlmClient(primaryProvider);
       const messages = buildImitationFeedbackMessages(req.sentence, req.userImitation);
+      const admitted = await session.admitBudget({
+        config: pub.budgetConfig,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'IMITATION_FEEDBACK',
+        pageUrl: '',
+        messages,
+      });
+      if (!admitted) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
       let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
       const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
         signal,
         temperature: 0.4,
+        maxTokens: admitted.maxOutputTokens,
         onUsage: (u) => {
           rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
         },
         onDelta: createSplitProseEmitter(session.safePost),
       });
@@ -574,6 +670,8 @@ export async function handleStudyStream(
         kind: 'IMITATION_FEEDBACK',
         usage,
         usageBreakdown: extractUsageBreakdown(rawUsage),
+        attemptId: admitted.attemptId,
+        ...(isTruncatedFinish(finishReason) ? { partialOrFailed: true } : {}),
       });
       const persistedInfo = session.setSettledUsage(persisted);
       if (session.abortEarly(persistedInfo)) return;

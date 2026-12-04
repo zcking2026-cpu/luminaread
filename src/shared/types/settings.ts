@@ -41,6 +41,32 @@ export type ThemePreference = 'system' | 'light' | 'dark';
 export type BilingualStyle = 'subtle' | 'bordered';
 export type TranslationStyle = 'standard' | 'concise';
 export type TranslationMarkupFormat = 'v1-hl';
+export type UnpricedBudgetPolicy = 'allow_with_token_limit' | 'block_when_usd_cap_set';
+
+export interface CostBudgetConfig {
+  enabled: boolean;
+  dailyLimitUsd: number | null;
+  perPageLimitUsd: number | null;
+  dailyLimitTokens: number | null;
+  perPageLimitTokens: number | null;
+  warnRatio: number;
+  hardBlockOnExceed: boolean;
+  unpricedPolicy: UnpricedBudgetPolicy;
+}
+
+export const MIN_BUDGET_WARN_RATIO = 0.1;
+export const MAX_BUDGET_WARN_RATIO = 0.99;
+
+export const DEFAULT_COST_BUDGET_CONFIG: CostBudgetConfig = {
+  enabled: false,
+  dailyLimitUsd: null,
+  perPageLimitUsd: null,
+  dailyLimitTokens: null,
+  perPageLimitTokens: null,
+  warnRatio: 0.8,
+  hardBlockOnExceed: false,
+  unpricedPolicy: 'allow_with_token_limit',
+};
 
 export interface Settings {
   primaryProvider: ProviderConfig;
@@ -60,6 +86,7 @@ export interface Settings {
   floatingDockTopRatio: number;
   autoRestorePageTranslation: boolean;
   customModelPricing: Record<string, ModelPrice>;
+  budgetConfig: CostBudgetConfig;
 }
 
 export interface PublicSettings {
@@ -80,6 +107,7 @@ export interface PublicSettings {
   floatingDockTopRatio: number;
   autoRestorePageTranslation: boolean;
   customModelPricing: Record<string, ModelPrice>;
+  budgetConfig: CostBudgetConfig;
   settingsSyncVersion: number;
   siteAutoAttach: SiteAutoAttachSettings;
 }
@@ -116,11 +144,15 @@ export type PublicProviderPatch = Partial<
 
 export interface PublicSettingsPatch
   extends Partial<
-    Omit<PublicSettings, 'primaryProvider' | 'fastTranslationProvider' | 'siteAutoAttach'>
+    Omit<
+      PublicSettings,
+      'primaryProvider' | 'fastTranslationProvider' | 'siteAutoAttach' | 'budgetConfig'
+    >
   > {
   primaryProvider?: PublicProviderPatch;
   fastTranslationProvider?: PublicProviderPatch | null;
   siteAutoAttach?: Partial<SiteAutoAttachSettings>;
+  budgetConfig?: Partial<CostBudgetConfig>;
   primaryApiKeyAction?: ApiKeyAction;
   fastApiKeyAction?: ApiKeyAction;
 }
@@ -265,6 +297,7 @@ export const DEFAULT_SETTINGS: Settings = {
   floatingDockTopRatio: 0.72,
   autoRestorePageTranslation: true,
   customModelPricing: {},
+  budgetConfig: { ...DEFAULT_COST_BUDGET_CONFIG },
 };
 
 export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
@@ -295,6 +328,7 @@ export const DEFAULT_PUBLIC_SETTINGS: PublicSettings = {
   floatingDockTopRatio: 0.72,
   autoRestorePageTranslation: true,
   customModelPricing: {},
+  budgetConfig: { ...DEFAULT_COST_BUDGET_CONFIG },
   settingsSyncVersion: 0,
   siteAutoAttach: {
     allSites: false,

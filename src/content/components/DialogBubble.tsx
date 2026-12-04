@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { OpenStreamFn } from '../../shared/messaging';
 import type {
+  ArticleExcerptManifestItem,
+  FollowUpMeta,
   ParsedSentencePayload,
   ParsedWordPayload,
   StreamRequest,
@@ -22,7 +24,11 @@ import {
   MAX_FOLLOWUP_TURN_CHARS,
   MAX_PAGE_TITLE_CHARS,
 } from '../../shared/validation/limits';
-import type { SelectionSnapshot } from '../selection';
+import {
+  collectViewportExcerptManifest,
+  verifyExcerptStillValid,
+  type SelectionSnapshot,
+} from '../selection';
 import { SentenceCard } from './SentenceCard';
 import { WordCard } from './WordCard';
 
@@ -39,6 +45,7 @@ export interface DialogBubbleProps {
   onOpenSettings: () => void;
   openStream: OpenStreamFn;
   isPageStillCurrent?: () => boolean;
+  getNavigationGeneration?: () => number;
   onUsageUpdated?: (info: { usagePersisted?: boolean }) => void;
   onSaveWordSense: (input: UpsertWordSenseInput) => Promise<TabWordSaveReceipt>;
   onSaveSentence: (input: UpsertSentenceInput) => Promise<TabSentenceSaveReceipt>;
@@ -58,6 +65,14 @@ interface SavedSentenceState {
   deduplicated: boolean;
   undoToken?: string;
   followUpWriteToken?: string;
+}
+
+interface FollowUpTurn {
+  message: FollowUpMessage;
+  meta?: FollowUpMeta;
+  excerptManifest?: ArticleExcerptManifestItem[];
+  elementsByExcerptId?: Map<string, HTMLElement>;
+  navigationGeneration?: number;
 }
 
 function computeInitialPos(rect: SelectionSnapshot['rect']) {
@@ -120,6 +135,66 @@ function renderSafeTranslationMarkup(text: string, streaming: boolean): React.Re
   });
 }
 
+function renderGroundedFollowUpText(
+  turn: FollowUpTurn,
+  currentGen: number,
+  onCitationClick: (turn: FollowUpTurn, excerptId: string) => void,
+): React.ReactNode {
+  const content = turn.message.content;
+  const manifest = turn.excerptManifest;
+  if (
+    !manifest ||
+    manifest.length === 0 ||
+    turn.navigationGeneration === undefined ||
+    turn.navigationGeneration !== currentGen
+  ) {
+    return content;
+  }
+
+  const manifestById = new Map<string, ArticleExcerptManifestItem>();
+  for (const item of manifest) {
+    manifestById.set(item.excerptId, item);
+  }
+
+  const parts = content.split(/(\[P\d+\])/g);
+  const nodes: React.ReactNode[] = [];
+  let textBuf = '';
+
+  const flushText = (keySuffix: number) => {
+    if (!textBuf) return;
+    nodes.push(<React.Fragment key={`t_${keySuffix}`}>{textBuf}</React.Fragment>);
+    textBuf = '';
+  };
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!part) continue;
+    if (/^\[P\d+\]$/.test(part)) {
+      const excerptId = part.slice(1, -1);
+      const item = manifestById.get(excerptId);
+      const el = turn.elementsByExcerptId?.get(excerptId);
+      if (item && verifyExcerptStillValid(el, item)) {
+        flushText(i);
+        nodes.push(
+          <button
+            key={`c_${i}`}
+            type="button"
+            className="lr-link-btn lr-citation-btn"
+            title={`定位到正文 ${excerptId}`}
+            onClick={() => onCitationClick(turn, excerptId)}
+          >
+            {part}
+          </button>,
+        );
+        continue;
+      }
+    }
+    textBuf += part;
+  }
+  flushText(parts.length);
+  return nodes.length > 0 ? nodes : content;
+}
+
 export function DialogBubble({
   snapshot,
   initialMode,
@@ -131,6 +206,7 @@ export function DialogBubble({
   onOpenSettings,
   openStream,
   isPageStillCurrent,
+  getNavigationGeneration,
   onUsageUpdated,
   onSaveWordSense,
   onSaveSentence,
@@ -152,16 +228,37 @@ export function DialogBubble({
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const [followUps, setFollowUps] = useState<FollowUpMessage[]>([]);
+  const [followUps, setFollowUps] = useState<FollowUpTurn[]>([]);
   const [followUpDraft, setFollowUpDraft] = useState('');
   const [followUpStreaming, setFollowUpStreaming] = useState(false);
   const [followUpLive, setFollowUpLive] = useState('');
+  const [, setCitationCheckTick] = useState(0);
 
   const activeStreamRef = useRef<{ abort: () => void } | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const mountedPageUrlRef = useRef(normalizePageUrl(window.location.href));
   const dragStateRef = useRef<{ startX: number; startY: number; origLeft: number; origTop: number } | null>(null);
+  const followUpReqSeqRef = useRef(0);
+  const prevModeInputRef = useRef({
+    mode: initialMode,
+    text: snapshot.text,
+    sentence: snapshot.sentence,
+  });
+
+  const resetFollowUpState = () => {
+    followUpReqSeqRef.current += 1;
+    setFollowUps([]);
+    setFollowUpDraft('');
+    setFollowUpLive('');
+    setFollowUpStreaming(false);
+  };
+
+  const switchMode = (nextMode: BubbleMode) => {
+    if (nextMode === mode) return;
+    resetFollowUpState();
+    setMode(nextMode);
+  };
 
   const boundedSourceTitle = snapshot.sourceTitle.slice(0, MAX_PAGE_TITLE_CHARS);
 
@@ -294,6 +391,19 @@ export function DialogBubble({
   };
 
   useEffect(() => {
+    const prev = prevModeInputRef.current;
+    if (
+      prev.mode !== mode ||
+      prev.text !== snapshot.text ||
+      prev.sentence !== snapshot.sentence
+    ) {
+      prevModeInputRef.current = {
+        mode,
+        text: snapshot.text,
+        sentence: snapshot.sentence,
+      };
+      resetFollowUpState();
+    }
     runAnalysis(mode);
     return () => {
       activeStreamRef.current?.abort();
@@ -409,7 +519,7 @@ export function DialogBubble({
             surroundingParagraph: snapshot.paragraph,
             sourceUrl: snapshot.sourceUrl,
             sourceTitle: boundedSourceTitle,
-            followUpHistory: [...followUps],
+            followUpHistory: followUps.map((t) => t.message),
           });
           setSavedWordRef({
             wordId: receipt.wordId,
@@ -443,7 +553,7 @@ export function DialogBubble({
             sourceTitle: boundedSourceTitle,
             dissection: structuredSentence.dissection,
             extensions: structuredSentence.extensions,
-            followUpHistory: [...followUps],
+            followUpHistory: followUps.map((t) => t.message),
           });
           setSavedSentenceRef({
             sentenceId: receipt.sentenceId,
@@ -484,10 +594,23 @@ export function DialogBubble({
     const question = followUpDraft.trim();
     if (!question || followUpStreaming) return;
 
-    const outgoingHistory = boundOutboundFollowUps(followUps, MAX_FOLLOWUP_HISTORY_TURNS);
+    const isFreeMode = mode === 'free';
+    const readNavGen = () => (getNavigationGeneration ? getNavigationGeneration() : 0);
+    const startGen = readNavGen();
+    const expectedPageUrl = window.location.href;
+    const excerptCollection = isFreeMode ? collectViewportExcerptManifest(document) : null;
+
+    if (!ensurePageStillCurrent() || readNavGen() !== startGen) {
+      return;
+    }
+
+    const reqId = (followUpReqSeqRef.current += 1);
+    const outgoingHistory = boundOutboundFollowUps(
+      followUps.map((t) => t.message),
+      MAX_FOLLOWUP_HISTORY_TURNS,
+    );
     const userMsg: FollowUpMessage = { role: 'user', content: question, createdAt: Date.now() };
-    const nextHistory = [...followUps, userMsg];
-    setFollowUps(nextHistory);
+    setFollowUps((prev) => [...prev, { message: userMsg }]);
     setFollowUpDraft('');
     setFollowUpStreaming(true);
     setFollowUpLive('');
@@ -508,13 +631,25 @@ export function DialogBubble({
           }
         : {};
 
+    const manifest = excerptCollection?.manifest ?? [];
+    const freeModeFields = isFreeMode
+      ? {
+          paragraph: '',
+          expectedPageUrl,
+          articleNavigationGeneration: startGen,
+          ...(manifest.length > 0 ? { excerptManifest: manifest } : {}),
+        }
+      : {
+          paragraph: snapshot.paragraph,
+        };
+
     activeStreamRef.current?.abort();
     activeStreamRef.current = openStream(
       {
         kind: 'FOLLOW_UP',
         mode: mode === 'translate' ? 'free' : mode,
         targetText: snapshot.text,
-        paragraph: snapshot.paragraph,
+        ...freeModeFields,
         sourceTitle: boundedSourceTitle,
         sourceUrl: snapshot.sourceUrl,
         history: outgoingHistory,
@@ -523,18 +658,31 @@ export function DialogBubble({
       },
       {
         onDelta(chunk) {
+          if (followUpReqSeqRef.current !== reqId) return;
           setFollowUpLive(chunk);
         },
         onDone(payload) {
+          if (followUpReqSeqRef.current !== reqId) return;
           setFollowUpStreaming(false);
           setFollowUpLive('');
           setFollowUps((prev) => [
             ...prev,
-            { role: 'assistant', content: payload.fullProse, createdAt: Date.now() },
+            {
+              message: { role: 'assistant', content: payload.fullProse, createdAt: Date.now() },
+              ...(payload.followUpMeta ? { meta: payload.followUpMeta } : {}),
+              ...(isFreeMode && manifest.length > 0
+                ? {
+                    excerptManifest: manifest,
+                    elementsByExcerptId: excerptCollection?.elementsByExcerptId,
+                    navigationGeneration: startGen,
+                  }
+                : {}),
+            },
           ]);
           onUsageUpdated?.({ usagePersisted: payload.usagePersisted });
         },
         onError(err) {
+          if (followUpReqSeqRef.current !== reqId) return;
           setFollowUpStreaming(false);
           setFollowUpLive('');
           setError(err);
@@ -543,6 +691,33 @@ export function DialogBubble({
       },
     );
   };
+
+  const handleCitationClick = (turn: FollowUpTurn, excerptId: string) => {
+    if (!ensurePageStillCurrent()) return;
+    const liveGen = getNavigationGeneration ? getNavigationGeneration() : 0;
+    const item = turn.excerptManifest?.find((entry) => entry.excerptId === excerptId);
+    const el = turn.elementsByExcerptId?.get(excerptId);
+    if (
+      turn.navigationGeneration === undefined ||
+      liveGen !== turn.navigationGeneration ||
+      !item ||
+      !el ||
+      !verifyExcerptStillValid(el, item)
+    ) {
+      setCitationCheckTick((t) => t + 1);
+      return;
+    }
+    const nextEl = el.nextElementSibling;
+    const scrollTarget =
+      el.dataset.lrHiddenSource === 'true' &&
+      nextEl instanceof HTMLElement &&
+      nextEl.classList.contains('lr-bilingual-block')
+        ? nextEl
+        : el;
+    scrollTarget.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  };
+
+  const currentNavGen = getNavigationGeneration ? getNavigationGeneration() : 0;
 
   const activeSaved = mode === 'word' ? savedWordRef : mode === 'sentence' ? savedSentenceRef : null;
   const isSaved = Boolean(activeSaved);
@@ -571,21 +746,21 @@ export function DialogBubble({
               <button
                 type="button"
                 className={`lr-chip-btn ${mode === 'word' ? 'lr-chip-btn--active' : ''}`}
-                onClick={() => setMode('word')}
+                onClick={() => switchMode('word')}
               >
                 按生词讲解
               </button>
               <button
                 type="button"
                 className={`lr-chip-btn ${mode === 'sentence' ? 'lr-chip-btn--active' : ''}`}
-                onClick={() => setMode('sentence')}
+                onClick={() => switchMode('sentence')}
               >
                 按长难句拆解
               </button>
               <button
                 type="button"
                 className={`lr-chip-btn ${mode === 'translate' ? 'lr-chip-btn--active' : ''}`}
-                onClick={() => setMode('translate')}
+                onClick={() => switchMode('translate')}
               >
                 快速翻译
               </button>
@@ -724,11 +899,46 @@ export function DialogBubble({
 
         {(followUps.length > 0 || followUpLive) && (
           <div className="lr-followup-list">
-            {followUps.map((msg, idx) => (
-              <div key={idx} className={`lr-msg lr-msg--${msg.role}`}>
-                {msg.content}
-              </div>
-            ))}
+            {followUps.map((turn, idx) => {
+              const keyTakeaway = turn.meta?.keyTakeaway?.trim();
+              const relatedTerms = (turn.meta?.relatedTerms ?? [])
+                .map((term) => term.trim())
+                .filter(Boolean);
+              return (
+                <div key={idx} className={`lr-msg lr-msg--${turn.message.role}`}>
+                  <div>
+                    {turn.message.role === 'assistant'
+                      ? renderGroundedFollowUpText(turn, currentNavGen, handleCitationClick)
+                      : turn.message.content}
+                  </div>
+                  {turn.message.role === 'assistant' && keyTakeaway && (
+                    <div
+                      className="lr-followup-takeaway"
+                      style={{
+                        marginTop: 6,
+                        padding: '5px 8px',
+                        borderRadius: 7,
+                        background: 'var(--lr-accent-soft)',
+                        color: 'var(--lr-accent-ink)',
+                        fontSize: 12,
+                      }}
+                    >
+                      <strong>要点：</strong>
+                      <span>{keyTakeaway}</span>
+                    </div>
+                  )}
+                  {turn.message.role === 'assistant' && relatedTerms.length > 0 && (
+                    <div className="lr-tag-row lr-followup-terms" style={{ marginTop: 6 }}>
+                      {relatedTerms.map((term, termIdx) => (
+                        <span key={termIdx} className="lr-tag">
+                          {term}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             {followUpLive && <div className="lr-msg lr-msg--assistant">{followUpLive}</div>}
           </div>
         )}

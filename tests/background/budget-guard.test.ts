@@ -1,0 +1,923 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  admitBillableSend,
+  createBudgetAttemptId,
+  getBudgetStatusSnapshot,
+  getLocalDayKey,
+  reconcileExpiredBudgetAttempts,
+  resetBudgetCounter,
+  resolveTaskMaxOutputTokens,
+  settleBillableSend,
+} from '../../src/background/budget-guard';
+import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
+import { resetDnrStateForTest } from '../../src/background/dnr';
+import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
+import { createLlmClient } from '../../src/llm/client';
+import {
+  DEFAULT_COST_BUDGET_CONFIG,
+  MAX_BUDGET_WARN_RATIO,
+  MIN_BUDGET_WARN_RATIO,
+  type CostBudgetConfig,
+  type ProviderConfig,
+} from '../../src/shared/types/settings';
+import type { BudgetStatusSnapshot } from '../../src/shared/types/usage';
+import {
+  calculateWorstCaseUsageCostUsd,
+  estimateConservativePromptTokensUpperBound,
+  estimateMessagesTokens,
+  resolveDetailedModelPrice,
+} from '../../src/shared/utils/pricing';
+import {
+  BUDGET_RESERVATION_TTL_MS,
+  MAX_BUDGET_LIMIT_TOKENS,
+  MAX_BUDGET_LIMIT_USD,
+} from '../../src/shared/validation/limits';
+import { getDb, resetDbForTest } from '../../src/storage/db';
+import {
+  loadPublicSettings,
+  loadSettings,
+  projectContentSettings,
+  resetSettingsStoreForTest,
+  saveSettings,
+} from '../../src/storage/settings-store';
+import {
+  getGlobalUsageSummary,
+  reserveBudgetAttempt,
+  settleBudgetAttempt,
+} from '../../src/storage/usage-repo';
+
+const EXT_ID = 'luminaread-budget-test-ext';
+
+const studySender: chrome.runtime.MessageSender = {
+  id: EXT_ID,
+  frameId: 0,
+  url: `chrome-extension://${EXT_ID}/study.html#settings`,
+  tab: {
+    id: 50,
+    index: 0,
+    pinned: false,
+    highlighted: true,
+    windowId: 1,
+    active: true,
+    incognito: false,
+    selected: true,
+    discarded: false,
+    autoDiscardable: true,
+    frozen: false,
+    groupId: -1,
+    url: `chrome-extension://${EXT_ID}/study.html#settings`,
+  },
+};
+
+function makeContentSender(url: string, tabId = 7, documentId = 'doc-bgt-1'): chrome.runtime.MessageSender {
+  return {
+    id: EXT_ID,
+    frameId: 0,
+    documentId,
+    url,
+    tab: {
+      id: tabId,
+      index: 0,
+      pinned: false,
+      highlighted: true,
+      windowId: 1,
+      active: true,
+      incognito: false,
+      selected: true,
+      discarded: false,
+      autoDiscardable: true,
+      frozen: false,
+      groupId: -1,
+      url,
+    },
+  };
+}
+
+function makeCloudPricedProvider(overrides: Partial<ProviderConfig> = {}): ProviderConfig {
+  return {
+    id: 'openai-priced',
+    name: 'OpenAI Priced',
+    type: 'openai-compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-test',
+    model: 'gpt-4o',
+    stripOriginHeader: false,
+    ...overrides,
+  };
+}
+
+function makeUnpricedCloudProvider(overrides: Partial<ProviderConfig> = {}): ProviderConfig {
+  return {
+    id: 'custom-unpriced',
+    name: 'Custom Unpriced',
+    type: 'openai-compatible',
+    baseUrl: 'https://api.custom-cloud.example/v1',
+    apiKey: 'sk-custom',
+    model: 'proprietary-model-x',
+    stripOriginHeader: false,
+    ...overrides,
+  };
+}
+
+function makeConfig(overrides: Partial<CostBudgetConfig> = {}): CostBudgetConfig {
+  return {
+    ...DEFAULT_COST_BUDGET_CONFIG,
+    enabled: true,
+    hardBlockOnExceed: true,
+    ...overrides,
+  };
+}
+
+describe('budget-guard atomic reservations, reconciliation, and policy enforcement (F-002)', () => {
+  let storageMap: Record<string, unknown>;
+
+  beforeEach(async () => {
+    await resetDbForTest();
+    await resetSettingsStoreForTest();
+    await resetTrustStateForTest();
+    resetConcurrencyForTest();
+    resetRouterStateForTest();
+    resetDnrStateForTest();
+
+    storageMap = {};
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: storageMap[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageMap, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete storageMap[key];
+          }),
+          setAccessLevel: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+      permissions: {
+        contains: vi.fn().mockResolvedValue(true),
+        getAll: vi.fn().mockResolvedValue({ origins: ['<all_urls>'] }),
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn().mockResolvedValue([]),
+        updateDynamicRules: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    await resetTrustStateForTest();
+    resetConcurrencyForTest();
+    resetRouterStateForTest();
+    resetDnrStateForTest();
+    await resetSettingsStoreForTest();
+    await resetDbForTest();
+  });
+
+  it('computes conservative prompt upper bounds, worst-case USD costs, per-kind output caps, and budgetConfig normalization', async () => {
+    const samples = [
+      [],
+      [{ content: 'Hello world!' }],
+      [{ content: '这是一个包含中文和符号的句子，用来测试保守词元上界。' }],
+      [{ content: 'Emoji 🚀🔥 and mixed 日本語 text.' }],
+    ];
+    for (const msgs of samples) {
+      expect(estimateConservativePromptTokensUpperBound(msgs)).toBeGreaterThanOrEqual(
+        estimateMessagesTokens(msgs),
+      );
+    }
+
+    const worstUsd = calculateWorstCaseUsageCostUsd(10_000, 2_000, {
+      inputPerMillionUsd: 3.0,
+      outputPerMillionUsd: 15.0,
+      cachedInputPerMillionUsd: 0.3,
+      cacheCreationPerMillionUsd: 3.75,
+      reasoningPerMillionUsd: 20.0,
+    });
+    expect(worstUsd).toBeCloseTo((10_000 * 3.75 + 2_000 * 20.0) / 1_000_000, 10);
+
+    const provider = makeCloudPricedProvider({
+      type: 'anthropic',
+      baseUrl: 'https://api.anthropic.com/v1',
+      model: 'claude-3-sonnet',
+    });
+    expect(resolveTaskMaxOutputTokens('TEST_CONNECTION', provider, 16)).toBe(16);
+    expect(resolveTaskMaxOutputTokens('TEST_CONNECTION', provider, 999)).toBe(64);
+    expect(resolveTaskMaxOutputTokens('TRANSLATE_BATCH', provider)).toBe(4096);
+    expect(resolveTaskMaxOutputTokens('QUICK_TRANSLATE', provider)).toBe(2048);
+    expect(resolveTaskMaxOutputTokens('SENTENCE_DISSECT', provider)).toBe(3072);
+
+    // Settings normalization clamps warnRatio, sanitizes caps, and never exposes budgetConfig to content
+    const saved = await saveSettings({
+      budgetConfig: {
+        enabled: true,
+        dailyLimitUsd: 5.5,
+        perPageLimitUsd: MAX_BUDGET_LIMIT_USD + 1,
+        dailyLimitTokens: 100.7 as unknown as number,
+        perPageLimitTokens: MAX_BUDGET_LIMIT_TOKENS,
+        warnRatio: 0.01,
+        hardBlockOnExceed: true,
+        unpricedPolicy: 'block_when_usd_cap_set',
+      },
+    });
+    expect(saved.budgetConfig).toEqual({
+      enabled: true,
+      dailyLimitUsd: 5.5,
+      perPageLimitUsd: null,
+      dailyLimitTokens: null,
+      perPageLimitTokens: MAX_BUDGET_LIMIT_TOKENS,
+      warnRatio: MIN_BUDGET_WARN_RATIO,
+      hardBlockOnExceed: true,
+      unpricedPolicy: 'block_when_usd_cap_set',
+    });
+
+    const savedHighRatio = await saveSettings({
+      budgetConfig: { warnRatio: 5 },
+    });
+    expect(savedHighRatio.budgetConfig.warnRatio).toBe(MAX_BUDGET_WARN_RATIO);
+    expect((await loadPublicSettings()).budgetConfig.warnRatio).toBe(MAX_BUDGET_WARN_RATIO);
+    expect((await loadSettings()).budgetConfig.dailyLimitUsd).toBe(5.5);
+
+    const contentProjected = projectContentSettings(await loadPublicSettings(), 'https://example.com');
+    expect('budgetConfig' in contentProjected).toBe(false);
+  });
+
+  it('enforces daily USD, per-page USD, daily tokens, per-page tokens, hard blocks, and soft warnings', async () => {
+    const provider = makeCloudPricedProvider();
+    const pageA = 'https://example.com/a';
+    const pageB = 'https://example.com/b';
+
+    // 1. Daily token cap + soft warn at warnRatio
+    const tokenConfig = makeConfig({
+      dailyLimitTokens: 200,
+      perPageLimitTokens: 120,
+      warnRatio: 0.8,
+      hardBlockOnExceed: true,
+    });
+
+    const r1 = await admitBillableSend({
+      config: tokenConfig,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: pageA,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 64, // ~39 + 64 = 103 >= 120 * 0.8 (96) -> warns per_page_tokens_exceeded
+    });
+    expect(r1.allowed).toBe(true);
+    if (r1.allowed) {
+      expect(r1.warnings).toContain('per_page_tokens_exceeded');
+      await settleBillableSend({
+        attemptId: r1.attemptId,
+        actualTokens: 100,
+        actualCostUsd: 0.001,
+      });
+    }
+
+    // Per-page token cap exceeded on pageA while pageB still allowed
+    const rPageABlocked = await admitBillableSend({
+      config: tokenConfig,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: pageA,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 32,
+    });
+    expect(rPageABlocked).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'per_page_tokens_exceeded',
+    });
+
+    const rPageBOk = await admitBillableSend({
+      config: tokenConfig,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: pageB,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16, // 100 + ~55 = 155 <= 200
+    });
+    expect(rPageBOk.allowed).toBe(true);
+    if (rPageBOk.allowed) {
+      await settleBillableSend({
+        attemptId: rPageBOk.attemptId,
+        actualTokens: 100,
+        actualCostUsd: 0.001,
+      });
+    }
+
+    // Now dailySpentTokens === 200 -> daily_tokens_exceeded blocks pageB too
+    const rDailyTokenBlocked = await admitBillableSend({
+      config: tokenConfig,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: pageB,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(rDailyTokenBlocked).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'daily_tokens_exceeded',
+    });
+
+    // Soft warning mode (hardBlockOnExceed: false) allows and emits warnings
+    const softDecision = await admitBillableSend({
+      config: { ...tokenConfig, hardBlockOnExceed: false },
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: pageB,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(softDecision.allowed).toBe(true);
+    if (softDecision.allowed) {
+      expect(softDecision.warnings).toContain('daily_tokens_exceeded');
+      await settleBillableSend({
+        attemptId: softDecision.attemptId,
+        actualTokens: 0,
+        actualCostUsd: 0,
+      });
+    }
+
+    // 2. USD caps (per-page USD & daily USD)
+    await resetBudgetCounter('all');
+    const usdConfig = makeConfig({
+      dailyLimitUsd: 0.05,
+      perPageLimitUsd: 0.02,
+      hardBlockOnExceed: true,
+    });
+    const usdAttempt1 = await reserveBudgetAttempt({
+      attemptId: createBudgetAttemptId(),
+      config: usdConfig,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl: pageA,
+      reservedTokens: 1000,
+      reservedUsd: 0.02,
+      pricingStatus: 'priced',
+    });
+    expect(usdAttempt1.allowed).toBe(true);
+    if (usdAttempt1.allowed) {
+      await settleBudgetAttempt({
+        attemptId: usdAttempt1.attemptId,
+        actualTokens: 1000,
+        actualCostUsd: 0.02,
+      });
+    }
+
+    const usdPageBlocked = await reserveBudgetAttempt({
+      attemptId: createBudgetAttemptId(),
+      config: usdConfig,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl: pageA,
+      reservedTokens: 500,
+      reservedUsd: 0.01,
+      pricingStatus: 'priced',
+    });
+    expect(usdPageBlocked).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'per_page_usd_exceeded',
+    });
+
+    const usdPageBOk = await reserveBudgetAttempt({
+      attemptId: createBudgetAttemptId(),
+      config: usdConfig,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl: pageB,
+      reservedTokens: 1000,
+      reservedUsd: 0.02,
+      pricingStatus: 'priced',
+    });
+    expect(usdPageBOk.allowed).toBe(true);
+    if (usdPageBOk.allowed) {
+      await settleBudgetAttempt({
+        attemptId: usdPageBOk.attemptId,
+        actualTokens: 1000,
+        actualCostUsd: 0.03, // total daily = 0.05
+      });
+    }
+
+    const usdDailyBlocked = await reserveBudgetAttempt({
+      attemptId: createBudgetAttemptId(),
+      config: usdConfig,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl: 'https://example.com/c',
+      reservedTokens: 500,
+      reservedUsd: 0.005,
+      pricingStatus: 'priced',
+    });
+    expect(usdDailyBlocked).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'daily_usd_exceeded',
+    });
+  });
+
+  it('serializes concurrent admission races atomically so parallel calls cannot both exceed a cap', async () => {
+    const config = makeConfig({ dailyLimitTokens: 120 });
+    const [d1, d2] = await Promise.all([
+      reserveBudgetAttempt({
+        attemptId: 'race-1',
+        config,
+        kind: 'QUICK_TRANSLATE',
+        pageUrl: 'https://example.com/race',
+        reservedTokens: 80,
+        reservedUsd: 0.001,
+        pricingStatus: 'priced',
+      }),
+      reserveBudgetAttempt({
+        attemptId: 'race-2',
+        config,
+        kind: 'QUICK_TRANSLATE',
+        pageUrl: 'https://example.com/race',
+        reservedTokens: 80,
+        reservedUsd: 0.001,
+        pricingStatus: 'priced',
+      }),
+    ]);
+
+    const allowedCount = [d1, d2].filter((d) => d.allowed).length;
+    const blocked = [d1, d2].find((d) => !d.allowed);
+    expect(allowedCount).toBe(1);
+    expect(blocked).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'daily_tokens_exceeded',
+    });
+  });
+
+  it('enforces idempotent double settlement and locks cross-midnight settlement to original dayKey', async () => {
+    const config = makeConfig({ dailyLimitTokens: 10_000, dailyLimitUsd: 10 });
+    const beforeMidnight = new Date(2026, 11, 4, 23, 59, 50).getTime();
+    const afterMidnight = new Date(2026, 11, 5, 0, 0, 10).getTime();
+    const dayBefore = getLocalDayKey(beforeMidnight);
+    const dayAfter = getLocalDayKey(afterMidnight);
+    expect(dayBefore).not.toBe(dayAfter);
+
+    const reserved = await reserveBudgetAttempt({
+      attemptId: 'midnight-1',
+      config,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl: 'https://example.com/midnight',
+      reservedTokens: 500,
+      reservedUsd: 0.05,
+      pricingStatus: 'priced',
+      now: beforeMidnight,
+    });
+    expect(reserved.allowed).toBe(true);
+
+    // Concurrent + sequential double settlement must charge exactly once and lock onto dayBefore
+    const [s1, s2] = await Promise.all([
+      settleBudgetAttempt({
+        attemptId: 'midnight-1',
+        actualTokens: 250,
+        actualCostUsd: 0.025,
+        now: afterMidnight,
+      }),
+      settleBudgetAttempt({
+        attemptId: 'midnight-1',
+        actualTokens: 250,
+        actualCostUsd: 0.025,
+        now: afterMidnight,
+      }),
+    ]);
+    const s3 = await settleBudgetAttempt({
+      attemptId: 'midnight-1',
+      actualTokens: 250,
+      actualCostUsd: 0.025,
+      now: afterMidnight,
+    });
+
+    expect([s1.settled, s2.settled, s3.settled].filter(Boolean)).toHaveLength(1);
+
+    const snapBefore = await getBudgetStatusSnapshot(
+      config,
+      'https://example.com/midnight',
+      'priced',
+      beforeMidnight,
+    );
+    expect(snapBefore.dailySpentTokens).toBe(250);
+    expect(snapBefore.dailySpentUsd).toBeCloseTo(0.025, 10);
+
+    const snapAfter = await getBudgetStatusSnapshot(
+      config,
+      'https://example.com/midnight',
+      'priced',
+      afterMidnight,
+    );
+    expect(snapAfter.dailySpentTokens).toBe(0);
+    expect(snapAfter.dailySpentUsd).toBe(0);
+    // Page budget still carries page spend within the same epoch unless reset
+    expect(snapAfter.pageSpentTokens).toBe(250);
+  });
+
+  it('lazily expires stale budgetAttempt records (> 100s) and reconciles via reconcileExpiredBudgetAttempts()', async () => {
+    const config = makeConfig({ dailyLimitTokens: 200, dailyLimitUsd: 1.0 });
+    const t0 = 1_700_000_000_000;
+
+    // Case 1: Lazy expiration inside reserveBudgetAttempt
+    const stale1 = await reserveBudgetAttempt({
+      attemptId: 'stale-lazy-1',
+      config,
+      kind: 'QUICK_TRANSLATE',
+      pageUrl: 'https://example.com/stale',
+      reservedTokens: 150,
+      reservedUsd: 0.15,
+      pricingStatus: 'priced',
+      now: t0,
+    });
+    expect(stale1.allowed).toBe(true);
+
+    // At t0 + BUDGET_RESERVATION_TTL_MS, stale1 expires lazily and blocks next 60-token request (150 + 60 > 200)
+    const blockedAfterExpiry = await reserveBudgetAttempt({
+      attemptId: 'fresh-after-stale',
+      config,
+      kind: 'QUICK_TRANSLATE',
+      pageUrl: 'https://example.com/stale',
+      reservedTokens: 60,
+      reservedUsd: 0.06,
+      pricingStatus: 'priced',
+      now: t0 + BUDGET_RESERVATION_TTL_MS,
+    });
+    expect(blockedAfterExpiry).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'daily_tokens_exceeded',
+    });
+    if (!blockedAfterExpiry.allowed) {
+      expect(blockedAfterExpiry.snapshot.dailySpentTokens).toBe(150);
+      expect(blockedAfterExpiry.snapshot.dailySpentUsd).toBeCloseTo(0.15, 10);
+      expect(blockedAfterExpiry.snapshot.activeReservationCount).toBe(0);
+    }
+
+    const globalSummary = await getGlobalUsageSummary(10);
+    expect(globalSummary.totals.unknownOutcomeCount).toBe(1);
+    expect(globalSummary.totals.failedRequestCount).toBe(1);
+    expect(globalSummary.totals.totalTokens).toBe(150);
+
+    // Case 2: Explicit SW startup reconcileExpiredBudgetAttempts()
+    const t1 = t0 + 10_000;
+    const stale2 = await reserveBudgetAttempt({
+      attemptId: 'stale-startup-2',
+      config: makeConfig({ dailyLimitTokens: 1000 }),
+      kind: 'WORD_LOOKUP',
+      pageUrl: 'https://example.com/startup-stale',
+      reservedTokens: 120,
+      reservedUsd: 0.08,
+      pricingStatus: 'priced',
+      now: t1,
+      ttlMs: 5_000,
+    });
+    expect(stale2.allowed).toBe(true);
+
+    const reconciledCount = await reconcileExpiredBudgetAttempts(t1 + 5_000);
+    expect(reconciledCount).toBe(1);
+    const snap = await getBudgetStatusSnapshot(
+      config,
+      'https://example.com/startup-stale',
+      'priced',
+      t1 + 5_000,
+    );
+    expect(snap.pageSpentTokens).toBe(120);
+    expect(snap.pageSpentUsd).toBeCloseTo(0.08, 10);
+    expect(snap.activeReservationCount).toBe(0);
+  });
+
+  it('preserves budget counters across CLEAR_USAGE_LOGS and isolates epochs on RESET_BUDGET_COUNTER', async () => {
+    const pageUrl = 'https://example.com/preserve-budget';
+    const provider = makeCloudPricedProvider();
+    await saveSettings({
+      primaryProvider: provider,
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 150,
+        dailyLimitUsd: 1.0,
+        hardBlockOnExceed: true,
+      }),
+    });
+
+    const res1 = await admitBillableSend({
+      config: (await loadPublicSettings()).budgetConfig,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(res1.allowed).toBe(true);
+    if (res1.allowed) {
+      await settleBillableSend({
+        attemptId: res1.attemptId,
+        actualTokens: 120,
+        actualCostUsd: 0.05,
+      });
+    }
+
+    // Reserve an in-flight attempt BEFORE reset
+    const inFlightBeforeReset = await reserveBudgetAttempt({
+      attemptId: 'inflight-old-epoch',
+      config: (await loadPublicSettings()).budgetConfig,
+      kind: 'QUICK_TRANSLATE',
+      pageUrl,
+      reservedTokens: 20,
+      reservedUsd: 0.01,
+      pricingStatus: 'priced',
+    });
+    expect(inFlightBeforeReset.allowed).toBe(true);
+
+    // CLEAR_USAGE_LOGS clears display logs/rollups ONLY, never budget records!
+    const clearLogsRes = await handleRuntimeMessage({ type: 'CLEAR_USAGE_LOGS' }, studySender);
+    expect(clearLogsRes.ok).toBe(true);
+    expect((await getGlobalUsageSummary(10)).totals.totalTokens).toBe(0);
+
+    const db = await getDb();
+    const budgetRecordsAfterClear = (await db.getAll('usageRollups')).filter((r) =>
+      r.scope.startsWith('budget_'),
+    );
+    expect(budgetRecordsAfterClear.length).toBeGreaterThanOrEqual(3);
+
+    // Budget cap is STILL enforced after CLEAR_USAGE_LOGS (120 spent + 20 reserved + 30 > 150)
+    const blockedAfterClear = await admitBillableSend({
+      config: (await loadPublicSettings()).budgetConfig,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(blockedAfterClear).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'daily_tokens_exceeded',
+    });
+
+    // Content sender CANNOT call RESET_BUDGET_COUNTER, and GET_BUDGET_STATUS is strictly scoped to own tab
+    await recordActiveDocument(7, { documentId: 'doc-bgt-1', url: pageUrl });
+    const contentSender = makeContentSender(pageUrl, 7, 'doc-bgt-1');
+    expect(
+      await handleRuntimeMessage({ type: 'RESET_BUDGET_COUNTER', scope: 'all' }, contentSender),
+    ).toMatchObject({ ok: false, code: 'FORBIDDEN' });
+
+    expect(
+      await handleRuntimeMessage(
+        { type: 'GET_BUDGET_STATUS', pageUrl: 'https://evil.example/other' },
+        contentSender,
+      ),
+    ).toMatchObject({ ok: false, code: 'PAGE_MISMATCH' });
+
+    const ownBudgetRes = await handleRuntimeMessage(
+      { type: 'GET_BUDGET_STATUS' },
+      contentSender,
+    );
+    expect(ownBudgetRes.ok).toBe(true);
+    if (ownBudgetRes.ok) {
+      expect((ownBudgetRes.data as BudgetStatusSnapshot).pageUrl).toBe(pageUrl);
+      expect((ownBudgetRes.data as BudgetStatusSnapshot).dailySpentTokens).toBe(120);
+    }
+
+    // Trusted RESET_BUDGET_COUNTER increments resetEpoch and starts clean
+    const resetRes = await handleRuntimeMessage(
+      { type: 'RESET_BUDGET_COUNTER', scope: 'all', pageUrl },
+      studySender,
+    );
+    expect(resetRes.ok).toBe(true);
+    if (resetRes.ok) {
+      const snap = resetRes.data as BudgetStatusSnapshot;
+      expect(snap.resetEpoch).toBe(1);
+      expect(snap.dailySpentTokens).toBe(0);
+      expect(snap.pageSpentTokens).toBe(0);
+      expect(snap.activeReservationCount).toBe(0);
+    }
+
+    // Old-epoch in-flight attempt settling later must NOT corrupt new resetEpoch (1)
+    await settleBudgetAttempt({
+      attemptId: 'inflight-old-epoch',
+      actualTokens: 20,
+      actualCostUsd: 0.01,
+    });
+    const afterOldSettle = await handleRuntimeMessage(
+      { type: 'GET_BUDGET_STATUS', pageUrl },
+      studySender,
+    );
+    expect(afterOldSettle.ok).toBe(true);
+    if (afterOldSettle.ok) {
+      const snap = afterOldSettle.data as BudgetStatusSnapshot;
+      expect(snap.dailySpentTokens).toBe(0);
+      expect(snap.dailySpentUsd).toBe(0);
+    }
+
+    // New request succeeds cleanly after reset
+    const resAfterReset = await admitBillableSend({
+      config: (await loadPublicSettings()).budgetConfig,
+      provider,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl,
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(resAfterReset.allowed).toBe(true);
+  });
+
+  it('enforces unpricedPolicy (allow_with_token_limit vs block_when_usd_cap_set) and local-free exemption', async () => {
+    const unpriced = makeUnpricedCloudProvider();
+    const localUla = makeUnpricedCloudProvider({
+      baseUrl: 'http://[fd12:3456::1]:8080/v1',
+      model: 'local-llama',
+    });
+
+    // 1. allow_with_token_limit sets unpricedUsdCapNotice and enforces token cap
+    const allowConfig = makeConfig({
+      dailyLimitUsd: 1.0,
+      dailyLimitTokens: 120,
+      unpricedPolicy: 'allow_with_token_limit',
+    });
+    const allowRes = await admitBillableSend({
+      config: allowConfig,
+      provider: unpriced,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: '',
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(allowRes).toMatchObject({
+      allowed: true,
+      unpricedUsdCapNotice: true,
+      reservedUsd: 0,
+    });
+    if (allowRes.allowed) {
+      await settleBillableSend({
+        attemptId: allowRes.attemptId,
+        actualTokens: 120,
+        actualCostUsd: 0,
+      });
+    }
+
+    const tokenBlocked = await admitBillableSend({
+      config: allowConfig,
+      provider: unpriced,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: '',
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(tokenBlocked).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'daily_tokens_exceeded',
+    });
+
+    // 2. block_when_usd_cap_set blocks unpriced cloud model but allows local-free ULA/mDNS
+    await resetBudgetCounter('all');
+    const strictUnpricedConfig = makeConfig({
+      dailyLimitUsd: 1.0,
+      unpricedPolicy: 'block_when_usd_cap_set',
+    });
+    expect(resolveDetailedModelPrice(unpriced, {}).pricingStatus).toBe('unpriced');
+    expect(resolveDetailedModelPrice(localUla, {}).pricingStatus).toBe('local-free');
+
+    const blockedUnpriced = await admitBillableSend({
+      config: strictUnpricedConfig,
+      provider: unpriced,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: '',
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(blockedUnpriced).toMatchObject({
+      allowed: false,
+      code: 'BUDGET_EXCEEDED',
+      reason: 'unpriced_blocked_by_usd_cap',
+    });
+
+    const allowedLocal = await admitBillableSend({
+      config: strictUnpricedConfig,
+      provider: localUla,
+      customPricing: {},
+      kind: 'TEST_CONNECTION',
+      pageUrl: '',
+      messages: [{ content: 'Reply with OK.' }],
+      requestedMaxTokens: 16,
+    });
+    expect(allowedLocal).toMatchObject({
+      allowed: true,
+      unpricedUsdCapNotice: false,
+      reservedUsd: 0,
+    });
+  });
+
+  it('routes TEST_CONNECTION through budget guard (blocking on BUDGET_EXCEEDED with 0 fetch calls) and forwards usageBreakdown', async () => {
+    const provider = makeCloudPricedProvider();
+    await saveSettings({
+      primaryProvider: provider,
+      budgetConfig: makeConfig({
+        dailyLimitTokens: 100,
+        hardBlockOnExceed: true,
+      }),
+    });
+
+    const fetchMock = vi.fn().mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'OK' } }],
+          usage: {
+            prompt_tokens: 20,
+            completion_tokens: 10,
+            total_tokens: 30,
+            prompt_tokens_details: { cached_tokens: 10 },
+            completion_tokens_details: { reasoning_tokens: 4 },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Direct client.testConnection preserves usageBreakdown
+    const clientRes = await createLlmClient(provider).testConnection();
+    expect(clientRes.usageBreakdown).toEqual({
+      cachedInputTokens: 10,
+      reasoningTokens: 4,
+    });
+
+    // Router TEST_CONNECTION succeeds first time (100 limit, ~55 reserved, 30 actual)
+    const testOk = await handleRuntimeMessage(
+      { type: 'TEST_CONNECTION', provider },
+      studySender,
+    );
+    expect(testOk.ok).toBe(true);
+    if (testOk.ok) {
+      expect(testOk.data).toMatchObject({
+        ok: true,
+        usage: { totalTokens: 30 },
+        usageBreakdown: { cachedInputTokens: 10, reasoningTokens: 4 },
+      });
+    }
+
+    // Second TEST_CONNECTION with 30 spent + 55 reserved = 85 <= 100 succeeds,
+    // third TEST_CONNECTION (60 spent + 55 reserved > 100) is blocked with BUDGET_EXCEEDED and 0 fetch calls!
+    const testSecond = await handleRuntimeMessage(
+      { type: 'TEST_CONNECTION', provider },
+      studySender,
+    );
+    expect(testSecond.ok).toBe(true);
+
+    fetchMock.mockClear();
+    const testBlocked = await handleRuntimeMessage(
+      { type: 'TEST_CONNECTION', provider },
+      studySender,
+    );
+    expect(testBlocked).toMatchObject({
+      ok: false,
+      code: 'BUDGET_EXCEEDED',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // TRANSLATE_BATCH RPC is also blocked by BUDGET_EXCEEDED with 0 fetch calls
+    const batchBlocked = await handleRuntimeMessage(
+      {
+        type: 'TRANSLATE_BATCH',
+        texts: ['Hello world'],
+        pageTitle: 'Budget Test',
+        pageUrl: 'https://example.com/rpc-budget',
+      },
+      studySender,
+    );
+    expect(batchBlocked).toMatchObject({
+      ok: false,
+      code: 'BUDGET_EXCEEDED',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Pre-dispatch 401 on TEST_CONNECTION releases the reservation without leaking activeReservationCount
+    await resetBudgetCounter('all');
+    fetchMock.mockImplementationOnce(async () => new Response('Unauthorized', { status: 401 }));
+    const failedAuth = await handleRuntimeMessage(
+      { type: 'TEST_CONNECTION', provider },
+      studySender,
+    );
+    expect(failedAuth).toMatchObject({ ok: false, code: 'AUTH_ERROR' });
+    const snapAfter401 = await getBudgetStatusSnapshot(
+      (await loadPublicSettings()).budgetConfig,
+      '',
+      'priced',
+    );
+    expect(snapAfter401.activeReservationCount).toBe(0);
+    expect(snapAfter401.dailySpentTokens).toBe(0);
+  });
+});

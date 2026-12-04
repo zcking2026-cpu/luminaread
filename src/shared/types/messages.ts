@@ -45,6 +45,13 @@ export interface FollowUpMeta {
   relatedTerms?: string[];
 }
 
+export interface ArticleExcerptManifestItem {
+  excerptId: string;
+  blockId: string;
+  text: string;
+  sourceRevision: number;
+}
+
 export type ImitationVerdict = 'natural' | 'mostly_natural' | 'needs_revision';
 
 export interface ImitationFeedbackMeta {
@@ -251,6 +258,8 @@ export type RuntimeRequest =
   | { type: 'GET_PAGE_USAGE'; pageUrl: string; targetTabId?: number }
   | { type: 'GET_USAGE_SUMMARY'; limit?: number }
   | { type: 'CLEAR_USAGE_LOGS' }
+  | { type: 'GET_BUDGET_STATUS'; pageUrl?: string; targetTabId?: number }
+  | { type: 'RESET_BUDGET_COUNTER'; scope?: 'all' | 'day' | 'page'; pageUrl?: string }
   | { type: 'SET_DOCK_DOMAIN_HIDDEN'; domain: string; hidden: boolean; targetTabId?: number }
   | { type: 'SET_FLOATING_DOCK_TOP_RATIO'; ratio: number }
   | { type: 'SET_SHOW_FLOATING_DOCK'; show: boolean }
@@ -331,6 +340,9 @@ export type StreamRequest =
       paragraph: string;
       sourceTitle: string;
       sourceUrl?: string;
+      expectedPageUrl?: string;
+      articleNavigationGeneration?: number;
+      excerptManifest?: ArticleExcerptManifestItem[];
       history: FollowUpMessage[];
       question: string;
       savedWordId?: string;

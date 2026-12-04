@@ -15,7 +15,7 @@ import {
 import { createLlmClient } from '../../src/llm/client';
 import { resetStreamOptionsDowngradeCacheForTest } from '../../src/llm/adapters/openai-compatible';
 import { LlmError } from '../../src/llm/types';
-import { estimateMessagesTokens } from '../../src/shared/utils/pricing';
+import { estimateMessagesTokens, isLocalOrLanBaseUrl } from '../../src/shared/utils/pricing';
 import { DEFAULT_SETTINGS, type ProviderConfig, type Settings } from '../../src/shared/types/settings';
 import {
   LLM_DIAGNOSTIC_TIMEOUT_MS,
@@ -857,5 +857,18 @@ describe('LLM client & adapters URL validation, redirect rejection, permission c
     expect(permissionsContains).not.toHaveBeenCalled();
     expect(updateDynamicRules).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('classifies *.localhost, *.local, and IPv6 ULA fc00::/7 as local-free while rejecting cloud metadata fd00:ec2::254 and 169.254.169.254', () => {
+    expect(isLocalOrLanBaseUrl('http://ollama.localhost:11434/v1')).toBe(true);
+    expect(isLocalOrLanBaseUrl('http://dev.local:8080/v1')).toBe(true);
+    expect(isLocalOrLanBaseUrl('http://[fc00::1]:8080/v1')).toBe(true);
+    expect(isLocalOrLanBaseUrl('http://[fd12:3456:789a::1]:8080/v1')).toBe(true);
+    expect(isLocalOrLanBaseUrl('http://[::1]:3425/v1')).toBe(true);
+
+    expect(isLocalOrLanBaseUrl('http://[fd00:ec2::254]/latest/meta-data')).toBe(false);
+    expect(isLocalOrLanBaseUrl('http://169.254.169.254/latest/meta-data')).toBe(false);
+    expect(isLocalOrLanBaseUrl('http://[fe80::1]/v1')).toBe(false);
+    expect(isLocalOrLanBaseUrl('http://[::ffff:127.0.0.1]/v1')).toBe(false);
   });
 });

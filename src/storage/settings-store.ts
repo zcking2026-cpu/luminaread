@@ -1,11 +1,15 @@
 import {
+  DEFAULT_COST_BUDGET_CONFIG,
   DEFAULT_PUBLIC_SETTINGS,
   LEGACY_SETTINGS_STORAGE_KEY,
+  MAX_BUDGET_WARN_RATIO,
+  MIN_BUDGET_WARN_RATIO,
   PUBLIC_SETTINGS_STORAGE_KEY,
   type AdminSettingsView,
   type ApiKeyAction,
   type BilingualStyle,
   type ContentPublicSettings,
+  type CostBudgetConfig,
   type ProviderConfig,
   type ProviderType,
   type PublicProviderConfig,
@@ -16,10 +20,13 @@ import {
   type SiteAutoAttachSettings,
   type ThemePreference,
   type TranslationStyle,
+  type UnpricedBudgetPolicy,
 } from '../shared/types/settings';
 import { isValidModelPrice, type ModelPrice } from '../shared/utils/pricing';
 import { makeProviderFingerprint, makeTranslationCacheProfile } from '../shared/utils/url';
 import {
+  MAX_BUDGET_LIMIT_TOKENS,
+  MAX_BUDGET_LIMIT_USD,
   MAX_CUSTOM_MODEL_PRICING,
   MAX_HIDDEN_DOCK_DOMAINS,
   MAX_MUTED_DOMAINS,
@@ -326,6 +333,75 @@ function sanitizeSiteAutoAttach(raw: unknown): SiteAutoAttachSettings {
   return { allSites, origins };
 }
 
+function sanitizeBudgetUsdCap(value: unknown, fallback: number | null): number | null {
+  if (value === undefined) return fallback;
+  if (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_BUDGET_LIMIT_USD
+  ) {
+    return value;
+  }
+  return null;
+}
+
+function sanitizeBudgetTokensCap(value: unknown, fallback: number | null): number | null {
+  if (value === undefined) return fallback;
+  if (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= MAX_BUDGET_LIMIT_TOKENS
+  ) {
+    return value;
+  }
+  return null;
+}
+
+function sanitizeBudgetWarnRatio(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(MAX_BUDGET_WARN_RATIO, Math.max(MIN_BUDGET_WARN_RATIO, value));
+}
+
+function sanitizeUnpricedBudgetPolicy(
+  value: unknown,
+  fallback: UnpricedBudgetPolicy,
+): UnpricedBudgetPolicy {
+  if (value === 'allow_with_token_limit' || value === 'block_when_usd_cap_set') {
+    return value;
+  }
+  return fallback;
+}
+
+function sanitizeBudgetConfig(
+  raw: unknown,
+  fallback: CostBudgetConfig = DEFAULT_COST_BUDGET_CONFIG,
+): CostBudgetConfig {
+  if (!isPlainRecord(raw)) {
+    return { ...fallback };
+  }
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : fallback.enabled,
+    dailyLimitUsd: sanitizeBudgetUsdCap(raw.dailyLimitUsd, fallback.dailyLimitUsd),
+    perPageLimitUsd: sanitizeBudgetUsdCap(raw.perPageLimitUsd, fallback.perPageLimitUsd),
+    dailyLimitTokens: sanitizeBudgetTokensCap(raw.dailyLimitTokens, fallback.dailyLimitTokens),
+    perPageLimitTokens: sanitizeBudgetTokensCap(
+      raw.perPageLimitTokens,
+      fallback.perPageLimitTokens,
+    ),
+    warnRatio: sanitizeBudgetWarnRatio(raw.warnRatio, fallback.warnRatio),
+    hardBlockOnExceed:
+      typeof raw.hardBlockOnExceed === 'boolean'
+        ? raw.hardBlockOnExceed
+        : fallback.hardBlockOnExceed,
+    unpricedPolicy: sanitizeUnpricedBudgetPolicy(raw.unpricedPolicy, fallback.unpricedPolicy),
+  };
+}
+
 function applyLegacyMagpieMigration<T extends { id: string; name: string; baseUrl: string; model: string }>(
   provider: T,
 ): T {
@@ -461,6 +537,7 @@ function sanitizePublicSettings(raw: unknown): PublicSettings {
         ? raw.autoRestorePageTranslation
         : DEFAULT_PUBLIC_SETTINGS.autoRestorePageTranslation,
     customModelPricing: sanitizeCustomModelPricing(raw.customModelPricing),
+    budgetConfig: sanitizeBudgetConfig(raw.budgetConfig),
     settingsSyncVersion: sanitizeNonNegativeInt(
       raw.settingsSyncVersion,
       DEFAULT_PUBLIC_SETTINGS.settingsSyncVersion,
@@ -1038,6 +1115,17 @@ async function applyPublicSettingsPatch(
           origins: [...current.siteAutoAttach.origins],
         };
 
+  const nextBudgetConfig: CostBudgetConfig =
+    patch.budgetConfig !== undefined
+      ? sanitizeBudgetConfig(
+          {
+            ...current.budgetConfig,
+            ...(isPlainRecord(patch.budgetConfig) ? patch.budgetConfig : {}),
+          },
+          current.budgetConfig,
+        )
+      : sanitizeBudgetConfig(current.budgetConfig, DEFAULT_COST_BUDGET_CONFIG);
+
   const nextPublic: PublicSettings = {
     primaryProvider: primaryResolved.provider ?? nextPrimaryBase,
     fastTranslationProvider: fastResolved.provider,
@@ -1093,6 +1181,7 @@ async function applyPublicSettingsPatch(
       patch.customModelPricing !== undefined
         ? sanitizeCustomModelPricing(patch.customModelPricing)
         : { ...current.customModelPricing },
+    budgetConfig: nextBudgetConfig,
     settingsSyncVersion: current.settingsSyncVersion + 1,
     siteAutoAttach: nextSiteAutoAttach,
   };
@@ -1385,6 +1474,7 @@ async function assembleFullSettings(pub: PublicSettings): Promise<Settings> {
     floatingDockTopRatio: pub.floatingDockTopRatio,
     autoRestorePageTranslation: pub.autoRestorePageTranslation,
     customModelPricing: { ...pub.customModelPricing },
+    budgetConfig: { ...pub.budgetConfig },
   };
 }
 

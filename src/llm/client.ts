@@ -480,17 +480,27 @@ export function createLlmClient(config: ProviderConfig) {
 
   async function testConnection(
     signal?: AbortSignal,
-  ): Promise<{ ok: true; latencyMs: number; usage: TokenUsage }> {
+  ): Promise<{
+    ok: true;
+    latencyMs: number;
+    usage: TokenUsage;
+    usageBreakdown?: TokenUsageBreakdown;
+  }> {
     validateConfig(config);
     const start = Date.now();
-    const { usage } = await complete([{ role: 'user', content: 'Reply with OK.' }], {
+    const { usage, usageBreakdown } = await complete([{ role: 'user', content: 'Reply with OK.' }], {
       signal,
       temperature: 0,
       maxTokens: 16,
       timeoutMs: LLM_DIAGNOSTIC_TIMEOUT_MS,
       maxRetries: 0,
     });
-    return { ok: true, latencyMs: Date.now() - start, usage };
+    return {
+      ok: true,
+      latencyMs: Date.now() - start,
+      usage,
+      ...(usageBreakdown ? { usageBreakdown } : {}),
+    };
   }
 
   async function listModels(signal?: AbortSignal): Promise<ModelInfo[]> {

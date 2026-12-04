@@ -2,7 +2,7 @@ import type {
   RuntimeResponse,
   StreamEvent,
 } from '../../shared/types/messages';
-import type { ProviderConfig, Settings } from '../../shared/types/settings';
+import type { CostBudgetConfig, ProviderConfig, Settings } from '../../shared/types/settings';
 import type { UsageLogEntry, UsageRequestKind } from '../../shared/types/usage';
 import { normalizePageUrl } from '../../shared/utils/url';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
@@ -38,6 +38,16 @@ export interface StreamUsageMetaPatch {
   savedEstimatedTokens?: number;
 }
 
+export interface AdmitStreamBudgetParams {
+  config: CostBudgetConfig;
+  provider: Pick<ProviderConfig, 'type' | 'baseUrl' | 'model'>;
+  customPricing: Settings['customModelPricing'];
+  kind: UsageRequestKind;
+  pageUrl: string;
+  messages: Array<{ content: string }>;
+  requestedMaxTokens?: number;
+}
+
 export interface StreamSessionContext {
   readonly ctx: AuthorizedSenderContext;
   readonly sender?: chrome.runtime.MessageSender;
@@ -50,6 +60,10 @@ export interface StreamSessionContext {
   emitExternalCancelIfNeeded(usageInfo?: UsageSettledInfo): void;
   acquireStreamSlot(provider: ProviderConfig): boolean;
   resolveLiveProvider(slotName: 'primary' | 'fast'): Promise<ProviderConfig | null>;
+  admitBudget(
+    params: AdmitStreamBudgetParams,
+  ): Promise<{ attemptId: string; maxOutputTokens: number } | null>;
+  releaseUnsettledBudget(): Promise<void>;
   setUsageMeta(patch: StreamUsageMetaPatch): void;
   setSettledUsage(settled: { entry: UsageLogEntry; persisted: boolean }): UsageSettledInfo;
 }

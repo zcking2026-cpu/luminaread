@@ -1,6 +1,7 @@
 import type { ContentCommand } from '../shared/types/messages';
 import { reconcileActiveProfileMetaFromCommitted } from '../storage/page-state-repo';
 import { ensureSettingsInitialized, loadPublicSettings } from '../storage/settings-store';
+import { reconcileExpiredBudgetAttempts } from './budget-guard';
 import { defaultTaskManager } from './tasks/task-manager';
 import { ensureDnrReady, syncOriginStripRules } from './dnr';
 import {
@@ -60,6 +61,7 @@ function reconcileStartupState(): void {
     })
     .catch(() => {});
   void reconcileActiveProfileMetaFromCommitted().catch(() => {});
+  void reconcileExpiredBudgetAttempts().catch(() => {});
 }
 
 reconcileStartupState();

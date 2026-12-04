@@ -6,10 +6,16 @@ import { LLM_STREAM_TIMEOUT_MS } from '../shared/validation/limits';
 import { validateStreamRequest } from '../shared/validation/runtime-schemas';
 import { resolveRuntimeProviderConfig } from '../storage/settings-store';
 import type {
+  AdmitStreamBudgetParams,
   StreamSessionContext,
   StreamUsageMetaPatch,
   UsageSettledInfo,
 } from './services/page-scope';
+import {
+  admitBillableSend,
+  resolveTaskMaxOutputTokens,
+  settleBillableSend,
+} from './budget-guard';
 import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from './tasks/task-manager';
 import { classifySender, resolveAuthoritativePageUrl } from './trust';
 import { persistUsage, ZERO_API_USAGE } from './usage-accounting';
@@ -62,7 +68,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
   };
 
   const resolveStreamPageUrl = (payloadUrl?: string): string =>
-    resolveAuthoritativePageUrl(payloadUrl, sender, false);
+    resolveAuthoritativePageUrl(payloadUrl, sender, ctx.kind === 'content');
 
   const safePost = (event: StreamEvent) => {
     if (disconnected) return;
@@ -131,6 +137,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         activePageTitle: string;
         activeCacheHitCount: number;
         activeSavedEstimatedTokens: number;
+        activeAttemptId: string | null;
         settledUsage: { entry: UsageLogEntry; persisted: boolean } | null;
         mySlotRelease: (() => void) | null;
         terminalEmitted: boolean;
@@ -142,6 +149,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         activePageTitle: '',
         activeCacheHitCount: 0,
         activeSavedEstimatedTokens: 0,
+        activeAttemptId: null,
         settledUsage: null,
         mySlotRelease: null,
         terminalEmitted: false,
@@ -272,6 +280,56 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         return resolved.provider;
       };
 
+      const releaseUnsettledBudget = async (): Promise<void> => {
+        const attemptId = reqState.activeAttemptId;
+        if (!attemptId) return;
+        reqState.activeAttemptId = null;
+        await settleBillableSend({
+          attemptId,
+          actualTokens: 0,
+          actualCostUsd: 0,
+        }).catch(() => {});
+      };
+
+      const admitBudget = async (
+        params: AdmitStreamBudgetParams,
+      ): Promise<{ attemptId: string; maxOutputTokens: number } | null> => {
+        if (abortEarly()) return null;
+        await releaseUnsettledBudget();
+        const maxOutputTokens = resolveTaskMaxOutputTokens(
+          params.kind,
+          params.provider,
+          params.requestedMaxTokens,
+        );
+        const decision = await admitBillableSend({
+          ...params,
+          requestedMaxTokens: maxOutputTokens,
+        });
+        if (abortEarly()) {
+          if (decision.allowed) {
+            await settleBillableSend({
+              attemptId: decision.attemptId,
+              actualTokens: 0,
+              actualCostUsd: 0,
+            }).catch(() => {});
+          }
+          return null;
+        }
+        if (!decision.allowed) {
+          emitTerminal({
+            type: 'ERROR',
+            code: 'BUDGET_EXCEEDED',
+            error: decision.error,
+          });
+          return null;
+        }
+        reqState.activeAttemptId = decision.attemptId;
+        return {
+          attemptId: decision.attemptId,
+          maxOutputTokens,
+        };
+      };
+
       const setUsageMeta = (patch: StreamUsageMetaPatch): void => {
         if (patch.kind !== undefined) reqState.activeKind = patch.kind;
         if (patch.provider !== undefined) reqState.activeProvider = patch.provider;
@@ -289,6 +347,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         persisted: boolean;
       }): UsageSettledInfo => {
         reqState.settledUsage = settled;
+        reqState.activeAttemptId = null;
         return { usage: settled.entry, usagePersisted: settled.persisted };
       };
 
@@ -304,6 +363,8 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
         emitExternalCancelIfNeeded,
         acquireStreamSlot,
         resolveLiveProvider,
+        admitBudget,
+        releaseUnsettledBudget,
         setUsageMeta,
         setSettledUsage,
       };
@@ -313,9 +374,11 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
       } catch (err) {
         let errorUsage: UsageLogEntry | undefined = reqState.settledUsage?.entry;
         let errorUsagePersisted: boolean | undefined = reqState.settledUsage?.persisted;
+        const unsettledAttemptId = reqState.activeAttemptId;
 
         if (!reqState.settledUsage && reqState.activeProvider) {
           if (err instanceof LlmError && err.partialUsage) {
+            reqState.activeAttemptId = null;
             const persisted = await persistUsage({
               pageUrl: reqState.activePageUrl,
               pageTitle: reqState.activePageTitle,
@@ -327,11 +390,12 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
               cacheHitCount: reqState.activeCacheHitCount,
               savedEstimatedTokens: reqState.activeSavedEstimatedTokens,
               partialOrFailed: true,
+              ...(unsettledAttemptId ? { attemptId: unsettledAttemptId } : {}),
             });
             errorUsage = persisted.entry;
             errorUsagePersisted = persisted.persisted;
           } else if (reqState.activeCacheHitCount > 0) {
-            // Even if live inference failed pre-acceptance (e.g. 401/429), persist already-served cache hits
+            reqState.activeAttemptId = null;
             const persisted = await persistUsage({
               pageUrl: reqState.activePageUrl,
               pageTitle: reqState.activePageTitle,
@@ -342,10 +406,15 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
               cacheHitCount: reqState.activeCacheHitCount,
               savedEstimatedTokens: reqState.activeSavedEstimatedTokens,
               partialOrFailed: true,
+              ...(unsettledAttemptId ? { attemptId: unsettledAttemptId } : {}),
             });
             errorUsage = persisted.entry;
             errorUsagePersisted = persisted.persisted;
+          } else {
+            await releaseUnsettledBudget();
           }
+        } else {
+          await releaseUnsettledBudget();
         }
 
         if (
@@ -392,6 +461,7 @@ export function runPortSession(port: chrome.runtime.Port, handler: StreamPortHan
           }
           fn();
         }
+        await releaseUnsettledBudget();
       }
     })();
   });

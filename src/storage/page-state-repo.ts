@@ -2,7 +2,8 @@ import type { IDBPObjectStore } from 'idb';
 import type { PageTranslationMode } from '../shared/types/messages';
 import type {
   ProviderConfig,
-  Settings,
+  PublicProviderConfig,
+  PublicSettings,
   TranslationMarkupFormat,
   TranslationStyle,
 } from '../shared/types/settings';
@@ -18,7 +19,7 @@ import {
   type PageTranslationState,
   type StyleCacheBucket,
 } from './db';
-import { loadSettings, runSerializedProfileOp } from './settings-store';
+import { loadPublicSettings, runSerializedProfileOp } from './settings-store';
 import {
   MAX_CACHE_ENTRIES,
   makeCacheKey,
@@ -54,8 +55,8 @@ export interface CacheEpochSnapshot {
 }
 
 export interface ReconciledActiveProfile {
-  settings: Settings;
-  provider: ProviderConfig;
+  settings: PublicSettings;
+  provider: PublicProviderConfig;
   activeBaseFp: string;
   activeProfileFp: string;
   activeStyle: TranslationStyle;
@@ -279,7 +280,7 @@ async function enforceTranslationCacheCap(
  * monotonically. MUST be called while already holding `runSerializedProfileOp`.
  */
 export async function reconcileActiveProfileMetaLocked(): Promise<ReconciledActiveProfile> {
-  const settings = await loadSettings();
+  const settings = await loadPublicSettings();
   const provider = settings.fastTranslationProvider ?? settings.primaryProvider;
   const activeStyle = settings.translationStyle;
   const activeBaseFp = makeProviderFingerprint(provider);

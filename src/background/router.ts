@@ -114,6 +114,8 @@ export async function handleRuntimeMessage(
       case 'GET_PAGE_USAGE':
       case 'GET_USAGE_SUMMARY':
       case 'CLEAR_USAGE_LOGS':
+      case 'GET_BUDGET_STATUS':
+      case 'RESET_BUDGET_COUNTER':
         return await handleUsageMessage(message, scope);
 
       default: {

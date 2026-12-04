@@ -1,4 +1,5 @@
 import type { AdminSettingsView, PublicSettings } from '../../shared/types/settings';
+import { BudgetConfigSection } from './settings/BudgetConfigSection';
 import { PermissionsSecuritySection } from './settings/PermissionsSecuritySection';
 import { PricingSettingsSection } from './settings/PricingSettingsSection';
 import { ProviderConfigSection } from './settings/ProviderConfigSection';
@@ -106,6 +107,20 @@ export function SettingsView({ onSettingsChanged }: SettingsViewProps) {
         clearingUsage={sync.clearingUsage}
         usageNotice={sync.usageNotice}
         onClearUsageLogs={sync.handleClearUsageLogs}
+      />
+
+      <BudgetConfigSection
+        budgetConfig={sync.settings.budgetConfig}
+        budgetStatus={sync.budgetStatus}
+        primaryProvider={sync.settings.primaryProvider}
+        fastProvider={sync.fastDraft}
+        enableFastModel={sync.enableFastModel}
+        customModelPricing={sync.settings.customModelPricing}
+        savingBudget={sync.savingBudget}
+        resettingBudget={sync.resettingBudget}
+        budgetNotice={sync.budgetNotice}
+        onSaveBudgetConfig={sync.saveBudgetConfig}
+        onResetBudgetCounter={sync.resetBudgetCounter}
       />
     </div>
   );

@@ -6,8 +6,9 @@ import {
   estimateSavedParagraphTokens,
   resolveDetailedModelPrice,
 } from '../shared/utils/pricing';
-import { normalizePageUrl } from '../shared/utils/url';
+import { makeProviderFingerprint, normalizePageUrl } from '../shared/utils/url';
 import { recordUsageEvent } from '../storage/usage-repo';
+import { settleBillableSend } from './budget-guard';
 
 export const ZERO_API_USAGE: TokenUsage = {
   promptTokens: 0,
@@ -62,6 +63,11 @@ export async function persistUsage(params: {
   cacheHitCount?: number;
   savedEstimatedTokens?: number;
   partialOrFailed?: boolean;
+  attemptId?: string;
+  parentOperationId?: string;
+  taskId?: string;
+  isRetry?: boolean;
+  retryAttempt?: number;
 }): Promise<{ entry: UsageLogEntry; persisted: boolean }> {
   const price = resolveDetailedModelPrice(params.provider, params.customPricing);
   const promptTokens = Number.isFinite(params.usage.promptTokens)
@@ -90,6 +96,7 @@ export async function persistUsage(params: {
     completionTokens,
     totalTokens,
     usageSource: params.usage.source,
+    ...(params.usageBreakdown ? { usageBreakdown: params.usageBreakdown } : {}),
     estimatedCostUsd,
     pricingStatus: price.pricingStatus,
     cacheHitCount: Number.isFinite(params.cacheHitCount)
@@ -100,16 +107,36 @@ export async function persistUsage(params: {
       : 0,
     ...(params.partialOrFailed ? { partialOrFailed: true } : {}),
     ...(params.usage.unknownOutcome ? { unknownOutcome: true } : {}),
+    providerFingerprint: makeProviderFingerprint(params.provider),
+    ...(params.isRetry !== undefined ? { isRetry: params.isRetry } : {}),
+    ...(params.retryAttempt !== undefined ? { retryAttempt: params.retryAttempt } : {}),
+    ...(params.attemptId !== undefined ? { attemptId: params.attemptId } : {}),
+    ...(params.parentOperationId !== undefined
+      ? { parentOperationId: params.parentOperationId }
+      : {}),
+    ...(params.taskId !== undefined ? { taskId: params.taskId } : {}),
     createdAt: Date.now(),
   };
 
+  let result: { entry: UsageLogEntry; persisted: boolean };
   try {
     const saved = await recordUsageEvent(builtEntry);
-    return { entry: saved, persisted: true };
+    result = { entry: saved, persisted: true };
   } catch (err) {
     if (!isTestEnvironment()) {
       console.warn('[LuminaRead] Failed to persist usage event:', err);
     }
-    return { entry: builtEntry, persisted: false };
+    result = { entry: builtEntry, persisted: false };
   }
+
+  if (params.attemptId) {
+    await settleBillableSend({
+      attemptId: params.attemptId,
+      actualTokens: builtEntry.totalTokens,
+      actualCostUsd: builtEntry.estimatedCostUsd,
+      unknownOutcome: builtEntry.unknownOutcome,
+    }).catch(() => {});
+  }
+
+  return result;
 }

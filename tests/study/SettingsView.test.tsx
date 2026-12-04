@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { SettingsView } from '../../src/study/components/SettingsView';
 import {
+  DEFAULT_COST_BUDGET_CONFIG,
   DEFAULT_PUBLIC_SETTINGS,
   PUBLIC_SETTINGS_STORAGE_KEY,
   type AdminSettingsView,
@@ -11,7 +12,7 @@ import {
 } from '../../src/shared/types/settings';
 import type { PermissionStateSnapshot } from '../../src/shared/types/messages';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
-import type { GlobalUsageSummary } from '../../src/shared/types/usage';
+import type { BudgetStatusSnapshot, GlobalUsageSummary } from '../../src/shared/types/usage';
 
 function makeAdminSettings(overrides: Partial<AdminSettingsView> = {}): AdminSettingsView {
   return {
@@ -164,6 +165,9 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
             primaryProvider: nextPrimary,
             fastTranslationProvider: nextFast,
             siteAutoAttach: storedSettings.siteAutoAttach,
+            budgetConfig: req.patch.budgetConfig
+              ? { ...storedSettings.budgetConfig, ...req.patch.budgetConfig }
+              : storedSettings.budgetConfig,
           };
           return { ok: true, data: storedSettings };
         }
@@ -1506,6 +1510,247 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
         cacheCreationPerMillionUsd: 0.2,
         reasoningPerMillionUsd: 1.5,
       });
+    });
+  });
+
+  it('saves budgetConfig via SAVE_SETTINGS patch, validates bounds, and refreshes budgetStatus', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    let currentBudgetStatus: BudgetStatusSnapshot = {
+      config: { ...DEFAULT_COST_BUDGET_CONFIG },
+      dayKey: '2026-12-04',
+      resetEpoch: 1,
+      dailySpentUsd: 0.42,
+      dailySpentTokens: 12000,
+      dailyReservedUsd: 0.05,
+      dailyReservedTokens: 1500,
+      pageUrl: '',
+      pageSpentUsd: 0,
+      pageSpentTokens: 0,
+      pageReservedUsd: 0,
+      pageReservedTokens: 0,
+      activeReservationCount: 1,
+      warningReasons: [],
+      exceededReasons: [],
+      unpricedUsdCapNotice: false,
+    };
+
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'GET_BUDGET_STATUS') {
+        return { ok: true, data: currentBudgetStatus };
+      }
+      if (req.type === 'SAVE_SETTINGS' && req.patch?.budgetConfig) {
+        currentBudgetStatus = {
+          ...currentBudgetStatus,
+          config: { ...currentBudgetStatus.config, ...req.patch.budgetConfig },
+        };
+      }
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByText('费用与 Token 预算护栏')).toBeInTheDocument();
+      expect(screen.getByText('$0.42')).toBeInTheDocument();
+      expect(screen.getByText('12k tok')).toBeInTheDocument();
+    });
+
+    // Reject out-of-range warnRatio before sending SAVE_SETTINGS
+    const warnRatioInput = screen.getByLabelText(/预警比例/);
+    fireEvent.change(warnRatioInput, { target: { value: '1.5' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存预算设置' }));
+    expect(screen.getByText(/预警比例必须为 0\.1 至 0\.99/)).toBeInTheDocument();
+    expect(sendMessageMock).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'SAVE_SETTINGS' }),
+    );
+
+    // Fill valid budget config values (leave perPageLimitUsd blank -> null)
+    fireEvent.click(screen.getByLabelText('启用预算护栏'));
+    fireEvent.click(screen.getByLabelText(/超限时硬拦截新请求/));
+    fireEvent.change(screen.getByLabelText('每日费用上限 (USD)'), { target: { value: '3.5' } });
+    fireEvent.change(screen.getByLabelText('单页费用上限 (USD)'), { target: { value: '' } });
+    fireEvent.change(screen.getByLabelText('每日 Token 上限'), { target: { value: '500000' } });
+    fireEvent.change(screen.getByLabelText('单页 Token 上限'), { target: { value: '50000' } });
+    fireEvent.change(warnRatioInput, { target: { value: '0.85' } });
+    fireEvent.change(screen.getByLabelText('未定价模型策略'), {
+      target: { value: 'block_when_usd_cap_set' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '保存预算设置' }));
+
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'SAVE_SETTINGS',
+        patch: {
+          budgetConfig: {
+            enabled: true,
+            dailyLimitUsd: 3.5,
+            perPageLimitUsd: null,
+            dailyLimitTokens: 500000,
+            perPageLimitTokens: 50000,
+            warnRatio: 0.85,
+            hardBlockOnExceed: true,
+            unpricedPolicy: 'block_when_usd_cap_set',
+          },
+        },
+      });
+      expect(screen.getByText('预算护栏配置已保存。')).toBeInTheDocument();
+      expect(screen.getByText(/上限 \$3\.50/)).toBeInTheDocument();
+    });
+  });
+
+  it('shows honest F-002 unpriced model USD cap notice for allow_with_token_limit and updates wording for block_when_usd_cap_set', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    const unpricedRemoteProvider: PublicProviderConfig = {
+      ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+      id: 'custom-openai',
+      name: '自定义中转',
+      type: 'openai-compatible',
+      baseUrl: 'https://relay.example.com/v1',
+      model: 'custom-unpriced-model-v9',
+      stripOriginHeader: false,
+    };
+
+    const stored = makeAdminSettings({
+      primaryProvider: unpricedRemoteProvider,
+      budgetConfig: {
+        ...DEFAULT_COST_BUDGET_CONFIG,
+        enabled: true,
+        hardBlockOnExceed: true,
+        dailyLimitUsd: 2,
+        unpricedPolicy: 'allow_with_token_limit',
+      },
+    });
+
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: stored };
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          '当前存在未配置单价的模型：未定价模型仅受 Token 上限硬拦截，USD 硬上限需先在上方配置自定义单价后才会生效。',
+        ),
+      ).toBeInTheDocument();
+    });
+
+    // Switch policy to block_when_usd_cap_set -> notice text updates honestly
+    fireEvent.change(screen.getByLabelText('未定价模型策略'), {
+      target: { value: 'block_when_usd_cap_set' },
+    });
+
+    expect(
+      screen.getByText('当前未定价模型将被 USD 上限策略直接拦截，请先在上方配置自定义单价。'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/未定价模型仅受 Token 上限硬拦截/),
+    ).not.toBeInTheDocument();
+
+    // Clearing USD caps hides the USD-specific unpriced warning
+    fireEvent.change(screen.getByLabelText('每日费用上限 (USD)'), { target: { value: '' } });
+    expect(
+      screen.queryByText(/当前未定价模型将被 USD 上限策略直接拦截/),
+    ).not.toBeInTheDocument();
+
+    // Priced primary + unpriced fast model with perPageLimitUsd also triggers honest F-002 notice
+    fireEvent.change(screen.getByLabelText(/模型服务预设/), { target: { value: 'openai' } });
+    fireEvent.change(screen.getByLabelText('单页费用上限 (USD)'), { target: { value: '0.5' } });
+    expect(
+      screen.queryByText(/当前未定价模型将被 USD 上限策略直接拦截/),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText(/单独配置“整页双语翻译”轻量快模型/));
+    fireEvent.change(screen.getByLabelText('翻译接口地址'), {
+      target: { value: 'https://relay.example.com/v1' },
+    });
+    fireEvent.change(screen.getByLabelText('翻译模型名称'), {
+      target: { value: 'unpriced-fast-v1' },
+    });
+    expect(
+      screen.getByText('当前未定价模型将被 USD 上限策略直接拦截，请先在上方配置自定义单价。'),
+    ).toBeInTheDocument();
+  });
+
+  it('dispatches RESET_BUDGET_COUNTER with scope all and keeps hard budget counters separate from CLEAR_USAGE_LOGS', async () => {
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    let snapshot: BudgetStatusSnapshot = {
+      config: {
+        ...DEFAULT_COST_BUDGET_CONFIG,
+        enabled: true,
+        dailyLimitUsd: 5,
+        hardBlockOnExceed: true,
+      },
+      dayKey: '2026-12-04',
+      resetEpoch: 2,
+      dailySpentUsd: 1.75,
+      dailySpentTokens: 42000,
+      dailyReservedUsd: 0.1,
+      dailyReservedTokens: 2000,
+      pageUrl: '',
+      pageSpentUsd: 0,
+      pageSpentTokens: 0,
+      pageReservedUsd: 0,
+      pageReservedTokens: 0,
+      activeReservationCount: 1,
+      warningReasons: [],
+      exceededReasons: [],
+      unpricedUsdCapNotice: false,
+    };
+
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'GET_BUDGET_STATUS') {
+        return { ok: true, data: snapshot };
+      }
+      if (req.type === 'RESET_BUDGET_COUNTER') {
+        snapshot = {
+          ...snapshot,
+          resetEpoch: snapshot.resetEpoch + 1,
+          dailySpentUsd: 0,
+          dailySpentTokens: 0,
+          dailyReservedUsd: 0,
+          dailyReservedTokens: 0,
+          activeReservationCount: 0,
+        };
+        return { ok: true, data: snapshot };
+      }
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByText('$1.75')).toBeInTheDocument();
+      expect(screen.getByText('42k tok')).toBeInTheDocument();
+      expect(screen.getByText(/轮次 #2/)).toBeInTheDocument();
+    });
+
+    // Clearing display usage logs does NOT reset hard budget counters and refreshes GET_BUDGET_STATUS
+    const getStatusCountBefore = sendMessageMock.mock.calls.filter(
+      (c) => c[0]?.type === 'GET_BUDGET_STATUS',
+    ).length;
+    fireEvent.click(screen.getByRole('button', { name: '清空统计记录' }));
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({ type: 'CLEAR_USAGE_LOGS' });
+      const getStatusCountAfter = sendMessageMock.mock.calls.filter(
+        (c) => c[0]?.type === 'GET_BUDGET_STATUS',
+      ).length;
+      expect(getStatusCountAfter).toBeGreaterThan(getStatusCountBefore);
+      expect(screen.getByText('$1.75')).toBeInTheDocument();
+    });
+
+    // Clicking 重置预算计数 dispatches RESET_BUDGET_COUNTER { scope: 'all' } and resets counters
+    fireEvent.click(screen.getByRole('button', { name: '重置预算计数' }));
+    await waitFor(() => {
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'RESET_BUDGET_COUNTER',
+        scope: 'all',
+      });
+      expect(screen.getByText(/已重置预算计数/)).toBeInTheDocument();
+      expect(screen.getByText(/轮次 #3/)).toBeInTheDocument();
+      expect(screen.queryByText('$1.75')).not.toBeInTheDocument();
     });
   });
 });

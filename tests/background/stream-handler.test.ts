@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
-import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
+import { resetSettingsStoreForTest, saveSettings } from '../../src/storage/settings-store';
 import { attachStreamPort } from '../../src/background/stream-handler';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
 import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
@@ -2567,21 +2567,204 @@ describe('background stream-handler', () => {
         expect(imitOkPort.posted.some((e) => e.type === 'DONE')).toBe(true);
       });
       const imitOkDone = imitOkPort.posted.find((e) => e.type === 'DONE');
-      expect(imitOkDone).toMatchObject({
-        type: 'DONE',
-        payload: {
-          fullProse: '温和点评：句式稳健。',
-          imitationPersisted: true,
-          persistedImitation: {
-            draft: 'What makes prose clear is restraint.',
-            feedback: '温和点评：句式稳健。',
+      if (imitOkDone?.type === 'DONE') {
+        expect(imitOkDone).toMatchObject({
+          type: 'DONE',
+          payload: {
+            fullProse: '温和点评：句式稳健。',
+            imitationPersisted: true,
+            persistedImitation: {
+              draft: 'What makes prose clear is restraint.',
+              feedback: '温和点评：句式稳健。',
+            },
           },
-        },
-      });
+        });
+      }
     } finally {
       puzzleSaveSpy.mockRestore();
       imitationSaveSpy.mockRestore();
       createClientSpy.mockRestore();
     }
+  });
+
+  it('enforces FOLLOW_UP excerptManifest strict tab binding, marks QUICK_TRANSLATE/FOLLOW_UP truncation partialOrFailed, and blocks streams on BUDGET_EXCEEDED', async () => {
+    const pageUrl = 'https://example.com/article-one';
+    const otherUrl = 'https://example.com/article-two';
+    await recordActiveDocument(1, { documentId: 'doc-stream-1', url: pageUrl });
+    const contentSender = makeContentSender(pageUrl, 1, 'doc-stream-1');
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1) FOLLOW_UP with excerptManifest & mismatched expectedPageUrl fails PAGE_MISMATCH before any LLM call
+    const mismatchPort = createMockPort(contentSender);
+    attachStreamPort(mismatchPort.port);
+    mismatchPort.emitMessage({
+      kind: 'FOLLOW_UP',
+      mode: 'free',
+      targetText: 'restraint',
+      paragraph: 'Context',
+      sourceTitle: 'Article One',
+      sourceUrl: pageUrl,
+      expectedPageUrl: otherUrl,
+      excerptManifest: [{ excerptId: 'ex-1', blockId: 'blk-1', text: 'Excerpt text', sourceRevision: 1 }],
+      history: [],
+      question: 'Summarize this excerpt',
+    });
+    await vi.waitFor(() => {
+      expect(mismatchPort.posted.some((e) => e.type === 'ERROR')).toBe(true);
+    });
+    expect(mismatchPort.posted[0]).toMatchObject({ type: 'ERROR', code: 'PAGE_MISMATCH' });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2) Truncated QUICK_TRANSLATE & FOLLOW_UP (finish_reason: 'length') record partialOrFailed: true
+    const encoder = new TextEncoder();
+    const makeTruncatedStream = (content: string) =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'length' }] })}\n\n`,
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [],
+                usage: { prompt_tokens: 15, completion_tokens: 10, total_tokens: 25 },
+              })}\n\n`,
+            ),
+          );
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(makeTruncatedStream('截断快速译文'), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(makeTruncatedStream('截断追问回答'), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+
+    const quickTruncPort = createMockPort(contentSender);
+    attachStreamPort(quickTruncPort.port);
+    quickTruncPort.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'Hello',
+      paragraph: 'Hello world',
+      sourceTitle: 'Article One',
+      sourceUrl: pageUrl,
+    });
+    await vi.waitFor(() => {
+      expect(quickTruncPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+    const quickDone = quickTruncPort.posted.find((e) => e.type === 'DONE');
+    expect(quickDone?.type === 'DONE' && quickDone.payload.usage?.partialOrFailed).toBe(true);
+
+    const fupTruncPort = createMockPort(contentSender);
+    attachStreamPort(fupTruncPort.port);
+    fupTruncPort.emitMessage({
+      kind: 'FOLLOW_UP',
+      mode: 'free',
+      targetText: 'restraint',
+      paragraph: 'Context',
+      sourceTitle: 'Article One',
+      sourceUrl: pageUrl,
+      expectedPageUrl: pageUrl,
+      excerptManifest: [{ excerptId: 'ex-1', blockId: 'blk-1', text: 'Excerpt text', sourceRevision: 1 }],
+      history: [],
+      question: 'Explain?',
+    });
+    await vi.waitFor(() => {
+      expect(fupTruncPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+    const fupDone = fupTruncPort.posted.find((e) => e.type === 'DONE');
+    expect(fupDone?.type === 'DONE' && fupDone.payload.usage?.partialOrFailed).toBe(true);
+
+    // 3) Budget guard blocks live stream ports with BUDGET_EXCEEDED while 100% cacheOnly still succeeds with 0 LLM calls
+    const storageBacking: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: storageBacking[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(storageBacking, obj);
+          }),
+          remove: vi.fn(async (key: string) => {
+            delete storageBacking[key];
+          }),
+        },
+      },
+    });
+    await resetSettingsStoreForTest();
+    await saveSettings({
+      budgetConfig: {
+        enabled: true,
+        dailyLimitTokens: 10,
+        hardBlockOnExceed: true,
+      },
+    });
+
+    fetchMock.mockClear();
+    const blockedStreamPort = createMockPort();
+    attachStreamPort(blockedStreamPort.port);
+    blockedStreamPort.emitMessage({
+      kind: 'QUICK_TRANSLATE',
+      text: 'Hello',
+      paragraph: 'Hello world',
+      sourceTitle: 'Budget Block',
+      sourceUrl: pageUrl,
+    });
+    await vi.waitFor(() => {
+      expect(blockedStreamPort.posted.some((e) => e.type === 'ERROR')).toBe(true);
+    });
+    expect(blockedStreamPort.posted[0]).toMatchObject({
+      type: 'ERROR',
+      code: 'BUDGET_EXCEEDED',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Seed cache for cacheOnly=true and confirm 0-LLM restore bypasses budget block
+    const snap = await getCacheEpochSnapshot(pageUrl);
+    await commitBatchTranslationsAtomic({
+      pageUrl,
+      pageTitle: 'Article One',
+      provider: DEFAULT_SETTINGS.primaryProvider,
+      hitKeys: [],
+      newEntries: [{ sourceText: 'Cached paragraph', translation: '已缓存译文' }],
+      bypassCache: false,
+      startGlobalClearVersion: snap.startGlobalClearVersion,
+      startNextEpoch: snap.startNextEpoch,
+      startPageEpoch: snap.startPageEpoch,
+    });
+    const cacheOnlyPort = createMockPort();
+    attachStreamPort(cacheOnlyPort.port);
+    cacheOnlyPort.emitMessage({
+      kind: 'TRANSLATE_BATCH',
+      texts: ['Cached paragraph'],
+      pageTitle: 'Article One',
+      pageUrl,
+      cacheOnly: true,
+    });
+    await vi.waitFor(() => {
+      expect(cacheOnlyPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+    });
+    const cacheOnlyDone = cacheOnlyPort.posted.find((e) => e.type === 'DONE');
+    expect(cacheOnlyDone?.type === 'DONE' && cacheOnlyDone.payload.translations).toEqual([
+      '已缓存译文',
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

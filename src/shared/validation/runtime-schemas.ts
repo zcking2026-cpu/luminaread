@@ -16,6 +16,7 @@ import {
   type WordSenseLearningPayload,
 } from '../types/learning';
 import type {
+  ArticleExcerptManifestItem,
   ImportNotebookResult,
   PageTranslationMode,
   RuntimeRequest,
@@ -36,16 +37,20 @@ import type {
   WordSense,
 } from '../types/models';
 import type { PuzzleOption, PuzzleType, SentencePuzzle } from '../types/puzzle';
-import type {
-  ApiKeyAction,
-  BilingualStyle,
-  ProviderConfig,
-  ProviderType,
-  PublicProviderPatch,
-  PublicSettingsPatch,
-  SiteAutoAttachSettings,
-  ThemePreference,
-  TranslationStyle,
+import {
+  MAX_BUDGET_WARN_RATIO,
+  MIN_BUDGET_WARN_RATIO,
+  type ApiKeyAction,
+  type BilingualStyle,
+  type CostBudgetConfig,
+  type ProviderConfig,
+  type ProviderType,
+  type PublicProviderPatch,
+  type PublicSettingsPatch,
+  type SiteAutoAttachSettings,
+  type ThemePreference,
+  type TranslationStyle,
+  type UnpricedBudgetPolicy,
 } from '../types/settings';
 import { MASTERY_MAX } from '../utils/mastery';
 import type { ModelPrice } from '../types/pricing';
@@ -54,9 +59,16 @@ import {
   MAX_BATCH_ITEM_CHARS,
   MAX_BATCH_TEXTS,
   MAX_BATCH_TOTAL_CHARS,
+  MAX_BUDGET_LIMIT_TOKENS,
+  MAX_BUDGET_LIMIT_USD,
   MAX_CACHE_LOOKUP_ITEM_CHARS,
   MAX_CONTEXT_BEFORE_CHARS,
   MAX_CUSTOM_MODEL_PRICING,
+  MAX_EXCERPT_BLOCK_ID_CHARS,
+  MAX_EXCERPT_ID_CHARS,
+  MAX_EXCERPT_ITEM_CHARS,
+  MAX_EXCERPT_MANIFEST_ITEMS,
+  MAX_EXCERPT_MANIFEST_TOTAL_CHARS,
   MAX_EXPORT_BUNDLE_BYTES,
   MAX_FOLLOWUP_HISTORY_TURNS,
   MAX_FOLLOWUP_TURN_CHARS,
@@ -162,6 +174,11 @@ const STUDY_HASHES: readonly ('puzzle' | 'notebook' | 'settings')[] = [
 const PROVIDER_SLOTS: readonly ('primary' | 'fast')[] = ['primary', 'fast'];
 const FOLLOWUP_MODES: readonly ('word' | 'sentence' | 'free')[] = ['word', 'sentence', 'free'];
 const PUZZLE_TYPES: readonly PuzzleType[] = ['structure', 'nuance', 'pivot'];
+const UNPRICED_BUDGET_POLICIES: readonly UnpricedBudgetPolicy[] = [
+  'allow_with_token_limit',
+  'block_when_usd_cap_set',
+];
+const RESET_BUDGET_SCOPES: readonly ('all' | 'day' | 'page')[] = ['all', 'day', 'page'];
 
 function ok<T>(value: T): ValidationResult<T> {
   return { ok: true, value };
@@ -1193,6 +1210,151 @@ function validateCustomModelPricing(
   return ok(out);
 }
 
+function validateBudgetConfigPatch(
+  raw: unknown,
+  field: string,
+): ValidationResult<Partial<CostBudgetConfig>> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const out: Partial<CostBudgetConfig> = {};
+
+  const enabled = validateOptionalBoolean(raw.enabled, `${field}.enabled`);
+  if (!enabled.ok) return enabled;
+  if (enabled.value !== undefined) out.enabled = enabled.value;
+
+  const validateNullableCap = (
+    val: unknown,
+    subField: string,
+    opts: { integer?: boolean; max: number },
+  ): ValidationResult<number | null | undefined> => {
+    if (val === undefined) return ok(undefined);
+    if (val === null) return ok(null);
+    return validateFiniteNumber(val, subField, {
+      integer: opts.integer,
+      min: 0,
+      max: opts.max,
+    });
+  };
+
+  const dailyLimitUsd = validateNullableCap(raw.dailyLimitUsd, `${field}.dailyLimitUsd`, {
+    max: MAX_BUDGET_LIMIT_USD,
+  });
+  if (!dailyLimitUsd.ok) return dailyLimitUsd;
+  if (dailyLimitUsd.value !== undefined) out.dailyLimitUsd = dailyLimitUsd.value;
+
+  const perPageLimitUsd = validateNullableCap(raw.perPageLimitUsd, `${field}.perPageLimitUsd`, {
+    max: MAX_BUDGET_LIMIT_USD,
+  });
+  if (!perPageLimitUsd.ok) return perPageLimitUsd;
+  if (perPageLimitUsd.value !== undefined) out.perPageLimitUsd = perPageLimitUsd.value;
+
+  const dailyLimitTokens = validateNullableCap(raw.dailyLimitTokens, `${field}.dailyLimitTokens`, {
+    integer: true,
+    max: MAX_BUDGET_LIMIT_TOKENS,
+  });
+  if (!dailyLimitTokens.ok) return dailyLimitTokens;
+  if (dailyLimitTokens.value !== undefined) out.dailyLimitTokens = dailyLimitTokens.value;
+
+  const perPageLimitTokens = validateNullableCap(
+    raw.perPageLimitTokens,
+    `${field}.perPageLimitTokens`,
+    {
+      integer: true,
+      max: MAX_BUDGET_LIMIT_TOKENS,
+    },
+  );
+  if (!perPageLimitTokens.ok) return perPageLimitTokens;
+  if (perPageLimitTokens.value !== undefined) out.perPageLimitTokens = perPageLimitTokens.value;
+
+  const warnRatio = validateOptionalFiniteNumber(raw.warnRatio, `${field}.warnRatio`, {
+    min: MIN_BUDGET_WARN_RATIO,
+    max: MAX_BUDGET_WARN_RATIO,
+  });
+  if (!warnRatio.ok) return warnRatio;
+  if (warnRatio.value !== undefined) out.warnRatio = warnRatio.value;
+
+  const hardBlockOnExceed = validateOptionalBoolean(
+    raw.hardBlockOnExceed,
+    `${field}.hardBlockOnExceed`,
+  );
+  if (!hardBlockOnExceed.ok) return hardBlockOnExceed;
+  if (hardBlockOnExceed.value !== undefined) out.hardBlockOnExceed = hardBlockOnExceed.value;
+
+  const unpricedPolicy = validateOptionalEnum(
+    raw.unpricedPolicy,
+    `${field}.unpricedPolicy`,
+    UNPRICED_BUDGET_POLICIES,
+  );
+  if (!unpricedPolicy.ok) return unpricedPolicy;
+  if (unpricedPolicy.value !== undefined) out.unpricedPolicy = unpricedPolicy.value;
+
+  return ok(out);
+}
+
+function validateExcerptManifest(
+  raw: unknown,
+  field: string,
+): ValidationResult<ArticleExcerptManifestItem[]> {
+  if (!Array.isArray(raw)) {
+    return failInvalid(`字段 ${field} 必须是数组。`);
+  }
+  if (raw.length > MAX_EXCERPT_MANIFEST_ITEMS) {
+    return failTooLarge(`字段 ${field} 项数超过上限（${MAX_EXCERPT_MANIFEST_ITEMS}）。`);
+  }
+  const out: ArticleExcerptManifestItem[] = [];
+  const seenIds = new Set<string>();
+  let totalChars = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    const itemField = `${field}[${i}]`;
+    if (!isPlainObject(item)) {
+      return failInvalid(`字段 ${itemField} 必须是对象。`);
+    }
+    const excerptId = validateString(item.excerptId, `${itemField}.excerptId`, {
+      maxLen: MAX_EXCERPT_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!excerptId.ok) return excerptId;
+    if (seenIds.has(excerptId.value)) {
+      return failInvalid(`字段 ${field} 包含重复的 excerptId：${excerptId.value}`);
+    }
+    seenIds.add(excerptId.value);
+
+    const blockId = validateString(item.blockId, `${itemField}.blockId`, {
+      maxLen: MAX_EXCERPT_BLOCK_ID_CHARS,
+      nonEmpty: true,
+    });
+    if (!blockId.ok) return blockId;
+
+    const text = validateString(item.text, `${itemField}.text`, {
+      maxLen: MAX_EXCERPT_ITEM_CHARS,
+      nonEmpty: true,
+    });
+    if (!text.ok) return text;
+    totalChars += text.value.length;
+    if (totalChars > MAX_EXCERPT_MANIFEST_TOTAL_CHARS) {
+      return failTooLarge(
+        `字段 ${field} 总字符数超过上限（${MAX_EXCERPT_MANIFEST_TOTAL_CHARS} 字符）。`,
+      );
+    }
+
+    const sourceRevision = validateFiniteNumber(item.sourceRevision, `${itemField}.sourceRevision`, {
+      integer: true,
+      min: 0,
+    });
+    if (!sourceRevision.ok) return sourceRevision;
+
+    out.push({
+      excerptId: excerptId.value,
+      blockId: blockId.value,
+      text: text.value,
+      sourceRevision: sourceRevision.value,
+    });
+  }
+  return ok(out);
+}
+
 function validateSiteAutoAttachPatch(
   raw: unknown,
   field: string,
@@ -1385,6 +1547,12 @@ function validateSettingsPatch(raw: unknown): ValidationResult<PublicSettingsPat
     const attach = validateSiteAutoAttachPatch(raw.siteAutoAttach, 'patch.siteAutoAttach');
     if (!attach.ok) return attach;
     out.siteAutoAttach = attach.value;
+  }
+
+  if (raw.budgetConfig !== undefined) {
+    const budget = validateBudgetConfigPatch(raw.budgetConfig, 'patch.budgetConfig');
+    if (!budget.ok) return budget;
+    out.budgetConfig = budget.value;
   }
 
   return ok(out);
@@ -2211,6 +2379,33 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       });
     }
 
+    case 'GET_BUDGET_STATUS': {
+      const pageUrl = validateOptionalString(raw.pageUrl, 'pageUrl', { maxLen: MAX_URL_CHARS });
+      if (!pageUrl.ok) return pageUrl;
+      const targetTabId = validateOptionalFiniteNumber(raw.targetTabId, 'targetTabId', {
+        integer: true,
+        min: 0,
+      });
+      if (!targetTabId.ok) return targetTabId;
+      return ok({
+        type: 'GET_BUDGET_STATUS',
+        ...(pageUrl.value !== undefined ? { pageUrl: pageUrl.value } : {}),
+        ...(targetTabId.value !== undefined ? { targetTabId: targetTabId.value } : {}),
+      });
+    }
+
+    case 'RESET_BUDGET_COUNTER': {
+      const scope = validateOptionalEnum(raw.scope, 'scope', RESET_BUDGET_SCOPES);
+      if (!scope.ok) return scope;
+      const pageUrl = validateOptionalString(raw.pageUrl, 'pageUrl', { maxLen: MAX_URL_CHARS });
+      if (!pageUrl.ok) return pageUrl;
+      return ok({
+        type: 'RESET_BUDGET_COUNTER',
+        ...(scope.value !== undefined ? { scope: scope.value } : {}),
+        ...(pageUrl.value !== undefined ? { pageUrl: pageUrl.value } : {}),
+      });
+    }
+
     case 'SET_DOCK_DOMAIN_HIDDEN': {
       const domain = validateString(raw.domain, 'domain', { maxLen: MAX_DOMAIN_CHARS });
       if (!domain.ok) return domain;
@@ -2393,6 +2588,22 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         maxLen: MAX_URL_CHARS,
       });
       if (!sourceUrl.ok) return sourceUrl;
+      const expectedPageUrl = validateOptionalString(raw.expectedPageUrl, 'expectedPageUrl', {
+        maxLen: MAX_URL_CHARS,
+      });
+      if (!expectedPageUrl.ok) return expectedPageUrl;
+      const articleNavigationGeneration = validateOptionalFiniteNumber(
+        raw.articleNavigationGeneration,
+        'articleNavigationGeneration',
+        { integer: true, min: 0 },
+      );
+      if (!articleNavigationGeneration.ok) return articleNavigationGeneration;
+      let excerptManifest: ArticleExcerptManifestItem[] | undefined;
+      if (raw.excerptManifest !== undefined) {
+        const manifestRes = validateExcerptManifest(raw.excerptManifest, 'excerptManifest');
+        if (!manifestRes.ok) return manifestRes;
+        excerptManifest = manifestRes.value;
+      }
       const history = validateFollowUpMessages(raw.history, 'history', {
         maxTurns: MAX_FOLLOWUP_HISTORY_TURNS,
         maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
@@ -2429,6 +2640,11 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         paragraph: paragraph.value,
         sourceTitle: sourceTitle.value,
         ...(sourceUrl.value !== undefined ? { sourceUrl: sourceUrl.value } : {}),
+        ...(expectedPageUrl.value !== undefined ? { expectedPageUrl: expectedPageUrl.value } : {}),
+        ...(articleNavigationGeneration.value !== undefined
+          ? { articleNavigationGeneration: articleNavigationGeneration.value }
+          : {}),
+        ...(excerptManifest !== undefined ? { excerptManifest } : {}),
         history: history.value,
         question: question.value,
         ...(savedWordId.value !== undefined ? { savedWordId: savedWordId.value } : {}),

@@ -14,7 +14,8 @@ import {
 import type { PageTranslationMode } from '../shared/types/messages';
 import type { ReviewLog, SentenceEntry, WordEntry } from '../shared/types/models';
 import type { TranslationMarkupFormat, TranslationStyle } from '../shared/types/settings';
-import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
+import type { PricingStatus } from '../shared/types/pricing';
+import type { UsageKindTotals, UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
 import { normalizePageUrl } from '../shared/utils/url';
 
 export type { UsageLogEntry, UsageRequestKind };
@@ -71,7 +72,7 @@ export interface PageTranslationState {
 
 export interface UsageRollupRecord {
   key: string;
-  scope: 'global' | 'page';
+  scope: 'global' | 'page' | 'budget_day' | 'budget_page' | 'budget_attempt' | 'budget_meta';
   pageUrl: string;
   pageTitle: string;
   promptTokens: number;
@@ -87,6 +88,22 @@ export interface UsageRollupRecord {
   requestCount: number;
   cacheHitCount: number;
   savedEstimatedTokens: number;
+  failedRequestCount?: number;
+  failedEstimatedCostUsd?: number;
+  retryRequestCount?: number;
+  retryEstimatedCostUsd?: number;
+  byKindTotals?: Partial<Record<UsageRequestKind, UsageKindTotals>>;
+  budgetDayKey?: string;
+  budgetResetEpoch?: number;
+  budgetAttemptId?: string;
+  budgetKind?: UsageRequestKind;
+  budgetReservedTokens?: number;
+  budgetReservedUsd?: number;
+  budgetCreatedAt?: number;
+  budgetExpiresAt?: number;
+  budgetSettled?: boolean;
+  budgetPricingStatus?: PricingStatus;
+  budgetPageUrl?: string;
   lastModel: string;
   lastUpdatedAt: number;
 }

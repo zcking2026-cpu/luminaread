@@ -313,6 +313,7 @@ export function ContentApp(props: ContentAppProps) {
             void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash: 'settings' });
           }}
           isPageStillCurrent={nav.isPageStillCurrent}
+          getNavigationGeneration={() => nav.pageGenerationRef.current}
           openStream={(req, callbacks) => {
             if (nav.syncPageUrlIfChanged()) {
               return { abort() {} };

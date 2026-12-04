@@ -4,11 +4,14 @@ import {
   clearUsageLogs,
   createEmptyPageUsageSummary,
   derivePageUsageSummary,
+  getBudgetStatusSnapshot,
   getGlobalUsageSummary,
   getPageUsageSummary,
   MAX_CACHE_ONLY_PAGE_ROLLUPS,
   MAX_USAGE_LOG_ENTRIES,
   recordUsageEvent,
+  reserveBudgetAttempt,
+  settleBudgetAttempt,
 } from '../../src/storage/usage-repo';
 
 describe('usage-repo durable rollups and bounded logs', () => {
@@ -236,4 +239,134 @@ describe('usage-repo durable rollups and bounded logs', () => {
     expect(cacheOnlyPages).toHaveLength(MAX_CACHE_ONLY_PAGE_ROLLUPS);
     expect(allRollups.some((r) => r.pageUrl === paidUrl)).toBe(true);
   }, 30000);
+
+  it('tracks extended ledger totals (failed, retry, byKindTotals, breakdown/meta fields) and preserves budget records across clearUsageLogs()', async () => {
+    const pageUrl = 'https://ledger.example.com/article';
+
+    const e1 = await recordUsageEvent({
+      pageUrl,
+      pageTitle: 'Ledger Article',
+      model: 'gpt-4o-mini',
+      kind: 'TRANSLATE_BATCH',
+      promptTokens: 400,
+      completionTokens: 200,
+      totalTokens: 600,
+      usageSource: 'api',
+      usageBreakdown: { cachedInputTokens: 100 },
+      estimatedCostUsd: 0.002,
+      pricingStatus: 'priced',
+      cacheHitCount: 1,
+      savedEstimatedTokens: 50,
+      providerFingerprint: 'openai-compatible|https://api.openai.com/v1|gpt-4o-mini',
+      attemptId: 'att-1',
+      parentOperationId: 'op-1',
+      taskId: 'task-1',
+      createdAt: 1000,
+    });
+    expect(e1.usageBreakdown).toEqual({ cachedInputTokens: 100 });
+    expect(e1.providerFingerprint).toBe('openai-compatible|https://api.openai.com/v1|gpt-4o-mini');
+    expect(e1.attemptId).toBe('att-1');
+    expect(e1.parentOperationId).toBe('op-1');
+    expect(e1.taskId).toBe('task-1');
+
+    const e2 = await recordUsageEvent({
+      pageUrl,
+      pageTitle: 'Ledger Article',
+      model: 'gpt-4o-mini',
+      kind: 'QUICK_TRANSLATE',
+      promptTokens: 100,
+      completionTokens: 50,
+      totalTokens: 150,
+      usageSource: 'estimated',
+      estimatedCostUsd: 0.001,
+      pricingStatus: 'priced',
+      cacheHitCount: 0,
+      savedEstimatedTokens: 0,
+      partialOrFailed: true,
+      isRetry: true,
+      retryAttempt: 1,
+      createdAt: 2000,
+    });
+    expect(e2.isRetry).toBe(true);
+    expect(e2.retryAttempt).toBe(1);
+
+    const pageSummary = await getPageUsageSummary(pageUrl);
+    expect(pageSummary.failedRequestCount).toBe(1);
+    expect(pageSummary.failedEstimatedCostUsd).toBeCloseTo(0.001, 10);
+    expect(pageSummary.retryRequestCount).toBe(1);
+    expect(pageSummary.retryEstimatedCostUsd).toBeCloseTo(0.001, 10);
+    expect(pageSummary.byKindTotals).toEqual({
+      TRANSLATE_BATCH: {
+        requestCount: 1,
+        totalTokens: 600,
+        estimatedCostUsd: 0.002,
+        failedRequestCount: 0,
+        retryRequestCount: 0,
+      },
+      QUICK_TRANSLATE: {
+        requestCount: 1,
+        totalTokens: 150,
+        estimatedCostUsd: 0.001,
+        failedRequestCount: 1,
+        retryRequestCount: 1,
+      },
+    });
+
+    const globalSummary = await getGlobalUsageSummary(10);
+    expect(globalSummary.totals.failedRequestCount).toBe(1);
+    expect(globalSummary.totals.retryRequestCount).toBe(1);
+    expect(globalSummary.totals.byKindTotals?.QUICK_TRANSLATE?.failedRequestCount).toBe(1);
+
+    // Seed budgetDay, budgetPage, and active budgetAttempt records
+    const budgetCfg = {
+      enabled: true,
+      dailyLimitUsd: 10,
+      perPageLimitUsd: 5,
+      dailyLimitTokens: 100_000,
+      perPageLimitTokens: 50_000,
+      warnRatio: 0.8,
+      hardBlockOnExceed: true,
+      unpricedPolicy: 'allow_with_token_limit' as const,
+    };
+    const r1 = await reserveBudgetAttempt({
+      attemptId: 'bgt-keep-settled',
+      config: budgetCfg,
+      kind: 'TRANSLATE_BATCH',
+      pageUrl,
+      reservedTokens: 500,
+      reservedUsd: 0.005,
+      pricingStatus: 'priced',
+    });
+    expect(r1.allowed).toBe(true);
+    await settleBudgetAttempt({
+      attemptId: 'bgt-keep-settled',
+      actualTokens: 400,
+      actualCostUsd: 0.004,
+    });
+    const r2 = await reserveBudgetAttempt({
+      attemptId: 'bgt-keep-active',
+      config: budgetCfg,
+      kind: 'WORD_LOOKUP',
+      pageUrl,
+      reservedTokens: 300,
+      reservedUsd: 0.003,
+      pricingStatus: 'priced',
+    });
+    expect(r2.allowed).toBe(true);
+
+    // clearUsageLogs() MUST clear usageLogs and display rollups while preserving ALL budget_* records!
+    await clearUsageLogs();
+    const afterClearSummary = await getGlobalUsageSummary(10);
+    expect(afterClearSummary.totals.totalTokens).toBe(0);
+    expect(afterClearSummary.pages).toEqual([]);
+
+    const db = await getDb();
+    expect(await db.count('usageLogs')).toBe(0);
+    const snapAfterClear = await getBudgetStatusSnapshot(budgetCfg, pageUrl, 'priced');
+    expect(snapAfterClear.dailySpentTokens).toBe(400);
+    expect(snapAfterClear.dailySpentUsd).toBeCloseTo(0.004, 10);
+    expect(snapAfterClear.pageSpentTokens).toBe(400);
+    expect(snapAfterClear.dailyReservedTokens).toBe(300);
+    expect(snapAfterClear.activeReservationCount).toBe(1);
+  });
 });

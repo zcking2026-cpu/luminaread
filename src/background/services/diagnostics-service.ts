@@ -4,6 +4,7 @@ import type { RuntimeRequest, RuntimeResponse } from '../../shared/types/message
 import type { ProviderConfig, PublicSettings } from '../../shared/types/settings';
 import { LLM_DIAGNOSTIC_TIMEOUT_MS } from '../../shared/validation/limits';
 import { loadPublicSettings, resolveDiagnosticProviderConfig } from '../../storage/settings-store';
+import { admitBillableSend, settleBillableSend } from '../budget-guard';
 import { ensureDnrReady, withTemporaryOriginStripRule } from '../dnr';
 import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from '../tasks/task-manager';
 import {
@@ -96,6 +97,24 @@ export async function handleDiagnosticsMessage(
   switch (message.type) {
     case 'TEST_CONNECTION': {
       return runDiagnosticWithTaskSlot(scope.ctx, provider, async (client, signal) => {
+        const decision = await admitBillableSend({
+          config: pub.budgetConfig,
+          provider,
+          customPricing: pub.customModelPricing,
+          kind: 'TEST_CONNECTION',
+          pageUrl: '',
+          messages: [{ content: 'Reply with OK.' }],
+          requestedMaxTokens: 16,
+        });
+        if (!decision.allowed) {
+          return {
+            ok: false,
+            error: decision.error,
+            code: 'BUDGET_EXCEEDED',
+          };
+        }
+
+        let attemptSettled = false;
         try {
           const res = await client.testConnection(signal);
           await persistUsage({
@@ -105,10 +124,18 @@ export async function handleDiagnosticsMessage(
             customPricing: pub.customModelPricing,
             kind: 'TEST_CONNECTION',
             usage: res.usage,
+            ...(res.usageBreakdown ? { usageBreakdown: res.usageBreakdown } : {}),
+            attemptId: decision.attemptId,
           });
+          attemptSettled = true;
           return {
             ok: true,
-            data: { ok: true, latencyMs: res.latencyMs, usage: res.usage },
+            data: {
+              ok: true,
+              latencyMs: res.latencyMs,
+              usage: res.usage,
+              ...(res.usageBreakdown ? { usageBreakdown: res.usageBreakdown } : {}),
+            },
           };
         } catch (err) {
           if (err instanceof LlmError && err.partialUsage) {
@@ -119,10 +146,21 @@ export async function handleDiagnosticsMessage(
               customPricing: pub.customModelPricing,
               kind: 'TEST_CONNECTION',
               usage: err.partialUsage,
+              ...(err.usageBreakdown ? { usageBreakdown: err.usageBreakdown } : {}),
               partialOrFailed: true,
+              attemptId: decision.attemptId,
             });
+            attemptSettled = true;
           }
           throw err;
+        } finally {
+          if (!attemptSettled) {
+            await settleBillableSend({
+              attemptId: decision.attemptId,
+              actualTokens: 0,
+              actualCostUsd: 0,
+            }).catch(() => {});
+          }
         }
       });
     }

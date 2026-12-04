@@ -33,6 +33,17 @@ export const MAX_PERSISTED_FOLLOWUP_TURNS = 40;
 export const MAX_MANUAL_SAVE_FOLLOWUP_TURNS = 200;
 export const MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS = 32_000;
 
+// Request-level DOM excerpt manifest bounds (F-010)
+export const MAX_EXCERPT_MANIFEST_ITEMS = 12;
+export const MAX_EXCERPT_MANIFEST_TOTAL_CHARS = 2_400;
+export const MAX_EXCERPT_ITEM_CHARS = 600;
+export const MAX_EXCERPT_ID_CHARS = 32;
+export const MAX_EXCERPT_BLOCK_ID_CHARS = 128;
+
+// Cost & token budget guard bounds (F-002)
+export const MAX_BUDGET_LIMIT_USD = 100_000;
+export const MAX_BUDGET_LIMIT_TOKENS = 1_000_000_000;
+
 // Settings collection bounds
 export const MAX_MUTED_DOMAINS = 200;
 export const MAX_HIDDEN_DOCK_DOMAINS = 200;
@@ -45,6 +56,7 @@ export const MAX_CONCURRENT_LLM_TASKS_GLOBAL = 6;
 export const MAX_CONCURRENT_DIAGNOSTIC_TASKS = 1;
 export const LLM_STREAM_TIMEOUT_MS = 90_000;
 export const LLM_DIAGNOSTIC_TIMEOUT_MS = 20_000;
+export const BUDGET_RESERVATION_TTL_MS = LLM_STREAM_TIMEOUT_MS + 10_000;
 
 // Response & transfer size caps
 export const MAX_STREAM_RESPONSE_BYTES = 2 * 1024 * 1024;

@@ -97,7 +97,7 @@ export function UsageAndCacheSection({
           <div>
             <h2 className="study-card-title">Token 与费用统计</h2>
             <p className="study-muted" style={{ margin: '4px 0 0' }}>
-              费用按当前各接口与模型配置的单价做参考估算，缓存命中段数不消耗模型 Token。
+              费用按当前各接口与模型配置的单价做参考估算，缓存命中段数不消耗模型 Token。清空统计记录（清空用量日志）仅清除展示历史，不会重置下方硬预算计数。
             </p>
           </div>
           <button

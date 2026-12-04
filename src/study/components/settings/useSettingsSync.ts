@@ -6,11 +6,13 @@ import {
   PROVIDER_PRESETS,
   PUBLIC_SETTINGS_STORAGE_KEY,
   type AdminSettingsView,
+  type CostBudgetConfig,
   type PublicProviderConfig,
   type PublicSettings,
   type PublicSettingsPatch,
   type SiteAutoAttachSettings,
 } from '../../../shared/types/settings';
+import type { BudgetStatusSnapshot } from '../../../shared/types/usage';
 import { makeProviderFingerprint } from '../../../shared/utils/url';
 import { validateLlmBaseUrl } from '../../../shared/validation/url-security';
 import { buildPriceDraft, parsePriceDraft, type PriceDraft } from './PricingSettingsSection';
@@ -23,6 +25,8 @@ import {
   DIRTY_FIELDS,
   ensureProviderOriginsPermission,
   extractOriginSafe,
+  isBudgetStatusSnapshot,
+  normalizeBudgetConfig,
   resolveLiveSyncedOverrides,
   toPublicProviderPatch,
   type DirtyField,
@@ -41,7 +45,9 @@ export {
   ensureProviderOriginPermission,
   ensureProviderOriginsPermission,
   extractOriginSafe,
+  isBudgetStatusSnapshot,
   isPermissionStateSnapshot,
+  normalizeBudgetConfig,
   resolveLiveSyncedOverrides,
   toPublicProviderPatch,
   type DirtyField,
@@ -71,6 +77,10 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
   const [primaryPriceDraft, setPrimaryPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
   const [fastPriceDraft, setFastPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
   const [statusMessage, setStatusMessage] = useState<SettingsNotice | null>(null);
+  const [budgetStatus, setBudgetStatus] = useState<BudgetStatusSnapshot | null>(null);
+  const [savingBudget, setSavingBudget] = useState(false);
+  const [resettingBudget, setResettingBudget] = useState(false);
+  const [budgetNotice, setBudgetNotice] = useState<SettingsNotice | null>(null);
 
   const showFloatingDockDirtyRef = useRef(false);
   const translationStyleDirtyRef = useRef(false);
@@ -91,6 +101,18 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
 
   const handleSiteAutoAttachUpdated = useCallback((siteAutoAttach: SiteAutoAttachSettings) => {
     setSettings((prev) => ({ ...prev, siteAutoAttach }));
+  }, []);
+
+  const refreshBudgetStatus = useCallback(async (isCancelled?: () => boolean) => {
+    try {
+      const snap = await sendBgMessage<BudgetStatusSnapshot>({ type: 'GET_BUDGET_STATUS' });
+      if (isCancelled?.()) return;
+      if (isBudgetStatusSnapshot(snap)) {
+        setBudgetStatus(snap);
+      }
+    } catch {
+      // Gracefully tolerate unavailable GET_BUDGET_STATUS
+    }
   }, []);
 
   const ops = useSettingsOps({
@@ -402,6 +424,7 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
         setSettings((prev) => ({
           ...DEFAULT_ADMIN_SETTINGS,
           ...loaded,
+          budgetConfig: normalizeBudgetConfig(loaded.budgetConfig),
           ...overrides,
           profileGeneration: Math.max(prev.profileGeneration, overrides.profileGeneration),
         }));
@@ -417,13 +440,16 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
         // Keep defaults
       }
 
-      await loadAuxiliaryState(() => cancelled);
+      await Promise.all([
+        loadAuxiliaryState(() => cancelled),
+        refreshBudgetStatus(() => cancelled),
+      ]);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [loadAuxiliaryState]);
+  }, [loadAuxiliaryState, refreshBudgetStatus]);
 
   const applyPreset = (presetId: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.id === presetId);
@@ -685,10 +711,14 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
       const merged: AdminSettingsView = {
         ...DEFAULT_ADMIN_SETTINGS,
         ...saved,
+        budgetConfig: normalizeBudgetConfig(saved.budgetConfig),
         ...overrides,
       };
       setSettings((prev) => ({
         ...merged,
+        budgetConfig: saved.budgetConfig
+          ? normalizeBudgetConfig(saved.budgetConfig)
+          : prev.budgetConfig,
         profileGeneration: Math.max(prev.profileGeneration, merged.profileGeneration),
       }));
       setSavedPrimaryOrigin(extractOriginSafe(merged.primaryProvider.baseUrl));
@@ -712,6 +742,7 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
       onSettingsChanged?.(merged);
       setStatusMessage({ kind: 'calm', text: '配置已保存并同步到本地请求规则。' });
       void ops.refreshPermissionState();
+      void refreshBudgetStatus();
     } catch (err) {
       pendingSaveEchoesRef.current = pendingSaveEchoesRef.current.filter((s) => s !== saveRecord);
       setStatusMessage({
@@ -719,6 +750,78 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
         text: err instanceof Error ? err.message : '保存失败',
       });
     }
+  };
+
+  const saveBudgetConfig = async (next: CostBudgetConfig) => {
+    setBudgetNotice(null);
+    setSavingBudget(true);
+    const normalized = normalizeBudgetConfig(next);
+    try {
+      const saved = await sendBgMessage<AdminSettingsView>({
+        type: 'SAVE_SETTINGS',
+        patch: { budgetConfig: normalized },
+      });
+      const persistedBudget = normalizeBudgetConfig(saved?.budgetConfig ?? normalized);
+      if (typeof saved?.profileGeneration === 'number') {
+        maxProfileGenerationRef.current = Math.max(
+          maxProfileGenerationRef.current,
+          saved.profileGeneration,
+        );
+      }
+      setSettings((prev) => ({
+        ...prev,
+        budgetConfig: persistedBudget,
+        profileGeneration: Math.max(
+          prev.profileGeneration,
+          typeof saved?.profileGeneration === 'number' ? saved.profileGeneration : 0,
+        ),
+        settingsSyncVersion: Math.max(
+          prev.settingsSyncVersion,
+          typeof saved?.settingsSyncVersion === 'number' ? saved.settingsSyncVersion : 0,
+        ),
+      }));
+      setBudgetNotice({ kind: 'calm', text: '预算护栏配置已保存。' });
+      await refreshBudgetStatus();
+    } catch (err) {
+      setBudgetNotice({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '保存预算配置失败',
+      });
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
+  const resetBudgetCounter = async () => {
+    setBudgetNotice(null);
+    setResettingBudget(true);
+    try {
+      const snap = await sendBgMessage<BudgetStatusSnapshot>({
+        type: 'RESET_BUDGET_COUNTER',
+        scope: 'all',
+      });
+      if (isBudgetStatusSnapshot(snap)) {
+        setBudgetStatus(snap);
+      } else {
+        await refreshBudgetStatus();
+      }
+      setBudgetNotice({
+        kind: 'calm',
+        text: '已重置预算计数（今日与单页硬预算计数均已归零）。',
+      });
+    } catch (err) {
+      setBudgetNotice({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '重置预算计数失败',
+      });
+    } finally {
+      setResettingBudget(false);
+    }
+  };
+
+  const handleClearUsageLogs = async () => {
+    await ops.handleClearUsageLogs();
+    await refreshBudgetStatus();
   };
 
   const selectedPreset = PROVIDER_PRESETS.find((p) => p.id === settings.primaryProvider.id);
@@ -830,7 +933,14 @@ export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
     usageSummary: ops.usageSummary,
     clearingUsage: ops.clearingUsage,
     usageNotice: ops.usageNotice,
-    handleClearUsageLogs: ops.handleClearUsageLogs,
+    handleClearUsageLogs,
+    budgetStatus,
+    savingBudget,
+    resettingBudget,
+    budgetNotice,
+    saveBudgetConfig,
+    resetBudgetCounter,
+    refreshBudgetStatus,
     commands: ops.commands,
   };
 }

@@ -12,7 +12,11 @@ import {
   MAX_FOLLOWUP_HISTORY_TURNS,
   MAX_FOLLOWUP_TURN_CHARS,
 } from '../../src/shared/validation/limits';
-import type { SelectionSnapshot } from '../../src/content/selection';
+import {
+  collectViewportExcerptManifest,
+  verifyExcerptStillValid,
+  type SelectionSnapshot,
+} from '../../src/content/selection';
 
 const sampleSnapshot: SelectionSnapshot = {
   text: 'address',
@@ -679,5 +683,319 @@ describe('DialogBubble', () => {
     expect(onSaveSentence.mock.calls[1][0].followUpHistory[1].content).toBe(longAssistantReply);
     expect(screen.queryByText(/收录失败/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /已收录/ })).toBeInTheDocument();
+  });
+
+  it('collects eligible viewport excerptManifest in free mode, ignores hidden/closed details/UI/nav/code/inputs, sends expectedPageUrl + generation, and drops raw paragraph bypass (F-010)', () => {
+    document.body.innerHTML = `
+      <main>
+        <h1 id="h1-main">Resilient Stream Architecture</h1>
+        <p id="p-visible-1">First visible paragraph explaining how backpressure works.</p>
+        <p id="p-hidden" style="display: none">Hidden secret paragraph that must never be collected.</p>
+        <p id="p-attr-hidden" hidden>Attribute hidden paragraph that must never be collected.</p>
+        <details id="det-closed">
+          <summary>Toggle details heading</summary>
+          <p id="p-closed-details">Closed details body paragraph that must remain hidden.</p>
+        </details>
+        <div id="luminaread-root"><p id="p-own-ui">Extension UI paragraph should be excluded.</p></div>
+        <nav><p id="p-nav">Navigation paragraph should be excluded.</p></nav>
+        <pre><code>const excludedCodeSnippet = "never collect";</code></pre>
+        <p id="p-with-input">Enter value here <input type="text" /> inside paragraph.</p>
+        <p id="p-visible-2">Second visible paragraph covering circuit breakers and isolation.</p>
+      </main>
+    `;
+
+    try {
+      const openStream = vi.fn((_req: StreamRequest) => ({ abort: vi.fn() }));
+      render(
+        <DialogBubble
+          snapshot={{
+            ...sampleSnapshot,
+            text: '',
+            sentence: '',
+            paragraph: 'RAW_UNVALIDATED_PARAGRAPH_BYPASS',
+          }}
+          initialMode="free"
+          autoSave={false}
+          existingWord={null}
+          onClose={vi.fn()}
+          onOpenSettings={vi.fn()}
+          openStream={openStream}
+          getNavigationGeneration={() => 4}
+          onUndoTabSave={vi.fn()}
+          onSaveWordSense={vi.fn()}
+          onSaveSentence={vi.fn()}
+        />,
+      );
+
+      const input = screen.getByPlaceholderText(/继续追问/);
+      fireEvent.change(input, { target: { value: '请总结当前页面讲了什么？' } });
+      fireEvent.submit(input.closest('form')!);
+
+      expect(openStream).toHaveBeenCalledTimes(1);
+      const req = openStream.mock.calls[0][0];
+      expect(req.kind).toBe('FOLLOW_UP');
+      if (req.kind === 'FOLLOW_UP') {
+        expect(req.mode).toBe('free');
+        expect(req.paragraph).toBe('');
+        expect(req.expectedPageUrl).toBe(window.location.href);
+        expect(req.articleNavigationGeneration).toBe(4);
+        expect(req.excerptManifest).toBeDefined();
+
+        const joinedTexts = req.excerptManifest!.map((item) => item.text).join('\n');
+        expect(joinedTexts).toContain('Resilient Stream Architecture');
+        expect(joinedTexts).toContain('First visible paragraph explaining how backpressure works.');
+        expect(joinedTexts).toContain('Second visible paragraph covering circuit breakers and isolation.');
+        expect(joinedTexts).not.toContain('Hidden secret paragraph');
+        expect(joinedTexts).not.toContain('Attribute hidden paragraph');
+        expect(joinedTexts).not.toContain('Closed details body paragraph');
+        expect(joinedTexts).not.toContain('Extension UI paragraph');
+        expect(joinedTexts).not.toContain('Navigation paragraph');
+        expect(joinedTexts).not.toContain('excludedCodeSnippet');
+        expect(joinedTexts).not.toContain('Enter value here');
+        expect(joinedTexts).not.toContain('RAW_UNVALIDATED_PARAGRAPH_BYPASS');
+        expect(req.excerptManifest![0].excerptId).toBe('P1');
+        expect(req.excerptManifest![0].sourceRevision).toBeGreaterThanOrEqual(0);
+      }
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+
+  it('prioritizes viewport-intersecting blocks, enforces item/total caps, renders followUpMeta, and degrades stale/unknown [P#] citations to plain text (P0-5e, F-010)', () => {
+    document.body.innerHTML = `
+      <p id="p-offscreen">Offscreen distant paragraph located far below the viewport.</p>
+      <p id="p-view-1">First viewport paragraph describing deterministic hashing.</p>
+      <p id="p-view-2">Second viewport paragraph describing navigation generation fences.</p>
+    `;
+
+    try {
+      const pOffscreen = document.getElementById('p-offscreen') as HTMLElement;
+      const pView1 = document.getElementById('p-view-1') as HTMLElement;
+      const pView2 = document.getElementById('p-view-2') as HTMLElement;
+
+      pOffscreen.getBoundingClientRect = () =>
+        ({ top: 2400, bottom: 2500, left: 0, right: 500, width: 500, height: 100 }) as DOMRect;
+      pView1.getBoundingClientRect = () =>
+        ({ top: 80, bottom: 160, left: 0, right: 500, width: 500, height: 80 }) as DOMRect;
+      pView2.getBoundingClientRect = () =>
+        ({ top: 200, bottom: 280, left: 0, right: 500, width: 500, height: 80 }) as DOMRect;
+
+      pView1.scrollIntoView = vi.fn();
+      pView2.scrollIntoView = vi.fn();
+
+      // Verify manifest prioritization and caps directly
+      const capped = collectViewportExcerptManifest(document, {
+        maxItems: 3,
+        maxItemChars: 24,
+        maxTotalChars: 50,
+      });
+      expect(capped.manifest).toHaveLength(2);
+      expect(capped.manifest[0].excerptId).toBe('P1');
+      expect(capped.manifest[0].text.length).toBeLessThanOrEqual(24);
+      expect(capped.manifest[0].text).toContain('First viewport');
+      expect(capped.manifest[1].excerptId).toBe('P2');
+      expect(capped.manifest[1].text.length).toBeLessThanOrEqual(24);
+      expect(capped.manifest[1].text).toContain('Second viewport');
+      expect(capped.manifest[0].text.length + capped.manifest[1].text.length).toBeLessThanOrEqual(50);
+      expect(verifyExcerptStillValid(pView1, capped.manifest[0])).toBe(true);
+      expect(
+        collectViewportExcerptManifest(document, { maxItems: 1 }).manifest,
+      ).toHaveLength(1);
+
+      // When NO blocks intersect viewport, closest to viewport center comes first
+      pView1.getBoundingClientRect = () =>
+        ({ top: -1500, bottom: -1400, left: 0, right: 500, width: 500, height: 100 }) as DOMRect;
+      pView2.getBoundingClientRect = () =>
+        ({ top: 900, bottom: 980, left: 0, right: 500, width: 500, height: 80 }) as DOMRect;
+      const offscreenClosest = collectViewportExcerptManifest(document);
+      expect(offscreenClosest.manifest[0].text).toContain('Second viewport');
+      expect(offscreenClosest.elementsByExcerptId.get('P1')).toBe(pView2);
+
+      // Restore intersecting geometry for bubble interaction below
+      pView1.getBoundingClientRect = () =>
+        ({ top: 80, bottom: 160, left: 0, right: 500, width: 500, height: 80 }) as DOMRect;
+      pView2.getBoundingClientRect = () =>
+        ({ top: 200, bottom: 280, left: 0, right: 500, width: 500, height: 80 }) as DOMRect;
+
+      let navGen = 7;
+      let activeHandlers: {
+        onDelta: (t: string) => void;
+        onDone: (p: StreamDonePayload) => void;
+        onError: (e: { message: string; code: string }) => void;
+      } | null = null;
+      const openStream = vi.fn((_req: StreamRequest, handlers) => {
+        activeHandlers = handlers;
+        return { abort: vi.fn() };
+      });
+
+      render(
+        <DialogBubble
+          snapshot={{ ...sampleSnapshot, text: '', sentence: '', paragraph: '' }}
+          initialMode="free"
+          autoSave={false}
+          existingWord={null}
+          onClose={vi.fn()}
+          onOpenSettings={vi.fn()}
+          openStream={openStream}
+          getNavigationGeneration={() => navGen}
+          onUndoTabSave={vi.fn()}
+          onSaveWordSense={vi.fn()}
+          onSaveSentence={vi.fn()}
+        />,
+      );
+
+      const input = screen.getByPlaceholderText(/继续追问/);
+      fireEvent.change(input, { target: { value: '这两个段落各自在讲什么？' } });
+      fireEvent.submit(input.closest('form')!);
+
+      act(() => {
+        activeHandlers!.onDone({
+          fullProse: '见 [P1] 与 [P2]，另外 [P99] 并未提供。',
+          followUpMeta: {
+            keyTakeaway: '通过哈希校验与代数围栏保障引用可信度。',
+            relatedTerms: ['deterministic hashing', 'generation fence'],
+          },
+        });
+      });
+
+      // followUpMeta keyTakeaway + relatedTerms rendered cleanly
+      expect(screen.getByText('通过哈希校验与代数围栏保障引用可信度。')).toBeInTheDocument();
+      expect(screen.getByText('deterministic hashing')).toBeInTheDocument();
+      expect(screen.getByText('generation fence')).toBeInTheDocument();
+
+      // [P1] and [P2] are clickable buttons; [P99] is plain text (never a button)
+      const p1Btn = screen.getByRole('button', { name: '[P1]' });
+      const p2Btn = screen.getByRole('button', { name: '[P2]' });
+      expect(screen.queryByRole('button', { name: '[P99]' })).not.toBeInTheDocument();
+      expect(screen.getByText(/\[P99\]/)).toBeInTheDocument();
+
+      // Clicking valid [P1] scrolls pView1 into view
+      fireEvent.click(p1Btn);
+      expect(pView1.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+
+      // Mutate pView1 text in DOM -> clicking [P1] does NOT scroll and degrades button to plain text
+      pView1.textContent = 'Mutated text after assistant response.';
+      fireEvent.click(p1Btn);
+      expect(pView1.scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('button', { name: '[P1]' })).not.toBeInTheDocument();
+      expect(screen.getByText(/\[P1\]/)).toBeInTheDocument();
+
+      // Bump navigationGeneration -> clicking [P2] does NOT scroll and degrades button to plain text
+      navGen = 8;
+      fireEvent.click(p2Btn);
+      expect(pView2.scrollIntoView).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: '[P2]' })).not.toBeInTheDocument();
+      expect(screen.getByText(/\[P2\]/)).toBeInTheDocument();
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+
+  it('clears stale followUps, followUpMeta, draft, and streaming state when switching bubble modes (P0-5e)', () => {
+    let activeHandlers: {
+      onDelta: (t: string) => void;
+      onDone: (p: StreamDonePayload) => void;
+      onError: (e: { message: string; code: string }) => void;
+    } | null = null;
+    const openStream = vi.fn((_req: StreamRequest, handlers) => {
+      activeHandlers = handlers;
+      return { abort: vi.fn() };
+    });
+
+    render(
+      <DialogBubble
+        snapshot={sampleSnapshot}
+        initialMode="word"
+        autoSave={false}
+        existingWord={null}
+        onClose={vi.fn()}
+        onOpenSettings={vi.fn()}
+        openStream={openStream}
+        onUndoTabSave={vi.fn()}
+        onSaveWordSense={vi.fn()}
+        onSaveSentence={vi.fn()}
+      />,
+    );
+
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '单词讲解完成。',
+        structuredWord: {
+          lemma: 'address',
+          displayWord: 'address',
+          inflections: ['addressed'],
+          contextMeaning: '处理',
+          nuanceNote: '书面',
+          otherSenses: [],
+          distractors: [],
+        },
+      });
+    });
+
+    const input = screen.getByPlaceholderText(/继续追问/) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '旧模式下的追问' } });
+    fireEvent.submit(input.closest('form')!);
+    act(() => {
+      activeHandlers!.onDone({
+        fullProse: '旧模式下的回答。',
+        followUpMeta: {
+          keyTakeaway: '旧模式要点',
+          relatedTerms: ['legacy term'],
+        },
+      });
+    });
+    expect(screen.getByText('旧模式下的追问')).toBeInTheDocument();
+    expect(screen.getByText('旧模式下的回答。')).toBeInTheDocument();
+    expect(screen.getByText('旧模式要点')).toBeInTheDocument();
+    expect(screen.getByText('legacy term')).toBeInTheDocument();
+
+    // Type draft then switch mode to sentence -> followUps, followUpMeta, and draft must all clear
+    fireEvent.change(input, { target: { value: '未发送的草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: /按长难句拆解/ }));
+
+    expect(screen.queryByText('旧模式下的追问')).not.toBeInTheDocument();
+    expect(screen.queryByText('旧模式下的回答。')).not.toBeInTheDocument();
+    expect(screen.queryByText('旧模式要点')).not.toBeInTheDocument();
+    expect(screen.queryByText('legacy term')).not.toBeInTheDocument();
+    expect(input.value).toBe('');
+    expect(openStream).toHaveBeenCalledTimes(3);
+    expect(openStream.mock.calls[2][0].kind).toBe('SENTENCE_DISSECT');
+  });
+
+  it('blocks free-mode FOLLOW_UP dispatch when navigation generation advances between manifest collection and dispatch (F-010)', () => {
+    document.body.innerHTML = '<p id="p1">Paragraph present before navigation.</p>';
+    try {
+      let navGen = 0;
+      const p1 = document.getElementById('p1') as HTMLElement;
+      p1.getBoundingClientRect = () => {
+        // Simulate SPA navigation advancing generation mid-collection before dispatch
+        navGen = 1;
+        return { top: 20, bottom: 60, left: 0, right: 400, width: 400, height: 40 } as DOMRect;
+      };
+      const openStream = vi.fn((_req: StreamRequest) => ({ abort: vi.fn() }));
+      render(
+        <DialogBubble
+          snapshot={{ ...sampleSnapshot, text: '', sentence: '', paragraph: '' }}
+          initialMode="free"
+          autoSave={false}
+          existingWord={null}
+          onClose={vi.fn()}
+          onOpenSettings={vi.fn()}
+          openStream={openStream}
+          getNavigationGeneration={() => navGen}
+          onUndoTabSave={vi.fn()}
+          onSaveWordSense={vi.fn()}
+          onSaveSentence={vi.fn()}
+        />,
+      );
+
+      const input = screen.getByPlaceholderText(/继续追问/);
+      fireEvent.change(input, { target: { value: '生成时发生跳转' } });
+      fireEvent.submit(input.closest('form')!);
+
+      expect(openStream).not.toHaveBeenCalled();
+    } finally {
+      document.body.innerHTML = '';
+    }
   });
 });
