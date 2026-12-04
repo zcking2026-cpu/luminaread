@@ -1,5 +1,6 @@
 import type { ContentCommand } from '../shared/types/messages';
 import type { PublicSettings, SiteAutoAttachSettings } from '../shared/types/settings';
+import { isRestrictedExtensionPageUrl } from '../shared/utils/browser';
 import {
   normalizeOriginPattern,
   sanitizeHttpUrl,
@@ -22,19 +23,8 @@ const WILDCARD_SUBDOMAIN_PATTERN = /^(\*|https?):\/\/\*\.([^/*:?#]+)\/\*$/i;
 
 function isInjectableWebUrl(rawUrl: string | undefined): string | null {
   const safeUrl = sanitizeHttpUrl(rawUrl);
-  if (!safeUrl) return null;
-  try {
-    const parsed = new URL(safeUrl);
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'chromewebstore.google.com') return null;
-    if (host === 'chrome.google.com' && parsed.pathname.startsWith('/webstore')) return null;
-    if (host === 'microsoftedge.microsoft.com' && parsed.pathname.startsWith('/addons')) {
-      return null;
-    }
-    return safeUrl;
-  } catch {
-    return null;
-  }
+  if (!safeUrl || isRestrictedExtensionPageUrl(safeUrl)) return null;
+  return safeUrl;
 }
 
 export function originPatternMatchesUrl(pattern: string, rawUrl: string): boolean {

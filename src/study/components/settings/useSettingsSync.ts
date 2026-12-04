@@ -1,0 +1,822 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { sendBgMessage } from '../../../shared/messaging';
+import type { ModelPrice } from '../../../shared/types/pricing';
+import {
+  DEFAULT_PUBLIC_SETTINGS,
+  PROVIDER_PRESETS,
+  PUBLIC_SETTINGS_STORAGE_KEY,
+  type AdminSettingsView,
+  type PublicProviderConfig,
+  type PublicSettings,
+  type PublicSettingsPatch,
+  type SiteAutoAttachSettings,
+} from '../../../shared/types/settings';
+import { makeProviderFingerprint } from '../../../shared/utils/url';
+import { validateLlmBaseUrl } from '../../../shared/validation/url-security';
+import { buildPriceDraft, parsePriceDraft, type PriceDraft } from './PricingSettingsSection';
+import {
+  areSiteAutoAttachEqual,
+  areStringArraysEqual,
+  computeApiKeyAction,
+  DEFAULT_ADMIN_SETTINGS,
+  DEFAULT_FAST_DRAFT,
+  DIRTY_FIELDS,
+  ensureProviderOriginsPermission,
+  extractOriginSafe,
+  resolveLiveSyncedOverrides,
+  toPublicProviderPatch,
+  type DirtyField,
+  type DirtyFieldValues,
+  type EditRevs,
+  type LatestExternalFields,
+  type PendingSaveEcho,
+  type SettingsNotice,
+} from './settings-sync-model';
+import { useSettingsOps } from './useSettingsOps';
+
+export {
+  computeApiKeyAction,
+  DEFAULT_ADMIN_SETTINGS,
+  DEFAULT_FAST_DRAFT,
+  ensureProviderOriginPermission,
+  ensureProviderOriginsPermission,
+  extractOriginSafe,
+  isPermissionStateSnapshot,
+  resolveLiveSyncedOverrides,
+  toPublicProviderPatch,
+  type DirtyField,
+  type DirtyFieldValues,
+  type EditRevs,
+  type LatestExternalFields,
+  type PendingSaveEcho,
+  type SettingsNotice,
+} from './settings-sync-model';
+
+export interface UseSettingsSyncOptions {
+  onSettingsChanged?: (settings: AdminSettingsView | PublicSettings) => void;
+}
+
+export function useSettingsSync({ onSettingsChanged }: UseSettingsSyncOptions) {
+  const [settings, setSettings] = useState<AdminSettingsView>(DEFAULT_ADMIN_SETTINGS);
+  const [enableFastModel, setEnableFastModel] = useState(false);
+  const [fastDraft, setFastDraft] = useState<PublicProviderConfig>(DEFAULT_FAST_DRAFT);
+  const [primaryApiKeyInput, setPrimaryApiKeyInput] = useState('');
+  const [primaryApiKeyClearRequested, setPrimaryApiKeyClearRequested] = useState(false);
+  const [fastApiKeyInput, setFastApiKeyInput] = useState('');
+  const [fastApiKeyClearRequested, setFastApiKeyClearRequested] = useState(false);
+  const [savedPrimaryOrigin, setSavedPrimaryOrigin] = useState<string>(() =>
+    extractOriginSafe(DEFAULT_PUBLIC_SETTINGS.primaryProvider.baseUrl),
+  );
+  const [savedFastOrigin, setSavedFastOrigin] = useState<string>('');
+  const [primaryPriceDraft, setPrimaryPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
+  const [fastPriceDraft, setFastPriceDraft] = useState<PriceDraft>({ input: '', output: '' });
+  const [statusMessage, setStatusMessage] = useState<SettingsNotice | null>(null);
+
+  const showFloatingDockDirtyRef = useRef(false);
+  const translationStyleDirtyRef = useRef(false);
+  const highlightKeyPointsDirtyRef = useRef(false);
+  const showFloatingDockEditRevRef = useRef(0);
+  const translationStyleEditRevRef = useRef(0);
+  const highlightKeyPointsEditRevRef = useRef(0);
+  const latestLocalDirtyValuesRef = useRef<DirtyFieldValues>({
+    showFloatingDock: DEFAULT_PUBLIC_SETTINGS.showFloatingDock,
+    translationStyle: DEFAULT_PUBLIC_SETTINGS.translationStyle,
+    highlightKeyPoints: DEFAULT_PUBLIC_SETTINGS.highlightKeyPoints,
+  });
+  const storageVersionRef = useRef(0);
+  const latestExternalFieldsRef = useRef<LatestExternalFields>({});
+  const maxProfileGenerationRef = useRef(DEFAULT_PUBLIC_SETTINGS.profileGeneration);
+  const saveSeqRef = useRef(0);
+  const pendingSaveEchoesRef = useRef<PendingSaveEcho[]>([]);
+
+  const handleSiteAutoAttachUpdated = useCallback((siteAutoAttach: SiteAutoAttachSettings) => {
+    setSettings((prev) => ({ ...prev, siteAutoAttach }));
+  }, []);
+
+  const ops = useSettingsOps({
+    primaryProvider: settings.primaryProvider,
+    primaryApiKeyInput,
+    primaryApiKeyClearRequested,
+    setStatusMessage,
+    onSiteAutoAttachUpdated: handleSiteAutoAttachUpdated,
+  });
+
+  const pruneCompletedSaveEchoes = () => {
+    const dirtyState: Record<DirtyField, { dirty: boolean; editRev: number }> = {
+      showFloatingDock: {
+        dirty: showFloatingDockDirtyRef.current,
+        editRev: showFloatingDockEditRevRef.current,
+      },
+      translationStyle: {
+        dirty: translationStyleDirtyRef.current,
+        editRev: translationStyleEditRevRef.current,
+      },
+      highlightKeyPoints: {
+        dirty: highlightKeyPointsDirtyRef.current,
+        editRev: highlightKeyPointsEditRevRef.current,
+      },
+    };
+
+    pendingSaveEchoesRef.current = pendingSaveEchoesRef.current.filter((save) => {
+      if (!save.completed) return true;
+      let hasRemaining = false;
+      for (const field of DIRTY_FIELDS) {
+        if (!(field in save.patchSent) || save.consumedEchoFields[field]) continue;
+        const { dirty, editRev } = dirtyState[field];
+        if (dirty && editRev > save.startEditRevs[field]) {
+          hasRemaining = true;
+        } else {
+          save.consumedEchoFields[field] = true;
+        }
+      }
+      return hasRemaining;
+    });
+  };
+
+  const resolveCurrentOverrides = (
+    incoming: PublicSettings,
+    startStorageVersion: number,
+    startEditRevs: EditRevs,
+  ) =>
+    resolveLiveSyncedOverrides(incoming, startStorageVersion, startEditRevs, {
+      latestExternalFields: latestExternalFieldsRef.current,
+      dirtyFlags: {
+        showFloatingDock: showFloatingDockDirtyRef.current,
+        translationStyle: translationStyleDirtyRef.current,
+        highlightKeyPoints: highlightKeyPointsDirtyRef.current,
+      },
+      editRevs: {
+        showFloatingDock: showFloatingDockEditRevRef.current,
+        translationStyle: translationStyleEditRevRef.current,
+        highlightKeyPoints: highlightKeyPointsEditRevRef.current,
+      },
+      latestLocalDirtyValues: latestLocalDirtyValuesRef.current,
+      maxProfileGeneration: maxProfileGenerationRef.current,
+    });
+
+  const primaryFp = makeProviderFingerprint(settings.primaryProvider);
+  const fastFp = makeProviderFingerprint(fastDraft);
+
+  useEffect(() => {
+    setPrimaryPriceDraft(buildPriceDraft(settings.primaryProvider, settings.customModelPricing));
+  }, [primaryFp, settings.customModelPricing]);
+
+  useEffect(() => {
+    setFastPriceDraft(buildPriceDraft(fastDraft, settings.customModelPricing));
+  }, [fastFp, settings.customModelPricing]);
+
+  // Subscribe to chrome.storage.onChanged BEFORE issuing the initial GET_ADMIN_SETTINGS request
+  // so external updates arriving while GET_ADMIN_SETTINGS is in flight are always observed.
+  useEffect(() => {
+    if (typeof chrome === 'undefined' || !chrome.storage?.onChanged?.addListener) return;
+
+    const isSupersededOwnSaveEcho = <K extends DirtyField>(
+      field: K,
+      incomingValue: PublicSettings[K],
+      currentDirty: boolean,
+      currentEditRev: number,
+    ): boolean => {
+      for (const save of pendingSaveEchoesRef.current) {
+        if (
+          !save.consumedEchoFields[field] &&
+          field in save.patchSent &&
+          save.patchSent[field] === incomingValue
+        ) {
+          save.consumedEchoFields[field] = true;
+          return currentDirty && currentEditRev > save.startEditRevs[field];
+        }
+      }
+      return false;
+    };
+
+    const handleStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'local') return;
+      const rawNew = changes[PUBLIC_SETTINGS_STORAGE_KEY]?.newValue as
+        | Partial<PublicSettings>
+        | undefined;
+      if (!rawNew || typeof rawNew !== 'object') return;
+
+      const rawOld = changes[PUBLIC_SETTINGS_STORAGE_KEY]?.oldValue as
+        | Partial<PublicSettings>
+        | undefined;
+      const nextVersion = ++storageVersionRef.current;
+
+      const hiddenDockDomainsChanged =
+        Array.isArray(rawNew.hiddenDockDomains) &&
+        (rawOld === undefined ||
+          !areStringArraysEqual(rawOld.hiddenDockDomains, rawNew.hiddenDockDomains));
+      const showFloatingDockRawChanged =
+        typeof rawNew.showFloatingDock === 'boolean' &&
+        (rawOld === undefined || rawNew.showFloatingDock !== rawOld.showFloatingDock);
+      const translationStyleRawChanged =
+        (rawNew.translationStyle === 'standard' || rawNew.translationStyle === 'concise') &&
+        (rawOld === undefined || rawNew.translationStyle !== rawOld.translationStyle);
+      const highlightKeyPointsRawChanged =
+        typeof rawNew.highlightKeyPoints === 'boolean' &&
+        (rawOld === undefined || rawNew.highlightKeyPoints !== rawOld.highlightKeyPoints);
+      const profileGenerationChanged =
+        typeof rawNew.profileGeneration === 'number' &&
+        (rawOld === undefined ||
+          rawNew.profileGeneration !== rawOld.profileGeneration ||
+          rawNew.profileGeneration > maxProfileGenerationRef.current);
+      const floatingDockTopRatioChanged =
+        typeof rawNew.floatingDockTopRatio === 'number' &&
+        (rawOld === undefined || rawNew.floatingDockTopRatio !== rawOld.floatingDockTopRatio);
+      const preferredTranslationModeChanged =
+        (rawNew.preferredTranslationMode === 'bilingual' ||
+          rawNew.preferredTranslationMode === 'chinese') &&
+        (rawOld === undefined ||
+          rawNew.preferredTranslationMode !== rawOld.preferredTranslationMode);
+      const incomingSiteAutoAttach =
+        rawNew.siteAutoAttach &&
+        typeof rawNew.siteAutoAttach === 'object' &&
+        typeof rawNew.siteAutoAttach.allSites === 'boolean' &&
+        Array.isArray(rawNew.siteAutoAttach.origins)
+          ? {
+              allSites: rawNew.siteAutoAttach.allSites,
+              origins: rawNew.siteAutoAttach.origins,
+            }
+          : null;
+      const siteAutoAttachChanged =
+        incomingSiteAutoAttach !== null &&
+        (rawOld === undefined ||
+          !areSiteAutoAttachEqual(rawOld.siteAutoAttach, incomingSiteAutoAttach));
+
+      const applyShowFloatingDock =
+        showFloatingDockRawChanged &&
+        !isSupersededOwnSaveEcho(
+          'showFloatingDock',
+          rawNew.showFloatingDock as boolean,
+          showFloatingDockDirtyRef.current,
+          showFloatingDockEditRevRef.current,
+        );
+      const applyTranslationStyle =
+        translationStyleRawChanged &&
+        !isSupersededOwnSaveEcho(
+          'translationStyle',
+          rawNew.translationStyle as PublicSettings['translationStyle'],
+          translationStyleDirtyRef.current,
+          translationStyleEditRevRef.current,
+        );
+      const applyHighlightKeyPoints =
+        highlightKeyPointsRawChanged &&
+        !isSupersededOwnSaveEcho(
+          'highlightKeyPoints',
+          rawNew.highlightKeyPoints as boolean,
+          highlightKeyPointsDirtyRef.current,
+          highlightKeyPointsEditRevRef.current,
+        );
+
+      const ext = latestExternalFieldsRef.current;
+      if (hiddenDockDomainsChanged) {
+        ext.hiddenDockDomains = {
+          value: rawNew.hiddenDockDomains as string[],
+          version: nextVersion,
+        };
+      }
+      if (applyShowFloatingDock) {
+        showFloatingDockDirtyRef.current = false;
+        ext.showFloatingDock = {
+          value: rawNew.showFloatingDock as boolean,
+          version: nextVersion,
+        };
+      }
+      if (applyTranslationStyle) {
+        translationStyleDirtyRef.current = false;
+        ext.translationStyle = {
+          value: rawNew.translationStyle as PublicSettings['translationStyle'],
+          version: nextVersion,
+        };
+      }
+      if (applyHighlightKeyPoints) {
+        highlightKeyPointsDirtyRef.current = false;
+        ext.highlightKeyPoints = {
+          value: rawNew.highlightKeyPoints as boolean,
+          version: nextVersion,
+        };
+      }
+      if (profileGenerationChanged) {
+        const nextProfileGen = Math.max(
+          maxProfileGenerationRef.current,
+          rawNew.profileGeneration as number,
+        );
+        maxProfileGenerationRef.current = nextProfileGen;
+        ext.profileGeneration = {
+          value: nextProfileGen,
+          version: nextVersion,
+        };
+      }
+      if (floatingDockTopRatioChanged) {
+        ext.floatingDockTopRatio = {
+          value: rawNew.floatingDockTopRatio as number,
+          version: nextVersion,
+        };
+      }
+      if (preferredTranslationModeChanged) {
+        ext.preferredTranslationMode = {
+          value: rawNew.preferredTranslationMode as PublicSettings['preferredTranslationMode'],
+          version: nextVersion,
+        };
+      }
+      if (siteAutoAttachChanged && incomingSiteAutoAttach) {
+        ext.siteAutoAttach = {
+          value: incomingSiteAutoAttach,
+          version: nextVersion,
+        };
+      }
+
+      pruneCompletedSaveEchoes();
+
+      setSettings((prev) => ({
+        ...prev,
+        hiddenDockDomains: hiddenDockDomainsChanged
+          ? (rawNew.hiddenDockDomains as string[])
+          : prev.hiddenDockDomains,
+        showFloatingDock: applyShowFloatingDock
+          ? (rawNew.showFloatingDock as boolean)
+          : prev.showFloatingDock,
+        translationStyle: applyTranslationStyle
+          ? (rawNew.translationStyle as PublicSettings['translationStyle'])
+          : prev.translationStyle,
+        highlightKeyPoints: applyHighlightKeyPoints
+          ? (rawNew.highlightKeyPoints as boolean)
+          : prev.highlightKeyPoints,
+        profileGeneration: profileGenerationChanged
+          ? Math.max(prev.profileGeneration, rawNew.profileGeneration as number)
+          : prev.profileGeneration,
+        floatingDockTopRatio: floatingDockTopRatioChanged
+          ? (rawNew.floatingDockTopRatio as number)
+          : prev.floatingDockTopRatio,
+        preferredTranslationMode: preferredTranslationModeChanged
+          ? (rawNew.preferredTranslationMode as PublicSettings['preferredTranslationMode'])
+          : prev.preferredTranslationMode,
+        siteAutoAttach:
+          siteAutoAttachChanged && incomingSiteAutoAttach
+            ? incomingSiteAutoAttach
+            : prev.siteAutoAttach,
+      }));
+    };
+
+    chrome.storage.onChanged.addListener(handleStorageChange);
+    return () => {
+      chrome.storage.onChanged.removeListener(handleStorageChange);
+    };
+  }, []);
+
+  const loadAuxiliaryState = ops.loadAuxiliaryState;
+  useEffect(() => {
+    let cancelled = false;
+    const loadStartStorageVersion = storageVersionRef.current;
+    const loadStartEditRevs: EditRevs = {
+      showFloatingDock: showFloatingDockEditRevRef.current,
+      translationStyle: translationStyleEditRevRef.current,
+      highlightKeyPoints: highlightKeyPointsEditRevRef.current,
+    };
+
+    void (async () => {
+      try {
+        const loaded = await sendBgMessage<AdminSettingsView>({ type: 'GET_ADMIN_SETTINGS' });
+        if (cancelled) return;
+        maxProfileGenerationRef.current = Math.max(
+          maxProfileGenerationRef.current,
+          loaded.profileGeneration,
+        );
+        const { overrides } = resolveCurrentOverrides(
+          loaded,
+          loadStartStorageVersion,
+          loadStartEditRevs,
+        );
+        setSettings((prev) => ({
+          ...DEFAULT_ADMIN_SETTINGS,
+          ...loaded,
+          ...overrides,
+          profileGeneration: Math.max(prev.profileGeneration, overrides.profileGeneration),
+        }));
+        setSavedPrimaryOrigin(extractOriginSafe(loaded.primaryProvider.baseUrl));
+        if (loaded.fastTranslationProvider) {
+          setEnableFastModel(true);
+          setFastDraft(loaded.fastTranslationProvider);
+          setSavedFastOrigin(extractOriginSafe(loaded.fastTranslationProvider.baseUrl));
+        } else {
+          setSavedFastOrigin('');
+        }
+      } catch {
+        // Keep defaults
+      }
+
+      await loadAuxiliaryState(() => cancelled);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadAuxiliaryState]);
+
+  const applyPreset = (presetId: string) => {
+    const preset = PROVIDER_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (preset.id !== settings.primaryProvider.id) {
+      setPrimaryApiKeyInput('');
+      setPrimaryApiKeyClearRequested(false);
+    }
+    setSettings((prev) => ({
+      ...prev,
+      primaryProvider: {
+        ...prev.primaryProvider,
+        id: preset.id,
+        name: preset.label,
+        type: preset.type,
+        baseUrl: preset.defaultBaseUrl,
+        model: preset.defaultModel,
+        stripOriginHeader: preset.defaultStripOriginHeader,
+      },
+    }));
+    setStatusMessage(null);
+  };
+
+  const updatePrimary = (
+    patch: Partial<
+      Pick<PublicProviderConfig, 'id' | 'name' | 'type' | 'baseUrl' | 'model' | 'stripOriginHeader'>
+    >,
+  ) => {
+    setSettings((prev) => ({
+      ...prev,
+      primaryProvider: { ...prev.primaryProvider, ...patch },
+    }));
+  };
+
+  const updateFastDraft = (
+    patch: Partial<
+      Pick<PublicProviderConfig, 'id' | 'name' | 'type' | 'baseUrl' | 'model' | 'stripOriginHeader'>
+    >,
+  ) => {
+    setFastDraft((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handlePrimaryApiKeyInputChange = (val: string) => {
+    setPrimaryApiKeyInput(val);
+    if (val.trim().length > 0) {
+      setPrimaryApiKeyClearRequested(false);
+    }
+  };
+
+  const handleRequestClearPrimaryApiKey = () => {
+    setPrimaryApiKeyInput('');
+    setPrimaryApiKeyClearRequested(true);
+  };
+
+  const handleCancelClearPrimaryApiKey = () => {
+    setPrimaryApiKeyClearRequested(false);
+  };
+
+  const handleFastApiKeyInputChange = (val: string) => {
+    setFastApiKeyInput(val);
+    if (val.trim().length > 0) {
+      setFastApiKeyClearRequested(false);
+    }
+  };
+
+  const handleRequestClearFastApiKey = () => {
+    setFastApiKeyInput('');
+    setFastApiKeyClearRequested(true);
+  };
+
+  const handleCancelClearFastApiKey = () => {
+    setFastApiKeyClearRequested(false);
+  };
+
+  const setShowFloatingDockLocal = (next: boolean) => {
+    showFloatingDockDirtyRef.current = true;
+    showFloatingDockEditRevRef.current += 1;
+    latestLocalDirtyValuesRef.current.showFloatingDock = next;
+    setSettings((prev) => ({ ...prev, showFloatingDock: next }));
+  };
+
+  const setTranslationStyleLocal = (next: PublicSettings['translationStyle']) => {
+    translationStyleDirtyRef.current = true;
+    translationStyleEditRevRef.current += 1;
+    latestLocalDirtyValuesRef.current.translationStyle = next;
+    setSettings((prev) => ({ ...prev, translationStyle: next }));
+  };
+
+  const setHighlightKeyPointsLocal = (next: boolean) => {
+    highlightKeyPointsDirtyRef.current = true;
+    highlightKeyPointsEditRevRef.current += 1;
+    latestLocalDirtyValuesRef.current.highlightKeyPoints = next;
+    setSettings((prev) => ({ ...prev, highlightKeyPoints: next }));
+  };
+
+  const updateSettingsFields = (
+    patch: Partial<
+      Pick<
+        PublicSettings,
+        | 'autoSaveLookups'
+        | 'showSelectionTrigger'
+        | 'globalDoNotDisturb'
+        | 'bilingualStyle'
+        | 'theme'
+        | 'autoRestorePageTranslation'
+        | 'mutedDomains'
+      >
+    >,
+  ) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleRestoreHiddenDockDomain = (domain: string) => {
+    const removeStartStorageVersion = storageVersionRef.current;
+    setSettings((prev) => ({
+      ...prev,
+      hiddenDockDomains: prev.hiddenDockDomains.filter((item) => item !== domain),
+    }));
+    void sendBgMessage<PublicSettings>({
+      type: 'SET_DOCK_DOMAIN_HIDDEN',
+      domain,
+      hidden: false,
+    })
+      .then((updated) => {
+        if (
+          updated &&
+          Array.isArray(updated.hiddenDockDomains) &&
+          (latestExternalFieldsRef.current.hiddenDockDomains?.version ?? 0) <=
+            removeStartStorageVersion
+        ) {
+          setSettings((prev) => ({
+            ...prev,
+            hiddenDockDomains: updated.hiddenDockDomains,
+          }));
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleSave = async () => {
+    setStatusMessage(null);
+
+    const parsedPrimary = parsePriceDraft(primaryPriceDraft, '主模型自定义单价');
+    if (!parsedPrimary.ok) {
+      setStatusMessage({ kind: 'warn', text: parsedPrimary.error });
+      return;
+    }
+
+    const nextCustomModelPricing: Record<string, ModelPrice> = {
+      ...settings.customModelPricing,
+    };
+    const applyParsedPrice = (fp: string, parsedPrice: ModelPrice | null) => {
+      if (parsedPrice) {
+        nextCustomModelPricing[fp] = {
+          ...(settings.customModelPricing[fp] ?? {}),
+          inputPerMillionUsd: parsedPrice.inputPerMillionUsd,
+          outputPerMillionUsd: parsedPrice.outputPerMillionUsd,
+        };
+      } else {
+        delete nextCustomModelPricing[fp];
+      }
+    };
+    applyParsedPrice(primaryFp, parsedPrimary.price);
+
+    if (enableFastModel && fastFp !== primaryFp) {
+      const parsedFast = parsePriceDraft(fastPriceDraft, '快模型自定义单价');
+      if (!parsedFast.ok) {
+        setStatusMessage({ kind: 'warn', text: parsedFast.error });
+        return;
+      }
+      applyParsedPrice(fastFp, parsedFast.price);
+    }
+
+    const permTargets: Array<{ baseUrl: string; label: string }> = [
+      { baseUrl: settings.primaryProvider.baseUrl, label: '主模型接口' },
+    ];
+    if (enableFastModel) {
+      permTargets.push({ baseUrl: fastDraft.baseUrl, label: '快模型接口' });
+    }
+    const permCheck = await ensureProviderOriginsPermission(permTargets);
+    if (!permCheck.ok) {
+      setStatusMessage({ kind: 'warn', text: permCheck.error });
+      return;
+    }
+
+    const primaryApiKeyAction = computeApiKeyAction(primaryApiKeyInput, primaryApiKeyClearRequested);
+    const fastApiKeyAction = computeApiKeyAction(fastApiKeyInput, fastApiKeyClearRequested);
+
+    const patch: PublicSettingsPatch = {
+      primaryProvider: toPublicProviderPatch(settings.primaryProvider),
+      primaryApiKeyAction,
+      fastTranslationProvider: enableFastModel ? toPublicProviderPatch(fastDraft) : null,
+      ...(enableFastModel ? { fastApiKeyAction } : {}),
+      autoSaveLookups: settings.autoSaveLookups,
+      showSelectionTrigger: settings.showSelectionTrigger,
+      globalDoNotDisturb: settings.globalDoNotDisturb,
+      mutedDomains: settings.mutedDomains,
+      theme: settings.theme,
+      bilingualStyle: settings.bilingualStyle,
+      autoRestorePageTranslation: settings.autoRestorePageTranslation,
+      customModelPricing: nextCustomModelPricing,
+    };
+    const dirtyPatch: Partial<Pick<PublicSettings, DirtyField>> = {};
+    if (showFloatingDockDirtyRef.current) {
+      patch.showFloatingDock = latestLocalDirtyValuesRef.current.showFloatingDock;
+      dirtyPatch.showFloatingDock = patch.showFloatingDock;
+    }
+    if (translationStyleDirtyRef.current) {
+      patch.translationStyle = latestLocalDirtyValuesRef.current.translationStyle;
+      dirtyPatch.translationStyle = patch.translationStyle;
+    }
+    if (highlightKeyPointsDirtyRef.current) {
+      patch.highlightKeyPoints = latestLocalDirtyValuesRef.current.highlightKeyPoints;
+      dirtyPatch.highlightKeyPoints = patch.highlightKeyPoints;
+    }
+
+    const saveId = ++saveSeqRef.current;
+    const saveStartStorageVersion = storageVersionRef.current;
+    const saveStartEditRevs: EditRevs = {
+      showFloatingDock: showFloatingDockEditRevRef.current,
+      translationStyle: translationStyleEditRevRef.current,
+      highlightKeyPoints: highlightKeyPointsEditRevRef.current,
+    };
+    const saveRecord: PendingSaveEcho = {
+      id: saveId,
+      startStorageVersion: saveStartStorageVersion,
+      startEditRevs: saveStartEditRevs,
+      patchSent: dirtyPatch,
+      consumedEchoFields: {},
+      completed: false,
+    };
+    pendingSaveEchoesRef.current.push(saveRecord);
+
+    try {
+      const saved = await sendBgMessage<AdminSettingsView>({
+        type: 'SAVE_SETTINGS',
+        patch,
+      });
+      saveRecord.completed = true;
+      maxProfileGenerationRef.current = Math.max(
+        maxProfileGenerationRef.current,
+        saved.profileGeneration,
+      );
+      if (saveId !== saveSeqRef.current) {
+        pruneCompletedSaveEchoes();
+        return;
+      }
+
+      const { overrides, keepDirty } = resolveCurrentOverrides(
+        saved,
+        saveStartStorageVersion,
+        saveStartEditRevs,
+      );
+      showFloatingDockDirtyRef.current = keepDirty.showFloatingDock;
+      translationStyleDirtyRef.current = keepDirty.translationStyle;
+      highlightKeyPointsDirtyRef.current = keepDirty.highlightKeyPoints;
+      pruneCompletedSaveEchoes();
+
+      const merged: AdminSettingsView = {
+        ...DEFAULT_ADMIN_SETTINGS,
+        ...saved,
+        ...overrides,
+      };
+      setSettings((prev) => ({
+        ...merged,
+        profileGeneration: Math.max(prev.profileGeneration, merged.profileGeneration),
+      }));
+      setSavedPrimaryOrigin(extractOriginSafe(merged.primaryProvider.baseUrl));
+      if (merged.fastTranslationProvider) {
+        setFastDraft(merged.fastTranslationProvider);
+        setSavedFastOrigin(extractOriginSafe(merged.fastTranslationProvider.baseUrl));
+      } else {
+        setFastDraft((prev) => ({
+          ...prev,
+          hasApiKey: false,
+          apiKeyHint: '',
+          credentialRevision: 0,
+        }));
+        setSavedFastOrigin('');
+      }
+      setPrimaryApiKeyInput('');
+      setPrimaryApiKeyClearRequested(false);
+      setFastApiKeyInput('');
+      setFastApiKeyClearRequested(false);
+
+      onSettingsChanged?.(merged);
+      setStatusMessage({ kind: 'calm', text: '配置已保存并同步到本地请求规则。' });
+      void ops.refreshPermissionState();
+    } catch (err) {
+      pendingSaveEchoesRef.current = pendingSaveEchoesRef.current.filter((s) => s !== saveRecord);
+      setStatusMessage({
+        kind: 'warn',
+        text: err instanceof Error ? err.message : '保存失败',
+      });
+    }
+  };
+
+  const selectedPreset = PROVIDER_PRESETS.find((p) => p.id === settings.primaryProvider.id);
+
+  const currentPrimaryOrigin = extractOriginSafe(settings.primaryProvider.baseUrl);
+  const primaryOriginChangedWithKey = Boolean(
+    settings.primaryProvider.hasApiKey &&
+      savedPrimaryOrigin &&
+      currentPrimaryOrigin !== savedPrimaryOrigin &&
+      primaryApiKeyInput.trim() === '' &&
+      !primaryApiKeyClearRequested,
+  );
+
+  const currentFastOrigin = extractOriginSafe(fastDraft.baseUrl);
+  const fastOriginChangedWithKey = Boolean(
+    enableFastModel &&
+      fastDraft.hasApiKey &&
+      savedFastOrigin &&
+      currentFastOrigin !== savedFastOrigin &&
+      fastApiKeyInput.trim() === '' &&
+      !fastApiKeyClearRequested,
+  );
+
+  const primaryApiKeyPlaceholder = primaryApiKeyClearRequested
+    ? '保存后将清除已保存密钥（也可直接输入新密钥）'
+    : settings.primaryProvider.hasApiKey
+      ? `已安全保存 (${settings.primaryProvider.apiKeyHint || '****'})，留空保持不变`
+      : '本地 Magpie / Ollama 可留空';
+
+  const fastApiKeyPlaceholder = fastApiKeyClearRequested
+    ? '保存后将清除已保存密钥（也可直接输入新密钥）'
+    : fastDraft.hasApiKey
+      ? `已安全保存 (${fastDraft.apiKeyHint || '****'})，留空保持不变`
+      : '本地映射接口可留空';
+
+  const primaryUrlCheck = validateLlmBaseUrl(settings.primaryProvider.baseUrl);
+  const displayedPrimaryOrigin =
+    ops.permissionState?.primaryProviderOrigin ??
+    (primaryUrlCheck.ok ? primaryUrlCheck.originPattern : null);
+  const fastUrlCheck = enableFastModel ? validateLlmBaseUrl(fastDraft.baseUrl) : null;
+  const displayedFastOrigin =
+    ops.permissionState?.fastProviderOrigin ??
+    (fastUrlCheck?.ok ? fastUrlCheck.originPattern : null);
+  const effectiveAllSitesChecked = Boolean(
+    settings.siteAutoAttach.allSites &&
+      (ops.permissionState ? ops.permissionState.allSitesGranted : true),
+  );
+  const enabledSiteOrigins =
+    settings.siteAutoAttach.origins.length > 0
+      ? settings.siteAutoAttach.origins
+      : (ops.permissionState?.enabledSiteOrigins ?? []);
+
+  return {
+    settings,
+    enableFastModel,
+    setEnableFastModel,
+    fastDraft,
+    updateFastDraft,
+    selectedPreset,
+    primaryApiKeyInput,
+    primaryApiKeyClearRequested,
+    primaryApiKeyPlaceholder,
+    primaryOriginChangedWithKey,
+    handlePrimaryApiKeyInputChange,
+    handleRequestClearPrimaryApiKey,
+    handleCancelClearPrimaryApiKey,
+    fastApiKeyInput,
+    fastApiKeyClearRequested,
+    fastApiKeyPlaceholder,
+    fastOriginChangedWithKey,
+    handleFastApiKeyInputChange,
+    handleRequestClearFastApiKey,
+    handleCancelClearFastApiKey,
+    primaryPriceDraft,
+    setPrimaryPriceDraft,
+    fastPriceDraft,
+    setFastPriceDraft,
+    models: ops.models,
+    loadingModels: ops.loadingModels,
+    testing: ops.testing,
+    statusMessage,
+    applyPreset,
+    updatePrimary,
+    handleListModels: ops.handleListModels,
+    handleTestConnection: ops.handleTestConnection,
+    handleSave,
+    permissionState: ops.permissionState,
+    permissionNotice: ops.permissionNotice,
+    displayedPrimaryOrigin,
+    displayedFastOrigin,
+    effectiveAllSitesChecked,
+    enabledSiteOrigins,
+    handleAuthorizeProviderOrigin: ops.handleAuthorizeProviderOrigin,
+    handleToggleAllSitesAutoAttach: ops.handleToggleAllSitesAutoAttach,
+    handleRemoveSiteAutoAttachOrigin: ops.handleRemoveSiteAutoAttachOrigin,
+    setShowFloatingDockLocal,
+    setTranslationStyleLocal,
+    setHighlightKeyPointsLocal,
+    updateSettingsFields,
+    handleRestoreHiddenDockDomain,
+    cacheCount: ops.cacheCount,
+    clearingCache: ops.clearingCache,
+    cacheNotice: ops.cacheNotice,
+    handleClearCache: ops.handleClearCache,
+    usageSummary: ops.usageSummary,
+    clearingUsage: ops.clearingUsage,
+    usageNotice: ops.usageNotice,
+    handleClearUsageLogs: ops.handleClearUsageLogs,
+    commands: ops.commands,
+  };
+}

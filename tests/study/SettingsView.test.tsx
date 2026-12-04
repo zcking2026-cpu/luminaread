@@ -11,7 +11,7 @@ import {
 } from '../../src/shared/types/settings';
 import type { PermissionStateSnapshot } from '../../src/shared/types/messages';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
-import type { GlobalUsageSummary } from '../../src/storage/usage-repo';
+import type { GlobalUsageSummary } from '../../src/shared/types/usage';
 
 function makeAdminSettings(overrides: Partial<AdminSettingsView> = {}): AdminSettingsView {
   return {
@@ -1218,6 +1218,115 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
       const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
       expect(saveCalls).toHaveLength(2);
       expect(saveCalls[1][0].patch.translationStyle).toBe('standard');
+    });
+  });
+
+  it('preserves existing detailed customModelPricing fields when editing base rates and deletes entire override when both base rates are cleared', async () => {
+    const primaryProvider: PublicProviderConfig = {
+      ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+      id: 'openai',
+      name: 'OpenAI',
+      type: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      stripOriginHeader: false,
+    };
+    const fastProvider: PublicProviderConfig = {
+      ...DEFAULT_PUBLIC_SETTINGS.primaryProvider,
+      id: 'fast-model',
+      name: '整页翻译快模型',
+      type: 'openai-compatible',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-reasoner',
+      stripOriginHeader: true,
+    };
+    const primaryFp = makeProviderFingerprint(primaryProvider);
+    const fastFp = makeProviderFingerprint(fastProvider);
+
+    let stored = makeAdminSettings({
+      primaryProvider,
+      fastTranslationProvider: fastProvider,
+      customModelPricing: {
+        [primaryFp]: {
+          inputPerMillionUsd: 0.15,
+          outputPerMillionUsd: 0.6,
+          cachedInputPerMillionUsd: 0.075,
+          cacheCreationPerMillionUsd: 0.2,
+          reasoningPerMillionUsd: 1.5,
+        },
+        [fastFp]: {
+          inputPerMillionUsd: 0.55,
+          outputPerMillionUsd: 2.19,
+          cachedInputPerMillionUsd: 0.14,
+          reasoningPerMillionUsd: 2.19,
+        },
+      },
+    });
+
+    const baseImpl = sendMessageMock.getMockImplementation()!;
+    sendMessageMock.mockImplementation(async (req) => {
+      if (req.type === 'GET_ADMIN_SETTINGS') return { ok: true, data: stored };
+      if (req.type === 'SAVE_SETTINGS' && req.patch) {
+        stored = { ...stored, ...req.patch };
+        return { ok: true, data: stored };
+      }
+      return baseImpl(req);
+    });
+
+    render(<SettingsView />);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('0.15')).toBeInTheDocument();
+      expect(screen.getByDisplayValue('0.55')).toBeInTheDocument();
+    });
+
+    const inputPriceFields = screen.getAllByLabelText(/输入单价/);
+    const outputPriceFields = screen.getAllByLabelText(/输出单价/);
+    expect(inputPriceFields).toHaveLength(2);
+    expect(outputPriceFields).toHaveLength(2);
+
+    // 1. Edit base input/output rates on both providers -> detailed rates must be preserved
+    fireEvent.change(inputPriceFields[0], { target: { value: '0.25' } });
+    fireEvent.change(outputPriceFields[0], { target: { value: '1.0' } });
+    fireEvent.change(inputPriceFields[1], { target: { value: '0.5' } });
+    fireEvent.change(outputPriceFields[1], { target: { value: '2.0' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(1);
+      const pricing = saveCalls[0][0].patch.customModelPricing as Record<string, unknown>;
+      expect(pricing[primaryFp]).toEqual({
+        inputPerMillionUsd: 0.25,
+        outputPerMillionUsd: 1.0,
+        cachedInputPerMillionUsd: 0.075,
+        cacheCreationPerMillionUsd: 0.2,
+        reasoningPerMillionUsd: 1.5,
+      });
+      expect(pricing[fastFp]).toEqual({
+        inputPerMillionUsd: 0.5,
+        outputPerMillionUsd: 2.0,
+        cachedInputPerMillionUsd: 0.14,
+        reasoningPerMillionUsd: 2.19,
+      });
+    });
+
+    // 2. Explicitly clear both base inputs for primaryFp -> deletes primaryFp override cleanly while keeping fastFp
+    fireEvent.change(inputPriceFields[0], { target: { value: '' } });
+    fireEvent.change(outputPriceFields[0], { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+
+    await waitFor(() => {
+      const saveCalls = sendMessageMock.mock.calls.filter((c) => c[0]?.type === 'SAVE_SETTINGS');
+      expect(saveCalls).toHaveLength(2);
+      const pricing = saveCalls[1][0].patch.customModelPricing as Record<string, unknown>;
+      expect(primaryFp in pricing).toBe(false);
+      expect(pricing[fastFp]).toEqual({
+        inputPerMillionUsd: 0.5,
+        outputPerMillionUsd: 2.0,
+        cachedInputPerMillionUsd: 0.14,
+        reasoningPerMillionUsd: 2.19,
+      });
     });
   });
 });

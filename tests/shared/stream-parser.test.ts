@@ -4,15 +4,28 @@ import {
   SECTION_MARKER_PREFIX,
   SECTION_MARKER_REGEX,
   splitStreamOutput,
+  splitStreamProseAndMeta,
+  getStreamingProsePrefix,
   parseWordAnalysis,
   parseSentenceAnalysis,
+  parseFollowUpMeta,
+  parseImitationFeedbackMeta,
   parseBatchTranslations,
   parseSectionedTranslationStream,
   finalizeSectionedTranslationStream,
+  createSectionedTranslationParser,
+  shouldEmitPartialProgress,
   stripStreamingOuterWrappers,
   stripQuickTranslateWrappers,
   parseSentencePuzzle,
 } from '../../src/shared/utils/stream-parser';
+import {
+  sanitizeBoundedProse,
+  validateFollowUpMeta,
+  validateImitationFeedbackMeta,
+  validatePositionalBatchTranslations,
+  validateSentencePuzzleOutput,
+} from '../../src/shared/validation/llm-output-schemas';
 
 describe('stream-parser (tolerant streaming & JSON extraction)', () => {
   it('hides delimiter and trailing JSON during live streaming prose', () => {
@@ -266,5 +279,589 @@ describe('stream-parser (tolerant streaming & JSON extraction)', () => {
     expect(stripQuickTranslateWrappers('干净译文<untrusted_tit', { streaming: true })).toBe(
       '干净译文',
     );
+  });
+
+  it('F-008: preserves positional slots in validatePositionalBatchTranslations and parseBatchTranslations without shifting index 1 to 0', () => {
+    expect(validatePositionalBatchTranslations([null, '第二段译文'], 2)).toEqual([
+      undefined,
+      '第二段译文',
+    ]);
+    expect(validatePositionalBatchTranslations([123, '', { bad: true }], 3)).toBeNull();
+
+    const jsonWithNullFirst = '```json\n[null, "第二段译文"]\n```';
+    expect(parseBatchTranslations(jsonWithNullFirst, 2)).toEqual(['', '第二段译文']);
+    expect(finalizeSectionedTranslationStream(jsonWithNullFirst, 2)).toEqual({
+      1: '第二段译文',
+    });
+
+    const emptyFirstBracket = '[1] \n[2] 第二段译文';
+    expect(finalizeSectionedTranslationStream(emptyFirstBracket, 2)).toEqual({
+      1: '第二段译文',
+    });
+  });
+
+  it('F-006: keeps incremental SectionedTranslationStreamParser O(N) on pathological trailing whitespace, avoids copying completed map, and bounds geometric partial bytes linearly', () => {
+    // 1) Pathological trailing whitespace chunks + split closing tag + more trailing whitespace
+    const parser = createSectionedTranslationParser(2);
+    const step0 = parser.push('<<<P1>>>\n第一段有效译文');
+    expect(step0.partial).toEqual({ index: 0, text: '第一段有效译文' });
+
+    const startMs = performance.now();
+    let mismatches = 0;
+    for (let i = 0; i < 5_000; i += 1) {
+      const wsStep = parser.push(i % 100 === 0 ? '\n' : ' ');
+      if (
+        wsStep.partial?.index !== 0 ||
+        wsStep.partial?.text !== '第一段有效译文' ||
+        wsStep.completed !== step0.completed
+      ) {
+        mismatches += 1;
+      }
+    }
+    for (const ch of '</untrusted_source>') {
+      const tagStep = parser.push(ch);
+      if (tagStep.partial?.index !== 0 || tagStep.partial?.text !== '第一段有效译文') {
+        mismatches += 1;
+      }
+    }
+    for (let i = 0; i < 2_000; i += 1) {
+      const wsAfterStep = parser.push(' ');
+      if (wsAfterStep.partial?.index !== 0 || wsAfterStep.partial?.text !== '第一段有效译文') {
+        mismatches += 1;
+      }
+    }
+    const elapsedMs = performance.now() - startMs;
+    expect(mismatches).toBe(0);
+    expect(elapsedMs).toBeLessThan(250);
+
+    const closeStep = parser.push('\n<<<P2>>>\n第二段');
+    expect(closeStep.newlyCompleted).toEqual([{ index: 0, text: '第一段有效译文' }]);
+    expect(closeStep.completed[0]).toBe('第一段有效译文');
+    const finalized = parser.finalize();
+    expect(finalized).toEqual({ 0: '第一段有效译文', 1: '第二段' });
+    expect(finalized).not.toBe(closeStep.completed);
+
+    // 2) Geometric coalescing bounds total emitted bytes to O(N) on 1-char-per-chunk slow stream
+    const sectionBody = '这是一段较长的译文内容，用于验证几何步长节流在逐字符流式场景下保持线性字节总量。'.repeat(
+      50,
+    );
+    const streamPayload = `<<<P1>>>\n${sectionBody}`;
+    const slowParser = createSectionedTranslationParser(1);
+    let lastEmittedLen: number | undefined;
+    let totalEmittedPartialBytes = 0;
+    let partialEmitCount = 0;
+
+    for (let i = 0; i < streamPayload.length; i += 1) {
+      const res = slowParser.push(streamPayload[i]);
+      if (res.partial && shouldEmitPartialProgress(res.partial.text.length, lastEmittedLen)) {
+        lastEmittedLen = res.partial.text.length;
+        totalEmittedPartialBytes += res.partial.text.length;
+        partialEmitCount += 1;
+      }
+    }
+    const slowFinal = slowParser.finalize();
+    expect(slowFinal).toEqual({ 0: sectionBody });
+    // Cumulative partial bytes <= 3N, total including final done <= 4N, and emit count is logarithmic
+    expect(totalEmittedPartialBytes).toBeLessThanOrEqual(sectionBody.length * 3 + 128);
+    expect(partialEmitCount).toBeLessThan(30);
+  });
+
+  it('F-007: holds back split META_DELIMITER prefixes while streaming and validates/sanitizes FollowUpMeta and ImitationFeedbackMeta', () => {
+    // Single '<' and '<<' held back when streaming, preserved at final EOF when not followed by delimiter
+    expect(getStreamingProsePrefix('核心意思是克制。\n<')).toBe('核心意思是克制。');
+    expect(getStreamingProsePrefix('核心意思是克制。\n<<')).toBe('核心意思是克制。');
+    expect(splitStreamProseAndMeta('比较表达式 a <', { streaming: false })).toEqual({
+      prose: '比较表达式 a <',
+      metaJson: null,
+      hasDelimiter: false,
+    });
+
+    const fullFollowUp = `这是清晰解释。\n${META_DELIMITER}\n\`\`\`json\n{
+      "keyTakeaway": "  restraint 强调主动收敛\\u0000<script>alert(1)</script>  ",
+      "relatedTerms": ["self-control", "self-control", "moderation", "temperance", "discipline", "poise", "reserve", "extra-7"]
+    }\n\`\`\``;
+    const splitFollow = splitStreamProseAndMeta(fullFollowUp, { streaming: false });
+    expect(splitFollow.prose).toBe('这是清晰解释。');
+    expect(splitFollow.hasDelimiter).toBe(true);
+    expect(parseFollowUpMeta(splitFollow.metaJson ?? '')).toEqual({
+      keyTakeaway: 'restraint 强调主动收敛',
+      relatedTerms: ['self-control', 'moderation', 'temperance', 'discipline', 'poise', 'reserve'],
+    });
+
+    // Rejects malformed, non-object, empty, or oversized FollowUpMeta
+    expect(validateFollowUpMeta(null)).toBeNull();
+    expect(validateFollowUpMeta({})).toBeNull();
+    expect(validateFollowUpMeta({ keyTakeaway: 123 })).toBeNull();
+    expect(validateFollowUpMeta({ keyTakeaway: 'ok', relatedTerms: 'not-array' })).toBeNull();
+    expect(parseFollowUpMeta('{"keyTakeaway": broken')).toBeNull();
+    expect(parseFollowUpMeta(JSON.stringify({ keyTakeaway: 'a'.repeat(9_000) }))).toBeNull();
+
+    // ImitationFeedbackMeta validation & verdict enum enforcement
+    expect(
+      parseImitationFeedbackMeta(
+        JSON.stringify({
+          verdict: 'mostly_natural',
+          naturalRewrite: 'What makes the essay persuasive is not its style, but its evidence.',
+          highlights: ['not A, but B 对比结构用得准确'],
+          tips: ['可将 style 替换为 novelty 提升精确度'],
+        }),
+      ),
+    ).toEqual({
+      verdict: 'mostly_natural',
+      naturalRewrite: 'What makes the essay persuasive is not its style, but its evidence.',
+      highlights: ['not A, but B 对比结构用得准确'],
+      tips: ['可将 style 替换为 novelty 提升精确度'],
+    });
+    expect(validateImitationFeedbackMeta({ verdict: '10/10' })).toBeNull();
+    expect(validateImitationFeedbackMeta({ highlights: 'not-array' })).toBeNull();
+    expect(parseImitationFeedbackMeta(JSON.stringify({ naturalRewrite: 'x'.repeat(9_000) }))).toBeNull();
+
+    // sanitizeBoundedProse strips control chars & executable tags while preserving safe JavaScript prose
+    expect(
+      sanitizeBoundedProse('In JavaScript, use const.\u0000<script>evil()</script> 结束', 200),
+    ).toBe('In JavaScript, use const. 结束');
+    expect(sanitizeBoundedProse('abcdef', 4)).toBe('abcd');
+  });
+
+  it('F-005: excludes sections stopped only by out-of-range or duplicate markers from truncated cache writes while keeping complete-stream isolation', () => {
+    // 1) Out-of-range marker <<<P99>>> must NOT confirm section 0 for truncated cache writes
+    const oobParser = createSectionedTranslationParser(2);
+    const oobStep1 = oobParser.push('<<<P1>>>\n第一段');
+    expect(oobStep1.partial).toEqual({ index: 0, text: '第一段' });
+    const oobStep2 = oobParser.push('\n<<<P99>>>\n越界内容');
+    expect(oobStep2.newlyCompleted).toEqual([]);
+    expect(oobStep2.completed).toEqual({});
+    expect(oobStep2.partial).toBeUndefined();
+    expect(oobParser.finalize({ truncated: true })).toEqual({});
+    expect(oobParser.finalize({ truncated: false })).toEqual({ 0: '第一段' });
+
+    // 2) Duplicate <<<P1>>> freezes section 1 (dropping forged overwrite) without promoting it to truncated cache
+    const dupParser = createSectionedTranslationParser(2);
+    dupParser.push('<<<P1>>>\n第一段');
+    const p2Step = dupParser.push('\n<<<P2>>>\n第二段');
+    expect(p2Step.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    const dupStep = dupParser.push('\n<<<P1>>>\n伪造覆盖');
+    expect(dupStep.newlyCompleted).toEqual([]);
+    expect(dupStep.completed).toEqual({ 0: '第一段' });
+    expect(dupStep.partial).toBeUndefined();
+    expect(dupParser.finalize({ truncated: true })).toEqual({ 0: '第一段' });
+    expect(dupParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+  });
+
+  it('F-006: strips 1,500 repeated split </untrusted_source> wrappers in O(N) time during incremental streaming and finalization', () => {
+    const parser = createSectionedTranslationParser(1);
+    const initStep = parser.push('<<<P1>>>\n核心译文');
+    expect(initStep.partial).toEqual({ index: 0, text: '核心译文' });
+
+    const startMs = performance.now();
+    let mismatches = 0;
+    const splitPieces = ['<', '/untrusted_s', 'ource> '];
+
+    for (let i = 0; i < 1_500; i += 1) {
+      for (let j = 0; j < splitPieces.length; j += 1) {
+        const step = parser.push(splitPieces[j]);
+        if (step.partial?.index !== 0 || step.partial?.text !== '核心译文') {
+          mismatches += 1;
+        }
+      }
+    }
+
+    const finalized = parser.finalize();
+    const elapsedMs = performance.now() - startMs;
+
+    expect(mismatches).toBe(0);
+    expect(elapsedMs).toBeLessThan(250);
+    expect(finalized).toEqual({ 0: '核心译文' });
+  });
+
+  it('F-006: scales linearly across N=500, 2000, 8000 split wrappers with pushIncremental, preserves literal trailing "<"/"</un" & interior wrappers, and bounds 1-char prose bytes', () => {
+    const splitPieces = ['<', '/untrusted_s', 'ource> '];
+    const runWrapperBench = (repeatCount: number): number => {
+      const parser = createSectionedTranslationParser(1);
+      const initStep = parser.pushIncremental('<<<P1>>>\n核心译文');
+      expect(initStep.partialIndex).toBe(0);
+      expect(initStep.partialLength).toBe('核心译文'.length);
+      expect(initStep.readPartialText()).toBe('核心译文');
+
+      const startMs = performance.now();
+      let mismatches = 0;
+      for (let i = 0; i < repeatCount; i += 1) {
+        for (let j = 0; j < splitPieces.length; j += 1) {
+          const step = parser.pushIncremental(splitPieces[j]);
+          if (
+            step.partialIndex !== 0 ||
+            step.partialLength !== '核心译文'.length ||
+            step.readPartialText() !== '核心译文'
+          ) {
+            mismatches += 1;
+          }
+        }
+      }
+      const finalized = parser.finalize();
+      const elapsedMs = performance.now() - startMs;
+      expect(mismatches).toBe(0);
+      expect(finalized).toEqual({ 0: '核心译文' });
+      return elapsedMs;
+    };
+
+    const elapsed500 = runWrapperBench(500);
+    const elapsed2000 = runWrapperBench(2_000);
+    const elapsed8000 = runWrapperBench(8_000);
+
+    expect(elapsed2000).toBeLessThan(250);
+    expect(elapsed8000).toBeLessThan(250);
+    expect(elapsed8000 / Math.max(elapsed500, 1)).toBeLessThan(64);
+
+    // Slow 1-char-per-chunk prose via pushIncremental + shouldEmitPartialProgress
+    const longProse =
+      '这是用于验证零扁平化增量解析器在逐字符流式输出下的懒加载物化字节总量。'.repeat(80);
+    const slowPayload = `<<<P1>>>\n${longProse}`;
+    const slowParser = createSectionedTranslationParser(1);
+    let lastEmittedLen: number | undefined;
+    let totalMaterializedBytes = 0;
+    let emitCount = 0;
+
+    for (let i = 0; i < slowPayload.length; i += 1) {
+      const step = slowParser.pushIncremental(slowPayload[i]);
+      if (
+        step.partialIndex !== null &&
+        shouldEmitPartialProgress(step.partialLength, lastEmittedLen)
+      ) {
+        const text = step.readPartialText();
+        lastEmittedLen = text.length;
+        totalMaterializedBytes += text.length;
+        emitCount += 1;
+      }
+    }
+    expect(slowParser.finalize()).toEqual({ 0: longProse });
+    expect(totalMaterializedBytes).toBeLessThanOrEqual(longProse.length * 3 + 128);
+    expect(emitCount).toBeLessThan(30);
+
+    // Literal non-tag trailing "<" / "</un" and middle "<" are preserved accurately on finalize()
+    const literalParser = createSectionedTranslationParser(3);
+    literalParser.pushIncremental('<<<P1>>>\n2 < 3\n<<<P2>>>\nend <\n<<<P3>>>\nend </un');
+    expect(literalParser.finalize()).toEqual({
+      0: '2 < 3',
+      1: 'end <',
+      2: 'end </un',
+    });
+
+    // Interior closing tag followed by real prose is preserved intact
+    const interiorParser = createSectionedTranslationParser(1);
+    interiorParser.pushIncremental('<<<P1>>>\n前半段 ');
+    interiorParser.pushIncremental('</untrusted_source>');
+    const afterInterior = interiorParser.pushIncremental(' 后半段');
+    expect(afterInterior.readPartialText()).toBe('前半段 </untrusted_source> 后半段');
+    expect(interiorParser.finalize()).toEqual({ 0: '前半段 </untrusted_source> 后半段' });
+  });
+
+  it('F-008: preserves long 400-char sentenceId in parseSentencePuzzle up to MAX_PUZZLE_SENTENCE_ID_CHARS', () => {
+    const longSentenceId = 's'.repeat(400);
+    const validJson = JSON.stringify({
+      type: 'structure',
+      prompt: '这句话的核心谓语是什么？',
+      displaySentence: 'What makes the argument compelling is its restraint.',
+      options: [
+        { id: 'a', label: 'is', explanation: '系动词构成主干' },
+        { id: 'b', label: 'makes', explanation: '从句内谓语' },
+      ],
+      correctOptionId: 'a',
+      hints: ['找主句动词', '识别主语从句', '主干是 What... is ...'],
+      walkthrough: '主语从句作主语，核心系动词为 is。',
+    });
+
+    const puzzle = parseSentencePuzzle(validJson, longSentenceId);
+    expect(puzzle).not.toBeNull();
+    expect(puzzle?.sentenceId).toBe(longSentenceId);
+    expect(puzzle?.sentenceId).toHaveLength(400);
+  });
+
+  it('F-005: keeps numbered fallback linear across 3,000 continuation lines with identical trimmed output', () => {
+    const continuationLines = Array.from({ length: 3_000 }, (_, i) => `line ${i}  `);
+    const expectedFirst = ['first', ...continuationLines.map((l) => l.trimEnd())].join('\n');
+    const raw = `[1] first  \n${continuationLines.join('\n')}\n\n[2] second  \n  nested item  `;
+
+    const startMs = performance.now();
+    const parsed = parseBatchTranslations(raw, 2);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(elapsedMs).toBeLessThan(100);
+    expect(parsed).toEqual([expectedFirst, 'second\n  nested item']);
+  });
+
+  it('F-005: recognizes >32-space indented and >10-digit leading-zero markers identically to batch grammar while rejecting huge/duplicate markers from confirming sections', () => {
+    // 1) Valid indented zero-padded marker streaming 1 char per chunk
+    const validParser = createSectionedTranslationParser(2);
+    const validInput = '   <<<P001>>>\n第一段\n   <<<P002>>>\n第二段';
+    for (let i = 0; i < validInput.length; i += 1) {
+      validParser.push(validInput[i]);
+    }
+    expect(validParser.finalize()).toEqual({ 0: '第一段', 1: '第二段' });
+
+    // 2) >32 leading spaces + <<<P2>>> followed by <<<P3>>>: P2 must NOT merge into P1 (both truncated and complete)
+    const indentedStream =
+      `<<<P1>>>\n第一段译文\n${' '.repeat(33)}<<<P2>>>\n第二段译文\n<<<P3>>>\n第三段未完`;
+    const indentedParser = createSectionedTranslationParser(3);
+    const p1Step = indentedParser.pushIncremental('<<<P1>>>\n第一段译文\n');
+    expect(p1Step.completed).toEqual({});
+    expect(p1Step.readPartialText()).toBe('第一段译文');
+
+    const p2Step = indentedParser.pushIncremental(`${' '.repeat(33)}<<<P2>>>\n第二段译文\n`);
+    expect(p2Step.newlyCompleted).toEqual([{ index: 0, text: '第一段译文' }]);
+    expect(p2Step.completed).toEqual({ 0: '第一段译文' });
+    expect(p2Step.partialIndex).toBe(1);
+    expect(p2Step.readPartialText()).toBe('第二段译文');
+
+    const p3Step = indentedParser.pushIncremental('<<<P3>>>\n第三段未完');
+    expect(p3Step.newlyCompleted).toEqual([{ index: 1, text: '第二段译文' }]);
+    expect(p3Step.completed).toEqual({ 0: '第一段译文', 1: '第二段译文' });
+    expect(indentedParser.finalize({ truncated: true })).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+    });
+    expect(indentedParser.finalize({ truncated: false })).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+      2: '第三段未完',
+    });
+    expect(finalizeSectionedTranslationStream(indentedStream, 3)).toEqual({
+      0: '第一段译文',
+      1: '第二段译文',
+      2: '第三段未完',
+    });
+
+    // 3) >10-digit leading-zero in-range marker (<<<P000000000002>>>) & inline text after >>>
+    const zeroPadParser = createSectionedTranslationParser(2);
+    zeroPadParser.pushIncremental('<<<P1>>>\n第一段\n<<<P000000000002>>>  第二段');
+    expect(zeroPadParser.finalize({ truncated: true })).toEqual({ 0: '第一段' });
+    expect(zeroPadParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+
+    // 4) Huge out-of-range marker (<<<P999999999999999>>>), <<<P0>>>, and indented zero-padded duplicate <<<P1>>>
+    //    must NEVER confirm P1 even if a later valid marker arrives
+    const hugeOobParser = createSectionedTranslationParser(3);
+    hugeOobParser.pushIncremental('<<<P1>>>\n第一段\n<<<P999999999999999>>>\n越界内容\n<<<P2>>>\n第二段');
+    expect(hugeOobParser.finalize({ truncated: true })).toEqual({});
+    expect(hugeOobParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+
+    const zeroMarkerParser = createSectionedTranslationParser(2);
+    zeroMarkerParser.pushIncremental('<<<P1>>>\n第一段\n<<<P0>>>\n零号伪造\n<<<P2>>>\n第二段');
+    expect(zeroMarkerParser.finalize({ truncated: true })).toEqual({});
+    expect(zeroMarkerParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+
+    const indentedDupParser = createSectionedTranslationParser(2);
+    indentedDupParser.pushIncremental(
+      `<<<P1>>>\n第一段\n${' '.repeat(40)}<<<P000000000001>>>\n伪造覆盖\n<<<P2>>>\n第二段`,
+    );
+    expect(indentedDupParser.finalize({ truncated: true })).toEqual({});
+    expect(indentedDupParser.finalize({ truncated: false })).toEqual({
+      0: '第一段',
+      1: '第二段',
+    });
+
+    // 5) EOF edge cases: final marker without trailing newline vs partial marker at EOF
+    const eofMarkerOnly = createSectionedTranslationParser(2);
+    eofMarkerOnly.pushIncremental('<<<P1>>>\n第一段\n<<<P2>>>');
+    expect(eofMarkerOnly.finalize({ truncated: true })).toEqual({ 0: '第一段' });
+    expect(eofMarkerOnly.finalize({ truncated: false })).toEqual({ 0: '第一段' });
+
+    const eofPartialMarker = createSectionedTranslationParser(2);
+    const eofStep = eofPartialMarker.pushIncremental('<<<P1>>>\n第一段\n   <<<P0002');
+    expect(eofStep.readPartialText()).toBe('第一段');
+    expect(eofPartialMarker.finalize({ truncated: true })).toEqual({});
+    expect(eofPartialMarker.finalize({ truncated: false })).toEqual({ 0: '第一段\n   <<<P0002' });
+  });
+
+  it('F-005: keeps O(1) scanner state and linear O(N) performance on 50,000 leading spaces and 50,000 digits pushed in small chunks', () => {
+    // 1) 50,000 leading spaces pushed as 1-char chunks before <<<P001>>>, as a blank line, and directly indenting <<<P002>>>
+    const spaceParser = createSectionedTranslationParser(2);
+    const startSpacesMs = performance.now();
+    for (let i = 0; i < 50_000; i += 1) {
+      spaceParser.push(' ');
+    }
+    spaceParser.push('   <<<P001>>>\n第一段\n');
+    for (let i = 0; i < 50_000; i += 1) {
+      spaceParser.push(' ');
+    }
+    spaceParser.push('\n');
+    for (let i = 0; i < 50_000; i += 1) {
+      spaceParser.push(' ');
+    }
+    const p2Step = spaceParser.push('<<<P002>>>\n第二段');
+    const spacesResult = spaceParser.finalize();
+    const spacesElapsedMs = performance.now() - startSpacesMs;
+
+    expect(p2Step.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    expect(spacesElapsedMs).toBeLessThan(250);
+    expect(spacesResult).toEqual({ 0: '第一段', 1: '第二段' });
+
+    // 2) Pathological <<<P + 50,000 zeros arriving as 1-char chunks (both literal flush on \n and valid resolution on 2>>>)
+    const zerosLiteralParser = createSectionedTranslationParser(2);
+    const startZerosMs = performance.now();
+    for (const ch of '<<<P') {
+      zerosLiteralParser.pushIncremental(ch);
+    }
+    for (let i = 0; i < 50_000; i += 1) {
+      zerosLiteralParser.pushIncremental('0');
+    }
+    zerosLiteralParser.pushIncremental('\n   <<<P001>>>\n第一段\n');
+    for (const ch of '<<<P') {
+      zerosLiteralParser.pushIncremental(ch);
+    }
+    for (let i = 0; i < 50_000; i += 1) {
+      zerosLiteralParser.pushIncremental('0');
+    }
+    zerosLiteralParser.pushIncremental('\n   <<<P002>>>\n第二段');
+    const zerosResult = zerosLiteralParser.finalize();
+    const zerosElapsedMs = performance.now() - startZerosMs;
+
+    expect(zerosElapsedMs).toBeLessThan(250);
+    expect(zerosResult).toEqual({
+      0: `第一段\n<<<P${'0'.repeat(50_000)}`,
+      1: '第二段',
+    });
+
+    const zerosValidParser = createSectionedTranslationParser(2);
+    const startValidZerosMs = performance.now();
+    zerosValidParser.push('<<<P1>>>\n第一段\n<<<P');
+    for (let i = 0; i < 50_000; i += 1) {
+      zerosValidParser.push('0');
+    }
+    const validZeroStep = zerosValidParser.push('2>>>\n第二段');
+    const validZerosElapsedMs = performance.now() - startValidZerosMs;
+
+    expect(validZerosElapsedMs).toBeLessThan(250);
+    expect(validZeroStep.newlyCompleted).toEqual([{ index: 0, text: '第一段' }]);
+    expect(zerosValidParser.finalize()).toEqual({ 0: '第一段', 1: '第二段' });
+  });
+
+  it('F-007: strictly rejects duplicate, ambiguous normalized, and oversized puzzle option IDs and correctOptionId without truncation', () => {
+    const basePuzzle = {
+      type: 'structure',
+      prompt: '核心结构是什么？',
+      displaySentence: 'What matters is clarity.',
+      hints: ['h1', 'h2', 'h3'],
+      walkthrough: '主干是 What matters is clarity.',
+    };
+
+    // 1) Duplicate option IDs even when >= 2 other unique options exist or correctOptionId is distinct
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: 'A', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+            { id: 'B', label: 'Opt B', explanation: 'e3' },
+          ],
+          correctOptionId: 'A',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: 'A', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+            { id: 'B', label: 'Opt B', explanation: 'e3' },
+          ],
+          correctOptionId: 'B',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 2) Ambiguous duplicates after trimming or control-character stripping
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: ' A ', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+            { id: 'B', label: 'Opt B', explanation: 'e3' },
+          ],
+          correctOptionId: 'A',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: 'A\u0000', label: 'Opt A1', explanation: 'e1' },
+            { id: 'A', label: 'Opt A2', explanation: 'e2' },
+          ],
+          correctOptionId: 'A',
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 3) Oversized option ID (> 32 chars, requiring truncation) must reject whole puzzle
+    const longId = 'A'.repeat(40);
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: longId, label: 'Opt Long', explanation: 'e1' },
+            { id: 'B', label: 'Opt B', explanation: 'e2' },
+          ],
+          correctOptionId: longId,
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 4) Oversized correctOptionId (> 32 chars) must NOT truncate to match a 32-char option ID
+    const maxLenId = 'A'.repeat(32);
+    expect(
+      validateSentencePuzzleOutput(
+        {
+          ...basePuzzle,
+          options: [
+            { id: maxLenId, label: 'Opt Max', explanation: 'e1' },
+            { id: 'B', label: 'Opt B', explanation: 'e2' },
+          ],
+          correctOptionId: longId,
+        },
+        'sent_1',
+      ),
+    ).toBeNull();
+
+    // 5) Exact 32-char unique option ID + matching 32-char correctOptionId remains valid
+    const validBoundary = validateSentencePuzzleOutput(
+      {
+        ...basePuzzle,
+        options: [
+          { id: `  ${maxLenId}  `, label: 'Opt Max', explanation: 'e1' },
+          { id: 'B', label: 'Opt B', explanation: 'e2' },
+        ],
+        correctOptionId: maxLenId,
+      },
+      'sent_1',
+    );
+    expect(validBoundary).not.toBeNull();
+    expect(validBoundary?.correctOptionId).toBe(maxLenId);
+    expect(validBoundary?.options.map((o) => o.id)).toEqual([maxLenId, 'B']);
   });
 });

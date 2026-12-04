@@ -1,0 +1,137 @@
+import { createLlmClient } from '../../llm/client';
+import { LlmError } from '../../llm/types';
+import type { RuntimeRequest, RuntimeResponse } from '../../shared/types/messages';
+import type { ProviderConfig, PublicSettings } from '../../shared/types/settings';
+import { LLM_DIAGNOSTIC_TIMEOUT_MS } from '../../shared/validation/limits';
+import { loadPublicSettings, resolveDiagnosticProviderConfig } from '../../storage/settings-store';
+import { ensureDnrReady, withTemporaryOriginStripRule } from '../dnr';
+import { defaultTaskManager, TASK_DEADLINE_GRACE_MS } from '../tasks/task-manager';
+import {
+  type AuthorizedSenderContext,
+  FORBIDDEN_RESPONSE,
+  type ServiceContext,
+} from './page-scope';
+import { persistUsage } from '../usage-accounting';
+
+export type DiagnosticsRuntimeRequest = Extract<
+  RuntimeRequest,
+  { type: 'TEST_CONNECTION' | 'LIST_MODELS' }
+>;
+
+async function resolveDiagnosticTarget(
+  message: DiagnosticsRuntimeRequest,
+): Promise<
+  | { ok: true; pub: PublicSettings; provider: ProviderConfig }
+  | { ok: false; error: string; code: string }
+> {
+  const pub = await loadPublicSettings();
+  const slotName = message.slot ?? 'primary';
+  const fallbackPub =
+    slotName === 'fast' && pub.fastTranslationProvider
+      ? pub.fastTranslationProvider
+      : pub.primaryProvider;
+  const draft: Omit<ProviderConfig, 'apiKey'> = {
+    id: message.provider.id ?? fallbackPub.id,
+    name: message.provider.name ?? fallbackPub.name,
+    type: message.provider.type ?? fallbackPub.type,
+    baseUrl: message.provider.baseUrl ?? fallbackPub.baseUrl,
+    model: message.provider.model ?? fallbackPub.model,
+    stripOriginHeader: message.provider.stripOriginHeader ?? fallbackPub.stripOriginHeader,
+  };
+  const resolved = await resolveDiagnosticProviderConfig({
+    slot: slotName,
+    draft,
+    apiKeyAction: message.apiKeyAction,
+    explicitApiKey: 'apiKey' in message.provider ? message.provider.apiKey : undefined,
+  });
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error, code: resolved.code };
+  }
+  return { ok: true, pub, provider: resolved.provider };
+}
+
+async function runDiagnosticWithTaskSlot<T>(
+  ctx: AuthorizedSenderContext,
+  provider: ProviderConfig,
+  fn: (client: ReturnType<typeof createLlmClient>, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const providerOrigin = new URL(provider.baseUrl).origin;
+  return defaultTaskManager.runManagedTask(
+    {
+      kind: 'diagnostic',
+      tabId: ctx.kind === 'study' ? ctx.tabId : undefined,
+      origin: providerOrigin,
+      timeoutMs: LLM_DIAGNOSTIC_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS,
+    },
+    async (task) => {
+      await ensureDnrReady(loadPublicSettings);
+      if (task.signal.aborted) {
+        throw new LlmError('ABORTED', '连接诊断任务已取消。');
+      }
+      return withTemporaryOriginStripRule(provider, async () => {
+        if (task.signal.aborted) {
+          throw new LlmError('ABORTED', '连接诊断任务已取消。');
+        }
+        const client = createLlmClient(provider);
+        return fn(client, task.signal);
+      });
+    },
+  );
+}
+
+export async function handleDiagnosticsMessage(
+  message: DiagnosticsRuntimeRequest,
+  scope: ServiceContext,
+): Promise<RuntimeResponse> {
+  if (!scope.isTrusted) {
+    return FORBIDDEN_RESPONSE;
+  }
+
+  const target = await resolveDiagnosticTarget(message);
+  if (!target.ok) {
+    return { ok: false, error: target.error, code: target.code };
+  }
+  const { pub, provider } = target;
+
+  switch (message.type) {
+    case 'TEST_CONNECTION': {
+      return runDiagnosticWithTaskSlot(scope.ctx, provider, async (client, signal) => {
+        try {
+          const res = await client.testConnection(signal);
+          await persistUsage({
+            pageUrl: '',
+            pageTitle: '连接测试',
+            provider,
+            customPricing: pub.customModelPricing,
+            kind: 'TEST_CONNECTION',
+            usage: res.usage,
+          });
+          return {
+            ok: true,
+            data: { ok: true, latencyMs: res.latencyMs, usage: res.usage },
+          };
+        } catch (err) {
+          if (err instanceof LlmError && err.partialUsage) {
+            await persistUsage({
+              pageUrl: '',
+              pageTitle: '连接测试',
+              provider,
+              customPricing: pub.customModelPricing,
+              kind: 'TEST_CONNECTION',
+              usage: err.partialUsage,
+              partialOrFailed: true,
+            });
+          }
+          throw err;
+        }
+      });
+    }
+
+    case 'LIST_MODELS': {
+      return runDiagnosticWithTaskSlot(scope.ctx, provider, async (client, signal) => {
+        const models = await client.listModels(signal);
+        return { ok: true, data: models };
+      });
+    }
+  }
+}

@@ -4,12 +4,15 @@ import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { attachStreamPort } from '../../src/background/stream-handler';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
 import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
-import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import { getConcurrencySnapshot, resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
+import { TASK_DEADLINE_GRACE_MS } from '../../src/background/tasks/task-manager';
+import { LLM_STREAM_TIMEOUT_MS } from '../../src/shared/validation/limits';
 import * as llmClientModule from '../../src/llm/client';
 import { META_DELIMITER } from '../../src/shared/utils/stream-parser';
-import { listSentences } from '../../src/storage/sentence-repo';
-import { listWords } from '../../src/storage/word-repo';
+import { getSentenceById, listSentences, upsertSentence } from '../../src/storage/sentence-repo';
+import * as learningRepo from '../../src/storage/learning-repo';
+import { getWordByLemma, listWords, upsertWordSense } from '../../src/storage/word-repo';
 import * as wordRepo from '../../src/storage/word-repo';
 import * as pageStateRepo from '../../src/storage/page-state-repo';
 import {
@@ -23,6 +26,7 @@ import * as usageRepo from '../../src/storage/usage-repo';
 import { DEFAULT_SETTINGS } from '../../src/shared/types/settings';
 import { makeProviderFingerprint } from '../../src/shared/utils/url';
 import { makeCacheKey, makeLegacyCacheKey } from '../../src/storage/translation-cache-repo';
+import type { LlmFinishReason } from '../../src/llm/types';
 import type { StreamEvent } from '../../src/shared/types/messages';
 
 const EXT_ID = 'test-id';
@@ -1876,6 +1880,707 @@ describe('background stream-handler', () => {
       expect(capturedMessages[1].content).toContain(`<<<P1>>>\n${missingPara}`);
       expect(capturedMessages[1].content).not.toContain('<<<P2>>>');
     } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('emits terminal TASK_TIMEOUT when pre-transport DNR work stalls and frees slot when in-slot stream stalls', async () => {
+    vi.useFakeTimers();
+    const updateDynamicRules = vi.fn(() => new Promise<void>(() => {}));
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (k: string) => ({ [k]: store[k] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => Object.assign(store, obj)),
+          remove: vi.fn(async () => {}),
+          setAccessLevel: vi.fn(async () => {}),
+        },
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn(async () => []),
+        updateDynamicRules,
+      },
+      permissions: {
+        contains: vi.fn(async () => true),
+        getAll: vi.fn(async () => ({ origins: ['http://127.0.0.1/*'] })),
+      },
+    });
+
+    try {
+      // Case 1: Pre-transport stall inside ensureDnrReady settles with TASK_TIMEOUT
+      const preStallPort = createMockPort();
+      attachStreamPort(preStallPort.port);
+      preStallPort.emitMessage({
+        kind: 'WORD_LOOKUP',
+        word: 'restraint',
+        sentence: 'Its strength lies in its restraint.',
+        paragraph: 'Its strength lies in its restraint.',
+        sourceUrl: 'https://example.com/essay',
+        sourceTitle: 'On Restraint',
+      });
+
+      for (let i = 0; i < 20; i += 1) {
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS + 10);
+
+      expect(preStallPort.posted.find((e) => e.type === 'ERROR')).toMatchObject({
+        type: 'ERROR',
+        code: 'TASK_TIMEOUT',
+      });
+      expect(getConcurrencySnapshot().globalActive).toBe(0);
+
+      // Case 2: In-slot stall (client ignores AbortSignal) emits TASK_TIMEOUT and immediately frees the slot
+      resetDnrStateForTest();
+      updateDynamicRules.mockImplementation(async () => {});
+      const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockReturnValue({
+        streamChatWithUsage: vi.fn(() => new Promise(() => {})),
+      } as unknown as ReturnType<typeof llmClientModule.createLlmClient>);
+      try {
+        const slotStallPort = createMockPort();
+        attachStreamPort(slotStallPort.port);
+        slotStallPort.emitMessage({
+          kind: 'WORD_LOOKUP',
+          word: 'clarity',
+          sentence: 'Clarity requires patience.',
+          paragraph: 'Clarity requires patience.',
+          sourceUrl: 'https://example.com/clarity',
+          sourceTitle: 'On Clarity',
+        });
+
+        for (let i = 0; i < 30; i += 1) {
+          await Promise.resolve();
+        }
+        expect(getConcurrencySnapshot().globalActive).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(LLM_STREAM_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS + 10);
+
+        expect(slotStallPort.posted.find((e) => e.type === 'ERROR')).toMatchObject({
+          type: 'ERROR',
+          code: 'TASK_TIMEOUT',
+        });
+        expect(getConcurrencySnapshot().globalActive).toBe(0);
+      } finally {
+        createClientSpy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('F-008: preserves positional batch slots when JSON fallback returns [null, "第二段译文"] without caching index 0', async () => {
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const pageUrl = 'https://example.com/positional-null';
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
+      () =>
+        ({
+          streamChatWithUsage: vi.fn(
+            async (
+              _messages: unknown,
+              opts?: { onDelta?: (chunk: string) => void; onFinish?: (r: LlmFinishReason) => void },
+            ) => {
+              const out = '```json\n[null, "第二段译文"]\n```';
+              opts?.onDelta?.(out);
+              opts?.onFinish?.('stop');
+              return { text: out, usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 } };
+            },
+          ),
+        }) as unknown as ReturnType<typeof llmClientModule.createLlmClient>,
+    );
+
+    try {
+      const mock = createMockPort();
+      attachStreamPort(mock.port);
+      mock.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['First English paragraph.', 'Second English paragraph.'],
+        pageTitle: 'Positional Test',
+        pageUrl,
+      });
+
+      await vi.waitFor(() => {
+        expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+
+      const done = mock.posted.find((e) => e.type === 'DONE');
+      expect(done?.type === 'DONE' && done.payload.translations).toEqual(['', '第二段译文']);
+
+      const cached = await getPageScopedCachedTranslations({
+        pageUrl,
+        provider,
+        texts: ['First English paragraph.', 'Second English paragraph.'],
+        restrictToPageKeys: true,
+      });
+      expect(cached.translations[0]).toBeUndefined();
+      expect(cached.translations[1]).toBe('第二段译文');
+    } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('F-005: never caches unclosed trailing section or non-sectioned fallback when finishReason is unknown', async () => {
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+    const sectionedUrl = 'https://example.com/unknown-finish-sectioned';
+    const fallbackUrl = 'https://example.com/unknown-finish-fallback';
+
+    let callIndex = 0;
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
+      () =>
+        ({
+          streamChatWithUsage: vi.fn(
+            async (
+              _messages: unknown,
+              opts?: { onDelta?: (chunk: string) => void; onFinish?: (r: LlmFinishReason) => void },
+            ) => {
+              callIndex += 1;
+              const out =
+                callIndex === 1
+                  ? '<<<P1>>>\n第一段已闭合译文\n<<<P2>>>\n第二段未闭合半截译文'
+                  : '没有分段标记的半截单段译文';
+              opts?.onDelta?.(out);
+              opts?.onFinish?.('unknown');
+              return { text: out, usage: { promptTokens: 20, completionTokens: 15, totalTokens: 35 } };
+            },
+          ),
+        }) as unknown as ReturnType<typeof llmClientModule.createLlmClient>,
+    );
+
+    try {
+      // 1) Sectioned stream with finishReason='unknown': closed P1 cached, unclosed P2 NOT cached
+      const mockSectioned = createMockPort();
+      attachStreamPort(mockSectioned.port);
+      mockSectioned.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Closed paragraph one.', 'Truncated paragraph two.'],
+        pageTitle: 'Unknown Finish Sectioned',
+        pageUrl: sectionedUrl,
+      });
+      await vi.waitFor(() => {
+        expect(mockSectioned.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+
+      const cachedSectioned = await getPageScopedCachedTranslations({
+        pageUrl: sectionedUrl,
+        provider,
+        texts: ['Closed paragraph one.', 'Truncated paragraph two.'],
+        restrictToPageKeys: true,
+      });
+      expect(cachedSectioned.translations[0]).toBe('第一段已闭合译文');
+      expect(cachedSectioned.translations[1]).toBeUndefined();
+
+      // 2) Non-sectioned single-paragraph stream with finishReason='unknown': NOT written to cache
+      const mockFallback = createMockPort();
+      attachStreamPort(mockFallback.port);
+      mockFallback.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Single unconfirmed paragraph.'],
+        pageTitle: 'Unknown Finish Fallback',
+        pageUrl: fallbackUrl,
+      });
+      await vi.waitFor(() => {
+        expect(mockFallback.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+
+      const cachedFallback = await getPageScopedCachedTranslations({
+        pageUrl: fallbackUrl,
+        provider,
+        texts: ['Single unconfirmed paragraph.'],
+        restrictToPageKeys: true,
+      });
+      expect(cachedFallback.translations[0]).toBeUndefined();
+    } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('F-006: bounds cumulative BATCH_PROGRESS bytes linearly with geometric partial coalescing on 1-char-per-chunk slow streams', async () => {
+    const sec1 = '这是第一段较长译文，用来测试逐字节流式传输下几何步长节流的效果。'.repeat(25);
+    const sec2 = '这是第二段较长译文，用来确认完成后会立即推送完整译文内容。'.repeat(25);
+    const fullStream = `<<<P1>>>\n${sec1}\n<<<P2>>>\n${sec2}`;
+
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
+      () =>
+        ({
+          streamChatWithUsage: vi.fn(
+            async (
+              _messages: unknown,
+              opts?: { onDelta?: (chunk: string) => void; onFinish?: (r: LlmFinishReason) => void },
+            ) => {
+              for (let i = 0; i < fullStream.length; i += 1) {
+                opts?.onDelta?.(fullStream[i]);
+              }
+              opts?.onFinish?.('stop');
+              return {
+                text: fullStream,
+                usage: { promptTokens: 50, completionTokens: 200, totalTokens: 250 },
+              };
+            },
+          ),
+        }) as unknown as ReturnType<typeof llmClientModule.createLlmClient>,
+    );
+
+    try {
+      const mock = createMockPort();
+      attachStreamPort(mock.port);
+      mock.emitMessage({
+        kind: 'TRANSLATE_BATCH',
+        texts: ['Slow paragraph one.', 'Slow paragraph two.'],
+        pageTitle: 'Slow Coalesce Test',
+        pageUrl: 'https://example.com/slow-coalesce',
+      });
+
+      await vi.waitFor(() => {
+        expect(mock.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+
+      const progressEvents = mock.posted.filter(
+        (e): e is Extract<StreamEvent, { type: 'BATCH_PROGRESS' }> => e.type === 'BATCH_PROGRESS',
+      );
+      const partialEvents = progressEvents.filter((e) => !e.done);
+      const doneEvents = progressEvents.filter((e) => e.done);
+
+      const totalPayloadChars = sec1.length + sec2.length;
+      const totalEmittedChars = progressEvents.reduce((sum, ev) => sum + ev.text.length, 0);
+
+      expect(doneEvents).toHaveLength(2);
+      expect(doneEvents.find((e) => e.index === 0)?.text).toBe(sec1);
+      expect(doneEvents.find((e) => e.index === 1)?.text).toBe(sec2);
+      expect(partialEvents.length).toBeLessThan(40);
+      expect(totalEmittedChars).toBeLessThanOrEqual(totalPayloadChars * 4 + 256);
+    } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('F-007: validates, strips, and bounds FOLLOW_UP and IMITATION_FEEDBACK trailing metadata across split chunks and prose-only/malformed replies', async () => {
+    const savedWordRes = await upsertWordSense({
+      lemma: 'restraint',
+      displayWord: 'restraint',
+      wordForm: 'restraint',
+      inflections: ['restraint'],
+      contextMeaning: '克制；节制',
+      nuanceNote: '主动收敛',
+      otherSenses: [],
+      distractors: [],
+      originalSentence: 'Its strength lies in its restraint.',
+      surroundingParagraph: 'Its strength lies in its restraint.',
+      sourceUrl: 'https://example.com/essay',
+      sourceTitle: 'Essay',
+    });
+
+    const savedSentRes = await upsertSentence({
+      sentence: 'What makes the argument compelling is not its novelty, but its restraint.',
+      translation: '让论点有说服力的不是新奇，而是克制。',
+      surroundingParagraph: 'In craft, restraint matters.',
+      sourceUrl: 'https://example.com/essay',
+      sourceTitle: 'Essay',
+      dissection: { coreTrunk: 'What makes X compelling is not A, but B', clauses: [], grammarPoints: [] },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    let streamOutputs: string[][] = [];
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
+      () =>
+        ({
+          streamChatWithUsage: vi.fn(
+            async (
+              _messages: unknown,
+              opts?: { onDelta?: (chunk: string) => void; onFinish?: (r: LlmFinishReason) => void },
+            ) => {
+              const chunks = streamOutputs.shift() ?? [];
+              for (const chunk of chunks) {
+                opts?.onDelta?.(chunk);
+              }
+              opts?.onFinish?.('stop');
+              return {
+                text: chunks.join(''),
+                usage: { promptTokens: 30, completionTokens: 20, totalTokens: 50 },
+              };
+            },
+          ),
+        }) as unknown as ReturnType<typeof llmClientModule.createLlmClient>,
+    );
+
+    try {
+      // 1) FOLLOW_UP with valid metadata and split '<' + '<<' + 'LUMINAREAD_JSON>>>' chunks
+      streamOutputs = [
+        [
+          '这里指克制表达。\n',
+          '<',
+          '<',
+          '<LUMINAREAD_',
+          'JSON>>>\n{"keyTakeaway":"restraint 强调主动收束","relatedTerms":["self-control","moderation"]}',
+        ],
+        [
+          '这是纯文本追问回复，没有分隔符。',
+        ],
+        [
+          '正文结论清晰。\n',
+          META_DELIMITER,
+          `\n{"keyTakeaway":"${'x'.repeat(9_000)}"}`,
+        ],
+      ];
+
+      const fupValidPort = createMockPort();
+      attachStreamPort(fupValidPort.port);
+      fupValidPort.emitMessage({
+        kind: 'FOLLOW_UP',
+        mode: 'word',
+        targetText: 'restraint',
+        paragraph: 'Its strength lies in its restraint.',
+        sourceTitle: 'Essay',
+        history: [],
+        question: '这里和 self-control 区别？',
+        savedWordId: savedWordRes.word.id,
+        savedSenseId: savedWordRes.sense.senseId,
+      });
+      await vi.waitFor(() => {
+        expect(fupValidPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+
+      const fupDeltas = fupValidPort.posted
+        .filter((e): e is Extract<StreamEvent, { type: 'DELTA' }> => e.type === 'DELTA')
+        .map((e) => e.prose);
+      for (const d of fupDeltas) {
+        expect(d).not.toContain('<');
+        expect(d).not.toContain('LUMINAREAD');
+        expect(d).not.toContain('keyTakeaway');
+      }
+      const fupDone = fupValidPort.posted.find((e) => e.type === 'DONE');
+      expect(fupDone?.type === 'DONE' && fupDone.payload.fullProse).toBe('这里指克制表达。');
+      expect(fupDone?.type === 'DONE' && fupDone.payload.followUpMeta).toEqual({
+        keyTakeaway: 'restraint 强调主动收束',
+        relatedTerms: ['self-control', 'moderation'],
+      });
+      const wordAfterFup = await getWordByLemma('restraint');
+      expect(wordAfterFup?.senses[0]?.followUpHistory[1]?.content).toBe('这里指克制表达。');
+
+      // 2) FOLLOW_UP prose-only reply succeeds with followUpMeta === undefined
+      const fupProseOnlyPort = createMockPort();
+      attachStreamPort(fupProseOnlyPort.port);
+      fupProseOnlyPort.emitMessage({
+        kind: 'FOLLOW_UP',
+        mode: 'free',
+        targetText: 'restraint',
+        paragraph: 'Context',
+        sourceTitle: 'Essay',
+        history: [],
+        question: '还有别的意思吗？',
+      });
+      await vi.waitFor(() => {
+        expect(fupProseOnlyPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const fupProseDone = fupProseOnlyPort.posted.find((e) => e.type === 'DONE');
+      expect(fupProseDone?.type === 'DONE' && fupProseDone.payload.fullProse).toBe(
+        '这是纯文本追问回复，没有分隔符。',
+      );
+      expect(fupProseDone?.type === 'DONE' && fupProseDone.payload.followUpMeta).toBeUndefined();
+
+      // 3) FOLLOW_UP oversized JSON rejected (undefined in DONE) and stripped from storage
+      const fupOversizedPort = createMockPort();
+      attachStreamPort(fupOversizedPort.port);
+      fupOversizedPort.emitMessage({
+        kind: 'FOLLOW_UP',
+        mode: 'sentence',
+        targetText: savedSentRes.entry.sentence,
+        paragraph: savedSentRes.entry.surroundingParagraph,
+        sourceTitle: 'Essay',
+        history: [],
+        question: '主干是什么？',
+        savedSentenceId: savedSentRes.entry.id,
+      });
+      await vi.waitFor(() => {
+        expect(fupOversizedPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const fupOverDone = fupOversizedPort.posted.find((e) => e.type === 'DONE');
+      expect(fupOverDone?.type === 'DONE' && fupOverDone.payload.fullProse).toBe('正文结论清晰。');
+      expect(fupOverDone?.type === 'DONE' && fupOverDone.payload.followUpMeta).toBeUndefined();
+      const sentAfterFup = await getSentenceById(savedSentRes.entry.id);
+      expect(sentAfterFup?.followUpHistory[1]?.content).toBe('正文结论清晰。');
+
+      // 4) IMITATION_FEEDBACK valid split delimiter, malformed metadata, and prose-only
+      streamOutputs = [
+        [
+          '结构亮点很稳，只需微调一处搭配。\n',
+          '<',
+          '<<LUMINAREAD_JSON>>>\n{"verdict":"natural","naturalRewrite":"What makes the plan solid is its focus.","highlights":["not A, but B 结构自然"],"tips":["保持主谓一致"]}',
+        ],
+        [
+          '点评正文内容。\n',
+          META_DELIMITER,
+          '\n{"verdict":"invalid_score","naturalRewrite":"bad',
+        ],
+        ['纯文本写作点评完成。'],
+      ];
+
+      const imitValidPort = createMockPort();
+      attachStreamPort(imitValidPort.port);
+      imitValidPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: savedSentRes.entry,
+        userImitation: 'What makes the plan solid is its focus.',
+      });
+      await vi.waitFor(() => {
+        expect(imitValidPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      for (const ev of imitValidPort.posted) {
+        if (ev.type === 'DELTA') {
+          expect(ev.prose).not.toContain('<');
+          expect(ev.prose).not.toContain('LUMINAREAD');
+        }
+      }
+      const imitValidDone = imitValidPort.posted.find((e) => e.type === 'DONE');
+      expect(imitValidDone?.type === 'DONE' && imitValidDone.payload.fullProse).toBe(
+        '结构亮点很稳，只需微调一处搭配。',
+      );
+      expect(imitValidDone?.type === 'DONE' && imitValidDone.payload.imitationMeta).toEqual({
+        verdict: 'natural',
+        naturalRewrite: 'What makes the plan solid is its focus.',
+        highlights: ['not A, but B 结构自然'],
+        tips: ['保持主谓一致'],
+      });
+
+      const imitInvalidPort = createMockPort();
+      attachStreamPort(imitInvalidPort.port);
+      imitInvalidPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: savedSentRes.entry,
+        userImitation: 'Second draft attempt.',
+      });
+      await vi.waitFor(() => {
+        expect(imitInvalidPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitInvalidDone = imitInvalidPort.posted.find((e) => e.type === 'DONE');
+      expect(imitInvalidDone?.type === 'DONE' && imitInvalidDone.payload.fullProse).toBe(
+        '点评正文内容。',
+      );
+      expect(
+        imitInvalidDone?.type === 'DONE' && imitInvalidDone.payload.imitationMeta,
+      ).toBeUndefined();
+
+      const imitProsePort = createMockPort();
+      attachStreamPort(imitProsePort.port);
+      imitProsePort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: savedSentRes.entry,
+        userImitation: 'Third draft attempt.',
+      });
+      await vi.waitFor(() => {
+        expect(imitProsePort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitProseDone = imitProsePort.posted.find((e) => e.type === 'DONE');
+      expect(imitProseDone?.type === 'DONE' && imitProseDone.payload.fullProse).toBe(
+        '纯文本写作点评完成。',
+      );
+      expect(imitProseDone?.type === 'DONE' && imitProseDone.payload.imitationMeta).toBeUndefined();
+
+      const sentAfterImit = await getSentenceById(savedSentRes.entry.id);
+      expect(sentAfterImit?.imitations?.map((i) => i.feedback)).toEqual([
+        '纯文本写作点评完成。',
+        '点评正文内容。',
+        '结构亮点很稳，只需微调一处搭配。',
+      ]);
+    } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('F-007: surfaces puzzlePersisted and imitationPersisted when saveSentencePuzzle or saveSentenceImitation fails or misses sentence', async () => {
+    const savedSentRes = await upsertSentence({
+      sentence: 'What makes the argument compelling is not its novelty, but its restraint.',
+      translation: '让论点有说服力的不是新奇，而是克制。',
+      surroundingParagraph: 'In craft, restraint matters.',
+      sourceUrl: 'https://example.com/essay',
+      sourceTitle: 'Essay',
+      dissection: {
+        coreTrunk: 'What makes X compelling is not A, but B',
+        clauses: [],
+        grammarPoints: [],
+      },
+      extensions: { patterns: [], examples: [] },
+    });
+
+    const puzzleJson = JSON.stringify({
+      type: 'structure',
+      prompt: '主语从句是什么？',
+      displaySentence: savedSentRes.entry.sentence,
+      options: [
+        { id: 'a', label: 'What makes the argument compelling', explanation: '正确' },
+        { id: 'b', label: 'its novelty', explanation: '表语' },
+      ],
+      correctOptionId: 'a',
+      hints: ['看 is 前面的从句'],
+      walkthrough: '主语从句作主语。',
+    });
+
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient').mockImplementation(
+      () =>
+        ({
+          chatWithUsage: vi.fn(async () => ({
+            text: puzzleJson,
+            usage: { promptTokens: 20, completionTokens: 15, totalTokens: 35 },
+          })),
+          streamChatWithUsage: vi.fn(
+            async (
+              _messages: unknown,
+              opts?: { onDelta?: (chunk: string) => void; onFinish?: (r: LlmFinishReason) => void },
+            ) => {
+              const out = '温和点评：句式稳健。';
+              opts?.onDelta?.(out);
+              opts?.onFinish?.('stop');
+              return {
+                text: out,
+                usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+              };
+            },
+          ),
+        }) as unknown as ReturnType<typeof llmClientModule.createLlmClient>,
+    );
+
+    const puzzleSaveSpy = vi
+      .spyOn(learningRepo, 'saveSentencePuzzle')
+      .mockRejectedValueOnce(new Error('IDB puzzle write failed'));
+    const imitationSaveSpy = vi
+      .spyOn(learningRepo, 'saveSentenceImitation')
+      .mockRejectedValueOnce(new Error('IDB imitation write failed'));
+
+    try {
+      // 1) GENERATE_PUZZLE when saveSentencePuzzle throws -> DONE carries puzzlePersisted: false
+      const puzzleFailPort = createMockPort();
+      attachStreamPort(puzzleFailPort.port);
+      puzzleFailPort.emitMessage({
+        kind: 'GENERATE_PUZZLE',
+        sentence: savedSentRes.entry,
+        puzzleType: 'structure',
+      });
+      await vi.waitFor(() => {
+        expect(puzzleFailPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const puzzleDone = puzzleFailPort.posted.find((e) => e.type === 'DONE');
+      expect(puzzleDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          puzzlePersisted: false,
+          puzzle: { sentenceId: savedSentRes.entry.id, prompt: '主语从句是什么？' },
+        },
+      });
+
+      // 2) GENERATE_PUZZLE for missing sentenceId -> returns false -> puzzlePersisted: false
+      const puzzleMissingPort = createMockPort();
+      attachStreamPort(puzzleMissingPort.port);
+      puzzleMissingPort.emitMessage({
+        kind: 'GENERATE_PUZZLE',
+        sentence: { ...savedSentRes.entry, id: 'sent_missing_puzzle_id' },
+        puzzleType: 'structure',
+      });
+      await vi.waitFor(() => {
+        expect(puzzleMissingPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const puzzleMissingDone = puzzleMissingPort.posted.find((e) => e.type === 'DONE');
+      expect(puzzleMissingDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          puzzlePersisted: false,
+        },
+      });
+
+      // 3) GENERATE_PUZZLE for existing sentence -> puzzlePersisted: true
+      const puzzleOkPort = createMockPort();
+      attachStreamPort(puzzleOkPort.port);
+      puzzleOkPort.emitMessage({
+        kind: 'GENERATE_PUZZLE',
+        sentence: savedSentRes.entry,
+        puzzleType: 'structure',
+      });
+      await vi.waitFor(() => {
+        expect(puzzleOkPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const puzzleOkDone = puzzleOkPort.posted.find((e) => e.type === 'DONE');
+      expect(puzzleOkDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          puzzlePersisted: true,
+          puzzle: { sentenceId: savedSentRes.entry.id },
+        },
+      });
+
+      // 4) IMITATION_FEEDBACK when saveSentenceImitation throws -> DONE carries imitationPersisted: false
+      const imitThrowPort = createMockPort();
+      attachStreamPort(imitThrowPort.port);
+      imitThrowPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: savedSentRes.entry,
+        userImitation: 'What makes craft endure is patience.',
+      });
+      await vi.waitFor(() => {
+        expect(imitThrowPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitThrowDone = imitThrowPort.posted.find((e) => e.type === 'DONE');
+      expect(imitThrowDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          fullProse: '温和点评：句式稳健。',
+          imitationPersisted: false,
+        },
+      });
+      if (imitThrowDone?.type === 'DONE') {
+        expect(imitThrowDone.payload.persistedImitation).toBeUndefined();
+      }
+
+      // 3) IMITATION_FEEDBACK for missing sentenceId -> returns null -> imitationPersisted: false
+      const imitMissingPort = createMockPort();
+      attachStreamPort(imitMissingPort.port);
+      imitMissingPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: { ...savedSentRes.entry, id: 'sent_missing_id' },
+        userImitation: 'Draft for deleted sentence.',
+      });
+      await vi.waitFor(() => {
+        expect(imitMissingPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitMissingDone = imitMissingPort.posted.find((e) => e.type === 'DONE');
+      expect(imitMissingDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          fullProse: '温和点评：句式稳健。',
+          imitationPersisted: false,
+        },
+      });
+      if (imitMissingDone?.type === 'DONE') {
+        expect(imitMissingDone.payload.persistedImitation).toBeUndefined();
+      }
+
+      // 4) IMITATION_FEEDBACK succeeds -> DONE carries imitationPersisted: true and persistedImitation
+      const imitOkPort = createMockPort();
+      attachStreamPort(imitOkPort.port);
+      imitOkPort.emitMessage({
+        kind: 'IMITATION_FEEDBACK',
+        sentence: savedSentRes.entry,
+        userImitation: 'What makes prose clear is restraint.',
+      });
+      await vi.waitFor(() => {
+        expect(imitOkPort.posted.some((e) => e.type === 'DONE')).toBe(true);
+      });
+      const imitOkDone = imitOkPort.posted.find((e) => e.type === 'DONE');
+      expect(imitOkDone).toMatchObject({
+        type: 'DONE',
+        payload: {
+          fullProse: '温和点评：句式稳健。',
+          imitationPersisted: true,
+          persistedImitation: {
+            draft: 'What makes prose clear is restraint.',
+            feedback: '温和点评：句式稳健。',
+          },
+        },
+      });
+    } finally {
+      puzzleSaveSpy.mockRestore();
+      imitationSaveSpy.mockRestore();
       createClientSpy.mockRestore();
     }
   });

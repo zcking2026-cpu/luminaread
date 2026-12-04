@@ -1,23 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
 import type { ImportNotebookResult } from '../../shared/types/messages';
 import type { SentenceEntry, WordEntry, WordSense } from '../../shared/types/models';
-import { exportToJson, exportToMarkdown } from '../../shared/utils/export';
+import {
+  exportToJson,
+  exportToMarkdown,
+  type ExportBundleV2,
+} from '../../shared/utils/export';
 import { MASTERY_LABELS, MASTERY_MAX } from '../../shared/utils/mastery';
-import { MAX_EXPORT_BUNDLE_BYTES } from '../../shared/validation/limits';
+import { normalizePageUrl } from '../../shared/utils/url';
+import { MAX_EXPORT_BUNDLE_BYTES, MAX_USER_NOTE_CHARS } from '../../shared/validation/limits';
 import { sanitizeHttpUrl } from '../../shared/validation/url-security';
-import {
-  deleteSentence,
-  listSentences,
-  setSentenceState,
-} from '../../storage/sentence-repo';
-import {
-  deleteWord,
-  listWords,
-  removeWordSense,
-  setSenseState,
-  setWordMuted,
-} from '../../storage/word-repo';
 
 export interface NotebookViewProps {
   onPracticeSentence: (sentenceId: string) => void;
@@ -25,6 +18,7 @@ export interface NotebookViewProps {
 }
 
 type SubView = 'words' | 'sentences' | 'articles';
+type LoadState = 'loading' | 'loaded' | 'error';
 
 function SafeExternalLink({
   url,
@@ -50,6 +44,20 @@ function SafeExternalLink({
     >
       {label}
     </a>
+  );
+}
+
+function isValidExportBundleV2(value: unknown): value is ExportBundleV2 {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<ExportBundleV2>;
+  return (
+    candidate.version === 2 &&
+    typeof candidate.exportedAt === 'number' &&
+    Array.isArray(candidate.words) &&
+    Array.isArray(candidate.sentences) &&
+    Array.isArray(candidate.learningItems) &&
+    Array.isArray(candidate.learningSources) &&
+    Array.isArray(candidate.learningEvents)
   );
 }
 
@@ -80,21 +88,90 @@ function MasteryDots({ level }: { level: number }) {
   );
 }
 
+function InlineNoteEditor({
+  value,
+  placeholder,
+  saving,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  value: string;
+  placeholder: string;
+  saving: boolean;
+  onChange: (next: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="study-row" style={{ flexWrap: 'wrap' }}>
+      <input
+        type="text"
+        className="study-input"
+        style={{ flex: 1, minWidth: 200 }}
+        maxLength={MAX_USER_NOTE_CHARS}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+      />
+      <span className="study-muted" style={{ fontSize: 12 }}>
+        {value.length}/{MAX_USER_NOTE_CHARS}
+      </span>
+      <button
+        type="button"
+        className="study-btn study-btn--primary"
+        disabled={saving}
+        onClick={onSave}
+      >
+        保存
+      </button>
+      <button
+        type="button"
+        className="study-btn"
+        disabled={saving}
+        onClick={onCancel}
+      >
+        取消
+      </button>
+    </div>
+  );
+}
+
 export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookViewProps) {
   const [subView, setSubView] = useState<SubView>('words');
   const [words, setWords] = useState<WordEntry[]>([]);
   const [sentences, setSentences] = useState<SentenceEntry[]>([]);
+  const [loadState, setLoadState] = useState<LoadState>('loading');
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [masteryFilter, setMasteryFilter] = useState<'all' | 'learning' | 'mastered'>('all');
   const [statusMsg, setStatusMsg] = useState<{ kind: 'calm' | 'warn'; text: string } | null>(null);
   const [editingNoteKey, setEditingNoteKey] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
+  const exportingJsonRef = useRef(false);
 
-  const reload = useCallback(async () => {
-    const [w, s] = await Promise.all([listWords(), listSentences()]);
-    setWords(w);
-    setSentences(s);
-    onDataChanged?.();
+  const reload = useCallback(async (): Promise<boolean> => {
+    setLoadState((prev) => (prev === 'loaded' ? 'loaded' : 'loading'));
+    setLoadError(null);
+    try {
+      const [w, s] = await Promise.all([
+        sendBgMessage<WordEntry[]>({ type: 'LIST_WORDS' }),
+        sendBgMessage<SentenceEntry[]>({ type: 'LIST_SENTENCES' }),
+      ]);
+      setWords(w);
+      setSentences(s);
+      setLoadError(null);
+      setLoadState('loaded');
+      onDataChanged?.();
+      return true;
+    } catch (err) {
+      setLoadState('error');
+      setLoadError(
+        err instanceof Error && err.message ? err.message : '加载学习记录失败，请稍后重试。',
+      );
+      return false;
+    }
   }, [onDataChanged]);
 
   useEffect(() => {
@@ -147,37 +224,53 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
     const map = new Map<
       string,
       {
+        key: string;
         sourceUrl: string;
         sourceTitle: string;
+        hasExplicitTitle: boolean;
         wordSenses: Array<{ word: WordEntry; sense: WordSense }>;
         sentences: SentenceEntry[];
       }
     >();
 
+    const getOrCreateGroup = (sourceUrl: string, sourceTitle: string) => {
+      const normalizedUrl = sourceUrl ? normalizePageUrl(sourceUrl) : '';
+      const key = normalizedUrl || sourceTitle || '未记录来源';
+      const displayUrl = sourceUrl
+        ? sanitizeHttpUrl(sourceUrl)
+          ? normalizedUrl
+          : sourceUrl
+        : '';
+      const existing = map.get(key);
+      if (existing) {
+        if (!existing.hasExplicitTitle && sourceTitle) {
+          existing.sourceTitle = sourceTitle;
+          existing.hasExplicitTitle = true;
+        }
+        return existing;
+      }
+      const created = {
+        key,
+        sourceUrl: displayUrl,
+        sourceTitle: sourceTitle || displayUrl || '未命名网页',
+        hasExplicitTitle: Boolean(sourceTitle),
+        wordSenses: [] as Array<{ word: WordEntry; sense: WordSense }>,
+        sentences: [] as SentenceEntry[],
+      };
+      map.set(key, created);
+      return created;
+    };
+
     for (const w of words) {
       for (const s of w.senses) {
-        const key = s.sourceUrl || s.sourceTitle || '未记录来源';
-        const group = map.get(key) ?? {
-          sourceUrl: s.sourceUrl,
-          sourceTitle: s.sourceTitle || s.sourceUrl || '未命名网页',
-          wordSenses: [],
-          sentences: [],
-        };
+        const group = getOrCreateGroup(s.sourceUrl, s.sourceTitle);
         group.wordSenses.push({ word: w, sense: s });
-        map.set(key, group);
       }
     }
 
     for (const s of sentences) {
-      const key = s.sourceUrl || s.sourceTitle || '未记录来源';
-      const group = map.get(key) ?? {
-        sourceUrl: s.sourceUrl,
-        sourceTitle: s.sourceTitle || s.sourceUrl || '未命名网页',
-        wordSenses: [],
-        sentences: [],
-      };
+      const group = getOrCreateGroup(s.sourceUrl, s.sourceTitle);
       group.sentences.push(s);
-      map.set(key, group);
     }
 
     const groups = Array.from(map.values());
@@ -189,9 +282,14 @@ export function NotebookView({ onPracticeSentence, onDataChanged }: NotebookView
         g.wordSenses.some(
           ({ word, sense }) =>
             word.displayWord.toLowerCase().includes(lowerQ) ||
-            sense.contextMeaning.toLowerCase().includes(lowerQ),
+            sense.contextMeaning.toLowerCase().includes(lowerQ) ||
+            sense.sourceUrl.toLowerCase().includes(lowerQ),
         ) ||
-        g.sentences.some((s) => s.sentence.toLowerCase().includes(lowerQ)),
+        g.sentences.some(
+          (s) =>
+            s.sentence.toLowerCase().includes(lowerQ) ||
+            s.sourceUrl.toLowerCase().includes(lowerQ),
+        ),
     );
   }, [words, sentences, lowerQ]);
 
@@ -217,11 +315,18 @@ function readFileAsText(file: File): Promise<string> {
         type: 'IMPORT_NOTEBOOK_BUNDLE',
         rawJson: text,
       });
-      await reload();
+      const reloaded = await reload();
       const sanitizedHint =
         res.sanitizedUrlsCount > 0
           ? `（已安全过滤 ${res.sanitizedUrlsCount} 条无效来源链接）`
           : '';
+      if (!reloaded) {
+        setStatusMsg({
+          kind: 'warn',
+          text: `恢复成功（新增 ${res.wordsAdded} 个生词、合并 ${res.wordsMerged} 个生词、导入 ${res.sentencesAdded} 条长难句${sanitizedHint}），但刷新列表失败，请点击“重试加载”。`,
+        });
+        return;
+      }
       setStatusMsg({
         kind: 'calm',
         text: `恢复成功：新增 ${res.wordsAdded} 个生词、合并 ${res.wordsMerged} 个生词、导入 ${res.sentencesAdded} 条长难句。${sanitizedHint}`,
@@ -241,38 +346,102 @@ function readFileAsText(file: File): Promise<string> {
   };
 
   const handleExportMd = () => {
+    if (loadState !== 'loaded') {
+      setStatusMsg({ kind: 'warn', text: '学习记录尚未加载完成，暂无法导出。' });
+      return;
+    }
     const md = exportToMarkdown(words, sentences);
     triggerDownload(md, `luminaread-notes-${new Date().toISOString().slice(0, 10)}.md`, 'text/markdown;charset=utf-8');
     setStatusMsg({ kind: 'calm', text: '已导出 Markdown 学习笔记。' });
   };
 
-  const handleExportJson = () => {
-    const json = exportToJson({ version: 1, exportedAt: Date.now(), words, sentences });
-    const byteLength = new TextEncoder().encode(json).byteLength;
-    triggerDownload(
-      json,
-      `luminaread-backup-${new Date().toISOString().slice(0, 10)}.json`,
-      'application/json;charset=utf-8',
-    );
-    if (byteLength > MAX_EXPORT_BUNDLE_BYTES) {
-      const sizeMb = (byteLength / (1024 * 1024)).toFixed(1);
-      setStatusMsg({
-        kind: 'warn',
-        text: `已导出 JSON 备份（约 ${sizeMb} MB），但文件体积超过 10 MB 恢复上限，无法直接导入恢复；如需后续恢复，请先精简记录或拆分备份。`,
-      });
-    } else {
-      setStatusMsg({ kind: 'calm', text: '已导出完整 JSON 备份。' });
+  const handleExportJson = async () => {
+    if (loadState !== 'loaded') {
+      setStatusMsg({ kind: 'warn', text: '学习记录尚未加载完成，暂无法导出。' });
+      return;
+    }
+    if (exportingJsonRef.current) return;
+    exportingJsonRef.current = true;
+    try {
+      let bundle: ExportBundleV2;
+      try {
+        const v2Bundle = await sendBgMessage<ExportBundleV2>({ type: 'EXPORT_NOTEBOOK_BUNDLE' });
+        if (!isValidExportBundleV2(v2Bundle)) {
+          setStatusMsg({ kind: 'warn', text: '导出完整 JSON 备份失败，请稍后重试。' });
+          return;
+        }
+        bundle = v2Bundle;
+      } catch (err) {
+        const detail = err instanceof Error && err.message ? `：${err.message}` : '，请稍后重试。';
+        setStatusMsg({ kind: 'warn', text: `导出完整 JSON 备份失败${detail}` });
+        return;
+      }
+      const json = exportToJson(bundle);
+      const byteLength = new TextEncoder().encode(json).byteLength;
+      triggerDownload(
+        json,
+        `luminaread-backup-${new Date().toISOString().slice(0, 10)}.json`,
+        'application/json;charset=utf-8',
+      );
+      if (byteLength > MAX_EXPORT_BUNDLE_BYTES) {
+        const sizeMb = (byteLength / (1024 * 1024)).toFixed(1);
+        setStatusMsg({
+          kind: 'warn',
+          text: `已导出 JSON 备份（约 ${sizeMb} MB），但文件体积超过 10 MB 恢复上限，无法直接导入恢复；如需后续恢复，请先精简记录或拆分备份。`,
+        });
+      } else {
+        setStatusMsg({ kind: 'calm', text: '已导出完整 JSON 备份。' });
+      }
+    } finally {
+      exportingJsonRef.current = false;
     }
   };
 
   const saveNote = async (target: { kind: 'sense'; wordId: string; senseId: string } | { kind: 'sentence'; id: string }) => {
-    if (target.kind === 'sense') {
-      await setSenseState(target.wordId, target.senseId, { userNote: noteDraft.trim() });
-    } else {
-      await setSentenceState(target.id, { userNote: noteDraft.trim() });
+    if (savingNote) return;
+    const trimmed = noteDraft.trim();
+    if (trimmed.length > MAX_USER_NOTE_CHARS) {
+      setStatusMsg({
+        kind: 'warn',
+        text: `备注保存失败：最多支持 ${MAX_USER_NOTE_CHARS} 个字符（当前 ${trimmed.length} 字符）。`,
+      });
+      return;
     }
-    setEditingNoteKey(null);
-    await reload();
+    setSavingNote(true);
+    try {
+      if (target.kind === 'sense') {
+        await sendBgMessage({
+          type: 'SET_SENSE_STATE',
+          wordId: target.wordId,
+          senseId: target.senseId,
+          patch: { userNote: trimmed },
+        });
+      } else {
+        await sendBgMessage({
+          type: 'SET_SENTENCE_STATE',
+          id: target.id,
+          patch: { userNote: trimmed },
+        });
+      }
+      const reloaded = await reload();
+      setEditingNoteKey(null);
+      if (!reloaded) {
+        setStatusMsg({
+          kind: 'warn',
+          text: '备注已保存，但刷新列表失败，请点击“重试加载”。',
+        });
+      } else {
+        setStatusMsg((prev) => (prev?.kind === 'warn' ? null : prev));
+      }
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : '请稍后重试。';
+      setStatusMsg({
+        kind: 'warn',
+        text: `备注保存失败：${msg}`,
+      });
+    } finally {
+      setSavingNote(false);
+    }
   };
 
   return (
@@ -304,10 +473,20 @@ function readFileAsText(file: File): Promise<string> {
           </div>
 
           <div className="study-row">
-            <button type="button" className="study-btn" onClick={handleExportMd}>
+            <button
+              type="button"
+              className="study-btn"
+              disabled={loadState !== 'loaded'}
+              onClick={handleExportMd}
+            >
               导出 Markdown
             </button>
-            <button type="button" className="study-btn" onClick={handleExportJson}>
+            <button
+              type="button"
+              className="study-btn"
+              disabled={loadState !== 'loaded'}
+              onClick={() => void handleExportJson()}
+            >
               导出 JSON 备份
             </button>
             <label className="study-btn" style={{ cursor: 'pointer' }}>
@@ -348,6 +527,21 @@ function readFileAsText(file: File): Promise<string> {
           )}
         </div>
 
+        {loadError && (
+          <div className="study-notice study-notice--warn" role="alert">
+            <div className="study-row study-row--between" style={{ flexWrap: 'wrap', gap: 10 }}>
+              <span>加载失败：{loadError}</span>
+              <button
+                type="button"
+                className="study-btn study-btn--primary"
+                onClick={() => void reload()}
+              >
+                重试加载
+              </button>
+            </div>
+          </div>
+        )}
+
         {statusMsg && (
           <div className={`study-notice ${statusMsg.kind === 'warn' ? 'study-notice--warn' : ''}`}>
             {statusMsg.text}
@@ -358,7 +552,11 @@ function readFileAsText(file: File): Promise<string> {
       {subView === 'words' &&
         (filteredWords.length === 0 ? (
           <div className="study-card study-muted">
-            暂无匹配的生词记录。在英文网页划词后按快捷键（默认 Alt+Q）即可结合文章上下文学习并自动收录。
+            {loadState === 'loading'
+              ? '正在加载学习记录…'
+              : loadState === 'error'
+                ? '暂未能加载生词记录，请点击上方“重试加载”。'
+                : '暂无匹配的生词记录。在英文网页划词后按快捷键（默认 Alt+Q）即可结合文章上下文学习并自动收录。'}
           </div>
         ) : (
           filteredWords.map((word) => (
@@ -378,7 +576,11 @@ function readFileAsText(file: File): Promise<string> {
                     type="button"
                     className="study-btn"
                     onClick={async () => {
-                      await setWordMuted(word.id, !word.muted);
+                      await sendBgMessage({
+                        type: 'SET_WORD_MUTED',
+                        wordId: word.id,
+                        muted: !word.muted,
+                      });
                       await reload();
                     }}
                   >
@@ -388,7 +590,7 @@ function readFileAsText(file: File): Promise<string> {
                     type="button"
                     className="study-btn study-btn--danger"
                     onClick={async () => {
-                      await deleteWord(word.id);
+                      await sendBgMessage({ type: 'DELETE_WORD', wordId: word.id });
                       await reload();
                     }}
                   >
@@ -419,6 +621,7 @@ function readFileAsText(file: File): Promise<string> {
                         </strong>
                         {sense.partOfSpeech && <span className="study-pill">{sense.partOfSpeech}</span>}
                         {sense.phonetic && <span className="study-muted">{sense.phonetic}</span>}
+                        {sense.muted && <span className="study-pill">义项已静音</span>}
                       </div>
                       <MasteryDots level={sense.masteryLevel} />
                     </div>
@@ -439,13 +642,31 @@ function readFileAsText(file: File): Promise<string> {
                           type="button"
                           className="study-btn"
                           onClick={async () => {
-                            await setSenseState(word.id, sense.senseId, {
-                              masteryLevel: isMastered ? 1 : MASTERY_MAX,
+                            await sendBgMessage({
+                              type: 'SET_SENSE_STATE',
+                              wordId: word.id,
+                              senseId: sense.senseId,
+                              patch: { masteryLevel: isMastered ? 1 : MASTERY_MAX },
                             });
                             await reload();
                           }}
                         >
                           {isMastered ? '放回复习' : '标为已掌握'}
+                        </button>
+                        <button
+                          type="button"
+                          className="study-btn"
+                          onClick={async () => {
+                            await sendBgMessage({
+                              type: 'SET_SENSE_STATE',
+                              wordId: word.id,
+                              senseId: sense.senseId,
+                              patch: { muted: !sense.muted },
+                            });
+                            await reload();
+                          }}
+                        >
+                          {sense.muted ? '恢复此义项' : '静音此义项'}
                         </button>
                         <button
                           type="button"
@@ -461,7 +682,11 @@ function readFileAsText(file: File): Promise<string> {
                           type="button"
                           className="study-btn study-btn--danger"
                           onClick={async () => {
-                            await removeWordSense(word.id, sense.senseId);
+                            await sendBgMessage({
+                              type: 'REMOVE_WORD_SENSE',
+                              wordId: word.id,
+                              senseId: sense.senseId,
+                            });
                             await reload();
                           }}
                         >
@@ -475,32 +700,16 @@ function readFileAsText(file: File): Promise<string> {
                     )}
 
                     {editingNoteKey === noteKey && (
-                      <div className="study-row">
-                        <input
-                          type="text"
-                          className="study-input"
-                          style={{ flex: 1 }}
-                          value={noteDraft}
-                          onChange={(e) => setNoteDraft(e.target.value)}
-                          placeholder="写一句帮助自己记住的联想或备注…"
-                        />
-                        <button
-                          type="button"
-                          className="study-btn study-btn--primary"
-                          onClick={() =>
-                            void saveNote({ kind: 'sense', wordId: word.id, senseId: sense.senseId })
-                          }
-                        >
-                          保存
-                        </button>
-                        <button
-                          type="button"
-                          className="study-btn"
-                          onClick={() => setEditingNoteKey(null)}
-                        >
-                          取消
-                        </button>
-                      </div>
+                      <InlineNoteEditor
+                        value={noteDraft}
+                        placeholder="写一句帮助自己记住的联想或备注…"
+                        saving={savingNote}
+                        onChange={setNoteDraft}
+                        onSave={() =>
+                          void saveNote({ kind: 'sense', wordId: word.id, senseId: sense.senseId })
+                        }
+                        onCancel={() => setEditingNoteKey(null)}
+                      />
                     )}
 
                     {sense.followUpHistory.length > 0 && (
@@ -528,7 +737,11 @@ function readFileAsText(file: File): Promise<string> {
       {subView === 'sentences' &&
         (filteredSentences.length === 0 ? (
           <div className="study-card study-muted">
-            暂无匹配的长难句记录。在英文网页选中长难句后按快捷键（默认 Alt+Q）即可拆解并自动收录。
+            {loadState === 'loading'
+              ? '正在加载学习记录…'
+              : loadState === 'error'
+                ? '暂未能加载长难句记录，请点击上方“重试加载”。'
+                : '暂无匹配的长难句记录。在英文网页选中长难句后按快捷键（默认 Alt+Q）即可拆解并自动收录。'}
           </div>
         ) : (
           filteredSentences.map((s) => {
@@ -537,7 +750,14 @@ function readFileAsText(file: File): Promise<string> {
             return (
               <article key={s.id} className="study-card">
                 <div className="study-row study-row--between">
-                  <MasteryDots level={s.masteryLevel} />
+                  <div className="study-row">
+                    <MasteryDots level={s.masteryLevel} />
+                    {s.imitations && s.imitations.length > 0 && (
+                      <span className="study-pill study-pill--accent">
+                        已仿写 {s.imitations.length} 次
+                      </span>
+                    )}
+                  </div>
                   <div className="study-row">
                     <button
                       type="button"
@@ -550,8 +770,10 @@ function readFileAsText(file: File): Promise<string> {
                       type="button"
                       className="study-btn"
                       onClick={async () => {
-                        await setSentenceState(s.id, {
-                          masteryLevel: isMastered ? 1 : MASTERY_MAX,
+                        await sendBgMessage({
+                          type: 'SET_SENTENCE_STATE',
+                          id: s.id,
+                          patch: { masteryLevel: isMastered ? 1 : MASTERY_MAX },
                         });
                         await reload();
                       }}
@@ -572,7 +794,7 @@ function readFileAsText(file: File): Promise<string> {
                       type="button"
                       className="study-btn study-btn--danger"
                       onClick={async () => {
-                        await deleteSentence(s.id);
+                        await sendBgMessage({ type: 'DELETE_SENTENCE', id: s.id });
                         await reload();
                       }}
                     >
@@ -624,30 +846,30 @@ function readFileAsText(file: File): Promise<string> {
                 )}
 
                 {editingNoteKey === noteKey && (
-                  <div className="study-row">
-                    <input
-                      type="text"
-                      className="study-input"
-                      style={{ flex: 1 }}
-                      value={noteDraft}
-                      onChange={(e) => setNoteDraft(e.target.value)}
-                      placeholder="记录自己对这句的理解心得…"
-                    />
-                    <button
-                      type="button"
-                      className="study-btn study-btn--primary"
-                      onClick={() => void saveNote({ kind: 'sentence', id: s.id })}
-                    >
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      className="study-btn"
-                      onClick={() => setEditingNoteKey(null)}
-                    >
-                      取消
-                    </button>
-                  </div>
+                  <InlineNoteEditor
+                    value={noteDraft}
+                    placeholder="记录自己对这句的理解心得…"
+                    saving={savingNote}
+                    onChange={setNoteDraft}
+                    onSave={() => void saveNote({ kind: 'sentence', id: s.id })}
+                    onCancel={() => setEditingNoteKey(null)}
+                  />
+                )}
+
+                {s.followUpHistory.length > 0 && (
+                  <details>
+                    <summary className="study-muted" style={{ cursor: 'pointer' }}>
+                      查看气泡追问记录（{s.followUpHistory.length} 条）
+                    </summary>
+                    <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {s.followUpHistory.map((m, i) => (
+                        <div key={i} className="study-muted">
+                          <strong>{m.role === 'user' ? '问：' : '答：'}</strong>
+                          {m.content}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
                 )}
 
                 <SafeExternalLink
@@ -661,10 +883,16 @@ function readFileAsText(file: File): Promise<string> {
 
       {subView === 'articles' &&
         (articleGroups.length === 0 ? (
-          <div className="study-card study-muted">暂无按文章归档的学习记录。</div>
+          <div className="study-card study-muted">
+            {loadState === 'loading'
+              ? '正在加载学习记录…'
+              : loadState === 'error'
+                ? '暂未能加载按文章归档记录，请点击上方“重试加载”。'
+                : '暂无按文章归档的学习记录。'}
+          </div>
         ) : (
           articleGroups.map((group) => (
-            <article key={group.sourceUrl || group.sourceTitle} className="study-card">
+            <article key={group.key} className="study-card">
               <div className="study-row study-row--between">
                 <div>
                   <h3 className="study-card-title">{group.sourceTitle}</h3>

@@ -39,9 +39,9 @@ describe('translation-cache-repo (IndexedDB LRU cache)', () => {
     });
     v1.close();
 
-    expect(DB_VERSION).toBe(3);
+    expect(DB_VERSION).toBe(4);
     const db = await getDb();
-    expect(db.version).toBe(3);
+    expect(db.version).toBe(4);
     expect(db.objectStoreNames.contains('words')).toBe(true);
     expect(db.objectStoreNames.contains('sentences')).toBe(true);
     expect(db.objectStoreNames.contains('reviewLogs')).toBe(true);

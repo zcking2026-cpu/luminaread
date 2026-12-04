@@ -1,0 +1,252 @@
+import { useState } from 'react';
+import type { PublicSettings } from '../../../shared/types/settings';
+
+export interface ReadingPreferencesSectionProps {
+  autoSaveLookups: boolean;
+  showSelectionTrigger: boolean;
+  globalDoNotDisturb: boolean;
+  highlightKeyPoints: boolean;
+  translationStyle: PublicSettings['translationStyle'];
+  bilingualStyle: PublicSettings['bilingualStyle'];
+  theme: PublicSettings['theme'];
+  mutedDomains: string[];
+  showFloatingDock: boolean;
+  autoRestorePageTranslation: boolean;
+  hiddenDockDomains: string[];
+  onUpdateFields: (
+    patch: Partial<
+      Pick<
+        PublicSettings,
+        | 'autoSaveLookups'
+        | 'showSelectionTrigger'
+        | 'globalDoNotDisturb'
+        | 'bilingualStyle'
+        | 'theme'
+        | 'autoRestorePageTranslation'
+        | 'mutedDomains'
+      >
+    >,
+  ) => void;
+  onHighlightKeyPointsChange: (next: boolean) => void;
+  onTranslationStyleChange: (next: PublicSettings['translationStyle']) => void;
+  onShowFloatingDockChange: (next: boolean) => void;
+  onRestoreHiddenDockDomain: (domain: string) => void;
+  onSave: () => void | Promise<void>;
+}
+
+export function ReadingPreferencesSection({
+  autoSaveLookups,
+  showSelectionTrigger,
+  globalDoNotDisturb,
+  highlightKeyPoints,
+  translationStyle,
+  bilingualStyle,
+  theme,
+  mutedDomains,
+  showFloatingDock,
+  autoRestorePageTranslation,
+  hiddenDockDomains,
+  onUpdateFields,
+  onHighlightKeyPointsChange,
+  onTranslationStyleChange,
+  onShowFloatingDockChange,
+  onRestoreHiddenDockDomain,
+  onSave,
+}: ReadingPreferencesSectionProps) {
+  const [newDomain, setNewDomain] = useState('');
+
+  const handleAddMutedDomain = () => {
+    const clean = newDomain
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+      .toLowerCase();
+    if (!clean || mutedDomains.includes(clean)) return;
+    onUpdateFields({ mutedDomains: [...mutedDomains, clean] });
+    setNewDomain('');
+  };
+
+  return (
+    <>
+      <section className="study-card">
+        <h2 className="study-card-title">阅读与学习偏好</h2>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={autoSaveLookups}
+            onChange={(e) => onUpdateFields({ autoSaveLookups: e.target.checked })}
+          />
+          <span>查询生词与拆解长难句后自动收录到学习本（气泡内仍可随时一键撤销）</span>
+        </label>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={showSelectionTrigger}
+            onChange={(e) => onUpdateFields({ showSelectionTrigger: e.target.checked })}
+          />
+          <span>划选英文后在选区旁显示克制的「精读」迷你标（关闭后仅通过快捷键唤出气泡）</span>
+        </label>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={globalDoNotDisturb}
+            onChange={(e) => onUpdateFields({ globalDoNotDisturb: e.target.checked })}
+          />
+          <span>全局安静勿扰（暂停所有网页的旧词重遇下划线提示）</span>
+        </label>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={highlightKeyPoints}
+            onChange={(e) => onHighlightKeyPointsChange(e.target.checked)}
+          />
+          <span>译文重点信息标记（柔和标出关键结论、核心概念与必做步骤，0-token 实时开关）</span>
+        </label>
+
+        <div className="study-grid">
+          <label className="study-field">
+            <span className="study-label">默认译文风格</span>
+            <select
+              className="study-select"
+              value={translationStyle}
+              onChange={(e) =>
+                onTranslationStyleChange(e.target.value as PublicSettings['translationStyle'])
+              }
+            >
+              <option value="standard">标准完整版（忠实完整翻译）</option>
+              <option value="concise">精简易懂版（通俗直白、篇幅更紧凑）</option>
+            </select>
+          </label>
+
+          <label className="study-field">
+            <span className="study-label">双语译文样式</span>
+            <select
+              className="study-select"
+              value={bilingualStyle}
+              onChange={(e) =>
+                onUpdateFields({
+                  bilingualStyle: e.target.value as PublicSettings['bilingualStyle'],
+                })
+              }
+            >
+              <option value="subtle">极轻留白 + 细左边线</option>
+              <option value="bordered">柔和底纹卡片</option>
+            </select>
+          </label>
+
+          <label className="study-field">
+            <span className="study-label">界面主题</span>
+            <select
+              className="study-select"
+              value={theme}
+              onChange={(e) =>
+                onUpdateFields({ theme: e.target.value as PublicSettings['theme'] })
+              }
+            >
+              <option value="system">跟随系统</option>
+              <option value="light">温暖纸张浅色</option>
+              <option value="dark">沉静暖墨深色</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="study-divider" />
+
+        <div className="study-field">
+          <span className="study-label">旧词重遇静音站点</span>
+          <div className="study-row">
+            <input
+              type="text"
+              className="study-input"
+              style={{ maxWidth: 280 }}
+              placeholder="例如 docs.github.com"
+              value={newDomain}
+              onChange={(e) => setNewDomain(e.target.value)}
+            />
+            <button type="button" className="study-btn" onClick={handleAddMutedDomain}>
+              添加静音站点
+            </button>
+          </div>
+          {mutedDomains.length > 0 && (
+            <div className="study-row" style={{ marginTop: 6 }}>
+              {mutedDomains.map((d) => (
+                <span key={d} className="study-pill">
+                  {d}
+                  <button
+                    type="button"
+                    style={{ border: 'none', background: 'none', cursor: 'pointer', color: 'inherit' }}
+                    onClick={() =>
+                      onUpdateFields({
+                        mutedDomains: mutedDomains.filter((item) => item !== d),
+                      })
+                    }
+                    aria-label={`移除静音站点 ${d}`}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div>
+          <button type="button" className="study-btn study-btn--primary" onClick={() => void onSave()}>
+            保存全部设置
+          </button>
+        </div>
+      </section>
+
+      <section className="study-card">
+        <h2 className="study-card-title">常驻悬浮按钮与译文恢复</h2>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={showFloatingDock}
+            onChange={(e) => onShowFloatingDockChange(e.target.checked)}
+          />
+          <span>显示页面右侧常驻翻译悬浮按钮</span>
+        </label>
+
+        <label className="study-checkbox">
+          <input
+            type="checkbox"
+            checked={autoRestorePageTranslation}
+            onChange={(e) =>
+              onUpdateFields({ autoRestorePageTranslation: e.target.checked })
+            }
+          />
+          <span>重开或刷新已翻译页面时，自动用本地缓存 0-token 恢复上次模式</span>
+        </label>
+
+        <div className="study-field">
+          <span className="study-label">已隐藏悬浮按钮的网站</span>
+          {hiddenDockDomains.length > 0 ? (
+            <div className="study-row">
+              {hiddenDockDomains.map((d) => (
+                <span key={d} className="study-pill">
+                  {d}
+                  <button
+                    type="button"
+                    className="study-pill-remove"
+                    onClick={() => onRestoreHiddenDockDomain(d)}
+                    aria-label={`恢复悬浮按钮 ${d}`}
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span className="study-muted">暂无已隐藏悬浮按钮的网站。</span>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}

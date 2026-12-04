@@ -119,7 +119,11 @@ describe('Prompt injection hardening across follow-up, puzzle, and imitation bui
     expect(firstUser.match(/<\/untrusted_title>/g)).toHaveLength(1);
     expect(firstUser.match(/<\/untrusted_source>/g)).toHaveLength(1);
     expect(firstUser.match(/<\/untrusted_context>/g)).toHaveLength(1);
-    expect(allContent).not.toContain(META_DELIMITER);
+    const untrustedMessagesContent = messages
+      .slice(1)
+      .map((m) => m.content)
+      .join('\n');
+    expect(untrustedMessagesContent).not.toContain(META_DELIMITER);
     expect(allContent).not.toContain('<<<P1>>>');
 
     // 5) History turns are truncated to MAX_FOLLOWUP_TURN_CHARS and capped to MAX_FOLLOWUP_HISTORY_TURNS

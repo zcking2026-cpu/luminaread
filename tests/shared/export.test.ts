@@ -7,8 +7,8 @@ import {
   exportToJson,
   formatMarkdownSafeLink,
   parseImportJson,
-  importBundle,
 } from '../../src/shared/utils/export';
+import { importBundle } from '../../src/storage/notebook-import-repo';
 
 describe('export and import utilities', () => {
   beforeEach(async () => {

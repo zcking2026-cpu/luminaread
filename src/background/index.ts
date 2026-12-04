@@ -1,7 +1,7 @@
 import type { ContentCommand } from '../shared/types/messages';
 import { reconcileActiveProfileMetaFromCommitted } from '../storage/page-state-repo';
 import { ensureSettingsInitialized, loadPublicSettings } from '../storage/settings-store';
-import { cancelTabTasks } from './concurrency';
+import { defaultTaskManager } from './tasks/task-manager';
 import { ensureDnrReady, syncOriginStripRules } from './dnr';
 import {
   ensureAndDispatchTabCommand,
@@ -97,13 +97,13 @@ chrome.permissions?.onRemoved?.addListener((perms) => {
 
 chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
-    cancelTabTasks(tabId);
+    defaultTaskManager.cancelTabTasks(tabId);
     void markTabNavigated(tabId).catch(() => {});
   }
 });
 
 chrome.tabs?.onRemoved?.addListener((tabId) => {
-  cancelTabTasks(tabId);
+  defaultTaskManager.cancelTabTasks(tabId);
   void revokeTabTokens(tabId).catch(() => {});
   void clearActiveDocumentForTab(tabId).catch(() => {});
   clearRouterTabState(tabId);

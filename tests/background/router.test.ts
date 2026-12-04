@@ -2,9 +2,17 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { resetDbForTest } from '../../src/storage/db';
 import { resetSettingsStoreForTest } from '../../src/storage/settings-store';
 import { handleRuntimeMessage, resetRouterStateForTest } from '../../src/background/router';
-import { recordActiveDocument, resetTrustStateForTest } from '../../src/background/trust';
-import { resetConcurrencyForTest } from '../../src/background/concurrency';
+import {
+  markTabNavigated,
+  recordActiveDocument,
+  resetTrustStateForTest,
+} from '../../src/background/trust';
+import * as llmClientModule from '../../src/llm/client';
+import * as pageStateRepo from '../../src/storage/page-state-repo';
+import { getConcurrencySnapshot, resetConcurrencyForTest } from '../../src/background/concurrency';
 import { resetDnrStateForTest } from '../../src/background/dnr';
+import { TASK_DEADLINE_GRACE_MS } from '../../src/background/tasks/task-manager';
+import { LLM_DIAGNOSTIC_TIMEOUT_MS } from '../../src/shared/validation/limits';
 import {
   commitBatchTranslationsAtomic,
   getCacheEpochSnapshot,
@@ -1113,6 +1121,163 @@ describe('background router RPC', () => {
     expect(staleSave.ok).toBe(false);
     if (!staleSave.ok) {
       expect(staleSave.code).toBe('PROFILE_MISMATCH');
+    }
+  });
+
+  it('rejects TRANSLATE_BATCH RPC with STALE_DOCUMENT without calling LLM or committing cache if tab navigates mid-flight during async preparation (B2-F-003)', async () => {
+    const pageUrl = 'https://docs.example.com/mid-flight-nav';
+    const provider = DEFAULT_SETTINGS.primaryProvider;
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const createClientSpy = vi.spyOn(llmClientModule, 'createLlmClient');
+
+    try {
+      // Case 1: Live LLM path — tab navigates while ensureDnrReady (updateDynamicRules) is pending
+      let resolveDnrUpdate!: () => void;
+      updateDynamicRules.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveDnrUpdate = resolve;
+          }),
+      );
+
+      await recordActiveDocument(5, { documentId: 'doc-nav-live', url: pageUrl });
+      const livePromise = handleRuntimeMessage(
+        {
+          type: 'TRANSLATE_BATCH',
+          texts: ['Uncached paragraph needing LLM'],
+          pageTitle: 'Mid-flight Nav Live',
+          pageUrl,
+          expectedPageUrl: pageUrl,
+        },
+        makeContentSender(pageUrl, 5, 'doc-nav-live'),
+      );
+
+      await vi.waitFor(() => {
+        expect(updateDynamicRules).toHaveBeenCalledTimes(1);
+      });
+
+      await markTabNavigated(5);
+      resolveDnrUpdate();
+
+      const liveRes = await livePromise;
+      expect(liveRes).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(createClientSpy).not.toHaveBeenCalled();
+
+      // Case 2: Cache-hit-only path — tab navigates while prepareBatchTranslation is pending
+      const snap = await getCacheEpochSnapshot(pageUrl);
+      await commitBatchTranslationsAtomic({
+        pageUrl,
+        pageTitle: 'Mid-flight Nav Cache',
+        provider,
+        hitKeys: [],
+        newEntries: [{ sourceText: 'Cached paragraph', translation: '已缓存译文' }],
+        bypassCache: false,
+        startGlobalClearVersion: snap.startGlobalClearVersion,
+        startNextEpoch: snap.startNextEpoch,
+        startPageEpoch: snap.startPageEpoch,
+      });
+
+      await recordActiveDocument(5, { documentId: 'doc-nav-cache', url: pageUrl });
+      const origGetEpoch = pageStateRepo.getCacheEpochSnapshot;
+      const epochSpy = vi
+        .spyOn(pageStateRepo, 'getCacheEpochSnapshot')
+        .mockImplementationOnce(async (...args) => {
+          const snapshot = await origGetEpoch(...args);
+          await markTabNavigated(5);
+          return snapshot;
+        });
+      const commitSpy = vi.spyOn(pageStateRepo, 'commitBatchTranslationsAtomic');
+
+      try {
+        const cacheRes = await handleRuntimeMessage(
+          {
+            type: 'TRANSLATE_BATCH',
+            texts: ['Cached paragraph'],
+            pageTitle: 'Mid-flight Nav Cache',
+            pageUrl,
+            expectedPageUrl: pageUrl,
+          },
+          makeContentSender(pageUrl, 5, 'doc-nav-cache'),
+        );
+        expect(epochSpy).toHaveBeenCalledTimes(1);
+        expect(cacheRes).toMatchObject({ ok: false, code: 'STALE_DOCUMENT' });
+        expect(commitSpy).not.toHaveBeenCalled();
+      } finally {
+        commitSpy.mockRestore();
+        epochSpy.mockRestore();
+      }
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(createClientSpy).not.toHaveBeenCalled();
+      expect((await getPageUsageSummary(pageUrl)).requestCount).toBe(0);
+    } finally {
+      createClientSpy.mockRestore();
+    }
+  });
+
+  it('settles TEST_CONNECTION with TASK_TIMEOUT and releases its slot when pre-transport DNR work stalls', async () => {
+    vi.useFakeTimers();
+    const updateDynamicRules = vi.fn(() => new Promise<void>(() => {}));
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: EXT_ID,
+        getURL: (p: string) => `chrome-extension://${EXT_ID}/${p}`,
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (k: string) => ({ [k]: store[k] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => Object.assign(store, obj)),
+          remove: vi.fn(async () => {}),
+          setAccessLevel: vi.fn(async () => {}),
+        },
+      },
+      declarativeNetRequest: {
+        getDynamicRules: vi.fn(async () => []),
+        updateDynamicRules,
+      },
+      permissions: {
+        contains: vi.fn(async () => true),
+        getAll: vi.fn(async () => ({ origins: ['http://127.0.0.1/*'] })),
+      },
+    });
+
+    try {
+      const resPromise = handleRuntimeMessage(
+        {
+          type: 'TEST_CONNECTION',
+          provider: {
+            id: 'local-magpie',
+            name: 'Local',
+            type: 'openai-compatible',
+            baseUrl: 'http://127.0.0.1:3425/v1',
+            model: 'codex/gpt-6.2-sol',
+            stripOriginHeader: true,
+          },
+          slot: 'primary',
+          apiKeyAction: { mode: 'keep' },
+        },
+        defaultStudySender,
+      );
+
+      // Flush microtasks until diagnostic slot is acquired and stalled inside ensureDnrReady
+      for (let i = 0; i < 20; i += 1) {
+        await Promise.resolve();
+      }
+      expect(getConcurrencySnapshot().diagnosticActive).toBe(1);
+      expect(getConcurrencySnapshot().globalActive).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(LLM_DIAGNOSTIC_TIMEOUT_MS + TASK_DEADLINE_GRACE_MS + 10);
+
+      const res = await resPromise;
+      expect(res).toMatchObject({ ok: false, code: 'TASK_TIMEOUT' });
+      expect(getConcurrencySnapshot().diagnosticActive).toBe(0);
+      expect(getConcurrencySnapshot().globalActive).toBe(0);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

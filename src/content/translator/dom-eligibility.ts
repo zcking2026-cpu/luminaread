@@ -1,0 +1,867 @@
+import type { TranslationStyle } from '../../shared/types/settings';
+import {
+  formatTermsContextLine,
+  selectRelevantTerms,
+  type TermPair,
+} from '../../shared/utils/glossary';
+import { isTranslatableProseText, isTranslatableTableCellText } from '../../shared/utils/text';
+import type { NestingPlacement, SourceSnapshot } from './types';
+
+export const LONG_BLOCK_SPLIT_TARGET = 3_500;
+
+export const EMBEDDED_MEDIA_SELECTOR = 'img, picture, video, audio, figure, iframe, canvas';
+
+const CANDIDATE_SELECTOR =
+  'p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, dd, dt, figcaption, summary, legend, label, div';
+const EXCLUDED_ANCESTORS =
+  'nav, header, footer, pre, code, kbd, samp, script, style, noscript, svg, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), [hidden], [aria-hidden="true"], #luminaread-root, .lr-bilingual-block';
+const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const SHORT_LABEL_TAGS = new Set([
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'SUMMARY',
+  'DT',
+  'LEGEND',
+  'LABEL',
+]);
+const NEST_INSIDE_TAGS = new Set(['LI', 'TD', 'TH', 'DD', 'DT', 'FIGCAPTION']);
+const PHRASING_NEST_TAGS = new Set(['SUMMARY', 'LEGEND', 'LABEL']);
+const SEMANTIC_CONTENT_CONTAINERS =
+  'aside, [role="complementary"], [role="dialog"], [aria-modal="true"], article, form';
+const LEAF_DIV_FORBIDDEN_CHILDREN =
+  'p, div, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, table, pre, section, article, nav, header, footer, aside';
+const CONTROL_CANDIDATE_SELECTOR = 'form, input, textarea, select, button, [contenteditable]';
+const NESTED_CONTAINER_CHILDREN = 'pre, ul, ol, table';
+const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG']);
+
+const MIN_NON_BUTTON_TEXT_CHARS = 8;
+const PREFORMATTED_WHITE_SPACE = new Set(['pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+
+const MAX_DOM_CONTEXT_CHARS = 900;
+const MAX_HEADING_CONTEXT_CHARS = 120;
+const MAX_PREV_BLOCK_CONTEXT_CHARS = 220;
+const MAX_PREV_ZH_CONTEXT_CHARS = 180;
+
+function findLastParagraphBreak(text: string, minPos: number, limit: number): number {
+  const searchWindow = text.slice(0, Math.min(text.length, limit + 2));
+  let idx = searchWindow.lastIndexOf('\n\n');
+  while (idx >= minPos) {
+    if (idx <= limit) {
+      return idx;
+    }
+    idx = searchWindow.lastIndexOf('\n\n', idx - 1);
+  }
+  return -1;
+}
+
+function findLastNewlineBreak(text: string, minPos: number, limit: number): number {
+  const searchWindow = text.slice(0, Math.min(text.length, limit + 1));
+  let idx = searchWindow.lastIndexOf('\n');
+  while (idx >= minPos) {
+    if (idx <= limit) {
+      return idx;
+    }
+    idx = searchWindow.lastIndexOf('\n', idx - 1);
+  }
+  return -1;
+}
+
+function findLastSentenceBoundary(text: string, minPos: number, limit: number): number {
+  const upper = Math.min(text.length, limit);
+  for (let end = upper; end >= Math.max(1, minPos); end -= 1) {
+    const ch = text[end - 1];
+    if (ch === '。' || ch === '！' || ch === '？') {
+      return end;
+    }
+    if (ch === '.' || ch === '?' || ch === '!') {
+      if (end >= text.length || /\s/.test(text[end])) {
+        return end;
+      }
+    }
+  }
+  return -1;
+}
+
+function findLastWhitespaceBoundary(text: string, minPos: number, limit: number): number {
+  const upper = Math.min(text.length, limit);
+  for (let end = upper; end >= Math.max(1, minPos); end -= 1) {
+    if (end < text.length && /\s/.test(text[end]) && !/\s/.test(text[end - 1])) {
+      return end;
+    }
+  }
+  return -1;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Deterministically splits oversized text blocks into chunks <= `maxChunkChars`,
+ * preferring paragraph breaks -> line breaks -> sentence punctuation -> whitespace -> hard cut.
+ */
+export function splitLongBlockText(
+  text: string,
+  maxChunkChars: number = LONG_BLOCK_SPLIT_TARGET,
+): string[] {
+  const limit = Math.max(1, Math.floor(maxChunkChars));
+  let remaining = text.trim();
+  if (!remaining) return [];
+  if (remaining.length <= limit) return [remaining];
+
+  const chunks: string[] = [];
+  const minPreferred = Math.max(1, Math.floor(limit * 0.25));
+
+  while (remaining.length > 0) {
+    remaining = remaining.trimStart();
+    if (!remaining) break;
+    if (remaining.length <= limit) {
+      const tail = remaining.trimEnd();
+      if (tail) chunks.push(tail);
+      break;
+    }
+
+    let cut = -1;
+    let nextOffset = -1;
+
+    const tryPick = (minPos: number): boolean => {
+      const paraIdx = findLastParagraphBreak(remaining, minPos, limit);
+      if (paraIdx > 0) {
+        cut = paraIdx;
+        nextOffset = paraIdx + 2;
+        return true;
+      }
+      const lineIdx = findLastNewlineBreak(remaining, minPos, limit);
+      if (lineIdx > 0) {
+        cut = lineIdx;
+        nextOffset = lineIdx + 1;
+        return true;
+      }
+      const sentEnd = findLastSentenceBoundary(remaining, minPos, limit);
+      if (sentEnd > 0) {
+        cut = sentEnd;
+        nextOffset = sentEnd;
+        return true;
+      }
+      const wsEnd = findLastWhitespaceBoundary(remaining, minPos, limit);
+      if (wsEnd > 0) {
+        cut = wsEnd;
+        nextOffset = wsEnd;
+        return true;
+      }
+      return false;
+    };
+
+    if (!tryPick(minPreferred)) {
+      tryPick(1);
+    }
+
+    if (cut <= 0) {
+      cut = limit;
+      if (
+        cut > 1 &&
+        cut < remaining.length &&
+        isHighSurrogate(remaining.charCodeAt(cut - 1)) &&
+        isLowSurrogate(remaining.charCodeAt(cut))
+      ) {
+        cut -= 1;
+      }
+      nextOffset = cut;
+    }
+
+    const chunk = remaining.slice(0, cut).trimEnd();
+    if (chunk) {
+      chunks.push(chunk);
+    }
+    remaining = remaining.slice(Math.max(cut, nextOffset));
+  }
+
+  return chunks;
+}
+
+export function hasEmbeddedMedia(el: HTMLElement): boolean {
+  return Boolean(el.querySelector(EMBEDDED_MEDIA_SELECTOR));
+}
+
+function isTransparentColor(color: string | undefined): boolean {
+  const trimmed = color?.trim().toLowerCase();
+  if (!trimmed || trimmed === 'transparent') return true;
+  if (/^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)$/.test(trimmed)) return true;
+  if (/\/\s*0(?:\.0+)?%?\s*\)$/.test(trimmed)) return true;
+  return false;
+}
+
+function isHorizontalLayout(cs: CSSStyleDeclaration): boolean {
+  if (cs.display === 'grid' || cs.display === 'inline-grid') return true;
+  if (
+    (cs.display === 'flex' || cs.display === 'inline-flex') &&
+    (!cs.flexDirection || cs.flexDirection.startsWith('row'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasVisibleBorder(cs: CSSStyleDeclaration): boolean {
+  const sides: Array<[string, string]> = [
+    [cs.borderTopStyle, cs.borderTopWidth],
+    [cs.borderRightStyle, cs.borderRightWidth],
+    [cs.borderBottomStyle, cs.borderBottomWidth],
+    [cs.borderLeftStyle, cs.borderLeftWidth],
+  ];
+  return sides.some(
+    ([style, width]) => Boolean(style) && style !== 'none' && parseFloat(width || '0') > 0,
+  );
+}
+
+function isMultiColumnOrHorizontalSelf(cs: CSSStyleDeclaration): boolean {
+  if (
+    (cs.display === 'flex' || cs.display === 'inline-flex') &&
+    (!cs.flexDirection || cs.flexDirection.startsWith('row'))
+  ) {
+    return true;
+  }
+  if (cs.display === 'grid' || cs.display === 'inline-grid') {
+    if (cs.gridAutoFlow?.toLowerCase().includes('column')) return true;
+    const cols = cs.gridTemplateColumns?.trim().toLowerCase() ?? '';
+    if (cols && cols !== 'none') {
+      // Multi-track grid template (e.g. "1fr 1fr", "200px 1fr", "repeat(2, ...)") stays horizontal.
+      // Strip named grid line tokens like "[main-start] 1fr [main-end]" before counting tracks.
+      if (/\brepeat\(\s*(?:auto-fill|auto-fit|[2-9]\d*)/i.test(cols)) return true;
+      const normalizedCols = cols.replace(/\[[^\]]*\]/g, ' ').trim();
+      const trackCount = normalizedCols ? normalizedCols.split(/\s+/).filter(Boolean).length : 0;
+      if (trackCount >= 2) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isStyledBoxContainer(sourceEl: HTMLElement): boolean {
+  if (HEADING_TAGS.has(sourceEl.tagName)) return false;
+  const cs = window.getComputedStyle(sourceEl);
+  if (isMultiColumnOrHorizontalSelf(cs)) return false;
+
+  const hasBg = !isTransparentColor(cs.backgroundColor);
+  const hasBorder = hasVisibleBorder(cs);
+  const hasCardShape =
+    parseFloat(cs.borderTopLeftRadius || '0') >= 4 &&
+    (parseFloat(cs.paddingTop || '0') >= 6 || parseFloat(cs.paddingLeft || '0') >= 8);
+  const hasPreLines = PREFORMATTED_WHITE_SPACE.has(cs.whiteSpace?.trim().toLowerCase() ?? '');
+  return hasBg || hasBorder || hasCardShape || hasPreLines;
+}
+
+/**
+ * Determines whether a translation block should be nested inside `sourceEl` or inserted after it,
+ * accounting for list/table semantics, embedded media, horizontal flex/grid parents, and chat cards.
+ */
+export function getNestingPlacement(sourceEl: HTMLElement): NestingPlacement {
+  if (
+    PHRASING_NEST_TAGS.has(sourceEl.tagName) ||
+    (HEADING_TAGS.has(sourceEl.tagName) && sourceEl.parentElement?.tagName === 'SUMMARY')
+  ) {
+    return { nest: true, styledCard: false, phrasingNest: true };
+  }
+  if (NEST_INSIDE_TAGS.has(sourceEl.tagName)) {
+    return { nest: true, styledCard: false, phrasingNest: false };
+  }
+  if (hasEmbeddedMedia(sourceEl)) {
+    return { nest: true, styledCard: false, phrasingNest: sourceEl.tagName === 'P' };
+  }
+  const parent = sourceEl.parentElement;
+  if (parent && isHorizontalLayout(window.getComputedStyle(parent))) {
+    return { nest: true, styledCard: false, phrasingNest: false };
+  }
+  if (isStyledBoxContainer(sourceEl)) {
+    return { nest: true, styledCard: true, phrasingNest: false };
+  }
+  return { nest: false, styledCard: false, phrasingNest: false };
+}
+
+function shouldPreserveLineBreaks(el: HTMLElement): boolean {
+  if (el.querySelector('br')) return true;
+  const ws = window.getComputedStyle(el).whiteSpace?.trim().toLowerCase() ?? '';
+  return PREFORMATTED_WHITE_SPACE.has(ws);
+}
+
+function normalizeExtractedText(raw: string, preserveLineBreaks: boolean): string {
+  if (!preserveLineBreaks) {
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t\f\v]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function isHiddenSubtreeElement(el: Element): boolean {
+  return (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden')?.trim().toLowerCase() === 'true'
+  );
+}
+
+function collectTextFromChildren(
+  root: Node,
+  excludeButtons: boolean,
+  preserveBr: boolean,
+): string {
+  let text = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (
+        node.classList.contains('lr-bilingual-block') ||
+        IGNORED_TEXT_TAGS.has(tag) ||
+        isHiddenSubtreeElement(node) ||
+        (excludeButtons && tag === 'BUTTON')
+      ) {
+        continue;
+      }
+      if (tag === 'BR') {
+        if (preserveBr) {
+          text += '\n';
+        }
+        continue;
+      }
+      text += collectTextFromChildren(node, excludeButtons, preserveBr);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      text += node.textContent ?? '';
+    }
+  }
+  return text;
+}
+
+export function extractSourceText(el: HTMLElement): string {
+  // Exclude any previously injected bilingual block nested inside LI/TD/TH/DD or styled cards
+  return normalizeExtractedText(
+    collectTextFromChildren(el, false, true),
+    shouldPreserveLineBreaks(el),
+  );
+}
+
+function extractTextExcludingButtons(el: HTMLElement): string {
+  return normalizeExtractedText(
+    collectTextFromChildren(el, true, true),
+    shouldPreserveLineBreaks(el),
+  );
+}
+
+function collectFormattedChildren(
+  root: Node,
+  plainLength: number,
+  inBold: boolean,
+  preserveLineBreaks: boolean,
+  legacyMode: boolean,
+): string {
+  let out = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (
+        node.classList.contains('lr-bilingual-block') ||
+        IGNORED_TEXT_TAGS.has(tag) ||
+        isHiddenSubtreeElement(node)
+      ) {
+        continue;
+      }
+      if (tag === 'BR') {
+        if (!legacyMode) {
+          out += '\n';
+        }
+        continue;
+      }
+      if (!inBold && (tag === 'STRONG' || tag === 'B')) {
+        const raw = collectTextFromChildren(node, false, !legacyMode);
+        const hasHardBreak = !legacyMode && preserveLineBreaks && raw.includes('\n');
+        const inner = raw.replace(/\s+/g, ' ').trim();
+        if (
+          !hasHardBreak &&
+          inner.length >= 2 &&
+          inner.length <= 80 &&
+          inner.length < plainLength * 0.85
+        ) {
+          const lead = /^\s/.test(raw) ? ' ' : '';
+          const trail = /\s$/.test(raw) ? ' ' : '';
+          out += `${lead}**${inner}**${trail}`;
+          continue;
+        }
+        out += collectFormattedChildren(node, plainLength, true, preserveLineBreaks, legacyMode);
+        continue;
+      }
+      out += collectFormattedChildren(node, plainLength, inBold, preserveLineBreaks, legacyMode);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent ?? '';
+    }
+  }
+  return out;
+}
+
+export function extractFormattedSourceText(el: HTMLElement): string {
+  const preserveLineBreaks = shouldPreserveLineBreaks(el);
+  const plain = normalizeExtractedText(
+    collectTextFromChildren(el, false, true),
+    preserveLineBreaks,
+  );
+  if (!plain) return '';
+  return normalizeExtractedText(
+    collectFormattedChildren(el, plain.length, false, preserveLineBreaks, false),
+    preserveLineBreaks,
+  );
+}
+
+/**
+ * Exact pre-feature formatted source extractor for lossless DB v3 cache compatibility:
+ * treats `<br>` as empty, collapses whitespace, and wraps `<strong>`/`<b>` without hard-break checks.
+ */
+export function extractLegacyFormattedSourceText(el: HTMLElement): string {
+  const plain = collectTextFromChildren(el, false, false).replace(/\s+/g, ' ').trim();
+  if (!plain) return '';
+  return collectFormattedChildren(el, plain.length, false, false, true)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function makeSourceRevisionKey(
+  formattedText: string,
+  legacyIdentity: string | undefined,
+): string {
+  return `${formattedText.length}:${formattedText}:${legacyIdentity ?? ''}`;
+}
+
+export function getLegacySourceIdentity(
+  el: HTMLElement,
+  formattedText: string,
+  translationStyle: TranslationStyle,
+): string | undefined {
+  if (translationStyle !== 'standard') {
+    return undefined;
+  }
+  const legacy = extractLegacyFormattedSourceText(el);
+  return legacy && legacy !== formattedText ? legacy : undefined;
+}
+
+export function getElementSourceSnapshot(
+  el: HTMLElement,
+  translationStyle: TranslationStyle,
+): SourceSnapshot {
+  const formattedText = extractFormattedSourceText(el);
+  const legacyIdentity = formattedText
+    ? getLegacySourceIdentity(el, formattedText, translationStyle)
+    : undefined;
+  const revision = formattedText ? makeSourceRevisionKey(formattedText, legacyIdentity) : '';
+  return { formattedText, legacyIdentity, revision };
+}
+
+/**
+ * Checks whether an element (or its connected translation sibling when Chinese mode hides `el`)
+ * overlaps the viewport plus the 240px preload margin.
+ */
+export function isNearViewport(el: HTMLElement, fallbackBlock?: HTMLElement): boolean {
+  const target =
+    el.dataset.lrHiddenSource === 'true' && fallbackBlock?.isConnected ? fallbackBlock : el;
+  if (typeof target.getBoundingClientRect !== 'function') return true;
+  const rect = target.getBoundingClientRect();
+  const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+  return rect.bottom >= -240 && rect.top <= vh + 240;
+}
+
+/**
+ * Single native-control predicate shared across discovery, live eligibility, and Chinese-mode placement:
+ * - Form inputs, nested forms, and editable elements are always blocking controls.
+ * - `<button>` is blocking if explicit `type="submit"|"reset"`, OR if type is omitted/invalid AND
+ *   the button is associated with a form (inside `<form>`, `.form !== null`, or has `[form]`).
+ * - Explicit `<button type="button">` is an operable non-blocking inline control even when form-associated.
+ */
+export function isBlockingFormControl(el: Element): boolean {
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'FORM' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return true;
+  }
+  if (
+    el.hasAttribute('contenteditable') &&
+    el.getAttribute('contenteditable')?.trim().toLowerCase() !== 'false'
+  ) {
+    return true;
+  }
+  if (tag === 'BUTTON') {
+    const rawType = el.getAttribute('type')?.trim().toLowerCase();
+    if (rawType === 'submit' || rawType === 'reset') return true;
+    if (rawType === 'button') return false;
+    const btn = el as HTMLButtonElement;
+    return btn.form !== null || el.closest('form') !== null || el.hasAttribute('form');
+  }
+  return false;
+}
+
+function hasBlockingFormControlDescendant(el: HTMLElement): boolean {
+  const candidates = el.querySelectorAll(CONTROL_CANDIDATE_SELECTOR);
+  for (const ctrl of Array.from(candidates)) {
+    if (isBlockingFormControl(ctrl)) return true;
+  }
+  return false;
+}
+
+export function hasOperableInlineControl(el: HTMLElement): boolean {
+  if (el.querySelector('label, summary')) return true;
+  const buttons = el.querySelectorAll('button');
+  for (const btn of Array.from(buttons)) {
+    // Text-bearing inline glossary buttons are part of translated prose; only empty icon-only
+    // action buttons require keeping the source visible in Chinese mode.
+    if (!isBlockingFormControl(btn) && (btn.textContent?.trim().length ?? 0) === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTableCellElement(el: HTMLElement): boolean {
+  return (
+    el.tagName === 'TH' ||
+    el.tagName === 'TD' ||
+    (el.tagName === 'P' && el.closest('td, th') !== null)
+  );
+}
+
+function collectNonCodeText(root: Node): string {
+  let out = '';
+  for (const node of Array.from(root.childNodes)) {
+    if (node instanceof Element) {
+      const tag = node.tagName.toUpperCase();
+      if (
+        node.classList.contains('lr-bilingual-block') ||
+        IGNORED_TEXT_TAGS.has(tag) ||
+        isHiddenSubtreeElement(node) ||
+        tag === 'CODE' ||
+        tag === 'KBD' ||
+        tag === 'SAMP'
+      ) {
+        continue;
+      }
+      out += collectNonCodeText(node);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent ?? '';
+    }
+  }
+  return out;
+}
+
+function isPureCodeCell(el: HTMLElement): boolean {
+  if (!el.querySelector('code, kbd, samp')) return false;
+  return collectNonCodeText(el).trim().length === 0;
+}
+
+export function isEligibleReadableElement(el: HTMLElement): boolean {
+  if (!el.isConnected) return false;
+  if (el.closest(EXCLUDED_ANCESTORS)) return false;
+  if (hasBlockingFormControlDescendant(el)) return false;
+  if (el.querySelector('button')) {
+    if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) return false;
+  }
+  if (el.querySelector(NESTED_CONTAINER_CHILDREN)) return false;
+  return true;
+}
+
+function isTranslatableHeadingText(text: string): boolean {
+  const latinMatches = text.match(/[A-Za-z]/g) ?? [];
+  if (latinMatches.length < 3) return false;
+  const cjkMatches = text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? [];
+  const letterTotal = latinMatches.length + cjkMatches.length;
+  if (letterTotal === 0) return false;
+  return latinMatches.length / letterTotal >= 0.5;
+}
+
+export function isTranslatableElementText(el: HTMLElement, text: string): boolean {
+  if (SHORT_LABEL_TAGS.has(el.tagName)) {
+    return isTranslatableHeadingText(text);
+  }
+  if (isTableCellElement(el)) {
+    if (isPureCodeCell(el)) return false;
+    return isTranslatableTableCellText(text);
+  }
+  if (el.tagName === 'DIV') {
+    return isTranslatableProseText(text, { minChars: 12, minLatin: 8 });
+  }
+  return isTranslatableProseText(text, { minChars: 8, minLatin: 6 });
+}
+
+function collectReadableBlocksIn(root: ParentNode): HTMLElement[] {
+  if (!root) return [];
+  const all = Array.from(root.querySelectorAll<HTMLElement>(CANDIDATE_SELECTOR));
+  const rawAccepted: HTMLElement[] = [];
+
+  for (const el of all) {
+    if (el.closest(EXCLUDED_ANCESTORS)) continue;
+    if (hasBlockingFormControlDescendant(el)) continue;
+    if (el.querySelector('button')) {
+      if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
+    }
+    if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;
+
+    if (el.tagName === 'DIV') {
+      if (el.querySelector(LEAF_DIV_FORBIDDEN_CHILDREN)) continue;
+      const text = extractSourceText(el);
+      if (!isTranslatableProseText(text, { minChars: 12, minLatin: 8 })) continue;
+      rawAccepted.push(el);
+      continue;
+    }
+
+    if (SHORT_LABEL_TAGS.has(el.tagName)) {
+      if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
+      const text = extractSourceText(el);
+      if (!isTranslatableHeadingText(text)) continue;
+      rawAccepted.push(el);
+      continue;
+    }
+
+    if (isTableCellElement(el)) {
+      if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
+      if (isPureCodeCell(el)) continue;
+      const text = extractSourceText(el);
+      if (!isTranslatableTableCellText(text)) continue;
+      rawAccepted.push(el);
+      continue;
+    }
+
+    // Skip container elements that wrap other block paragraphs to avoid duplicate translations
+    if (el.querySelector('p, blockquote, h1, h2, h3, h4, h5, h6')) continue;
+    const text = extractSourceText(el);
+    if (!isTranslatableProseText(text, { minChars: 8, minLatin: 6 })) continue;
+    rawAccepted.push(el);
+  }
+
+  // Deduplicate ancestors when a nested candidate (e.g., leaf div in li/td or h2 in summary) was accepted
+  const acceptedSet = new Set(rawAccepted);
+  const ancestorsToDrop = new Set<HTMLElement>();
+  for (const el of rawAccepted) {
+    let parent = el.parentElement;
+    while (parent) {
+      if (acceptedSet.has(parent)) {
+        ancestorsToDrop.add(parent);
+      }
+      parent = parent.parentElement;
+    }
+  }
+  return rawAccepted.filter((el) => !ancestorsToDrop.has(el));
+}
+
+function findTopLevelMainElements(root: ParentNode): HTMLElement[] {
+  const candidates = Array.from(root.querySelectorAll<HTMLElement>('main, [role="main"]'));
+  return candidates.filter((el) => {
+    if (el.closest(EXCLUDED_ANCESTORS)) return false;
+    const ancestorMain = el.parentElement?.closest('main, [role="main"]');
+    return !ancestorMain || !root.contains(ancestorMain);
+  });
+}
+
+function findTopLevelWrapperUnderBody(
+  el: HTMLElement,
+  bodyEl: Element,
+  mainEl: HTMLElement,
+): HTMLElement {
+  let cur: HTMLElement = el;
+  while (cur.parentElement && cur.parentElement !== bodyEl && !cur.parentElement.contains(mainEl)) {
+    cur = cur.parentElement;
+  }
+  return cur;
+}
+
+/**
+ * Discovers readable translatable blocks under `root`, scoping to a dominant single `<main>`
+ * when appropriate while keeping semantic panels and substantive generic wrappers.
+ */
+export function collectReadableBlocks(root: ParentNode = document.body): HTMLElement[] {
+  const allBlocks = collectReadableBlocksIn(root);
+  if (allBlocks.length === 0) return allBlocks;
+
+  const isBodyRoot =
+    root === document.body || (root instanceof Element && root.tagName.toUpperCase() === 'BODY');
+  if (!isBodyRoot) return allBlocks;
+
+  const mains = findTopLevelMainElements(root);
+  if (mains.length !== 1) return allBlocks;
+
+  const mainEl = mains[0];
+  const mainBlocks = allBlocks.filter((el) => mainEl.contains(el));
+  if (mainBlocks.length < 2) return allBlocks;
+
+  const allChars = allBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+  const mainChars = mainBlocks.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+  if (allChars === 0 || mainChars / allChars < 0.5) {
+    return allBlocks;
+  }
+
+  const keptSet = new Set<HTMLElement>(mainBlocks);
+  const genericGroups = new Map<HTMLElement, HTMLElement[]>();
+  const bodyEl = root as Element;
+
+  for (const el of allBlocks) {
+    if (keptSet.has(el)) continue;
+    const semanticContainer = el.closest(SEMANTIC_CONTENT_CONTAINERS);
+    if (semanticContainer && !semanticContainer.contains(mainEl)) {
+      keptSet.add(el);
+      continue;
+    }
+    const wrapper = findTopLevelWrapperUnderBody(el, bodyEl, mainEl);
+    const list = genericGroups.get(wrapper) ?? [];
+    list.push(el);
+    genericGroups.set(wrapper, list);
+  }
+
+  for (const group of genericGroups.values()) {
+    const groupChars = group.reduce((sum, el) => sum + extractSourceText(el).length, 0);
+    if (group.length >= 2 || groupChars >= 60) {
+      for (const el of group) {
+        keptSet.add(el);
+      }
+    }
+  }
+
+  return allBlocks.filter((el) => keptSet.has(el));
+}
+
+function compactContextSnippet(raw: string, maxChars: number): string {
+  const cleaned = raw
+    .replace(/\[\[\/?hl\]\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  const slice = cleaned.slice(0, maxChars - 1);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace >= Math.floor(maxChars * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
+}
+
+function getHeadingLevel(el: HTMLElement): number | null {
+  if (!HEADING_TAGS.has(el.tagName)) return null;
+  return Number(el.tagName[1]);
+}
+
+/**
+ * Builds bounded preceding DOM context (`[Heading]`, `[Prev]`, `[Prev ZH]`, glossary terms)
+ * for a batch without crossing major H1/H2 section boundaries.
+ */
+export function buildPrecedingDomContext(
+  batch: HTMLElement[],
+  orderedBlocks: HTMLElement[],
+  batchTexts: string[],
+  renderedBlocks: ReadonlyMap<HTMLElement, HTMLElement>,
+  pageGlossary: ReadonlyMap<string, TermPair>,
+  renderedSourceTextByElement?: ReadonlyMap<HTMLElement, string>,
+): string | undefined {
+  if (batch.length === 0 || orderedBlocks.length === 0) return undefined;
+  const batchSet = new Set(batch);
+  let firstIdx = -1;
+  for (let i = 0; i < orderedBlocks.length; i++) {
+    if (batchSet.has(orderedBlocks[i])) {
+      firstIdx = i;
+      break;
+    }
+  }
+  if (firstIdx <= 0 && pageGlossary.size === 0) return undefined;
+
+  const headingLines: string[] = [];
+  const prevLines: string[] = [];
+  let prevZhLine: string | undefined;
+
+  if (firstIdx > 0) {
+    const firstEl = orderedBlocks[firstIdx];
+    const firstHeadingLevel = getHeadingLevel(firstEl);
+    const startsNewMajorSection = firstHeadingLevel !== null && firstHeadingLevel <= 2;
+
+    let minLevel = firstHeadingLevel ?? 7;
+    for (let i = firstIdx - 1; i >= 0 && headingLines.length < 2; i--) {
+      const el = orderedBlocks[i];
+      if (!el.isConnected || batchSet.has(el) || !isEligibleReadableElement(el)) continue;
+      const level = getHeadingLevel(el);
+      if (level !== null && level < minLevel) {
+        const snippet = compactContextSnippet(extractSourceText(el), MAX_HEADING_CONTEXT_CHARS);
+        if (snippet) {
+          headingLines.unshift(`[Heading] ${snippet}`);
+          minLevel = level;
+        }
+      }
+    }
+
+    let immediatePrevEl: HTMLElement | null = null;
+    if (!startsNewMajorSection) {
+      for (let i = firstIdx - 1; i >= 0 && prevLines.length < 2; i--) {
+        const el = orderedBlocks[i];
+        if (!el.isConnected || batchSet.has(el) || !isEligibleReadableElement(el)) continue;
+        const level = getHeadingLevel(el);
+        if (level !== null) {
+          if (level <= 2) break;
+          continue;
+        }
+        const snippet = compactContextSnippet(extractSourceText(el), MAX_PREV_BLOCK_CONTEXT_CHARS);
+        if (snippet) {
+          if (!immediatePrevEl) immediatePrevEl = el;
+          prevLines.unshift(`[Prev] ${snippet}`);
+        }
+      }
+    }
+
+    if (immediatePrevEl && isEligibleReadableElement(immediatePrevEl)) {
+      const renderedBlock = renderedBlocks.get(immediatePrevEl);
+      const renderedSourceText = renderedSourceTextByElement?.get(immediatePrevEl);
+      const isSourceFresh =
+        renderedSourceText === undefined ||
+        renderedSourceText === extractFormattedSourceText(immediatePrevEl);
+      if (
+        renderedBlock &&
+        renderedBlock.isConnected &&
+        renderedBlock.dataset.lrLoading === 'false' &&
+        renderedBlock.dataset.lrStreaming !== 'true' &&
+        renderedBlock.dataset.lrError !== 'true' &&
+        renderedBlock.dataset.lrStale !== 'true' &&
+        isSourceFresh
+      ) {
+        const zhSnippet = compactContextSnippet(
+          renderedBlock.textContent ?? '',
+          MAX_PREV_ZH_CONTEXT_CHARS,
+        );
+        if (zhSnippet) {
+          prevZhLine = `[Prev ZH] ${zhSnippet}`;
+        }
+      }
+    }
+  }
+
+  const termsLine =
+    pageGlossary.size > 0
+      ? formatTermsContextLine(selectRelevantTerms(pageGlossary, batchTexts, 8), 260)
+      : '';
+
+  const lines = [
+    ...headingLines,
+    ...prevLines,
+    ...(prevZhLine ? [prevZhLine] : []),
+    ...(termsLine ? [termsLine] : []),
+  ];
+  if (lines.length === 0) return undefined;
+
+  const out: string[] = [];
+  let total = 0;
+  for (const line of lines) {
+    const sep = out.length > 0 ? 1 : 0;
+    const remaining = MAX_DOM_CONTEXT_CHARS - total - sep;
+    if (remaining <= 20) break;
+    const fitted = line.length <= remaining ? line : compactContextSnippet(line, remaining);
+    if (!fitted) continue;
+    out.push(fitted);
+    total += sep + fitted.length;
+  }
+  return out.length > 0 ? out.join('\n') : undefined;
+}

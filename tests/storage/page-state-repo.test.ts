@@ -107,9 +107,9 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
     });
     v2.close();
 
-    expect(DB_VERSION).toBe(3);
+    expect(DB_VERSION).toBe(4);
     const db = await getDb();
-    expect(db.version).toBe(3);
+    expect(db.version).toBe(4);
     expect(db.objectStoreNames.contains('cacheMeta')).toBe(true);
     expect(db.objectStoreNames.contains('pageTranslationStates')).toBe(true);
     expect(db.objectStoreNames.contains('usageRollups')).toBe(true);
@@ -156,7 +156,7 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     const recovered = await getDb();
-    expect(recovered.version).toBe(3);
+    expect(recovered.version).toBe(4);
     expect(recovered.objectStoreNames.contains('pageTranslationStates')).toBe(true);
   });
 

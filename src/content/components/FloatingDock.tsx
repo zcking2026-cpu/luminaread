@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PageTranslationMode } from '../../shared/types/messages';
 import type { TranslationStyle } from '../../shared/types/settings';
 import { formatPricingCostLabel, formatTokenCount } from '../../shared/utils/pricing';
-import type { PageUsageSummary } from '../../storage/usage-repo';
+import type { PageUsageSummary } from '../../shared/types/usage';
 
 export interface FloatingDockProps {
   mode: PageTranslationMode;

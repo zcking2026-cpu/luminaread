@@ -1,12 +1,12 @@
-import type { TokenUsage } from '../llm/types';
+import type { TokenUsage, TokenUsageBreakdown } from '../shared/types/llm';
 import type { ProviderConfig, Settings } from '../shared/types/settings';
+import type { UsageLogEntry, UsageRequestKind } from '../shared/types/usage';
 import {
   calculateUsageCostUsd,
   estimateSavedParagraphTokens,
-  resolveModelPrice,
+  resolveDetailedModelPrice,
 } from '../shared/utils/pricing';
 import { normalizePageUrl } from '../shared/utils/url';
-import type { UsageLogEntry, UsageRequestKind } from '../storage/db';
 import { recordUsageEvent } from '../storage/usage-repo';
 
 export const ZERO_API_USAGE: TokenUsage = {
@@ -25,8 +25,8 @@ function makeFallbackEntryId(): string {
 
 function isTestEnvironment(): boolean {
   return (
-    process.env.NODE_ENV === 'test' ||
-    (typeof process !== 'undefined' && Boolean(process.env?.VITEST))
+    typeof process !== 'undefined' &&
+    (process.env?.NODE_ENV === 'test' || Boolean(process.env?.VITEST))
   );
 }
 
@@ -58,11 +58,12 @@ export async function persistUsage(params: {
   customPricing: Settings['customModelPricing'];
   kind: UsageRequestKind;
   usage: TokenUsage;
+  usageBreakdown?: TokenUsageBreakdown;
   cacheHitCount?: number;
   savedEstimatedTokens?: number;
   partialOrFailed?: boolean;
 }): Promise<{ entry: UsageLogEntry; persisted: boolean }> {
-  const price = resolveModelPrice(params.provider, params.customPricing);
+  const price = resolveDetailedModelPrice(params.provider, params.customPricing);
   const promptTokens = Number.isFinite(params.usage.promptTokens)
     ? Math.max(0, params.usage.promptTokens)
     : 0;
@@ -76,6 +77,7 @@ export async function persistUsage(params: {
     promptTokens,
     completionTokens,
     price,
+    params.usageBreakdown,
   );
 
   const builtEntry: UsageLogEntry = {

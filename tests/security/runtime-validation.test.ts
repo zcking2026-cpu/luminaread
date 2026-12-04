@@ -40,11 +40,10 @@ import type { SentenceEntry, WordEntry } from '../../src/shared/types/models';
 import { DEFAULT_PUBLIC_SETTINGS, type PublicSettings } from '../../src/shared/types/settings';
 import {
   exportToMarkdown,
-  importBundle,
-  importBundleFromJson,
   parseImportJson,
   type ExportBundle,
 } from '../../src/shared/utils/export';
+import { importBundle, importBundleFromJson } from '../../src/storage/notebook-import-repo';
 import {
   MAX_BATCH_ITEM_CHARS,
   MAX_BATCH_TEXTS,

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { PUBLIC_SETTINGS_STORAGE_KEY } from '../../src/shared/types/settings';
+import { validateRuntimeRequest } from '../../src/shared/validation/runtime-schemas';
 import {
   loadPublicSettings,
   loadSettings,
@@ -247,5 +248,78 @@ describe('settings-store defaults, Magpie migration, sanitization, and serialize
     expect(sanitizedLoad.customModelPricing).toEqual({
       valid: { inputPerMillionUsd: 0, outputPerMillionUsd: 0.5 },
     });
+  });
+
+  it('preserves optional detailed token pricing rates (cachedInput, cacheCreation, reasoning) across runtime validation, saveSettings, and loadPublicSettings (Phase 3 F-009)', async () => {
+    const store: Record<string, unknown> = {};
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: store[key] })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            Object.assign(store, obj);
+          }),
+        },
+      },
+    });
+
+    const detailedPricing = {
+      'anthropic|https://api.anthropic.com/v1|claude-sonnet-4': {
+        inputPerMillionUsd: 3.0,
+        outputPerMillionUsd: 15.0,
+        cachedInputPerMillionUsd: 0.3,
+        cacheCreationPerMillionUsd: 3.75,
+        reasoningPerMillionUsd: 15.0,
+      },
+      'openai-compatible|https://api.deepseek.com/v1|deepseek-reasoner': {
+        inputPerMillionUsd: 0.55,
+        outputPerMillionUsd: 2.19,
+        cachedInputPerMillionUsd: 0.14,
+        reasoningPerMillionUsd: 2.19,
+      },
+    };
+
+    const validated = validateRuntimeRequest({
+      type: 'SAVE_SETTINGS',
+      patch: { customModelPricing: detailedPricing },
+    });
+    expect(validated.ok).toBe(true);
+    if (validated.ok && validated.value.type === 'SAVE_SETTINGS') {
+      expect(validated.value.patch.customModelPricing).toEqual(detailedPricing);
+    }
+
+    // Rejects invalid negative optional detailed rate at validation boundary
+    expect(
+      validateRuntimeRequest({
+        type: 'SAVE_SETTINGS',
+        patch: {
+          customModelPricing: {
+            badDetailed: {
+              inputPerMillionUsd: 1,
+              outputPerMillionUsd: 2,
+              cachedInputPerMillionUsd: -0.01,
+            },
+          },
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'INVALID_PAYLOAD' });
+
+    const saved = await saveSettings({
+      customModelPricing: {
+        ...detailedPricing,
+        invalidReasoning: {
+          inputPerMillionUsd: 1,
+          outputPerMillionUsd: 2,
+          reasoningPerMillionUsd: Number.NaN,
+        },
+      },
+    });
+    expect(saved.customModelPricing).toEqual(detailedPricing);
+
+    const loadedPublic = await loadPublicSettings();
+    expect(loadedPublic.customModelPricing).toEqual(detailedPricing);
+
+    const loadedFull = await loadSettings();
+    expect(loadedFull.customModelPricing).toEqual(detailedPricing);
   });
 });

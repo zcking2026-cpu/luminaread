@@ -1,0 +1,610 @@
+import { createLlmClient, extractUsageBreakdown } from '../../llm/client';
+import {
+  buildFollowUpMessages,
+  buildImitationFeedbackMessages,
+  buildSentenceDissectionMessages,
+  buildSentencePuzzleMessages,
+  buildWordContextMessages,
+} from '../../llm/prompts';
+import type { LlmFinishReason, RawUsage } from '../../llm/types';
+import type { ImitationRecord } from '../../shared/types/learning';
+import type {
+  RuntimeRequest,
+  RuntimeResponse,
+  StreamRequest,
+  TabSentenceSaveReceipt,
+  TabWordSaveReceipt,
+} from '../../shared/types/messages';
+import type { PublicSettings } from '../../shared/types/settings';
+import type { SentencePuzzle } from '../../shared/types/puzzle';
+import {
+  parseFollowUpMeta,
+  parseImitationFeedbackMeta,
+  parseSentenceAnalysis,
+  parseSentencePuzzle,
+  parseWordAnalysis,
+  splitStreamProseAndMeta,
+} from '../../shared/utils/stream-parser';
+import { MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS } from '../../shared/validation/limits';
+import { sanitizeBoundedProse } from '../../shared/validation/llm-output-schemas';
+import { sanitizeHttpUrl } from '../../shared/validation/url-security';
+import { saveSentenceImitation, saveSentencePuzzle } from '../../storage/learning-repo';
+import { appendSentenceFollowUp, upsertSentence } from '../../storage/sentence-repo';
+import { loadPublicSettings } from '../../storage/settings-store';
+import { appendWordFollowUp, upsertWordSense } from '../../storage/word-repo';
+import { ensureDnrReady } from '../dnr';
+import { resolveNotebookSourceUrl } from '../trust';
+import { persistUsage } from '../usage-accounting';
+import {
+  issueContentSaveTokens,
+  requireContentDocCurrent,
+  type ServiceContext,
+  type StreamSessionContext,
+} from './page-scope';
+
+export type StudyRuntimeRequest = Extract<RuntimeRequest, { type: 'OPEN_STUDY_TAB' }>;
+
+export type StudyStreamRequest = Extract<
+  StreamRequest,
+  {
+    kind:
+      | 'WORD_LOOKUP'
+      | 'SENTENCE_DISSECT'
+      | 'FOLLOW_UP'
+      | 'GENERATE_PUZZLE'
+      | 'IMITATION_FEEDBACK';
+  }
+>;
+
+const OPEN_STUDY_TAB_THROTTLE_MS = 1000;
+const openStudyTabLastAtByTab = new Map<number, number>();
+
+export function clearStudyTabThrottle(tabId: number): void {
+  openStudyTabLastAtByTab.delete(tabId);
+}
+
+export function resetStudyTabThrottleForTest(): void {
+  openStudyTabLastAtByTab.clear();
+}
+
+async function openOrFocusStudyTab(hash?: 'puzzle' | 'notebook' | 'settings'): Promise<void> {
+  const baseUrl = chrome.runtime.getURL('study.html');
+  const targetUrl = hash ? `${baseUrl}#${hash}` : baseUrl;
+  const existing = await chrome.tabs.query({ url: `${baseUrl}*` });
+  if (existing.length > 0 && existing[0].id !== undefined) {
+    await chrome.tabs.update(existing[0].id, { active: true, url: targetUrl });
+    if (existing[0].windowId !== undefined && chrome.windows?.update) {
+      await chrome.windows.update(existing[0].windowId, { focused: true }).catch(() => {});
+    }
+    return;
+  }
+  await chrome.tabs.create({ url: targetUrl });
+}
+
+export async function handleStudyMessage(
+  message: StudyRuntimeRequest,
+  scope: ServiceContext,
+): Promise<RuntimeResponse> {
+  const { ctx } = scope;
+  if (ctx.kind === 'content') {
+    const stale = await requireContentDocCurrent(ctx);
+    if (stale) return stale;
+    const now = Date.now();
+    const prev = openStudyTabLastAtByTab.get(ctx.tabId);
+    if (prev !== undefined && now - prev < OPEN_STUDY_TAB_THROTTLE_MS) {
+      return {
+        ok: false,
+        error: '操作过于频繁，请稍后再试。',
+        code: 'RATE_LIMITED',
+      };
+    }
+    openStudyTabLastAtByTab.set(ctx.tabId, now);
+    if (openStudyTabLastAtByTab.size > 500) {
+      for (const [tid, ts] of openStudyTabLastAtByTab.entries()) {
+        if (now - ts >= OPEN_STUDY_TAB_THROTTLE_MS) {
+          openStudyTabLastAtByTab.delete(tid);
+        }
+      }
+    }
+  }
+  await openOrFocusStudyTab(message.hash);
+  return { ok: true, data: true };
+}
+
+const MAX_FOLLOWUP_PROSE_CHARS = MAX_MANUAL_SAVE_FOLLOWUP_TURN_CHARS;
+const MAX_IMITATION_PROSE_CHARS = 16_000;
+
+function isTruncatedFinish(reason: LlmFinishReason): boolean {
+  return reason === 'length' || reason === 'content_filter';
+}
+
+function createSplitProseEmitter(safePost: StreamSessionContext['safePost']): (chunk: string) => void {
+  let rawAccumulated = '';
+  let lastEmittedProse = '';
+  let delimiterSeen = false;
+  return (chunk: string) => {
+    if (delimiterSeen || !chunk) return;
+    rawAccumulated += chunk;
+    const { prose, hasDelimiter } = splitStreamProseAndMeta(rawAccumulated, { streaming: true });
+    if (hasDelimiter) {
+      delimiterSeen = true;
+    }
+    if (prose !== lastEmittedProse) {
+      lastEmittedProse = prose;
+      safePost({ type: 'DELTA', prose });
+    }
+  };
+}
+
+export async function handleStudyStream(
+  req: StudyStreamRequest,
+  pub: PublicSettings,
+  session: StreamSessionContext,
+): Promise<void> {
+  const { ctx, sender, isTrusted, signal } = session;
+
+  switch (req.kind) {
+    case 'WORD_LOOKUP': {
+      const pageUrl = session.resolveStreamPageUrl(req.sourceUrl);
+      session.setUsageMeta({
+        kind: 'WORD_LOOKUP',
+        pageUrl,
+        pageTitle: req.sourceTitle,
+      });
+
+      const primaryProvider = await session.resolveLiveProvider('primary');
+      if (!primaryProvider) return;
+      session.setUsageMeta({ provider: primaryProvider });
+
+      await ensureDnrReady(loadPublicSettings);
+      if (!session.acquireStreamSlot(primaryProvider)) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
+      const messages = buildWordContextMessages({
+        word: req.word,
+        sentence: req.sentence,
+        paragraph: req.paragraph,
+        sourceTitle: req.sourceTitle,
+      });
+      let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
+      const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
+        signal,
+        temperature: 0.3,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
+        },
+        onDelta: createSplitProseEmitter(session.safePost),
+      });
+
+      const { prose, structured } = parseWordAnalysis(fullRaw, req.word);
+      const isTruncated = isTruncatedFinish(finishReason);
+
+      // Persist completed inference before notebook autosave so autosave errors never drop spent usage
+      const persisted = await persistUsage({
+        pageUrl,
+        pageTitle: req.sourceTitle,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'WORD_LOOKUP',
+        usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+        ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
+      });
+      const persistedUsageInfo = session.setSettledUsage(persisted);
+      if (session.abortEarly(persistedUsageInfo)) return;
+
+      const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
+
+      let savedWord;
+      let savedSense;
+      let tabWordReceipt: TabWordSaveReceipt | undefined;
+      let followUpWriteToken: string | undefined;
+      let deduplicated = false;
+
+      if (shouldAutoSave && structured) {
+        const safeSourceUrl =
+          sanitizeHttpUrl(resolveNotebookSourceUrl(req.sourceUrl, sender, pageUrl)) ?? '';
+        const res = await upsertWordSense({
+          lemma: structured.lemma,
+          displayWord: structured.displayWord,
+          wordForm: req.word,
+          inflections: structured.inflections,
+          phonetic: structured.phonetic,
+          partOfSpeech: structured.partOfSpeech,
+          contextMeaning: structured.contextMeaning,
+          nuanceNote: structured.nuanceNote,
+          otherSenses: structured.otherSenses,
+          distractors: structured.distractors,
+          originalSentence: req.sentence,
+          surroundingParagraph: req.paragraph,
+          sourceUrl: safeSourceUrl,
+          sourceTitle: req.sourceTitle,
+        });
+        deduplicated = res.deduplicated;
+        if (ctx.kind === 'content') {
+          const tokens = await issueContentSaveTokens({
+            tabId: ctx.tabId,
+            documentId: ctx.documentId,
+            targetKind: 'word',
+            targetId: res.word.id,
+            senseId: res.sense.senseId,
+            deduplicated: res.deduplicated,
+          });
+          followUpWriteToken = tokens.followUpWriteToken;
+          tabWordReceipt = {
+            wordId: res.word.id,
+            senseId: res.sense.senseId,
+            displayWord: res.word.displayWord,
+            contextMeaning: res.sense.contextMeaning,
+            masteryLevel: res.sense.masteryLevel,
+            deduplicated: res.deduplicated,
+            ...(tokens.undoToken !== undefined ? { undoToken: tokens.undoToken } : {}),
+            followUpWriteToken,
+          };
+        } else {
+          savedWord = res.word;
+          savedSense = res.sense;
+        }
+      }
+
+      if (session.abortEarly(persistedUsageInfo)) return;
+
+      session.emitTerminal({
+        type: 'DONE',
+        payload: {
+          fullProse: prose,
+          structuredWord: structured,
+          ...(isTrusted ? { savedWord, savedSense } : {}),
+          ...(tabWordReceipt !== undefined ? { tabWordReceipt } : {}),
+          ...(followUpWriteToken !== undefined ? { followUpWriteToken } : {}),
+          deduplicated,
+          usage: persistedUsageInfo.usage,
+          usagePersisted: persistedUsageInfo.usagePersisted,
+        },
+      });
+      return;
+    }
+
+    case 'SENTENCE_DISSECT': {
+      const pageUrl = session.resolveStreamPageUrl(req.sourceUrl);
+      session.setUsageMeta({
+        kind: 'SENTENCE_DISSECT',
+        pageUrl,
+        pageTitle: req.sourceTitle,
+      });
+
+      const primaryProvider = await session.resolveLiveProvider('primary');
+      if (!primaryProvider) return;
+      session.setUsageMeta({ provider: primaryProvider });
+
+      await ensureDnrReady(loadPublicSettings);
+      if (!session.acquireStreamSlot(primaryProvider)) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
+      const messages = buildSentenceDissectionMessages({
+        sentence: req.sentence,
+        paragraph: req.paragraph,
+        sourceTitle: req.sourceTitle,
+      });
+      let rawUsage: RawUsage | null = null;
+      let finishReason: LlmFinishReason = 'unknown';
+      const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
+        signal,
+        temperature: 0.3,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+        onFinish: (r) => {
+          finishReason = r;
+        },
+        onDelta: createSplitProseEmitter(session.safePost),
+      });
+
+      const { prose, structured } = parseSentenceAnalysis(fullRaw);
+      const isTruncated = isTruncatedFinish(finishReason);
+
+      const persisted = await persistUsage({
+        pageUrl,
+        pageTitle: req.sourceTitle,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'SENTENCE_DISSECT',
+        usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+        ...(isTruncated && !structured ? { partialOrFailed: true } : {}),
+      });
+      const persistedUsageInfo = session.setSettledUsage(persisted);
+      if (session.abortEarly(persistedUsageInfo)) return;
+
+      const shouldAutoSave = req.autoSave ?? pub.autoSaveLookups;
+
+      let savedSentence;
+      let tabSentenceReceipt: TabSentenceSaveReceipt | undefined;
+      let followUpWriteToken: string | undefined;
+      let deduplicated = false;
+
+      if (shouldAutoSave && structured) {
+        const safeSourceUrl =
+          sanitizeHttpUrl(resolveNotebookSourceUrl(req.sourceUrl, sender, pageUrl)) ?? '';
+        const res = await upsertSentence({
+          sentence: req.sentence,
+          translation: structured.translation,
+          surroundingParagraph: req.paragraph,
+          sourceUrl: safeSourceUrl,
+          sourceTitle: req.sourceTitle,
+          dissection: structured.dissection,
+          extensions: structured.extensions,
+        });
+        deduplicated = res.deduplicated;
+        if (ctx.kind === 'content') {
+          const tokens = await issueContentSaveTokens({
+            tabId: ctx.tabId,
+            documentId: ctx.documentId,
+            targetKind: 'sentence',
+            targetId: res.entry.id,
+            deduplicated: res.deduplicated,
+          });
+          followUpWriteToken = tokens.followUpWriteToken;
+          tabSentenceReceipt = {
+            sentenceId: res.entry.id,
+            deduplicated: res.deduplicated,
+            ...(tokens.undoToken !== undefined ? { undoToken: tokens.undoToken } : {}),
+            followUpWriteToken,
+          };
+        } else {
+          savedSentence = res.entry;
+        }
+      }
+
+      if (session.abortEarly(persistedUsageInfo)) return;
+
+      session.emitTerminal({
+        type: 'DONE',
+        payload: {
+          fullProse: prose,
+          structuredSentence: structured,
+          ...(isTrusted ? { savedSentence } : {}),
+          ...(tabSentenceReceipt !== undefined ? { tabSentenceReceipt } : {}),
+          ...(followUpWriteToken !== undefined ? { followUpWriteToken } : {}),
+          deduplicated,
+          usage: persistedUsageInfo.usage,
+          usagePersisted: persistedUsageInfo.usagePersisted,
+        },
+      });
+      return;
+    }
+
+    case 'FOLLOW_UP': {
+      const pageUrl = session.resolveStreamPageUrl(req.sourceUrl);
+      session.setUsageMeta({
+        kind: 'FOLLOW_UP',
+        pageUrl,
+        pageTitle: req.sourceTitle,
+      });
+
+      const primaryProvider = await session.resolveLiveProvider('primary');
+      if (!primaryProvider) return;
+      session.setUsageMeta({ provider: primaryProvider });
+
+      await ensureDnrReady(loadPublicSettings);
+      if (!session.acquireStreamSlot(primaryProvider)) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
+      const messages = buildFollowUpMessages({
+        mode: req.mode,
+        targetText: req.targetText,
+        paragraph: req.paragraph,
+        sourceTitle: req.sourceTitle,
+        history: req.history,
+        question: req.question,
+      });
+      let rawUsage: RawUsage | null = null;
+      const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
+        signal,
+        temperature: 0.4,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+        onDelta: createSplitProseEmitter(session.safePost),
+      });
+
+      const { prose: rawProse, metaJson } = splitStreamProseAndMeta(fullRaw, { streaming: false });
+      const cleanProse = sanitizeBoundedProse(rawProse, MAX_FOLLOWUP_PROSE_CHARS);
+      const followUpMeta = metaJson ? parseFollowUpMeta(metaJson) : null;
+
+      const persisted = await persistUsage({
+        pageUrl,
+        pageTitle: req.sourceTitle,
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'FOLLOW_UP',
+        usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+      });
+      const persistedUsageInfo = session.setSettledUsage(persisted);
+      if (session.abortEarly(persistedUsageInfo)) return;
+
+      if (cleanProse) {
+        const now = Date.now();
+        const pair = [
+          { role: 'user' as const, content: req.question, createdAt: now },
+          { role: 'assistant' as const, content: cleanProse, createdAt: now + 1 },
+        ];
+        if (req.savedWordId && req.savedSenseId) {
+          await appendWordFollowUp(req.savedWordId, req.savedSenseId, pair).catch(() => {});
+        } else if (!req.savedWordId && req.savedSentenceId) {
+          await appendSentenceFollowUp(req.savedSentenceId, pair).catch(() => {});
+        }
+      }
+
+      if (session.abortEarly(persistedUsageInfo)) return;
+
+      session.emitTerminal({
+        type: 'DONE',
+        payload: {
+          fullProse: cleanProse,
+          ...(followUpMeta ? { followUpMeta } : {}),
+          usage: persistedUsageInfo.usage,
+          usagePersisted: persistedUsageInfo.usagePersisted,
+        },
+      });
+      return;
+    }
+
+    case 'GENERATE_PUZZLE': {
+      session.setUsageMeta({
+        kind: 'GENERATE_PUZZLE',
+        pageUrl: '',
+        pageTitle: '安静书房',
+      });
+
+      const primaryProvider = await session.resolveLiveProvider('primary');
+      if (!primaryProvider) return;
+      session.setUsageMeta({ provider: primaryProvider });
+
+      await ensureDnrReady(loadPublicSettings);
+      if (!session.acquireStreamSlot(primaryProvider)) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
+      const messages = buildSentencePuzzleMessages(req.sentence, req.puzzleType);
+      let rawUsage: RawUsage | null = null;
+      const { text: raw, usage } = await primaryClient.chatWithUsage(messages, {
+        signal,
+        temperature: 0.45,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+      });
+      const puzzle = parseSentencePuzzle(raw, req.sentence.id);
+      if (!puzzle) {
+        const persisted = await persistUsage({
+          pageUrl: '',
+          pageTitle: '安静书房',
+          provider: primaryProvider,
+          customPricing: pub.customModelPricing,
+          kind: 'GENERATE_PUZZLE',
+          usage,
+          usageBreakdown: extractUsageBreakdown(rawUsage),
+          partialOrFailed: true,
+        });
+        const persistedInfo = session.setSettledUsage(persisted);
+        if (session.abortEarly(persistedInfo)) return;
+        session.emitTerminal({
+          type: 'ERROR',
+          error: '本次生成的题目格式略有偏差，请点击“换一道题”重新生成。',
+          code: 'PARSE_ERROR',
+          usage: persistedInfo.usage,
+          usagePersisted: persistedInfo.usagePersisted,
+        });
+        return;
+      }
+      const boundPuzzle: SentencePuzzle = { ...puzzle, sentenceId: req.sentence.id };
+
+      const persisted = await persistUsage({
+        pageUrl: '',
+        pageTitle: '安静书房',
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'GENERATE_PUZZLE',
+        usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+      });
+      const persistedInfo = session.setSettledUsage(persisted);
+      if (session.abortEarly(persistedInfo)) return;
+
+      let puzzlePersisted = false;
+      try {
+        puzzlePersisted = Boolean(await saveSentencePuzzle(req.sentence.id, boundPuzzle));
+      } catch {
+        puzzlePersisted = false;
+      }
+
+      session.emitTerminal({
+        type: 'DONE',
+        payload: {
+          fullProse: raw,
+          puzzle: boundPuzzle,
+          puzzlePersisted,
+          usage: persistedInfo.usage,
+          usagePersisted: persistedInfo.usagePersisted,
+        },
+      });
+      return;
+    }
+
+    case 'IMITATION_FEEDBACK': {
+      session.setUsageMeta({
+        kind: 'IMITATION_FEEDBACK',
+        pageUrl: '',
+        pageTitle: '安静书房',
+      });
+
+      const primaryProvider = await session.resolveLiveProvider('primary');
+      if (!primaryProvider) return;
+      session.setUsageMeta({ provider: primaryProvider });
+
+      await ensureDnrReady(loadPublicSettings);
+      if (!session.acquireStreamSlot(primaryProvider)) return;
+
+      const primaryClient = createLlmClient(primaryProvider);
+      const messages = buildImitationFeedbackMessages(req.sentence, req.userImitation);
+      let rawUsage: RawUsage | null = null;
+      const { text: fullRaw, usage } = await primaryClient.streamChatWithUsage(messages, {
+        signal,
+        temperature: 0.4,
+        onUsage: (u) => {
+          rawUsage = u;
+        },
+        onDelta: createSplitProseEmitter(session.safePost),
+      });
+
+      const { prose: rawProse, metaJson } = splitStreamProseAndMeta(fullRaw, { streaming: false });
+      const cleanProse = sanitizeBoundedProse(rawProse, MAX_IMITATION_PROSE_CHARS);
+      const imitationMeta = metaJson ? parseImitationFeedbackMeta(metaJson) : null;
+
+      const persisted = await persistUsage({
+        pageUrl: '',
+        pageTitle: '安静书房',
+        provider: primaryProvider,
+        customPricing: pub.customModelPricing,
+        kind: 'IMITATION_FEEDBACK',
+        usage,
+        usageBreakdown: extractUsageBreakdown(rawUsage),
+      });
+      const persistedInfo = session.setSettledUsage(persisted);
+      if (session.abortEarly(persistedInfo)) return;
+
+      let persistedImitation: ImitationRecord | null = null;
+      let imitationPersisted = false;
+      try {
+        persistedImitation = await saveSentenceImitation(
+          req.sentence.id,
+          req.userImitation,
+          cleanProse,
+        );
+        imitationPersisted = persistedImitation !== null;
+      } catch {
+        imitationPersisted = false;
+      }
+
+      if (session.abortEarly(persistedInfo)) return;
+
+      session.emitTerminal({
+        type: 'DONE',
+        payload: {
+          fullProse: cleanProse,
+          ...(imitationMeta ? { imitationMeta } : {}),
+          imitationPersisted,
+          ...(persistedImitation ? { persistedImitation } : {}),
+          usage: persistedInfo.usage,
+          usagePersisted: persistedInfo.usagePersisted,
+        },
+      });
+      return;
+    }
+  }
+}

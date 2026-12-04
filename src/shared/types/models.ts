@@ -1,3 +1,5 @@
+import type { CachedSentencePuzzles, FsrsCardState, ImitationRecord } from './srs';
+
 export interface FollowUpMessage {
   role: 'user' | 'assistant';
   content: string;
@@ -28,6 +30,7 @@ export interface WordSense {
   encounterCount: number;
   lastEncounteredAt?: number;
   nextEligibleAt?: number | null;
+  fsrs?: FsrsCardState;
   muted: boolean;
   createdAt: number;
   updatedAt: number;
@@ -87,6 +90,9 @@ export interface SentenceEntry {
   reviewCount: number;
   lastReviewedAt?: number;
   nextEligibleAt?: number | null;
+  fsrs?: FsrsCardState;
+  cachedPuzzles?: CachedSentencePuzzles;
+  imitations?: ImitationRecord[];
   muted: boolean;
   createdAt: number;
   updatedAt: number;
@@ -102,4 +108,11 @@ export interface ReviewLog {
   solved: boolean;
   reflection?: string;
   reviewedAt: number;
+}
+
+export interface ExportBundle {
+  version: 1;
+  exportedAt: number;
+  words: WordEntry[];
+  sentences: SentenceEntry[];
 }

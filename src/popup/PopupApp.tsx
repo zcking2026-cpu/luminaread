@@ -12,9 +12,10 @@ import {
   type PublicSettings,
   type TranslationStyle,
 } from '../shared/types/settings';
+import { getExtensionsShortcutsUrl, isRestrictedExtensionPageUrl } from '../shared/utils/browser';
 import { formatPricingCostLabel, formatTokenCount } from '../shared/utils/pricing';
 import { normalizeOriginPattern } from '../shared/validation/url-security';
-import { createEmptyPageUsageSummary, type PageUsageSummary } from '../storage/usage-repo';
+import { createEmptyPageUsageSummary, type PageUsageSummary } from '../shared/types/usage';
 
 const DEFAULT_ADMIN_SETTINGS: AdminSettingsView = {
   ...DEFAULT_PUBLIC_SETTINGS,
@@ -31,23 +32,7 @@ interface Stats {
 }
 
 function isRestrictedUrl(url?: string): boolean {
-  if (!url) return true;
-  const trimmed = url.trim();
-  if (!/^https?:\/\//i.test(trimmed)) {
-    return true;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'chromewebstore.google.com') return true;
-    if (host === 'chrome.google.com' && parsed.pathname.startsWith('/webstore')) return true;
-    if (host === 'microsoftedge.microsoft.com' && parsed.pathname.startsWith('/addons')) {
-      return true;
-    }
-    return false;
-  } catch {
-    return true;
-  }
+  return isRestrictedExtensionPageUrl(url);
 }
 
 function isPermissionStateSnapshot(value: unknown): value is PermissionStateSnapshot {
@@ -882,7 +867,7 @@ export function PopupApp() {
           <button
             type="button"
             className="popup-link"
-            onClick={() => void chrome.tabs.create({ url: 'chrome://extensions/shortcuts' })}
+            onClick={() => void chrome.tabs.create({ url: getExtensionsShortcutsUrl() })}
           >
             快捷键
           </button>

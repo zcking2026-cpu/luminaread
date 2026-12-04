@@ -4,9 +4,17 @@ export interface StudyNavProps {
   activeTab: StudyTabId;
   onSelect: (tab: StudyTabId) => void;
   dueSentenceCount: number;
+  dueWordCount?: number;
 }
 
-export function StudyNav({ activeTab, onSelect, dueSentenceCount }: StudyNavProps) {
+export function StudyNav({
+  activeTab,
+  onSelect,
+  dueSentenceCount,
+  dueWordCount = 0,
+}: StudyNavProps) {
+  const totalDueCount = dueSentenceCount + dueWordCount;
+
   return (
     <nav className="study-nav" aria-label="安静书房导航">
       <div className="study-brand">
@@ -25,7 +33,7 @@ export function StudyNav({ activeTab, onSelect, dueSentenceCount }: StudyNavProp
           className={`study-tab ${activeTab === 'puzzle' ? 'study-tab--active' : ''}`}
           onClick={() => onSelect('puzzle')}
         >
-          长难句冷静解谜{dueSentenceCount > 0 ? ` (${dueSentenceCount})` : ''}
+          长难句冷静解谜{totalDueCount > 0 ? ` (${totalDueCount})` : ''}
         </button>
         <button
           type="button"
