@@ -1,8 +1,14 @@
-import type { GlossarySnapshot } from '../shared/types/context';
+import type {
+  BlockOccurrenceDescriptor,
+  GlossarySnapshot,
+  TranslationRevisionRecord,
+  UnappliedRevisionEntry,
+} from '../shared/types/context';
 import type { PageTranslationMode } from '../shared/types/messages';
 import {
   normalizeTranslationStyle,
   type BilingualStyle,
+  type PreferredPageTranslationMode,
   type TranslationStyle,
 } from '../shared/types/settings';
 import { BatchExecutor } from './translator/batch-executor';
@@ -14,6 +20,7 @@ import {
 } from './translator/dom-eligibility';
 import { DomRenderer } from './translator/dom-renderer';
 import { TranslationMemoryCache } from './translator/memory-cache';
+import { RevisionManager } from './translator/revision-manager';
 import {
   clearRenderedSource,
   clearTrackedSource,
@@ -50,6 +57,7 @@ export class BilingualTranslator {
   private readonly state: TranslatorRuntimeState;
   private readonly memoryCache = new TranslationMemoryCache();
   private readonly renderer: DomRenderer;
+  private readonly revisionManager: RevisionManager;
   private readonly batchExecutor: BatchExecutor;
   private readonly scheduler: ViewportScheduler;
   private readonly onRestoreStateChangeCallback?: BilingualTranslatorOptions['onRestoreStateChange'];
@@ -70,9 +78,26 @@ export class BilingualTranslator {
       onFinalizedRender: (text) => {
         this.memoryCache.recordGlossaryTerms(text);
       },
+      onRenderedTranslation: (sourceEl, text, renderState) => {
+        this.revisionManager.handleElementRendered(sourceEl, text, renderState);
+      },
+      onRequestBlockRevision: (sourceEl) => {
+        this.revisionManager.requestBlockRevision(sourceEl);
+      },
+      onRequestBlockErrorReport: (sourceEl) => {
+        this.revisionManager.requestBlockErrorReport(sourceEl);
+      },
       onBlockRemoved: (sourceEl) => {
         clearRenderedSource(this.state, sourceEl);
       },
+    });
+
+    this.revisionManager = new RevisionManager({
+      state: this.state,
+      renderer: this.renderer,
+      onRequestBlockRevision: options.onRequestBlockRevision,
+      onRequestBlockErrorReport: options.onRequestBlockErrorReport,
+      onUnappliedRevisionsChange: options.onUnappliedRevisionsChange,
     });
 
     this.batchExecutor = new BatchExecutor({
@@ -98,6 +123,7 @@ export class BilingualTranslator {
       batchExecutor: this.batchExecutor,
       emitRestoreState: () => this.emitRestoreState(),
       onNavigationMismatch: () => this.resetForNavigation(),
+      onDomMutated: () => this.revisionManager.handleDomMutated(),
     });
   }
 
@@ -145,6 +171,7 @@ export class BilingualTranslator {
 
     this.state.translationStyle = normalized;
     this.clearMemoryCache();
+    this.revisionManager.handleStyleChanged();
 
     if (this.state.mode === 'off') {
       return;
@@ -195,11 +222,11 @@ export class BilingualTranslator {
       return;
     }
 
-    // Switching 'bilingual' <-> 'chinese' updates already-rendered blocks in place with 0 LLM calls
+    // Switching 'bilingual' <-> 'chinese' <-> 'annotated' updates already-rendered blocks in place with 0 LLM calls
     this.renderer.applyModeToAll(mode);
   }
 
-  restoreCachedMode(mode: 'bilingual' | 'chinese'): void {
+  restoreCachedMode(mode: PreferredPageTranslationMode): void {
     this.cleanupActiveTranslation();
     this.state.sessionGeneration += 1;
     this.state.mode = mode;
@@ -252,7 +279,7 @@ export class BilingualTranslator {
   }
 
   retranslateCurrentPage(
-    targetMode: 'bilingual' | 'chinese',
+    targetMode: PreferredPageTranslationMode,
     intent?: ForcedRetranslateIntent,
   ): void {
     if (intent?.translationStyle) {
@@ -288,6 +315,33 @@ export class BilingualTranslator {
     this.memoryCache.handleGlossaryUpdated(glossaryRevision, affectedTerms);
   }
 
+  applyPageRevisions(revisions: TranslationRevisionRecord[]): UnappliedRevisionEntry[] {
+    return this.revisionManager.applyPageRevisions(revisions);
+  }
+
+  applyRevisionUpdate(revision: TranslationRevisionRecord): boolean {
+    return this.revisionManager.applyRevisionUpdate(revision);
+  }
+
+  removeRevisionById(revisionId: string): boolean {
+    return this.revisionManager.removeRevisionById(revisionId);
+  }
+
+  rebindUnappliedRevision(
+    revisionId: string,
+    targetOccurrenceKey: string,
+  ): TranslationRevisionRecord | null {
+    return this.revisionManager.rebindUnappliedRevision(revisionId, targetOccurrenceKey);
+  }
+
+  getUnappliedRevisions(): UnappliedRevisionEntry[] {
+    return this.revisionManager.getUnappliedRevisions();
+  }
+
+  getLiveBlockDescriptors(): BlockOccurrenceDescriptor[] {
+    return this.revisionManager.getLiveBlockDescriptors();
+  }
+
   retryElement(el: HTMLElement): void {
     this.batchExecutor.retryBlock(el);
   }
@@ -296,12 +350,13 @@ export class BilingualTranslator {
     this.memoryCache.clear();
     this.state.sessionPageUrl = '';
     this.cleanupActiveTranslation();
+    this.revisionManager.resetForNavigation();
     this.state.restoreCacheOnly = false;
     this.state.uncachedRestoredSet.clear();
     this.emitRestoreState();
   }
 
-  toggle(preferred: 'bilingual' | 'chinese' = 'bilingual'): PageTranslationMode {
+  toggle(preferred: PreferredPageTranslationMode = 'bilingual'): PageTranslationMode {
     if (this.state.mode === 'off') {
       this.setMode(preferred);
     } else {

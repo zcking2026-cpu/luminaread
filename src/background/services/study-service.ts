@@ -14,6 +14,7 @@ import type {
   RuntimeRequest,
   RuntimeResponse,
   StreamRequest,
+  StudyTabHash,
   TabSentenceSaveReceipt,
   TabWordSaveReceipt,
 } from '../../shared/types/messages';
@@ -71,7 +72,7 @@ export function resetStudyTabThrottleForTest(): void {
   openStudyTabLastAtByTab.clear();
 }
 
-async function openOrFocusStudyTab(hash?: 'puzzle' | 'notebook' | 'settings'): Promise<void> {
+async function openOrFocusStudyTab(hash?: StudyTabHash): Promise<void> {
   const baseUrl = chrome.runtime.getURL('study.html');
   const targetUrl = hash ? `${baseUrl}#${hash}` : baseUrl;
   const existing = await chrome.tabs.query({ url: `${baseUrl}*` });
@@ -246,6 +247,7 @@ export async function handleStudyStream(
         sentence: req.sentence,
         paragraph: req.paragraph,
         sourceTitle: req.sourceTitle,
+        ...(req.selectionKind !== undefined ? { selectionKind: req.selectionKind } : {}),
       });
       const admitted = await session.admitBudget({
         config: pub.budgetConfig,
@@ -383,6 +385,7 @@ export async function handleStudyStream(
         sentence: req.sentence,
         paragraph: req.paragraph,
         sourceTitle: req.sourceTitle,
+        ...(req.selectionKind !== undefined ? { selectionKind: req.selectionKind } : {}),
       });
       const admitted = await session.admitBudget({
         config: pub.budgetConfig,
@@ -525,6 +528,8 @@ export async function handleStudyStream(
         history: req.history,
         question: req.question,
         ...(req.excerptManifest !== undefined ? { excerptManifest: req.excerptManifest } : {}),
+        ...(req.outlineHeadings !== undefined ? { outlineHeadings: req.outlineHeadings } : {}),
+        ...(req.selectionKind !== undefined ? { selectionKind: req.selectionKind } : {}),
       });
       const admitted = await session.admitBudget({
         config: pub.budgetConfig,

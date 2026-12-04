@@ -2568,14 +2568,15 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
       const profiles = ENABLED_TRANSLATION_STYLES.map((style) =>
         makeTranslationCacheProfile(base, style),
       );
-      expect(new Set(profiles).size).toBe(5);
+      expect(new Set(profiles).size).toBe(6);
       expect(makeTranslationCacheProfile(base, 'standard')).toBe(baseFp);
       expect(makeTranslationCacheProfile(base, 'concise')).toBe(`style:concise|${baseFp}`);
       expect(makeTranslationCacheProfile(base, 'faithful')).toBe(`style:faithful|${baseFp}`);
       expect(makeTranslationCacheProfile(base, 'plain')).toBe(`style:plain|${baseFp}`);
       expect(makeTranslationCacheProfile(base, 'professional')).toBe(`style:professional|${baseFp}`);
+      expect(makeTranslationCacheProfile(base, 'learning')).toBe(`style:learning|${baseFp}`);
 
-      for (const nonStd of ['concise', 'faithful', 'plain', 'professional'] as const) {
+      for (const nonStd of ['concise', 'faithful', 'plain', 'professional', 'learning'] as const) {
         const sneaky = {
           type,
           baseUrl: 'https://api.example.com/v1',
@@ -2601,6 +2602,7 @@ describe('IndexedDB v3 upgrade, blocked recovery, and page-state-repo', () => {
       faithful: '忠实严谨版：除非被中止，否则调度器对瞬时故障最多重试 3 次。',
       plain: '通俗易懂版：只要没有手动取消，系统遇到临时出错时会自动重新尝试，最多试 3 次。',
       professional: '专业领域版：调度器会在未中止的情况下对瞬时故障最多重试 3 次。',
+      learning: '语言学习版：调度器会在未中止的情况下对瞬时故障最多重试 3 次〔注：transient = 瞬时的〕。',
     };
 
     let ts = 100;

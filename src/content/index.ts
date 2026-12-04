@@ -7,11 +7,12 @@ import {
   type ContentPublicSettings,
 } from '../shared/types/settings';
 import { normalizePageUrl } from '../shared/utils/url';
-import { BilingualTranslator, type BatchUsageCallbackPayload } from './bilingual-translator';
+import { BilingualTranslator } from './bilingual-translator';
 import { ContentApp, type ContentCommandHandler } from './components/ContentApp';
 import pageMarkersCss from './styles/page-markers.css?inline';
 import shadowCss from './styles/shadow.css?inline';
 import { createTranslateBatchStreamBridge } from './translate-batch-bridge';
+import type { TranslatorCallbacks } from './translator-port';
 import { WordScanner } from './word-scanner';
 
 const ROOT_ID = 'luminaread-root';
@@ -365,10 +366,7 @@ export async function bootstrapContentRuntime(): Promise<void> {
 
   ownedMarkerStyleEl = injectPageMarkerStyles();
 
-  let translatorCallbacks: {
-    onRestoreStateChange: (s: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
-    onBatchSettled: (info: BatchUsageCallbackPayload) => void;
-  } | null = null;
+  let translatorCallbacks: TranslatorCallbacks | null = null;
 
   translator = new BilingualTranslator({
     style: initialSettings.bilingualStyle,
@@ -378,6 +376,18 @@ export async function bootstrapContentRuntime(): Promise<void> {
     onRestoreStateChange: (state) => {
       if (!isRuntimeActive()) return;
       translatorCallbacks?.onRestoreStateChange(state);
+    },
+    onRequestBlockRevision: (target) => {
+      if (!isRuntimeActive()) return;
+      translatorCallbacks?.onRequestBlockRevision?.(target);
+    },
+    onRequestBlockErrorReport: (target) => {
+      if (!isRuntimeActive()) return;
+      translatorCallbacks?.onRequestBlockErrorReport?.(target);
+    },
+    onUnappliedRevisionsChange: (entries) => {
+      if (!isRuntimeActive()) return;
+      translatorCallbacks?.onUnappliedRevisionsChange?.(entries);
     },
     translateBatchStream: createTranslateBatchStreamBridge({
       getPageUrl: () => window.location.href,
@@ -494,6 +504,20 @@ export async function bootstrapContentRuntime(): Promise<void> {
         if (!isRuntimeActive()) return;
         activeTranslator.handleGlossaryUpdated(glossaryRevision, affectedTerms);
       },
+      onApplyPageRevisions: (revisions) =>
+        isRuntimeActive() ? activeTranslator.applyPageRevisions(revisions) : [],
+      onApplyRevisionUpdate: (revision) =>
+        isRuntimeActive() ? activeTranslator.applyRevisionUpdate(revision) : false,
+      onRemoveRevisionById: (revisionId) =>
+        isRuntimeActive() ? activeTranslator.removeRevisionById(revisionId) : false,
+      onRebindUnappliedRevision: (revisionId, targetOccurrenceKey) =>
+        isRuntimeActive()
+          ? activeTranslator.rebindUnappliedRevision(revisionId, targetOccurrenceKey)
+          : null,
+      getUnappliedRevisions: () =>
+        isRuntimeActive() ? activeTranslator.getUnappliedRevisions() : [],
+      getLiveBlockDescriptors: () =>
+        isRuntimeActive() ? activeTranslator.getLiveBlockDescriptors() : [],
       onResetForNavigation: () => {
         if (!isRuntimeActive()) return;
         activeTranslator.resetForNavigation();

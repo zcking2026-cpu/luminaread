@@ -2,6 +2,9 @@ import type {
   GlossaryDomain,
   GlossaryScope,
   InferredTermSnapshot,
+  TranslationErrorCategory,
+  TranslationErrorReportInput,
+  TranslationRevisionInput,
   UserGlossaryEntryInput,
 } from '../types/context';
 import {
@@ -26,7 +29,9 @@ import type {
   ImportNotebookResult,
   PageTranslationMode,
   RuntimeRequest,
+  SelectionKind,
   StreamRequest,
+  StudyTabHash,
   UpsertSentenceInput,
   UpsertWordSenseInput,
 } from '../types/messages';
@@ -50,6 +55,7 @@ import {
   type ApiKeyAction,
   type BilingualStyle,
   type CostBudgetConfig,
+  type PreferredPageTranslationMode,
   type ProviderConfig,
   type ProviderType,
   type PublicProviderPatch,
@@ -82,6 +88,8 @@ import {
   MAX_EXCERPT_MANIFEST_TOTAL_CHARS,
   MAX_EXPORT_BUNDLE_BYTES,
   MAX_FOLLOWUP_HISTORY_TURNS,
+  MAX_FOLLOWUP_OUTLINE_HEADING_CHARS,
+  MAX_FOLLOWUP_OUTLINE_HEADINGS,
   MAX_FOLLOWUP_TURN_CHARS,
   MAX_GLOSSARY_ALTERNATIVES,
   MAX_GLOSSARY_NOTES_CHARS,
@@ -165,6 +173,12 @@ const MAX_GRAMMAR_POINTS = 30;
 const MAX_PATTERNS = 20;
 const MAX_EXAMPLES = 20;
 const MAX_USAGE_SUMMARY_LIMIT = 1000;
+const MAX_REVISION_TEXT_CHARS = 16_000;
+const MAX_REVISION_HASH_CHARS = 64;
+const MAX_REVISION_TAG_CHARS = 32;
+const MAX_REVISION_DUPLICATE_GROUP_SIZE = 10_000;
+const MAX_UINT32 = 0xffffffff;
+const MAX_QUALITY_STATUS_CHARS = 64;
 
 // Generous safe caps for study stream actions (GENERATE_PUZZLE / IMITATION_FEEDBACK),
 // which only consume core sentence/dissection/pattern prompt fields.
@@ -179,13 +193,39 @@ const MAX_STUDY_PATTERN_TEMPLATE_CHARS = 2_000;
 const PROVIDER_TYPES: readonly ProviderType[] = ['openai-compatible', 'gemini', 'anthropic'];
 const THEME_VALUES: readonly ThemePreference[] = ['system', 'light', 'dark'];
 const BILINGUAL_STYLES: readonly BilingualStyle[] = ['subtle', 'bordered'];
-const PREFERRED_MODES: readonly ('bilingual' | 'chinese')[] = ['bilingual', 'chinese'];
-const PAGE_TRANSLATION_MODES: readonly PageTranslationMode[] = ['off', 'bilingual', 'chinese'];
+const PREFERRED_MODES: readonly PreferredPageTranslationMode[] = [
+  'bilingual',
+  'chinese',
+  'annotated',
+];
+const PAGE_TRANSLATION_MODES: readonly PageTranslationMode[] = [
+  'off',
+  'bilingual',
+  'chinese',
+  'annotated',
+];
 const TRANSLATION_STYLES: readonly TranslationStyle[] = ENABLED_TRANSLATION_STYLES;
-const STUDY_HASHES: readonly ('puzzle' | 'notebook' | 'settings')[] = [
+const STUDY_HASHES: readonly StudyTabHash[] = [
   'puzzle',
   'notebook',
   'settings',
+  'glossary',
+  'reports',
+];
+const SELECTION_KINDS: readonly SelectionKind[] = [
+  'word',
+  'phrase',
+  'sentence',
+  'paragraph',
+  'concept',
+];
+const TRANSLATION_ERROR_CATEGORIES: readonly TranslationErrorCategory[] = [
+  'semantic_mistranslation',
+  'fact_or_number_loss',
+  'negation_or_condition_flip',
+  'terminology_inconsistency',
+  'omission_or_truncation',
+  'alignment_or_layout_defect',
 ];
 const PROVIDER_SLOTS: readonly ('primary' | 'fast')[] = ['primary', 'fast'];
 const FOLLOWUP_MODES: readonly ('word' | 'sentence' | 'free')[] = ['word', 'sentence', 'free'];
@@ -1442,6 +1482,174 @@ function validateUserGlossaryEntryInput(
   });
 }
 
+function validateTranslationRevisionInput(
+  raw: unknown,
+  field: string,
+): ValidationResult<TranslationRevisionInput> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const pageUrl = validateString(raw.pageUrl, `${field}.pageUrl`, {
+    maxLen: MAX_URL_CHARS,
+    nonEmpty: true,
+  });
+  if (!pageUrl.ok) return pageUrl;
+  const style = validateEnum(raw.style, `${field}.style`, TRANSLATION_STYLES);
+  if (!style.ok) return style;
+  const occurrenceKey = validateString(raw.occurrenceKey, `${field}.occurrenceKey`, {
+    maxLen: MAX_ID_CHARS,
+    nonEmpty: true,
+  });
+  if (!occurrenceKey.ok) return occurrenceKey;
+  const sectionPathHash = validateString(raw.sectionPathHash, `${field}.sectionPathHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!sectionPathHash.ok) return sectionPathHash;
+  const tagName = validateString(raw.tagName, `${field}.tagName`, {
+    maxLen: MAX_REVISION_TAG_CHARS,
+    nonEmpty: true,
+  });
+  if (!tagName.ok) return tagName;
+  const sourceHash = validateString(raw.sourceHash, `${field}.sourceHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceHash.ok) return sourceHash;
+  const duplicateOccurrenceIndex = validateFiniteNumber(
+    raw.duplicateOccurrenceIndex,
+    `${field}.duplicateOccurrenceIndex`,
+    { integer: true, min: 0, max: MAX_REVISION_DUPLICATE_GROUP_SIZE },
+  );
+  if (!duplicateOccurrenceIndex.ok) return duplicateOccurrenceIndex;
+  const duplicateGroupSize = validateFiniteNumber(
+    raw.duplicateGroupSize,
+    `${field}.duplicateGroupSize`,
+    { integer: true, min: 1, max: MAX_REVISION_DUPLICATE_GROUP_SIZE },
+  );
+  if (!duplicateGroupSize.ok) return duplicateGroupSize;
+  if (duplicateOccurrenceIndex.value >= duplicateGroupSize.value) {
+    return failInvalid(`字段 ${field}.duplicateOccurrenceIndex 必须小于 duplicateGroupSize。`);
+  }
+  const sourceRevision = validateFiniteNumber(raw.sourceRevision, `${field}.sourceRevision`, {
+    integer: true,
+    min: 0,
+    max: MAX_UINT32,
+  });
+  if (!sourceRevision.ok) return sourceRevision;
+  const anchorContextHash = validateString(raw.anchorContextHash, `${field}.anchorContextHash`, {
+    maxLen: MAX_REVISION_HASH_CHARS,
+    nonEmpty: true,
+  });
+  if (!anchorContextHash.ok) return anchorContextHash;
+  const sourceText = validateString(raw.sourceText, `${field}.sourceText`, {
+    maxLen: MAX_REVISION_TEXT_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceText.ok) return sourceText;
+  const originalTranslation = validateString(
+    raw.originalTranslation,
+    `${field}.originalTranslation`,
+    { maxLen: MAX_REVISION_TEXT_CHARS },
+  );
+  if (!originalTranslation.ok) return originalTranslation;
+  const revisedTranslation = validateString(
+    raw.revisedTranslation,
+    `${field}.revisedTranslation`,
+    { maxLen: MAX_REVISION_TEXT_CHARS, nonEmpty: true },
+  );
+  if (!revisedTranslation.ok) return revisedTranslation;
+  const note = validateOptionalString(raw.note, `${field}.note`, {
+    maxLen: MAX_USER_NOTE_CHARS,
+  });
+  if (!note.ok) return note;
+
+  return ok({
+    pageUrl: pageUrl.value,
+    style: style.value,
+    occurrenceKey: occurrenceKey.value,
+    sectionPathHash: sectionPathHash.value,
+    tagName: tagName.value,
+    sourceHash: sourceHash.value,
+    duplicateOccurrenceIndex: duplicateOccurrenceIndex.value,
+    duplicateGroupSize: duplicateGroupSize.value,
+    sourceRevision: sourceRevision.value,
+    anchorContextHash: anchorContextHash.value,
+    sourceText: sourceText.value,
+    originalTranslation: originalTranslation.value,
+    revisedTranslation: revisedTranslation.value,
+    ...(note.value !== undefined ? { note: note.value } : {}),
+  });
+}
+
+function validateTranslationErrorReportInput(
+  raw: unknown,
+  field: string,
+): ValidationResult<TranslationErrorReportInput> {
+  if (!isPlainObject(raw)) {
+    return failInvalid(`字段 ${field} 必须是对象。`);
+  }
+  const pageUrl = validateString(raw.pageUrl, `${field}.pageUrl`, {
+    maxLen: MAX_URL_CHARS,
+    nonEmpty: true,
+  });
+  if (!pageUrl.ok) return pageUrl;
+  const pageTitle = validateString(raw.pageTitle, `${field}.pageTitle`, {
+    maxLen: MAX_PAGE_TITLE_CHARS,
+  });
+  if (!pageTitle.ok) return pageTitle;
+  const style = validateEnum(raw.style, `${field}.style`, TRANSLATION_STYLES);
+  if (!style.ok) return style;
+  const category = validateEnum(raw.category, `${field}.category`, TRANSLATION_ERROR_CATEGORIES);
+  if (!category.ok) return category;
+  const sourceText = validateString(raw.sourceText, `${field}.sourceText`, {
+    maxLen: MAX_REVISION_TEXT_CHARS,
+    nonEmpty: true,
+  });
+  if (!sourceText.ok) return sourceText;
+  const translatedText = validateString(raw.translatedText, `${field}.translatedText`, {
+    maxLen: MAX_REVISION_TEXT_CHARS,
+  });
+  if (!translatedText.ok) return translatedText;
+  const expectedCorrection = validateOptionalString(
+    raw.expectedCorrection,
+    `${field}.expectedCorrection`,
+    { maxLen: MAX_REVISION_TEXT_CHARS },
+  );
+  if (!expectedCorrection.ok) return expectedCorrection;
+  const model = validateOptionalString(raw.model, `${field}.model`, {
+    maxLen: MAX_MODEL_NAME_CHARS,
+  });
+  if (!model.ok) return model;
+  const providerFingerprint = validateOptionalString(
+    raw.providerFingerprint,
+    `${field}.providerFingerprint`,
+    { maxLen: MAX_FINGERPRINT_CHARS },
+  );
+  if (!providerFingerprint.ok) return providerFingerprint;
+  const qualityStatus = validateOptionalString(raw.qualityStatus, `${field}.qualityStatus`, {
+    maxLen: MAX_QUALITY_STATUS_CHARS,
+  });
+  if (!qualityStatus.ok) return qualityStatus;
+
+  return ok({
+    pageUrl: pageUrl.value,
+    pageTitle: pageTitle.value,
+    style: style.value,
+    category: category.value,
+    sourceText: sourceText.value,
+    translatedText: translatedText.value,
+    ...(expectedCorrection.value !== undefined
+      ? { expectedCorrection: expectedCorrection.value }
+      : {}),
+    ...(model.value !== undefined ? { model: model.value } : {}),
+    ...(providerFingerprint.value !== undefined
+      ? { providerFingerprint: providerFingerprint.value }
+      : {}),
+    ...(qualityStatus.value !== undefined ? { qualityStatus: qualityStatus.value } : {}),
+  });
+}
+
 function validateInferredTermSnapshot(
   raw: unknown,
   field: string,
@@ -2687,6 +2895,86 @@ export function validateRuntimeRequest(raw: unknown): ValidationResult<RuntimeRe
       });
     }
 
+    case 'LIST_PAGE_REVISIONS': {
+      const pageUrl = validateString(raw.pageUrl, 'pageUrl', { maxLen: MAX_URL_CHARS });
+      if (!pageUrl.ok) return pageUrl;
+      const style = validateOptionalEnum(raw.style, 'style', TRANSLATION_STYLES);
+      if (!style.ok) return style;
+      const targetTabId = validateOptionalFiniteNumber(raw.targetTabId, 'targetTabId', {
+        integer: true,
+        min: 0,
+      });
+      if (!targetTabId.ok) return targetTabId;
+      return ok({
+        type: 'LIST_PAGE_REVISIONS',
+        pageUrl: pageUrl.value,
+        ...(style.value !== undefined ? { style: style.value } : {}),
+        ...(targetTabId.value !== undefined ? { targetTabId: targetTabId.value } : {}),
+      });
+    }
+
+    case 'UPSERT_TRANSLATION_REVISION': {
+      const input = validateTranslationRevisionInput(raw.input, 'input');
+      if (!input.ok) return input;
+      return ok({ type: 'UPSERT_TRANSLATION_REVISION', input: input.value });
+    }
+
+    case 'DELETE_TRANSLATION_REVISION': {
+      const id = validateString(raw.id, 'id', {
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!id.ok) return id;
+      return ok({ type: 'DELETE_TRANSLATION_REVISION', id: id.value });
+    }
+
+    case 'CREATE_ERROR_REPORT': {
+      const input = validateTranslationErrorReportInput(raw.input, 'input');
+      if (!input.ok) return input;
+      return ok({ type: 'CREATE_ERROR_REPORT', input: input.value });
+    }
+
+    case 'LIST_ERROR_REPORTS': {
+      const pageUrl = validateOptionalString(raw.pageUrl, 'pageUrl', { maxLen: MAX_URL_CHARS });
+      if (!pageUrl.ok) return pageUrl;
+      const category = validateOptionalEnum(
+        raw.category,
+        'category',
+        TRANSLATION_ERROR_CATEGORIES,
+      );
+      if (!category.ok) return category;
+      const limit = validateOptionalFiniteNumber(raw.limit, 'limit', {
+        integer: true,
+        min: 1,
+        max: MAX_USAGE_SUMMARY_LIMIT,
+      });
+      if (!limit.ok) return limit;
+      return ok({
+        type: 'LIST_ERROR_REPORTS',
+        ...(pageUrl.value !== undefined ? { pageUrl: pageUrl.value } : {}),
+        ...(category.value !== undefined ? { category: category.value } : {}),
+        ...(limit.value !== undefined ? { limit: limit.value } : {}),
+      });
+    }
+
+    case 'DELETE_ERROR_REPORT': {
+      const id = validateString(raw.id, 'id', {
+        maxLen: MAX_PERSISTED_RECORD_ID_CHARS,
+        nonEmpty: true,
+      });
+      if (!id.ok) return id;
+      return ok({ type: 'DELETE_ERROR_REPORT', id: id.value });
+    }
+
+    case 'EXPORT_ERROR_REPORTS': {
+      const sanitized = validateOptionalBoolean(raw.sanitized, 'sanitized');
+      if (!sanitized.ok) return sanitized;
+      return ok({
+        type: 'EXPORT_ERROR_REPORTS',
+        ...(sanitized.value !== undefined ? { sanitized: sanitized.value } : {}),
+      });
+    }
+
     default:
       return failInvalid(`未知的运行时请求类型：${type}`);
   }
@@ -2727,6 +3015,12 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
       if (!sourceTitle.ok) return sourceTitle;
       const autoSave = validateOptionalBoolean(raw.autoSave, 'autoSave');
       if (!autoSave.ok) return autoSave;
+      const selectionKind = validateOptionalEnum(
+        raw.selectionKind,
+        'selectionKind',
+        SELECTION_KINDS,
+      );
+      if (!selectionKind.ok) return selectionKind;
       return ok({
         kind: 'WORD_LOOKUP',
         word: word.value,
@@ -2735,6 +3029,7 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         sourceUrl: sourceUrl.value,
         sourceTitle: sourceTitle.value,
         ...(autoSave.value !== undefined ? { autoSave: autoSave.value } : {}),
+        ...(selectionKind.value !== undefined ? { selectionKind: selectionKind.value } : {}),
       });
     }
 
@@ -2756,6 +3051,12 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
       if (!sourceTitle.ok) return sourceTitle;
       const autoSave = validateOptionalBoolean(raw.autoSave, 'autoSave');
       if (!autoSave.ok) return autoSave;
+      const selectionKind = validateOptionalEnum(
+        raw.selectionKind,
+        'selectionKind',
+        SELECTION_KINDS,
+      );
+      if (!selectionKind.ok) return selectionKind;
       return ok({
         kind: 'SENTENCE_DISSECT',
         sentence: sentence.value,
@@ -2763,6 +3064,7 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         sourceUrl: sourceUrl.value,
         sourceTitle: sourceTitle.value,
         ...(autoSave.value !== undefined ? { autoSave: autoSave.value } : {}),
+        ...(selectionKind.value !== undefined ? { selectionKind: selectionKind.value } : {}),
       });
     }
 
@@ -2801,6 +3103,21 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
         if (!manifestRes.ok) return manifestRes;
         excerptManifest = manifestRes.value;
       }
+      let outlineHeadings: string[] | undefined;
+      if (raw.outlineHeadings !== undefined) {
+        const outlineRes = validateStringArray(raw.outlineHeadings, 'outlineHeadings', {
+          maxItems: MAX_FOLLOWUP_OUTLINE_HEADINGS,
+          maxItemLen: MAX_FOLLOWUP_OUTLINE_HEADING_CHARS,
+        });
+        if (!outlineRes.ok) return outlineRes;
+        outlineHeadings = outlineRes.value;
+      }
+      const selectionKind = validateOptionalEnum(
+        raw.selectionKind,
+        'selectionKind',
+        SELECTION_KINDS,
+      );
+      if (!selectionKind.ok) return selectionKind;
       const history = validateFollowUpMessages(raw.history, 'history', {
         maxTurns: MAX_FOLLOWUP_HISTORY_TURNS,
         maxTurnChars: MAX_FOLLOWUP_TURN_CHARS,
@@ -2842,6 +3159,8 @@ export function validateStreamRequest(raw: unknown): ValidationResult<StreamRequ
           ? { articleNavigationGeneration: articleNavigationGeneration.value }
           : {}),
         ...(excerptManifest !== undefined ? { excerptManifest } : {}),
+        ...(outlineHeadings !== undefined ? { outlineHeadings } : {}),
+        ...(selectionKind.value !== undefined ? { selectionKind: selectionKind.value } : {}),
         history: history.value,
         question: question.value,
         ...(savedWordId.value !== undefined ? { savedWordId: savedWordId.value } : {}),

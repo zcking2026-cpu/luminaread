@@ -6,6 +6,7 @@ import {
   normalizeTranslationStyle,
   type BilingualStyle,
   type ContentPublicSettings,
+  type PreferredPageTranslationMode,
   type TranslationStyle,
 } from '../../shared/types/settings';
 
@@ -138,6 +139,12 @@ export function usePublicSettingsSync({
           typeof rawNext.activeModelLabel === 'string'
             ? rawNext.activeModelLabel
             : prev.activeModelLabel,
+        preferredTranslationMode:
+          rawNext.preferredTranslationMode === 'bilingual' ||
+          rawNext.preferredTranslationMode === 'chinese' ||
+          rawNext.preferredTranslationMode === 'annotated'
+            ? rawNext.preferredTranslationMode
+            : prev.preferredTranslationMode,
         translationStyle: isValidTranslationStyle(rawNext.translationStyle)
           ? rawNext.translationStyle
           : prev.translationStyle,
@@ -264,7 +271,7 @@ export function usePublicSettingsSync({
   );
 
   const setPreferredTranslationModeSetting = useCallback(
-    (mode: 'bilingual' | 'chinese') => {
+    (mode: PreferredPageTranslationMode) => {
       commitOptimisticSettingRpc(
         { preferredTranslationMode: mode },
         { type: 'SET_PREFERRED_TRANSLATION_MODE', mode },

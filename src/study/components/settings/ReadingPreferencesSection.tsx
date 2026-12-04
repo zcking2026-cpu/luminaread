@@ -11,6 +11,7 @@ export interface ReadingPreferencesSectionProps {
   globalDoNotDisturb: boolean;
   highlightKeyPoints: boolean;
   translationStyle: PublicSettings['translationStyle'];
+  preferredTranslationMode?: PublicSettings['preferredTranslationMode'];
   bilingualStyle: PublicSettings['bilingualStyle'];
   theme: PublicSettings['theme'];
   mutedDomains: string[];
@@ -33,6 +34,7 @@ export interface ReadingPreferencesSectionProps {
   ) => void;
   onHighlightKeyPointsChange: (next: boolean) => void;
   onTranslationStyleChange: (next: PublicSettings['translationStyle']) => void;
+  onPreferredTranslationModeChange?: (next: PublicSettings['preferredTranslationMode']) => void;
   onShowFloatingDockChange: (next: boolean) => void;
   onRestoreHiddenDockDomain: (domain: string) => void;
   onSave: () => void | Promise<void>;
@@ -44,6 +46,7 @@ export function ReadingPreferencesSection({
   globalDoNotDisturb,
   highlightKeyPoints,
   translationStyle,
+  preferredTranslationMode,
   bilingualStyle,
   theme,
   mutedDomains,
@@ -53,6 +56,7 @@ export function ReadingPreferencesSection({
   onUpdateFields,
   onHighlightKeyPointsChange,
   onTranslationStyleChange,
+  onPreferredTranslationModeChange,
   onShowFloatingDockChange,
   onRestoreHiddenDockDomain,
   onSave,
@@ -130,6 +134,26 @@ export function ReadingPreferencesSection({
               ))}
             </select>
           </label>
+
+          {preferredTranslationMode !== undefined && onPreferredTranslationModeChange && (
+            <label className="study-field">
+              <span className="study-label">默认显示模式</span>
+              <select
+                className="study-select"
+                value={preferredTranslationMode}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === 'bilingual' || val === 'chinese' || val === 'annotated') {
+                    onPreferredTranslationModeChange(val);
+                  }
+                }}
+              >
+                <option value="bilingual">双语对照</option>
+                <option value="chinese">纯中文阅读</option>
+                <option value="annotated">注释阅读</option>
+              </select>
+            </label>
+          )}
 
           <label className="study-field">
             <span className="study-label">双语译文样式</span>

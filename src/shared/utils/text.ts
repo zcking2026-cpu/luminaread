@@ -1,4 +1,296 @@
+import type { SelectionKind } from '../types/messages';
+
 const CLAUSE_PUNCTUATION = /[,;:?!.\u3002\uff0c\uff1b\uff1a\uff1f\uff01]/;
+const SENTENCE_END_SEGMENT = /[.!?。！？]+(?:\s+|$)/g;
+const VERSION_TOKEN_REGEX = /\bv?\d+(?:\.\d+)+\b/g;
+const DOTTED_TECH_TOKEN_REGEX =
+  /(?:^|(?<=\s))(?:[A-Za-z][A-Za-z0-9_-]*\.(?:js|ts|jsx|tsx|mjs|cjs|net|io|ai|py|rs|go|rb|php|css|html|json|yaml|yml|toml|sql|sh)|\.NET)(?=$|[\s/-])/gi;
+const ALL_CAPS_TECH_TOKEN_REGEX = /^[A-Z]{2,}[0-9A-Za-z/+.-]*$/;
+const TECH_SYMBOL_TOKEN_REGEX = /^(?:[A-Za-z][A-Za-z0-9]*(?:[+#]+|\/[A-Za-z0-9]+))$/;
+const DOTTED_FRAMEWORK_SINGLE_REGEX =
+  /^(?:[A-Za-z][A-Za-z0-9_-]*\.(?:js|ts|jsx|tsx|mjs|cjs|net|io|ai|py|rs|go)|\.NET)$/i;
+const VERSIONED_TECH_PHRASE_REGEX =
+  /^(?:[A-Z][A-Za-z0-9/+-]*)\s+v?\d+(?:\.\d+)*$/;
+const TITLE_CASE_CONNECTORS = new Set([
+  'of',
+  'in',
+  'for',
+  'and',
+  'to',
+  'on',
+  'by',
+  'the',
+  'with',
+  'a',
+  'an',
+  'via',
+  'from',
+]);
+
+const SINGLE_TOKEN_TECH_CONCEPTS = new Set([
+  'idempotency',
+  'quantization',
+  'sharding',
+  'fine-tuning',
+  'micro-frontend',
+  'microfrontend',
+  'tokenization',
+  'backpropagation',
+  'polymorphism',
+  'memoization',
+  'virtualization',
+  'containerization',
+  'cryptography',
+  'steganography',
+  'serialization',
+  'deserialization',
+  'compaction',
+  'consensus',
+  'embedding',
+  'embeddings',
+]);
+
+const MULTI_WORD_TECH_KEYWORDS = new Set([
+  'theorem',
+  'algorithm',
+  'protocol',
+  'architecture',
+  'injection',
+  'overflow',
+  'escalation',
+  'descent',
+  'attention',
+  'consensus',
+  'isolation',
+  'serialization',
+  'compaction',
+  'sharding',
+  'embedding',
+  'embeddings',
+  'quantization',
+  'fine-tuning',
+  'idempotency',
+  'cryptography',
+  'handshake',
+  'middleware',
+  'scheduler',
+  'compiler',
+  'interpreter',
+  'runtime',
+  'sandbox',
+  'hypervisor',
+  'mutex',
+  'semaphore',
+  'coroutine',
+  'tokenizer',
+  'transformer',
+  'backpropagation',
+  'regularization',
+  'overfitting',
+  'hallucination',
+  'distillation',
+]);
+
+const MULTI_WORD_TECH_PHRASES = [
+  'zero trust',
+  'micro-frontend',
+  'micro frontend',
+  'shadow dom',
+  'service worker',
+  'event loop',
+  'memory leak',
+  'race condition',
+  'side channel',
+  'side-channel',
+  'rate limiting',
+  'rate limit',
+  'circuit breaker',
+  'load balancing',
+  'load balancer',
+  'reverse proxy',
+  'dependency injection',
+  'garbage collection',
+  'gradient descent',
+  'neural network',
+  'language model',
+  'context window',
+  'supply chain',
+  'fault tolerance',
+  'access control',
+  'public key',
+  'private key',
+  'key exchange',
+  'man-in-the-middle',
+  'cross-site',
+  'buffer overflow',
+  'privilege escalation',
+  'cache invalidation',
+  'eventual consistency',
+  'vector database',
+  'knowledge graph',
+  'prompt injection',
+  'chain of thought',
+  'chain-of-thought',
+  'retrieval augmented',
+  'few-shot',
+  'zero-shot',
+  'b+ tree',
+  'b-tree',
+  'red-black tree',
+  'hash table',
+  'bloom filter',
+  'merkle tree',
+  'state machine',
+  'virtual machine',
+  'content security policy',
+  'same-origin policy',
+];
+
+const VERSIONED_KNOWN_PREFIXES = new Set([
+  'oauth',
+  'tls',
+  'ssl',
+  'http',
+  'https',
+  'ipv4',
+  'ipv6',
+  'ssh',
+  'sql',
+  'rfc',
+  'iso',
+  'ieee',
+  'sha',
+  'aes',
+  'rsa',
+  'gpt',
+  'llama',
+  'claude',
+  'gemini',
+  'python',
+  'node',
+  'react',
+  'vue',
+  'typescript',
+  'ecmascript',
+  'es',
+  'webgl',
+  'opengl',
+  'usb',
+  'pcie',
+  'cve',
+  'html',
+  'css',
+]);
+
+function hasNonTechClausePunctuation(cleaned: string): boolean {
+  const withoutTechDots = cleaned
+    .replace(VERSION_TOKEN_REGEX, ' ')
+    .replace(DOTTED_TECH_TOKEN_REGEX, ' ');
+  return CLAUSE_PUNCTUATION.test(withoutTechDots);
+}
+
+function isMixedCaseTechToken(token: string): boolean {
+  if (token.length < 2) return false;
+  if (ALL_CAPS_TECH_TOKEN_REGEX.test(token)) return true;
+  if (TECH_SYMBOL_TOKEN_REGEX.test(token)) return true;
+  if (DOTTED_FRAMEWORK_SINGLE_REGEX.test(token)) return true;
+  const upperCount = (token.match(/[A-Z]/g) ?? []).length;
+  if (upperCount >= 2 && /[A-Za-z]/.test(token)) return true;
+  if (/[a-z][A-Z]/.test(token) && /\d/.test(token)) return true;
+  return false;
+}
+
+function isVersionedTechTerm(cleaned: string, tokens: string[]): boolean {
+  if (tokens.length !== 2) return false;
+  if (!VERSIONED_TECH_PHRASE_REGEX.test(cleaned)) return false;
+  const [head, ver] = tokens;
+  if (ALL_CAPS_TECH_TOKEN_REGEX.test(head) || isMixedCaseTechToken(head)) return true;
+  if (VERSIONED_KNOWN_PREFIXES.has(head.toLowerCase())) return true;
+  if (/\d+\.\d+/.test(ver)) return true;
+  return false;
+}
+
+function isTitleCaseCompound(tokens: string[]): boolean {
+  if (tokens.length < 2 || tokens.length > 4) return false;
+  let capitalizedCount = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    const isMiddle = i > 0 && i < tokens.length - 1;
+    if (isMiddle && TITLE_CASE_CONNECTORS.has(token.toLowerCase())) {
+      continue;
+    }
+    if (!/^[A-Z][A-Za-z0-9/+-]*$/.test(token)) {
+      return false;
+    }
+    capitalizedCount += 1;
+  }
+  return capitalizedCount >= 2;
+}
+
+function isTechnicalConcept(cleaned: string, tokens: string[]): boolean {
+  if (tokens.length < 1 || tokens.length > 4) return false;
+
+  if (tokens.length === 1) {
+    const token = tokens[0];
+    if (isMixedCaseTechToken(token)) return true;
+    return SINGLE_TOKEN_TECH_CONCEPTS.has(token.toLowerCase());
+  }
+
+  if (isVersionedTechTerm(cleaned, tokens)) return true;
+
+  const lower = cleaned.toLowerCase();
+  for (const phrase of MULTI_WORD_TECH_PHRASES) {
+    if (lower.includes(phrase)) return true;
+  }
+
+  for (const token of tokens) {
+    const lowerToken = token.toLowerCase();
+    if (MULTI_WORD_TECH_KEYWORDS.has(lowerToken)) return true;
+    if (
+      ALL_CAPS_TECH_TOKEN_REGEX.test(token) ||
+      TECH_SYMBOL_TOKEN_REGEX.test(token) ||
+      DOTTED_FRAMEWORK_SINGLE_REGEX.test(token)
+    ) {
+      return true;
+    }
+  }
+
+  if (isTitleCaseCompound(tokens)) return true;
+
+  return false;
+}
+
+export function classifySelectionDetailed(text: string): SelectionKind {
+  const raw = text.trim();
+  if (!raw) return 'word';
+
+  const nonEmptyLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const cleaned = raw.replace(/\s+/g, ' ');
+  const sentenceEndMatches = cleaned.match(SENTENCE_END_SEGMENT) ?? [];
+
+  if (
+    nonEmptyLines.length >= 2 ||
+    cleaned.length > 220 ||
+    (cleaned.length > 80 && sentenceEndMatches.length >= 2)
+  ) {
+    return 'paragraph';
+  }
+
+  const tokens = cleaned.split(' ').filter(Boolean);
+  if (cleaned.length > 55 || hasNonTechClausePunctuation(cleaned) || tokens.length > 5) {
+    return 'sentence';
+  }
+
+  if (isTechnicalConcept(cleaned, tokens)) {
+    return 'concept';
+  }
+
+  if (tokens.length >= 2) {
+    return 'phrase';
+  }
+
+  return 'word';
+}
 
 export function classifySelection(text: string): 'word' | 'sentence' {
   const cleaned = text.trim().replace(/\s+/g, ' ');

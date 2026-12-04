@@ -5,7 +5,10 @@ import {
   MAX_EXCERPT_ITEM_CHARS,
   MAX_EXCERPT_MANIFEST_ITEMS,
   MAX_EXCERPT_MANIFEST_TOTAL_CHARS,
+  MAX_FOLLOWUP_OUTLINE_HEADING_CHARS,
+  MAX_FOLLOWUP_OUTLINE_HEADINGS,
 } from '../shared/validation/limits';
+import { buildArticleStructureSnapshot } from './translator/article-structure';
 import {
   collectReadableBlocks,
   extractSourceText,
@@ -157,6 +160,10 @@ export function captureSelectionSnapshot(doc: Document = document): SelectionSna
 export interface ViewportExcerptCollection {
   manifest: ArticleExcerptManifestItem[];
   elementsByExcerptId: Map<string, HTMLElement>;
+}
+
+export interface ArticleAwareExcerptCollection extends ViewportExcerptCollection {
+  outlineHeadings: string[];
 }
 
 const elementBlockIds = new WeakMap<HTMLElement, string>();
@@ -338,4 +345,447 @@ export function verifyExcerptStillValid(
     return false;
   }
   return computeSourceRevision(currentText) === item.sourceRevision;
+}
+
+const QUESTION_ASCII_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'that',
+  'with',
+  'this',
+  'from',
+  'what',
+  'how',
+  'why',
+  'are',
+  'was',
+  'were',
+  'about',
+  'into',
+  'does',
+  'did',
+  'can',
+  'will',
+  'not',
+  'but',
+  'have',
+  'has',
+  'its',
+  'their',
+  'our',
+  'your',
+  'which',
+  'where',
+  'when',
+  'who',
+  'they',
+  'them',
+  'then',
+  'than',
+  'also',
+  'more',
+  'some',
+  'such',
+  'only',
+  'very',
+  'just',
+  'like',
+  'here',
+  'there',
+  'is',
+  'in',
+  'on',
+  'at',
+  'to',
+  'of',
+  'by',
+  'or',
+  'an',
+  'as',
+  'be',
+  'do',
+  'if',
+  'it',
+  'me',
+  'my',
+  'no',
+  'so',
+  'up',
+  'us',
+  'we',
+  'he',
+]);
+
+const QUESTION_CJK_STOPWORDS = new Set([
+  '什么',
+  '怎么',
+  '为什么',
+  '一下',
+  '哪些',
+  '如何',
+  '这个',
+  '那个',
+  '文章',
+  '页面',
+  '这里',
+  '哪里',
+  '是否',
+  '可以',
+  '请问',
+  '总结',
+  '解释',
+  '介绍',
+  '讲了',
+  '内容',
+  '部分',
+  '段落',
+  '意思',
+]);
+
+function extractMeaningfulQuestionTokens(question?: string): string[] {
+  const trimmed = question?.trim();
+  if (!trimmed) return [];
+  const tokens = new Set<string>();
+
+  const asciiMatches = trimmed.toLowerCase().match(/[a-z0-9][a-z0-9._+-]{1,}/g) ?? [];
+  for (const raw of asciiMatches) {
+    const cleaned = raw.replace(/^[._+-]+|[._+-]+$/g, '');
+    if (cleaned.length < 2) continue;
+    if (QUESTION_ASCII_STOPWORDS.has(cleaned)) continue;
+    tokens.add(cleaned);
+  }
+
+  const cjkChunks = trimmed.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const chunk of cjkChunks) {
+    if (!QUESTION_CJK_STOPWORDS.has(chunk)) {
+      tokens.add(chunk);
+    }
+    if (chunk.length > 2) {
+      for (let i = 0; i <= chunk.length - 2; i += 1) {
+        const bigram = chunk.slice(i, i + 2);
+        if (!QUESTION_CJK_STOPWORDS.has(bigram)) {
+          tokens.add(bigram);
+        }
+      }
+    }
+  }
+
+  return Array.from(tokens).slice(0, 24);
+}
+
+function sampleEvenlySelection<T>(items: readonly T[], count: number): T[] {
+  if (count <= 0 || items.length === 0) return [];
+  if (count >= items.length) return [...items];
+  if (count === 1) return [items[0]];
+  const out: T[] = [];
+  const used = new Set<number>();
+  for (let i = 0; i < count; i += 1) {
+    const idx = Math.round((i * (items.length - 1)) / (count - 1));
+    if (!used.has(idx)) {
+      used.add(idx);
+      out.push(items[idx]);
+    }
+  }
+  for (let i = 0; i < items.length && out.length < count; i += 1) {
+    if (!used.has(i)) {
+      used.add(i);
+      out.push(items[i]);
+    }
+  }
+  return out;
+}
+
+function allocateExcerptBudgets(
+  desiredLengths: readonly number[],
+  maxTotalChars: number,
+  maxItemChars: number,
+): number[] {
+  const count = desiredLengths.length;
+  if (count === 0 || maxTotalChars <= 0 || maxItemChars <= 0) return [];
+
+  const desired = desiredLengths.map((len) => Math.min(Math.max(0, len), maxItemChars));
+  const totalDesired = desired.reduce((sum, len) => sum + len, 0);
+  if (totalDesired <= maxTotalChars) {
+    return desired;
+  }
+
+  // Ensure items get meaningful slices rather than 3-char stubs when total budget is small
+  const minUsableFloor = Math.min(40, maxItemChars);
+  const effectiveCount =
+    maxTotalChars < minUsableFloor
+      ? 1
+      : Math.min(count, Math.max(1, Math.floor(maxTotalChars / minUsableFloor)));
+
+  const budgets = new Array<number>(count).fill(0);
+  const active = new Array<boolean>(effectiveCount).fill(true);
+  let remaining = maxTotalChars;
+
+  while (remaining > 0) {
+    let activeCount = 0;
+    for (let i = 0; i < effectiveCount; i += 1) {
+      if (active[i] && budgets[i] < desired[i]) {
+        activeCount += 1;
+      } else {
+        active[i] = false;
+      }
+    }
+    if (activeCount === 0) break;
+
+    const share = Math.floor(remaining / activeCount);
+    if (share === 0) {
+      for (let i = 0; i < effectiveCount && remaining > 0; i += 1) {
+        if (!active[i] || budgets[i] >= desired[i]) continue;
+        budgets[i] += 1;
+        remaining -= 1;
+      }
+      break;
+    }
+
+    let granted = 0;
+    for (let i = 0; i < effectiveCount; i += 1) {
+      if (!active[i]) continue;
+      const room = desired[i] - budgets[i];
+      const add = Math.min(room, share);
+      budgets[i] += add;
+      granted += add;
+      if (budgets[i] >= desired[i]) {
+        active[i] = false;
+      }
+    }
+    remaining -= granted;
+    if (granted === 0) break;
+  }
+
+  return budgets;
+}
+
+interface ArticleExcerptCandidate {
+  el: HTMLElement;
+  text: string;
+  docIndex: number;
+  sourceRevision: number;
+  sectionPath: string;
+  headingText: string;
+  isHeading: boolean;
+  score: { tier: number; distance: number; docIndex: number };
+}
+
+function pickCrossSectionRepresentatives(
+  unpicked: readonly ArticleExcerptCandidate[],
+  slots: number,
+): ArticleExcerptCandidate[] {
+  if (slots <= 0 || unpicked.length === 0) return [];
+  if (unpicked.length <= slots) return [...unpicked];
+
+  const sectionBuckets: ArticleExcerptCandidate[][] = [];
+  let currentKey: string | null = null;
+  for (const item of unpicked) {
+    const topSection = item.sectionPath.split('.')[0] || '0';
+    if (topSection !== currentKey) {
+      currentKey = topSection;
+      sectionBuckets.push([item]);
+    } else {
+      sectionBuckets[sectionBuckets.length - 1].push(item);
+    }
+  }
+
+  if (sectionBuckets.length >= 2) {
+    const activeBuckets =
+      sectionBuckets.length <= slots
+        ? sectionBuckets
+        : sampleEvenlySelection(sectionBuckets, slots);
+    const picked: ArticleExcerptCandidate[] = [];
+    const pickedSet = new Set<ArticleExcerptCandidate>();
+
+    // Pass 1: 1 representative per sampled section bucket (preferring non-heading prose)
+    for (const bucket of activeBuckets) {
+      if (picked.length >= slots) break;
+      const substantive = bucket.filter((b) => !b.isHeading);
+      const rep = substantive.length > 0 ? substantive[0] : bucket[0];
+      if (!pickedSet.has(rep)) {
+        pickedSet.add(rep);
+        picked.push(rep);
+      }
+    }
+
+    // Pass 2: fill any remaining slots evenly across leftover candidates
+    if (picked.length < slots) {
+      const leftovers = unpicked.filter((c) => !pickedSet.has(c));
+      const substantiveLeftovers = leftovers.filter((c) => !c.isHeading);
+      const pool = substantiveLeftovers.length >= slots - picked.length ? substantiveLeftovers : leftovers;
+      for (const extra of sampleEvenlySelection(pool, slots - picked.length)) {
+        if (!pickedSet.has(extra)) {
+          pickedSet.add(extra);
+          picked.push(extra);
+        }
+      }
+    }
+
+    return picked.sort((a, b) => a.docIndex - b.docIndex);
+  }
+
+  const substantive = unpicked.filter((c) => !c.isHeading);
+  const pool = substantive.length >= slots ? substantive : unpicked;
+  return sampleEvenlySelection(pool, slots).sort((a, b) => a.docIndex - b.docIndex);
+}
+
+/**
+ * Collects cross-section article-aware excerpts and outline headings for free-ask Q&A (Batch 4.2, F-010):
+ * 1. Current viewport blocks (up to 4)
+ * 2. Keyword-matched cross-section blocks matching meaningful tokens in `question` (up to 4)
+ * 3. Evenly distributed cross-section representative blocks spanning early/mid/late sections
+ */
+export function collectArticleAwareExcerptManifest(
+  doc: Document = document,
+  question?: string,
+  options?: { maxItems?: number; maxTotalChars?: number; maxItemChars?: number },
+): ArticleAwareExcerptCollection {
+  const elementsByExcerptId = new Map<string, HTMLElement>();
+  const maxItems = Math.max(0, Math.floor(options?.maxItems ?? MAX_EXCERPT_MANIFEST_ITEMS));
+  const maxTotalChars = Math.max(
+    0,
+    Math.floor(options?.maxTotalChars ?? MAX_EXCERPT_MANIFEST_TOTAL_CHARS),
+  );
+  const maxItemChars = Math.max(0, Math.floor(options?.maxItemChars ?? MAX_EXCERPT_ITEM_CHARS));
+
+  if (!doc.body) {
+    return { manifest: [], elementsByExcerptId, outlineHeadings: [] };
+  }
+
+  const structureSnapshot = buildArticleStructureSnapshot(doc);
+  const outlineHeadings = sampleEvenlySelection(
+    structureSnapshot.headings,
+    MAX_FOLLOWUP_OUTLINE_HEADINGS,
+  )
+    .map((h) => clipTextSafely(`H${h.level}: ${h.text}`, MAX_FOLLOWUP_OUTLINE_HEADING_CHARS))
+    .filter(Boolean);
+
+  if (maxItems === 0 || maxTotalChars === 0 || maxItemChars === 0) {
+    return { manifest: [], elementsByExcerptId, outlineHeadings };
+  }
+
+  const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+  const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280;
+
+  const eligibleBlocks = collectReadableBlocks(doc.body);
+  const candidates: ArticleExcerptCandidate[] = [];
+
+  for (let i = 0; i < eligibleBlocks.length; i += 1) {
+    const el = eligibleBlocks[i];
+    if (!el.isConnected || !isEligibleReadableElement(el)) continue;
+    const text = normalizeExcerptText(extractSourceText(el));
+    if (!text) continue;
+    const sourceRevision = computeSourceRevision(text);
+    const structMeta = structureSnapshot.blocks[candidates.length];
+    const alignedMeta =
+      structMeta && structMeta.sourceRevision === sourceRevision ? structMeta : undefined;
+    const tag = el.tagName.toUpperCase();
+    candidates.push({
+      el,
+      text,
+      docIndex: i,
+      sourceRevision,
+      sectionPath: alignedMeta?.sectionPath ?? '0',
+      headingText: alignedMeta?.headingText ?? '',
+      isHeading: alignedMeta ? alignedMeta.role === 'heading' : /^H[1-6]$/.test(tag),
+      score: scoreBlockForViewport(el, i, vh, vw),
+    });
+  }
+
+  if (candidates.length === 0) {
+    return { manifest: [], elementsByExcerptId, outlineHeadings };
+  }
+
+  const selected: ArticleExcerptCandidate[] = [];
+  const pickedDocIndices = new Set<number>();
+
+  // Tier 1: Viewport-intersecting blocks (priority tier 0, up to 4)
+  const viewportCap = Math.min(4, maxItems);
+  const viewportCandidates = candidates
+    .filter((c) => c.score.tier === 0)
+    .sort((a, b) => a.docIndex - b.docIndex);
+  for (const cand of viewportCandidates) {
+    if (selected.length >= viewportCap) break;
+    selected.push(cand);
+    pickedDocIndices.add(cand.docIndex);
+  }
+
+  // Tier 2: Keyword-matched cross-section blocks matching meaningful question tokens (up to 4)
+  const queryTokens = extractMeaningfulQuestionTokens(question);
+  if (queryTokens.length > 0 && selected.length < maxItems) {
+    const keywordCap = Math.min(4, maxItems - selected.length);
+    const scoredMatches: Array<{ cand: ArticleExcerptCandidate; matchScore: number }> = [];
+    for (const cand of candidates) {
+      if (pickedDocIndices.has(cand.docIndex)) continue;
+      const lowerText = cand.text.toLowerCase();
+      const lowerHeading = cand.headingText.toLowerCase();
+      let matchScore = 0;
+      for (const token of queryTokens) {
+        if (lowerText.includes(token)) {
+          matchScore += 1;
+        } else if (lowerHeading && lowerHeading.includes(token)) {
+          matchScore += 0.5;
+        }
+      }
+      if (matchScore > 0) {
+        scoredMatches.push({ cand, matchScore });
+      }
+    }
+
+    scoredMatches.sort((a, b) => {
+      if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+      if (a.cand.isHeading !== b.cand.isHeading) return a.cand.isHeading ? 1 : -1;
+      return a.cand.docIndex - b.cand.docIndex;
+    });
+
+    for (let i = 0; i < scoredMatches.length && i < keywordCap; i += 1) {
+      const cand = scoredMatches[i].cand;
+      selected.push(cand);
+      pickedDocIndices.add(cand.docIndex);
+    }
+  }
+
+  // Tier 3: Evenly distributed cross-section representative blocks across early/mid/late sections
+  if (selected.length < maxItems) {
+    const unpicked = candidates.filter((c) => !pickedDocIndices.has(c.docIndex));
+    const reps = pickCrossSectionRepresentatives(unpicked, maxItems - selected.length);
+    for (const cand of reps) {
+      selected.push(cand);
+      pickedDocIndices.add(cand.docIndex);
+    }
+  }
+
+  const budgets = allocateExcerptBudgets(
+    selected.map((c) => c.text.length),
+    maxTotalChars,
+    maxItemChars,
+  );
+
+  const manifest: ArticleExcerptManifestItem[] = [];
+  let totalChars = 0;
+
+  for (let i = 0; i < selected.length; i += 1) {
+    if (manifest.length >= maxItems) break;
+    const budget = Math.min(budgets[i] ?? 0, maxTotalChars - totalChars, maxItemChars);
+    if (budget <= 0) continue;
+
+    const candidate = selected[i];
+    const clipped = clipTextSafely(candidate.text, budget);
+    if (!clipped) continue;
+
+    const excerptId = `P${manifest.length + 1}`;
+    const blockId = getStableBlockId(candidate.el, candidate.docIndex, candidate.text);
+
+    manifest.push({
+      excerptId,
+      blockId,
+      text: clipped,
+      sourceRevision: candidate.sourceRevision,
+    });
+    elementsByExcerptId.set(excerptId, candidate.el);
+    totalChars += clipped.length;
+  }
+
+  return { manifest, elementsByExcerptId, outlineHeadings };
 }

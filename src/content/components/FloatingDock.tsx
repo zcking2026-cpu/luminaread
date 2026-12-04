@@ -1,8 +1,9 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PageTranslationMode } from '../../shared/types/messages';
+import type { PageTranslationMode, StudyTabHash } from '../../shared/types/messages';
 import {
   TRANSLATION_STYLE_OPTIONS,
+  type PreferredPageTranslationMode,
   type TranslationStyle,
 } from '../../shared/types/settings';
 import { formatPricingCostLabel, formatTokenCount } from '../../shared/utils/pricing';
@@ -10,13 +11,14 @@ import type { PageUsageSummary } from '../../shared/types/usage';
 
 export interface FloatingDockProps {
   mode: PageTranslationMode;
-  preferredMode: 'bilingual' | 'chinese';
+  preferredMode: PreferredPageTranslationMode;
   translationStyle?: TranslationStyle;
   highlightKeyPoints?: boolean;
   topRatio: number;
   hasCachedTranslations: boolean;
   isCacheOnlyRestored: boolean;
   uncachedRestoredCount: number;
+  unappliedRevisionCount?: number;
   pageUsage: PageUsageSummary;
   usagePersistWarning: boolean;
   activeModelLabel: string;
@@ -29,6 +31,9 @@ export interface FloatingDockProps {
   onContinueLive: () => void;
   onRetranslate: () => void;
   onOpenArticleSummary?: () => void;
+  onOpenFreeAsk?: () => void;
+  onOpenStudyTab?: (hash: StudyTabHash) => void;
+  onOpenUnappliedRevisions?: () => void;
   onHideOnSite: () => void;
   onDragCommit: (topRatio: number) => void;
   onExpandChange?: (expanded: boolean) => void;
@@ -57,6 +62,8 @@ function getModeBadge(mode: PageTranslationMode): string {
       return '双';
     case 'chinese':
       return '中';
+    case 'annotated':
+      return '注';
     case 'off':
     default:
       return '译';
@@ -69,6 +76,8 @@ function getCycleToggleTitle(mode: PageTranslationMode): string {
       return '当前：双语 · 点击切换为纯中文（可上下拖动）';
     case 'chinese':
       return '当前：纯中文 · 点击恢复原文（可上下拖动）';
+    case 'annotated':
+      return '当前：注释 · 点击恢复原文（可上下拖动）';
     case 'off':
     default:
       return '当前：原文 · 点击切换为双语（可上下拖动）';
@@ -98,6 +107,7 @@ export function FloatingDock({
   hasCachedTranslations,
   isCacheOnlyRestored,
   uncachedRestoredCount,
+  unappliedRevisionCount = 0,
   pageUsage,
   usagePersistWarning,
   activeModelLabel,
@@ -110,6 +120,9 @@ export function FloatingDock({
   onContinueLive,
   onRetranslate,
   onOpenArticleSummary,
+  onOpenFreeAsk,
+  onOpenStudyTab,
+  onOpenUnappliedRevisions,
   onHideOnSite,
   onDragCommit,
   onExpandChange,
@@ -363,6 +376,30 @@ export function FloatingDock({
     onOpenArticleSummary?.();
   };
 
+  const handleOpenFreeAskClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
+    setExpandedWithNotify(false);
+    onOpenFreeAsk?.();
+  };
+
+  const handleOpenStudyTabClick = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    hash: StudyTabHash,
+  ) => {
+    e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
+    setExpandedWithNotify(false);
+    onOpenStudyTab?.(hash);
+  };
+
+  const handleOpenUnappliedClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (!isAllowedEvent(e, requireTrustedEvents)) return;
+    setExpandedWithNotify(false);
+    onOpenUnappliedRevisions?.();
+  };
+
   const handleHideClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
     if (!isAllowedEvent(e, requireTrustedEvents)) return;
@@ -436,73 +473,140 @@ export function FloatingDock({
             <span className="lr-muted">页面翻译</span>
           </div>
 
-          <div className="lr-dock-segmented" role="group" aria-label="页面翻译模式切换">
-            {(
-              [
-                { value: 'off', label: '原文' },
-                { value: 'bilingual', label: '双语' },
-                { value: 'chinese', label: '纯中文' },
-              ] as const
-            ).map((item) => {
-              const active = mode === item.value;
-              return (
-                <button
-                  key={item.value}
-                  type="button"
-                  className={`lr-dock-seg-btn ${active ? 'lr-dock-seg-btn--active' : ''}`}
-                  aria-pressed={active}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => handleSelectMode(e, item.value)}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="lr-dock-pref-row">
-            <span className="lr-dock-pref-label">译文风格</span>
-            <div className="lr-dock-mini-seg" role="group" aria-label="译文风格切换">
-              {TRANSLATION_STYLE_OPTIONS.map((item) => {
-                const active = translationStyle === item.value;
+          <div className="lr-dock-layer">
+            <div className="lr-dock-layer-title">阅读层</div>
+            <div className="lr-dock-segmented" role="group" aria-label="页面翻译模式切换">
+              {(
+                [
+                  { value: 'off', label: '原文' },
+                  { value: 'bilingual', label: '双语' },
+                  { value: 'chinese', label: '纯中文' },
+                  { value: 'annotated', label: '注释' },
+                ] as const
+              ).map((item) => {
+                const active = mode === item.value;
                 return (
                   <button
                     key={item.value}
                     type="button"
-                    className={`lr-dock-mini-btn ${active ? 'lr-dock-mini-btn--active' : ''}`}
-                    title={item.description}
+                    className={`lr-dock-seg-btn ${active ? 'lr-dock-seg-btn--active' : ''}`}
                     aria-pressed={active}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={(e) => handleSelectStyle(e, item.value)}
+                    onClick={(e) => handleSelectMode(e, item.value)}
                   >
-                    {item.shortLabel}
+                    {item.label}
                   </button>
                 );
               })}
             </div>
+
+            <div className="lr-dock-pref-row lr-dock-pref-row--wrap">
+              <span className="lr-dock-pref-label">译文风格</span>
+              <div className="lr-dock-mini-seg" role="group" aria-label="译文风格切换">
+                {TRANSLATION_STYLE_OPTIONS.map((item) => {
+                  const active = translationStyle === item.value;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      className={`lr-dock-mini-btn ${active ? 'lr-dock-mini-btn--active' : ''}`}
+                      title={item.description}
+                      aria-pressed={active}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => handleSelectStyle(e, item.value)}
+                    >
+                      {item.shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="lr-dock-pref-row">
+              <span className="lr-dock-pref-label">重点标记</span>
+              <button
+                type="button"
+                className={`lr-dock-hl-btn ${highlightKeyPoints ? 'lr-dock-hl-btn--on' : ''}`}
+                aria-pressed={highlightKeyPoints}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleToggleHighlights}
+              >
+                {highlightKeyPoints ? '已开启' : '已关闭'}
+              </button>
+            </div>
+
+            {isCacheOnlyRestored && uncachedRestoredCount > 0 && (
+              <button
+                type="button"
+                className="lr-dock-continue-btn"
+                onClick={handleContinueClick}
+              >
+                继续翻译剩余 {uncachedRestoredCount} 段
+              </button>
+            )}
+
+            {unappliedRevisionCount > 0 && onOpenUnappliedRevisions && (
+              <button
+                type="button"
+                className="lr-dock-rebind-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleOpenUnappliedClick}
+              >
+                未重挂修订 ({unappliedRevisionCount})
+              </button>
+            )}
           </div>
 
-          <div className="lr-dock-pref-row">
-            <span className="lr-dock-pref-label">重点标记</span>
-            <button
-              type="button"
-              className={`lr-dock-hl-btn ${highlightKeyPoints ? 'lr-dock-hl-btn--on' : ''}`}
-              aria-pressed={highlightKeyPoints}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={handleToggleHighlights}
-            >
-              {highlightKeyPoints ? '已开启' : '已关闭'}
-            </button>
-          </div>
+          {(onOpenArticleSummary || onOpenFreeAsk) && (
+            <div className="lr-dock-layer">
+              <div className="lr-dock-layer-title">理解层</div>
+              <div className="lr-dock-actions">
+                {onOpenArticleSummary && (
+                  <button
+                    type="button"
+                    className="lr-btn lr-dock-action-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleOpenSummaryClick}
+                  >
+                    快速摘要
+                  </button>
+                )}
+                {onOpenFreeAsk && (
+                  <button
+                    type="button"
+                    className="lr-btn lr-dock-action-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleOpenFreeAskClick}
+                  >
+                    划词提问
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
-          {isCacheOnlyRestored && uncachedRestoredCount > 0 && (
-            <button
-              type="button"
-              className="lr-dock-continue-btn"
-              onClick={handleContinueClick}
-            >
-              继续翻译剩余 {uncachedRestoredCount} 段
-            </button>
+          {onOpenStudyTab && (
+            <div className="lr-dock-layer">
+              <div className="lr-dock-layer-title">学习层</div>
+              <div className="lr-dock-actions">
+                <button
+                  type="button"
+                  className="lr-btn lr-dock-action-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => handleOpenStudyTabClick(e, 'puzzle')}
+                >
+                  静默学习
+                </button>
+                <button
+                  type="button"
+                  className="lr-btn lr-dock-action-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => handleOpenStudyTabClick(e, 'glossary')}
+                >
+                  术语库
+                </button>
+              </div>
+            </div>
           )}
 
           <div className="lr-dock-usage">
@@ -537,16 +641,6 @@ export function FloatingDock({
           </div>
 
           <div className="lr-dock-actions">
-            {onOpenArticleSummary && (
-              <button
-                type="button"
-                className="lr-btn lr-dock-action-btn"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={handleOpenSummaryClick}
-              >
-                快速摘要
-              </button>
-            )}
             <button
               type="button"
               className="lr-btn lr-dock-action-btn"

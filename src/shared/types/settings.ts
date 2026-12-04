@@ -39,12 +39,13 @@ export interface SiteAutoAttachSettings {
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type BilingualStyle = 'subtle' | 'bordered';
+export type PreferredPageTranslationMode = 'bilingual' | 'chinese' | 'annotated';
 
 /**
  * Enabled translation styles (F-006):
  * - Phase 1 Batch 1.4: 'standard', 'concise', 'faithful', 'plain'
  * - Phase 2 Batch 2.3: 'professional' unlocked alongside persistent domain + user glossary
- * - 'learning' stays gated on Phase 4 Batch 4.1 (annotated display mode ready)
+ * - Phase 4 Batch 4.1: 'learning' unlocked alongside annotated display mode
  * - 'quick_summary' uses dedicated SUMMARIZE_ARTICLE flow (never TRANSLATE_BATCH)
  */
 export const ENABLED_TRANSLATION_STYLES = [
@@ -53,6 +54,7 @@ export const ENABLED_TRANSLATION_STYLES = [
   'faithful',
   'plain',
   'professional',
+  'learning',
 ] as const;
 
 export type TranslationStyle = (typeof ENABLED_TRANSLATION_STYLES)[number];
@@ -113,6 +115,13 @@ export const TRANSLATION_STYLE_OPTIONS: ReadonlyArray<{
     label: '专业领域版（严格执行领域与自定义术语规范）',
     description: '结合安全/AI/系统/学术/法律术语表与用户确认术语，保持全文专业一致性。',
   },
+  {
+    value: 'learning',
+    shortLabel: '学习',
+    dockTag: '学',
+    label: '语言学习版（译文+核心词句解析注解）',
+    description: '准确翻译并标注高频词义、短语搭配与关键句型，适合精读与注释模式。',
+  },
 ];
 
 export type TranslationMarkupFormat = 'v1-hl';
@@ -158,7 +167,7 @@ export interface Settings {
   mutedDomains: string[];
   theme: ThemePreference;
   bilingualStyle: BilingualStyle;
-  preferredTranslationMode: 'bilingual' | 'chinese';
+  preferredTranslationMode: PreferredPageTranslationMode;
   translationStyle: TranslationStyle;
   highlightKeyPoints: boolean;
   profileGeneration: number;
@@ -181,7 +190,7 @@ export interface PublicSettings {
   mutedDomains: string[];
   theme: ThemePreference;
   bilingualStyle: BilingualStyle;
-  preferredTranslationMode: 'bilingual' | 'chinese';
+  preferredTranslationMode: PreferredPageTranslationMode;
   translationStyle: TranslationStyle;
   highlightKeyPoints: boolean;
   profileGeneration: number;
@@ -215,7 +224,7 @@ export interface ContentPublicSettings {
   globalDoNotDisturb: boolean;
   theme: ThemePreference;
   bilingualStyle: BilingualStyle;
-  preferredTranslationMode: 'bilingual' | 'chinese';
+  preferredTranslationMode: PreferredPageTranslationMode;
   translationStyle: TranslationStyle;
   highlightKeyPoints: boolean;
   showFloatingDock: boolean;

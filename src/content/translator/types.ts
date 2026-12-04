@@ -1,6 +1,8 @@
 import type {
+  BlockFeedbackTarget,
   GlossaryDomain,
   InferredTermSnapshot,
+  UnappliedRevisionEntry,
 } from '../../shared/types/context';
 import type {
   BatchProgressEventMeta,
@@ -87,6 +89,9 @@ export interface BilingualTranslatorOptions {
   maxConcurrent?: number;
   onRestoreStateChange?: (state: { isCacheOnlyRestored: boolean; uncachedCount: number }) => void;
   onBatchSettled?: (info: BatchUsageCallbackPayload) => void;
+  onRequestBlockRevision?: (target: BlockFeedbackTarget) => void;
+  onRequestBlockErrorReport?: (target: BlockFeedbackTarget) => void;
+  onUnappliedRevisionsChange?: (entries: UnappliedRevisionEntry[]) => void;
   getPageUrl?: () => string;
   requireTrustedRetryEvents?: boolean;
 }

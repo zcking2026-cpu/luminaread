@@ -1,6 +1,16 @@
-import type { GlossarySnapshot } from '../shared/types/context';
+import type {
+  BlockFeedbackTarget,
+  BlockOccurrenceDescriptor,
+  GlossarySnapshot,
+  TranslationRevisionRecord,
+  UnappliedRevisionEntry,
+} from '../shared/types/context';
 import type { PageTranslationMode } from '../shared/types/messages';
-import type { BilingualStyle, TranslationStyle } from '../shared/types/settings';
+import type {
+  BilingualStyle,
+  PreferredPageTranslationMode,
+  TranslationStyle,
+} from '../shared/types/settings';
 import type { BatchUsageCallbackPayload, ForcedRetranslateIntent } from './bilingual-translator';
 
 export interface TranslatorRestoreState {
@@ -11,6 +21,9 @@ export interface TranslatorRestoreState {
 export interface TranslatorCallbacks {
   onRestoreStateChange: (state: TranslatorRestoreState) => void;
   onBatchSettled: (info: BatchUsageCallbackPayload) => void;
+  onRequestBlockRevision?: (target: BlockFeedbackTarget) => void;
+  onRequestBlockErrorReport?: (target: BlockFeedbackTarget) => void;
+  onUnappliedRevisionsChange?: (entries: UnappliedRevisionEntry[]) => void;
 }
 
 /**
@@ -22,29 +35,38 @@ export interface TranslatorPort {
   isEnabled(): boolean;
   getRestoreState(): TranslatorRestoreState;
   setMode(mode: PageTranslationMode): void;
-  toggle(preferred?: 'bilingual' | 'chinese'): PageTranslationMode;
+  toggle(preferred?: PreferredPageTranslationMode): PageTranslationMode;
   setStyle(style: BilingualStyle): void;
   setTranslationStyle(
     style: TranslationStyle,
     options?: { allowLiveFromCacheOnly?: boolean },
   ): void;
   setHighlightKeyPoints(enabled: boolean): void;
-  restoreCachedMode(mode: 'bilingual' | 'chinese'): void;
+  restoreCachedMode(mode: PreferredPageTranslationMode): void;
   continueLiveTranslation(): void;
   retranslateCurrentPage(
-    targetMode: 'bilingual' | 'chinese',
+    targetMode: PreferredPageTranslationMode,
     intent?: ForcedRetranslateIntent,
   ): void;
   clearMemoryCache(): void;
   applyGlossarySnapshot?(snapshot: GlossarySnapshot): void;
   handleGlossaryUpdated?(glossaryRevision: number, affectedTerms: string[]): void;
+  applyPageRevisions?(revisions: TranslationRevisionRecord[]): UnappliedRevisionEntry[];
+  applyRevisionUpdate?(revision: TranslationRevisionRecord): boolean;
+  removeRevisionById?(revisionId: string): boolean;
+  rebindUnappliedRevision?(
+    revisionId: string,
+    targetOccurrenceKey: string,
+  ): TranslationRevisionRecord | null;
+  getUnappliedRevisions?(): UnappliedRevisionEntry[];
+  getLiveBlockDescriptors?(): BlockOccurrenceDescriptor[];
   resetForNavigation(): void;
   destroy?(): void;
 }
 
 export interface TranslatorCallbackProps {
   translator?: TranslatorPort;
-  onToggleBilingual?: (preferred?: 'bilingual' | 'chinese') => boolean;
+  onToggleBilingual?: (preferred?: PreferredPageTranslationMode) => boolean;
   isBilingualEnabled?: () => boolean;
   onSetTranslationMode?: (mode: PageTranslationMode) => void;
   getTranslationMode?: () => PageTranslationMode;
@@ -54,15 +76,24 @@ export interface TranslatorCallbackProps {
     options?: { allowLiveFromCacheOnly?: boolean },
   ) => void;
   onSetHighlightKeyPoints?: (enabled: boolean) => void;
-  onRestoreCachedMode?: (mode: 'bilingual' | 'chinese') => void;
+  onRestoreCachedMode?: (mode: PreferredPageTranslationMode) => void;
   onContinueLiveTranslation?: () => void;
   onRetranslatePage?: (
-    mode: 'bilingual' | 'chinese',
+    mode: PreferredPageTranslationMode,
     intent?: ForcedRetranslateIntent,
   ) => void;
   onClearMemoryCache?: () => void;
   onApplyGlossarySnapshot?: (snapshot: GlossarySnapshot) => void;
   onGlossaryUpdated?: (glossaryRevision: number, affectedTerms: string[]) => void;
+  onApplyPageRevisions?: (revisions: TranslationRevisionRecord[]) => UnappliedRevisionEntry[];
+  onApplyRevisionUpdate?: (revision: TranslationRevisionRecord) => boolean;
+  onRemoveRevisionById?: (revisionId: string) => boolean;
+  onRebindUnappliedRevision?: (
+    revisionId: string,
+    targetOccurrenceKey: string,
+  ) => TranslationRevisionRecord | null;
+  getUnappliedRevisions?: () => UnappliedRevisionEntry[];
+  getLiveBlockDescriptors?: () => BlockOccurrenceDescriptor[];
   onResetForNavigation?: () => void;
   getRestoreState?: () => TranslatorRestoreState;
   registerTranslatorCallbacks?: (cbs: TranslatorCallbacks) => () => void;
@@ -136,7 +167,7 @@ export function createTranslatorPort(
       }
     },
 
-    toggle(preferred?: 'bilingual' | 'chinese') {
+    toggle(preferred?: PreferredPageTranslationMode) {
       const props = getProps();
       if (props.translator) return props.translator.toggle(preferred);
       const current = port.getMode();
@@ -175,7 +206,7 @@ export function createTranslatorPort(
       props.onSetHighlightKeyPoints?.(enabled);
     },
 
-    restoreCachedMode(mode: 'bilingual' | 'chinese') {
+    restoreCachedMode(mode: PreferredPageTranslationMode) {
       const props = getProps();
       if (props.translator) {
         props.translator.restoreCachedMode(mode);
@@ -194,7 +225,7 @@ export function createTranslatorPort(
     },
 
     retranslateCurrentPage(
-      targetMode: 'bilingual' | 'chinese',
+      targetMode: PreferredPageTranslationMode,
       intent?: ForcedRetranslateIntent,
     ) {
       const props = getProps();
@@ -230,6 +261,54 @@ export function createTranslatorPort(
         return;
       }
       props.onGlossaryUpdated?.(glossaryRevision, affectedTerms);
+    },
+
+    applyPageRevisions(revisions: TranslationRevisionRecord[]) {
+      const props = getProps();
+      if (props.translator) {
+        return props.translator.applyPageRevisions?.(revisions) ?? [];
+      }
+      return props.onApplyPageRevisions?.(revisions) ?? [];
+    },
+
+    applyRevisionUpdate(revision: TranslationRevisionRecord) {
+      const props = getProps();
+      if (props.translator) {
+        return props.translator.applyRevisionUpdate?.(revision) ?? false;
+      }
+      return props.onApplyRevisionUpdate?.(revision) ?? false;
+    },
+
+    removeRevisionById(revisionId: string) {
+      const props = getProps();
+      if (props.translator) {
+        return props.translator.removeRevisionById?.(revisionId) ?? false;
+      }
+      return props.onRemoveRevisionById?.(revisionId) ?? false;
+    },
+
+    rebindUnappliedRevision(revisionId: string, targetOccurrenceKey: string) {
+      const props = getProps();
+      if (props.translator) {
+        return props.translator.rebindUnappliedRevision?.(revisionId, targetOccurrenceKey) ?? null;
+      }
+      return props.onRebindUnappliedRevision?.(revisionId, targetOccurrenceKey) ?? null;
+    },
+
+    getUnappliedRevisions() {
+      const props = getProps();
+      if (props.translator) {
+        return props.translator.getUnappliedRevisions?.() ?? [];
+      }
+      return props.getUnappliedRevisions?.() ?? [];
+    },
+
+    getLiveBlockDescriptors() {
+      const props = getProps();
+      if (props.translator) {
+        return props.translator.getLiveBlockDescriptors?.() ?? [];
+      }
+      return props.getLiveBlockDescriptors?.() ?? [];
     },
 
     resetForNavigation() {

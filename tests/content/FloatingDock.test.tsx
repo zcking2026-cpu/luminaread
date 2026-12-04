@@ -71,7 +71,7 @@ describe('FloatingDock', () => {
     }
   });
 
-  it('renders collapsed badges for off/bilingual/chinese, cache dot, and compact token count', () => {
+  it('renders collapsed badges for off/bilingual/chinese/annotated, cache dot, and compact token count', () => {
     const { rerender, props } = renderDock({
       mode: 'off',
       hasCachedTranslations: true,
@@ -89,6 +89,9 @@ describe('FloatingDock', () => {
 
     rerender(<FloatingDock {...props} mode="chinese" />);
     expect(screen.getByText('中')).toBeInTheDocument();
+
+    rerender(<FloatingDock {...props} mode="annotated" />);
+    expect(screen.getByText('注')).toBeInTheDocument();
   });
 
   it('expands popover panel, invokes onExpandChange(true), flips upward when topRatio > 0.65, and displays pricing/usage notices', () => {
@@ -120,6 +123,7 @@ describe('FloatingDock', () => {
     expect(screen.getByRole('button', { name: '原文' })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('button', { name: '双语' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: '纯中文' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: '注释' })).toHaveAttribute('aria-pressed', 'false');
 
     expect(screen.getByRole('button', { name: '继续翻译剩余 4 段' })).toBeInTheDocument();
     expect(screen.getByText(/1\.3k tok/)).toBeInTheDocument();
@@ -595,19 +599,21 @@ describe('FloatingDock', () => {
     }
   });
 
-  it('renders all 5 Phase 2 translation styles (including 专业), shows 忠/俗/专 dock tags when active, triggers onSelectTranslationStyle, and gates Phase 4 modes', () => {
+  it('renders all 6 Phase 4 translation styles (including 学习) and annotated mode, shows 忠/俗/专/学 dock tags when active, and keeps quick_summary out of style switcher', () => {
     const onSelectTranslationStyle = vi.fn();
+    const onSelectMode = vi.fn();
     const { rerender, props } = renderDock({
       mode: 'off',
       translationStyle: 'faithful',
       requireTrustedEvents: false,
+      onSelectMode,
       onSelectTranslationStyle,
     });
 
     // Collapsed mode='off' hides style tag
     expect(document.querySelector('.lr-dock-style-tag')).toBeNull();
 
-    // Active mode shows 忠 for faithful, 俗 for plain, 专 for professional, and hides tag for standard
+    // Active mode shows 忠 for faithful, 俗 for plain, 专 for professional, 学 for learning, and hides tag for standard
     rerender(<FloatingDock {...props} mode="bilingual" translationStyle="faithful" />);
     expect(document.querySelector('.lr-dock-style-tag')?.textContent).toBe('忠');
 
@@ -617,21 +623,43 @@ describe('FloatingDock', () => {
     rerender(<FloatingDock {...props} mode="bilingual" translationStyle="professional" />);
     expect(document.querySelector('.lr-dock-style-tag')?.textContent).toBe('专');
 
+    rerender(<FloatingDock {...props} mode="annotated" translationStyle="learning" />);
+    expect(screen.getByText('注')).toBeInTheDocument();
+    expect(document.querySelector('.lr-dock-style-tag')?.textContent).toBe('学');
+
     rerender(<FloatingDock {...props} mode="bilingual" translationStyle="standard" />);
     expect(document.querySelector('.lr-dock-style-tag')).toBeNull();
 
-    // Expand panel and verify exact 5 enabled styles and F-006 gating for Phase 4 learning/quick_summary
+    // Expand panel and verify all 6 unlocked styles and 4 display modes (with quick_summary kept separate)
     fireEvent.click(screen.getByRole('button', { name: /展开/ }));
+    const modeGroup = screen.getByRole('group', { name: '页面翻译模式切换' });
+    expect(Array.from(modeGroup.querySelectorAll('button')).map((btn) => btn.textContent)).toEqual([
+      '原文',
+      '双语',
+      '纯中文',
+      '注释',
+    ]);
+    fireEvent.click(screen.getByRole('button', { name: '注释' }));
+    expect(onSelectMode).toHaveBeenCalledWith('annotated');
+
     const styleGroup = screen.getByRole('group', { name: '译文风格切换' });
     const styleButtons = Array.from(styleGroup.querySelectorAll('button'));
-    expect(styleButtons.map((btn) => btn.textContent)).toEqual(['标准', '精简', '忠实', '通俗', '专业']);
+    expect(styleButtons.map((btn) => btn.textContent)).toEqual([
+      '标准',
+      '精简',
+      '忠实',
+      '通俗',
+      '专业',
+      '学习',
+    ]);
     expect(screen.getByRole('button', { name: '标准' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: '忠实' })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('button', { name: '通俗' })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('button', { name: '专业' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: '学习' })).toHaveAttribute('aria-pressed', 'false');
 
-    // Gated Phase 4 modes (learning, quick_summary) must NOT be exposed in translation style switcher (F-006)
-    expect(styleGroup.textContent).not.toMatch(/学习|速读|learning|quick_summary/i);
+    // Dedicated SUMMARIZE_ARTICLE flow (quick_summary) must NOT be exposed in translation style switcher
+    expect(styleGroup.textContent).not.toMatch(/速读|quick_summary/i);
 
     fireEvent.click(screen.getByRole('button', { name: '忠实' }));
     expect(onSelectTranslationStyle).toHaveBeenNthCalledWith(1, 'faithful');
@@ -642,8 +670,12 @@ describe('FloatingDock', () => {
     fireEvent.click(screen.getByRole('button', { name: '专业' }));
     expect(onSelectTranslationStyle).toHaveBeenNthCalledWith(3, 'professional');
 
-    rerender(<FloatingDock {...props} mode="bilingual" translationStyle="professional" />);
-    expect(screen.getByRole('button', { name: '专业' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: '学习' }));
+    expect(onSelectTranslationStyle).toHaveBeenNthCalledWith(4, 'learning');
+
+    rerender(<FloatingDock {...props} mode="annotated" translationStyle="learning" />);
+    expect(screen.getByRole('button', { name: '学习' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '注释' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: '标准' })).toHaveAttribute('aria-pressed', 'false');
   });
 

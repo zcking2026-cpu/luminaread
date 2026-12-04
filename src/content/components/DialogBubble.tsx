@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { OpenStreamFn } from '../../shared/messaging';
 import type {
   ArticleExcerptManifestItem,
   FollowUpMeta,
   ParsedSentencePayload,
   ParsedWordPayload,
+  SelectionKind,
   StreamRequest,
   TabSentenceSaveReceipt,
   TabWordSaveReceipt,
@@ -18,14 +19,16 @@ import {
   parseSafeInlineMarkup,
   stripSafeInlineMarkup,
 } from '../../shared/utils/inline-markup';
+import { classifySelectionDetailed } from '../../shared/utils/text';
 import { normalizePageUrl } from '../../shared/utils/url';
 import {
   MAX_FOLLOWUP_HISTORY_TURNS,
   MAX_FOLLOWUP_TURN_CHARS,
   MAX_PAGE_TITLE_CHARS,
+  MAX_WORD_CHARS,
 } from '../../shared/validation/limits';
 import {
-  collectViewportExcerptManifest,
+  collectArticleAwareExcerptManifest,
   verifyExcerptStillValid,
   type SelectionSnapshot,
 } from '../selection';
@@ -34,9 +37,27 @@ import { WordCard } from './WordCard';
 
 export type BubbleMode = 'word' | 'sentence' | 'translate' | 'free';
 
+const SELECTION_KIND_META: ReadonlyArray<{
+  kind: SelectionKind;
+  shortLabel: string;
+  bubbleMode: 'word' | 'sentence';
+  title: string;
+}> = [
+  { kind: 'word', shortLabel: '词', bubbleMode: 'word', title: '按单词语境精讲' },
+  { kind: 'phrase', shortLabel: '短语', bubbleMode: 'word', title: '按固定短语/搭配精讲' },
+  { kind: 'concept', shortLabel: '概念', bubbleMode: 'word', title: '按专业概念/术语精讲' },
+  { kind: 'sentence', shortLabel: '句', bubbleMode: 'sentence', title: '按长难句结构拆解' },
+  { kind: 'paragraph', shortLabel: '段', bubbleMode: 'sentence', title: '按段落逻辑与主旨解析' },
+];
+
+function getSelectionKindLabel(kind: SelectionKind): string {
+  return SELECTION_KIND_META.find((item) => item.kind === kind)?.shortLabel ?? '词';
+}
+
 export interface DialogBubbleProps {
   snapshot: SelectionSnapshot;
   initialMode: BubbleMode;
+  initialSelectionKind?: SelectionKind;
   autoSave: boolean;
   translationStyle?: TranslationStyle;
   highlightKeyPoints?: boolean;
@@ -198,6 +219,7 @@ function renderGroundedFollowUpText(
 export function DialogBubble({
   snapshot,
   initialMode,
+  initialSelectionKind,
   autoSave,
   translationStyle = 'standard',
   highlightKeyPoints = true,
@@ -212,7 +234,15 @@ export function DialogBubble({
   onSaveSentence,
   onUndoTabSave,
 }: DialogBubbleProps) {
+  const autoDetectedKind = useMemo<SelectionKind | undefined>(
+    () =>
+      initialSelectionKind ??
+      (snapshot.text.trim() ? classifySelectionDetailed(snapshot.text) : undefined),
+    [initialSelectionKind, snapshot.text],
+  );
   const [mode, setMode] = useState<BubbleMode>(initialMode);
+  const [selectionKind, setSelectionKind] = useState<SelectionKind | undefined>(autoDetectedKind);
+  const [articleOutline, setArticleOutline] = useState<string[]>([]);
   const [pos, setPos] = useState(() => computeInitialPos(snapshot.rect));
   const [pinned, setPinned] = useState(false);
 
@@ -236,15 +266,29 @@ export function DialogBubble({
 
   const activeStreamRef = useRef<{ abort: () => void } | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTargetRef = useRef<HTMLElement | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const mountedPageUrlRef = useRef(normalizePageUrl(window.location.href));
   const dragStateRef = useRef<{ startX: number; startY: number; origLeft: number; origTop: number } | null>(null);
   const followUpReqSeqRef = useRef(0);
   const prevModeInputRef = useRef({
     mode: initialMode,
+    selectionKind: autoDetectedKind,
     text: snapshot.text,
     sentence: snapshot.sentence,
   });
+
+  const clearCitationFlash = () => {
+    if (flashTimerRef.current) {
+      clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    if (flashTargetRef.current) {
+      flashTargetRef.current.classList.remove('lr-citation-flash');
+      flashTargetRef.current = null;
+    }
+  };
 
   const resetFollowUpState = () => {
     followUpReqSeqRef.current += 1;
@@ -257,6 +301,29 @@ export function DialogBubble({
   const switchMode = (nextMode: BubbleMode) => {
     if (nextMode === mode) return;
     resetFollowUpState();
+    if (
+      nextMode === 'word' &&
+      selectionKind !== 'word' &&
+      selectionKind !== 'phrase' &&
+      selectionKind !== 'concept'
+    ) {
+      setSelectionKind('word');
+    } else if (
+      nextMode === 'sentence' &&
+      selectionKind !== 'sentence' &&
+      selectionKind !== 'paragraph'
+    ) {
+      setSelectionKind('sentence');
+    }
+    setMode(nextMode);
+  };
+
+  const switchSelectionKind = (nextKind: SelectionKind) => {
+    const nextMode: BubbleMode =
+      nextKind === 'sentence' || nextKind === 'paragraph' ? 'sentence' : 'word';
+    if (nextKind === selectionKind && nextMode === mode) return;
+    resetFollowUpState();
+    setSelectionKind(nextKind);
     setMode(nextMode);
   };
 
@@ -279,10 +346,22 @@ export function DialogBubble({
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      clearCitationFlash();
     };
   }, []);
 
-  const runAnalysis = (targetMode: BubbleMode) => {
+  useEffect(() => {
+    if (mode !== 'free') {
+      setArticleOutline([]);
+      return;
+    }
+    const { outlineHeadings } = collectArticleAwareExcerptManifest(document, undefined, {
+      maxItems: 0,
+    });
+    setArticleOutline(outlineHeadings);
+  }, [mode]);
+
+  const runAnalysis = (targetMode: BubbleMode, targetKind?: SelectionKind) => {
     if (!ensurePageStillCurrent()) return;
     activeStreamRef.current?.abort();
     if (copyTimerRef.current) {
@@ -309,12 +388,13 @@ export function DialogBubble({
       targetMode === 'word'
         ? {
             kind: 'WORD_LOOKUP',
-            word: snapshot.text,
+            word: snapshot.text.slice(0, MAX_WORD_CHARS),
             sentence: snapshot.sentence,
             paragraph: snapshot.paragraph,
             sourceUrl: snapshot.sourceUrl,
             sourceTitle: boundedSourceTitle,
             autoSave,
+            ...(targetKind ? { selectionKind: targetKind } : {}),
           }
         : targetMode === 'sentence'
           ? {
@@ -324,6 +404,7 @@ export function DialogBubble({
               sourceUrl: snapshot.sourceUrl,
               sourceTitle: boundedSourceTitle,
               autoSave,
+              ...(targetKind ? { selectionKind: targetKind } : {}),
             }
           : {
               kind: 'QUICK_TRANSLATE',
@@ -394,22 +475,24 @@ export function DialogBubble({
     const prev = prevModeInputRef.current;
     if (
       prev.mode !== mode ||
+      prev.selectionKind !== selectionKind ||
       prev.text !== snapshot.text ||
       prev.sentence !== snapshot.sentence
     ) {
       prevModeInputRef.current = {
         mode,
+        selectionKind,
         text: snapshot.text,
         sentence: snapshot.sentence,
       };
       resetFollowUpState();
     }
-    runAnalysis(mode);
+    runAnalysis(mode, selectionKind);
     return () => {
       activeStreamRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, snapshot.text, snapshot.sentence]);
+  }, [mode, selectionKind, snapshot.text, snapshot.sentence]);
 
   // Escape dismisses cleanly and aborts stream
   useEffect(() => {
@@ -598,10 +681,29 @@ export function DialogBubble({
     const readNavGen = () => (getNavigationGeneration ? getNavigationGeneration() : 0);
     const startGen = readNavGen();
     const expectedPageUrl = window.location.href;
-    const excerptCollection = isFreeMode ? collectViewportExcerptManifest(document) : null;
+    const rawCollection = isFreeMode
+      ? collectArticleAwareExcerptManifest(document, question)
+      : null;
+
+    // Pre-dispatch re-verification of every collected excerpt before emitting FOLLOW_UP (F-010)
+    const verifiedManifest: ArticleExcerptManifestItem[] = [];
+    const verifiedElementsByExcerptId = new Map<string, HTMLElement>();
+    if (rawCollection) {
+      for (const item of rawCollection.manifest) {
+        const el = rawCollection.elementsByExcerptId.get(item.excerptId);
+        if (el && verifyExcerptStillValid(el, item)) {
+          verifiedManifest.push(item);
+          verifiedElementsByExcerptId.set(item.excerptId, el);
+        }
+      }
+    }
 
     if (!ensurePageStillCurrent() || readNavGen() !== startGen) {
       return;
+    }
+
+    if (rawCollection) {
+      setArticleOutline(rawCollection.outlineHeadings);
     }
 
     const reqId = (followUpReqSeqRef.current += 1);
@@ -631,16 +733,18 @@ export function DialogBubble({
           }
         : {};
 
-    const manifest = excerptCollection?.manifest ?? [];
+    const outlineHeadings = rawCollection?.outlineHeadings ?? [];
     const freeModeFields = isFreeMode
       ? {
           paragraph: '',
           expectedPageUrl,
           articleNavigationGeneration: startGen,
-          ...(manifest.length > 0 ? { excerptManifest: manifest } : {}),
+          ...(verifiedManifest.length > 0 ? { excerptManifest: verifiedManifest } : {}),
+          ...(outlineHeadings.length > 0 ? { outlineHeadings } : {}),
         }
       : {
           paragraph: snapshot.paragraph,
+          ...(selectionKind && mode !== 'translate' ? { selectionKind } : {}),
         };
 
     activeStreamRef.current?.abort();
@@ -670,10 +774,10 @@ export function DialogBubble({
             {
               message: { role: 'assistant', content: payload.fullProse, createdAt: Date.now() },
               ...(payload.followUpMeta ? { meta: payload.followUpMeta } : {}),
-              ...(isFreeMode && manifest.length > 0
+              ...(isFreeMode && verifiedManifest.length > 0
                 ? {
-                    excerptManifest: manifest,
-                    elementsByExcerptId: excerptCollection?.elementsByExcerptId,
+                    excerptManifest: verifiedManifest,
+                    elementsByExcerptId: verifiedElementsByExcerptId,
                     navigationGeneration: startGen,
                   }
                 : {}),
@@ -715,6 +819,12 @@ export function DialogBubble({
         ? nextEl
         : el;
     scrollTarget.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    clearCitationFlash();
+    scrollTarget.classList.add('lr-citation-flash');
+    flashTargetRef.current = scrollTarget;
+    flashTimerRef.current = setTimeout(() => {
+      clearCitationFlash();
+    }, 1800);
   };
 
   const currentNavGen = getNavigationGeneration ? getNavigationGeneration() : 0;
@@ -741,32 +851,6 @@ export function DialogBubble({
         </span>
 
         <div className="lr-header-actions">
-          {snapshot.text && (
-            <>
-              <button
-                type="button"
-                className={`lr-chip-btn ${mode === 'word' ? 'lr-chip-btn--active' : ''}`}
-                onClick={() => switchMode('word')}
-              >
-                按生词讲解
-              </button>
-              <button
-                type="button"
-                className={`lr-chip-btn ${mode === 'sentence' ? 'lr-chip-btn--active' : ''}`}
-                onClick={() => switchMode('sentence')}
-              >
-                按长难句拆解
-              </button>
-              <button
-                type="button"
-                className={`lr-chip-btn ${mode === 'translate' ? 'lr-chip-btn--active' : ''}`}
-                onClick={() => switchMode('translate')}
-              >
-                快速翻译
-              </button>
-            </>
-          )}
-
           {canSave &&
             (isNonUndoableSaved ? (
               <button
@@ -813,11 +897,92 @@ export function DialogBubble({
         </div>
       </div>
 
+      <div className="lr-mode-switcher" aria-label="阅读与理解模式切换">
+        {snapshot.text ? (
+          <>
+            <div className="lr-mode-row">
+              <span className="lr-layer-pill">阅读</span>
+              <button
+                type="button"
+                className={`lr-chip-btn ${mode === 'translate' ? 'lr-chip-btn--active' : ''}`}
+                onClick={() => switchMode('translate')}
+              >
+                快速翻译
+              </button>
+              <span className="lr-layer-pill">理解</span>
+              <button
+                type="button"
+                className={`lr-chip-btn ${mode === 'word' ? 'lr-chip-btn--active' : ''}`}
+                onClick={() => switchMode('word')}
+              >
+                按生词讲解
+              </button>
+              <button
+                type="button"
+                className={`lr-chip-btn ${mode === 'sentence' ? 'lr-chip-btn--active' : ''}`}
+                onClick={() => switchMode('sentence')}
+              >
+                按长难句拆解
+              </button>
+              <button
+                type="button"
+                className={`lr-chip-btn ${mode === 'free' ? 'lr-chip-btn--active' : ''}`}
+                onClick={() => switchMode('free')}
+              >
+                全文提问
+              </button>
+            </div>
+            <div className="lr-kind-row" role="group" aria-label="选区粒度切换">
+              {autoDetectedKind && (
+                <span
+                  className="lr-kind-badge"
+                  title="自动识别的划词类型，点击右侧标签可一键切换分析粒度"
+                >
+                  识别：{getSelectionKindLabel(autoDetectedKind)}
+                </span>
+              )}
+              {SELECTION_KIND_META.map((item) => {
+                const isActive =
+                  (mode === 'word' || mode === 'sentence') && selectionKind === item.kind;
+                return (
+                  <button
+                    key={item.kind}
+                    type="button"
+                    className={`lr-kind-pill ${isActive ? 'lr-kind-pill--active' : ''}`}
+                    title={item.title}
+                    aria-pressed={isActive}
+                    onClick={() => switchSelectionKind(item.kind)}
+                  >
+                    {item.shortLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <div className="lr-mode-row">
+            <span className="lr-layer-pill">理解</span>
+            <span className="lr-kind-badge">全文提问</span>
+          </div>
+        )}
+      </div>
+
       <div className="lr-bubble-body">
         {snapshot.text ? (
           <div className="lr-target-quote">{snapshot.text}</div>
         ) : (
           <div className="lr-muted">当前未选中特定词句，可直接结合本页内容在下方提问。</div>
+        )}
+
+        {mode === 'free' && articleOutline.length > 0 && (
+          <details className="lr-outline-preview">
+            <summary>大纲 ({articleOutline.length} 节)</summary>
+            <ul className="lr-outline-list">
+              {articleOutline.map((heading, idx) => (
+                <li key={idx}>{heading}</li>
+              ))}
+            </ul>
+          </details>
         )}
 
         {mode === 'word' && existingWord && (
@@ -840,7 +1005,11 @@ export function DialogBubble({
                   前往模型设置
                 </button>
               ) : (
-                <button type="button" className="lr-btn" onClick={() => runAnalysis(mode)}>
+                <button
+                  type="button"
+                  className="lr-btn"
+                  onClick={() => runAnalysis(mode, selectionKind)}
+                >
                   重试
                 </button>
               )}
@@ -890,7 +1059,11 @@ export function DialogBubble({
           <div className="lr-notice lr-notice--calm">
             <div>已为你保留模型讲解正文（结构化卡片字段未能完整解析）。</div>
             <div>
-              <button type="button" className="lr-btn" onClick={() => runAnalysis(mode)}>
+              <button
+                type="button"
+                className="lr-btn"
+                onClick={() => runAnalysis(mode, selectionKind)}
+              >
                 重新生成结构卡片
               </button>
             </div>

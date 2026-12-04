@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { openBgStream, sendBgMessage } from '../../shared/messaging';
+import { sendBgMessage } from '../../shared/messaging';
 import type {
   ScanVocabularyEntry,
-  TabSentenceSaveReceipt,
-  TabWordSaveReceipt,
+  SelectionKind,
   TabWordView,
 } from '../../shared/types/messages';
 import type { ContentPublicSettings } from '../../shared/types/settings';
-import { classifySelection, normalizeLemma } from '../../shared/utils/text';
+import { classifySelectionDetailed, normalizeLemma } from '../../shared/utils/text';
+import { MAX_WORD_CHARS } from '../../shared/validation/limits';
 import { useContentCommands, type ContentCommandHandler } from '../hooks/useContentCommands';
 import { usePageNavigation } from '../hooks/usePageNavigation';
 import { usePageTranslationController } from '../hooks/usePageTranslationController';
@@ -22,11 +22,9 @@ import {
   type TranslatorCallbackProps,
 } from '../translator-port';
 import type { WordMarkClickPayload } from '../word-scanner';
-import { ArticleSummaryModal } from './ArticleSummaryModal';
-import { DialogBubble, type BubbleMode } from './DialogBubble';
+import { ContentOverlays, type ActiveDialogState } from './ContentOverlays';
+import type { BubbleMode } from './DialogBubble';
 import { FloatingDock } from './FloatingDock';
-import { SelectionTrigger } from './SelectionTrigger';
-import { WordEncounterBubble } from './WordEncounterBubble';
 
 export type { ContentCommandHandler } from '../hooks/useContentCommands';
 
@@ -40,10 +38,14 @@ export interface ContentAppProps extends TranslatorCallbackProps {
   registerMarkClickHandler: (cb: (payload: WordMarkClickPayload) => void) => void;
 }
 
+function mapSelectionKindToBubbleMode(kind: SelectionKind): BubbleMode {
+  return kind === 'sentence' || kind === 'paragraph' ? 'sentence' : 'word';
+}
+
 /**
  * Slim coordinator component that composes settings sync, SPA navigation tracking,
  * page translation control, word encounter scanning, and runtime command routing,
- * and renders the Shadow DOM content UI surfaces.
+ * and delegates overlay rendering to `ContentOverlays`.
  */
 export function ContentApp(props: ContentAppProps) {
   const {
@@ -75,11 +77,7 @@ export function ContentApp(props: ContentAppProps) {
 
   const [selectionTrigger, setSelectionTrigger] = useState<SelectionSnapshot | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
-  const [dialogState, setDialogState] = useState<{
-    snapshot: SelectionSnapshot;
-    mode: BubbleMode;
-    existingWord: TabWordView | null;
-  } | null>(null);
+  const [dialogState, setDialogState] = useState<ActiveDialogState | null>(null);
 
   const settingsCallbacksRef = useRef<PublicSettingsSyncCallbacks | undefined>(undefined);
   const settingsSync = usePublicSettingsSync({
@@ -171,19 +169,25 @@ export function ContentApp(props: ContentAppProps) {
         sourceTitle: document.title || window.location.hostname,
       };
 
+      const detectedKind: SelectionKind | undefined = effectiveSnap.text
+        ? classifySelectionDetailed(effectiveSnap.text)
+        : undefined;
       const mode: BubbleMode =
-        forcedMode ?? (effectiveSnap.text ? classifySelection(effectiveSnap.text) : 'free');
+        forcedMode ?? (detectedKind ? mapSelectionKindToBubbleMode(detectedKind) : 'free');
 
       let existingWord: TabWordView | null = null;
       if (mode === 'word' && effectiveSnap.text) {
-        try {
-          const res = await sendBgMessage<TabWordView | null>({
-            type: 'GET_WORD_FOR_TAB',
-            lemma: normalizeLemma(effectiveSnap.text),
-          });
-          existingWord = isValidTabWordView(res) ? res : null;
-        } catch {
-          existingWord = null;
+        const lemma = normalizeLemma(effectiveSnap.text).slice(0, MAX_WORD_CHARS);
+        if (lemma) {
+          try {
+            const res = await sendBgMessage<TabWordView | null>({
+              type: 'GET_WORD_FOR_TAB',
+              lemma,
+            });
+            existingWord = isValidTabWordView(res) ? res : null;
+          } catch {
+            existingWord = null;
+          }
         }
       }
 
@@ -195,12 +199,16 @@ export function ContentApp(props: ContentAppProps) {
       ) {
         return;
       }
-      setDialogState({ snapshot: effectiveSnap, mode, existingWord });
+      setDialogState({
+        snapshot: effectiveSnap,
+        mode,
+        selectionKind: detectedKind,
+        existingWord,
+      });
     },
     [nav, wordEncounter],
   );
 
-  // Listen to mouseup for optional unobtrusive selection trigger
   useEffect(() => {
     const onMouseUp = (e: MouseEvent) => {
       const target = e.target as Node | null;
@@ -263,7 +271,6 @@ export function ContentApp(props: ContentAppProps) {
   const { settings } = settingsSync;
   const showDock = settings.showFloatingDock && !settings.isDockHiddenOnCurrentDomain;
   const activeModelLabel = settings.activeModelLabel.trim() || '未配置模型';
-  const activeEncounter = wordEncounter.encounter;
 
   return (
     <div className="lr-root" data-theme={settings.theme}>
@@ -277,6 +284,7 @@ export function ContentApp(props: ContentAppProps) {
           hasCachedTranslations={translation.hasCachedTranslations}
           isCacheOnlyRestored={translation.isCacheOnlyRestored}
           uncachedRestoredCount={translation.uncachedRestoredCount}
+          unappliedRevisionCount={translation.unappliedRevisions.length}
           pageUsage={translation.pageUsage}
           usagePersistWarning={translation.usagePersistWarning}
           activeModelLabel={activeModelLabel}
@@ -288,102 +296,47 @@ export function ContentApp(props: ContentAppProps) {
           onContinueLive={translation.handleContinueLive}
           onRetranslate={() => void translation.handleRetranslate()}
           onOpenArticleSummary={() => setSummaryOpen(true)}
+          onOpenFreeAsk={() => void openDialogFromSnapshot(null, 'free')}
+          onOpenStudyTab={(hash) => void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash })}
+          onOpenUnappliedRevisions={translation.openUnappliedRevisionsModal}
           onHideOnSite={() => settingsSync.hideDockOnSite(nav.normalizedDomain)}
           onDragCommit={settingsSync.setFloatingDockTopRatio}
           onExpandChange={translation.handleDockExpandChange}
         />
       )}
 
-      {selectionTrigger && !dialogState && !activeEncounter && (
-        <SelectionTrigger
-          rect={selectionTrigger.rect}
-          onActivate={() => void openDialogFromSnapshot(selectionTrigger)}
-          onQuickTranslate={() => void openDialogFromSnapshot(selectionTrigger, 'translate')}
-        />
-      )}
-
-      {dialogState && (
-        <DialogBubble
-          snapshot={dialogState.snapshot}
-          initialMode={dialogState.mode}
-          autoSave={settings.autoSaveLookups}
-          translationStyle={settings.translationStyle}
-          highlightKeyPoints={settings.highlightKeyPoints}
-          existingWord={dialogState.existingWord}
-          onClose={() => {
-            setDialogState(null);
-            void wordEncounter.refreshWordScan(settingsSync.settingsRef.current);
-          }}
-          onOpenSettings={() => {
-            void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash: 'settings' });
-          }}
-          isPageStillCurrent={nav.isPageStillCurrent}
-          getNavigationGeneration={() => nav.pageGenerationRef.current}
-          openStream={(req, callbacks) => {
-            if (nav.syncPageUrlIfChanged()) {
-              return { abort() {} };
-            }
-            return openBgStream(req, callbacks);
-          }}
-          onUsageUpdated={translation.handleUsageUpdated}
-          onSaveWordSense={(input) =>
-            sendBgMessage<TabWordSaveReceipt>({
-              type: 'UPSERT_WORD_SENSE',
-              input,
-            })
-          }
-          onSaveSentence={(input) =>
-            sendBgMessage<TabSentenceSaveReceipt>({
-              type: 'UPSERT_SENTENCE',
-              input,
-            })
-          }
-          onUndoTabSave={async (undoToken) => {
-            await sendBgMessage({ type: 'UNDO_TAB_SAVE', undoToken });
-          }}
-        />
-      )}
-
-      {activeEncounter && (
-        <WordEncounterBubble
-          wordView={activeEncounter.wordView}
-          encounterSentence={activeEncounter.sentence}
-          wordForm={activeEncounter.wordForm}
-          anchorRect={activeEncounter.rect}
-          onSolved={wordEncounter.handleEncounterSolved}
-          onMissed={wordEncounter.handleEncounterMissed}
-          onReExplainWithAi={(wordForm, sentence) => {
-            const snap: SelectionSnapshot = {
-              text: wordForm,
-              rect: {
-                top: activeEncounter.rect.top,
-                left: activeEncounter.rect.left,
-                bottom: activeEncounter.rect.bottom,
-                right: activeEncounter.rect.right,
-                width: activeEncounter.rect.width,
-                height: activeEncounter.rect.height,
-              },
-              sentence,
-              paragraph: sentence,
-              sourceUrl: window.location.href,
-              sourceTitle: document.title || window.location.hostname,
-            };
-            void openDialogFromSnapshot(snap, 'word');
-          }}
-          onClose={wordEncounter.closeEncounter}
-        />
-      )}
-
-      {summaryOpen && (
-        <ArticleSummaryModal
-          openStream={(req, cbs) => (nav.syncPageUrlIfChanged() ? { abort() {} } : openBgStream(req, cbs))}
-          isPageStillCurrent={nav.isPageStillCurrent}
-          getNavigationGeneration={() => nav.pageGenerationRef.current}
-          onClose={() => setSummaryOpen(false)}
-          onOpenSettings={() => void sendBgMessage({ type: 'OPEN_STUDY_TAB', hash: 'settings' })}
-          onUsageUpdated={translation.handleUsageUpdated}
-        />
-      )}
+      <ContentOverlays
+        settings={settings}
+        activePageUrl={nav.activePageUrlRef.current}
+        activeModelLabel={activeModelLabel}
+        selectionTrigger={selectionTrigger}
+        dialogState={dialogState}
+        activeEncounter={wordEncounter.encounter}
+        summaryOpen={summaryOpen}
+        feedbackModal={translation.feedbackModal}
+        unappliedRevisions={translation.unappliedRevisions}
+        getLiveBlockDescriptors={translation.getLiveBlockDescriptors}
+        syncPageUrlIfChanged={nav.syncPageUrlIfChanged}
+        isPageStillCurrent={nav.isPageStillCurrent}
+        getNavigationGeneration={() => nav.pageGenerationRef.current}
+        onOpenDialogFromSnapshot={(snap, forcedMode) => {
+          void openDialogFromSnapshot(snap, forcedMode);
+        }}
+        onCloseDialog={() => {
+          setDialogState(null);
+          void wordEncounter.refreshWordScan(settingsSync.settingsRef.current);
+        }}
+        onCloseSummary={() => setSummaryOpen(false)}
+        onCloseFeedbackModal={translation.closeFeedbackModal}
+        onUsageUpdated={translation.handleUsageUpdated}
+        onEncounterSolved={wordEncounter.handleEncounterSolved}
+        onEncounterMissed={wordEncounter.handleEncounterMissed}
+        onCloseEncounter={wordEncounter.closeEncounter}
+        onSaveRevision={translation.handleSaveRevision}
+        onDeleteRevision={translation.handleDeleteRevision}
+        onRebindUnappliedRevision={translation.handleRebindUnappliedRevision}
+        onSubmitErrorReport={translation.handleSubmitErrorReport}
+      />
     </div>
   );
 }

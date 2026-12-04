@@ -185,3 +185,72 @@ export interface TranslationErrorReportRecord {
   qualityStatus?: string;
   createdAt: number;
 }
+
+export interface TranslationRevisionInput {
+  pageUrl: string;
+  style: TranslationStyle;
+  occurrenceKey: string;
+  sectionPathHash: string;
+  tagName: string;
+  sourceHash: string;
+  duplicateOccurrenceIndex: number;
+  duplicateGroupSize: number;
+  sourceRevision: number;
+  anchorContextHash: string;
+  sourceText: string;
+  originalTranslation: string;
+  revisedTranslation: string;
+  note?: string;
+}
+
+export interface TranslationErrorReportInput {
+  pageUrl: string;
+  pageTitle: string;
+  style: TranslationStyle;
+  category: TranslationErrorCategory;
+  sourceText: string;
+  translatedText: string;
+  expectedCorrection?: string;
+  model?: string;
+  providerFingerprint?: string;
+  qualityStatus?: string;
+}
+
+export interface ExportedErrorReportBundle {
+  format: 'luminaread-error-reports-v1';
+  sanitized: boolean;
+  exportedAt: number;
+  reports: TranslationErrorReportRecord[];
+}
+
+export interface BlockOccurrenceDescriptor {
+  occurrenceKey: string;
+  sectionPathHash: string;
+  tagName: string;
+  sourceHash: string;
+  duplicateOccurrenceIndex: number;
+  duplicateGroupSize: number;
+  sourceRevision: number;
+  anchorContextHash: string;
+  sourceText: string;
+}
+
+export interface BlockFeedbackTarget {
+  descriptor: BlockOccurrenceDescriptor;
+  currentTranslation: string;
+  originalTranslation: string;
+  style: TranslationStyle;
+  qualityStatus?: string;
+  existingRevision?: TranslationRevisionRecord | null;
+}
+
+export type UnappliedRevisionReason =
+  | 'duplicate_sibling_deleted'
+  | 'anchor_context_mismatch'
+  | 'source_changed'
+  | 'not_found';
+
+export interface UnappliedRevisionEntry {
+  revision: TranslationRevisionRecord;
+  reason: UnappliedRevisionReason;
+}

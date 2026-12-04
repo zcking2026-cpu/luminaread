@@ -1754,33 +1754,40 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
     });
   });
 
-  it('exposes all 5 Phase 2 translationStyle options (including professional), syncs professional, and excludes gated Phase 4 modes', async () => {
+  it('exposes all 6 Phase 4 translationStyle options (including professional and learning), syncs learning, and excludes quick_summary', async () => {
     render(<SettingsView />);
 
     const styleSelect = (await screen.findByLabelText(/默认译文风格/)) as HTMLSelectElement;
     const optionValues = Array.from(styleSelect.options).map((opt) => opt.value);
-    expect(optionValues).toEqual(['standard', 'concise', 'faithful', 'plain', 'professional']);
+    expect(optionValues).toEqual([
+      'standard',
+      'concise',
+      'faithful',
+      'plain',
+      'professional',
+      'learning',
+    ]);
     expect(optionValues).toContain('professional');
-    expect(optionValues).not.toContain('learning');
+    expect(optionValues).toContain('learning');
     expect(optionValues).not.toContain('quick_summary');
 
-    // User selects 'professional' and saves
-    fireEvent.change(styleSelect, { target: { value: 'professional' } });
-    expect(styleSelect.value).toBe('professional');
+    // User selects 'learning' and saves
+    fireEvent.change(styleSelect, { target: { value: 'learning' } });
+    expect(styleSelect.value).toBe('learning');
     fireEvent.click(screen.getByRole('button', { name: /保存全部设置/ }));
     await waitFor(() => {
       const saveCall = sendMessageMock.mock.calls.find((c) => c[0]?.type === 'SAVE_SETTINGS');
       expect(saveCall).toBeDefined();
-      expect((saveCall![0].patch as Record<string, unknown>).translationStyle).toBe('professional');
+      expect((saveCall![0].patch as Record<string, unknown>).translationStyle).toBe('learning');
     });
 
-    // External storage.onChanged syncs 'plain' and 'professional' live and ignores gated 'learning'
+    // External storage.onChanged syncs 'plain', 'professional', and 'learning' live and ignores unknown 'quick_summary'
     await act(async () => {
       for (const listener of storageListeners) {
         listener(
           {
             [PUBLIC_SETTINGS_STORAGE_KEY]: {
-              oldValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'professional' },
+              oldValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'learning' },
               newValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'plain', profileGeneration: 2 },
             },
           },
@@ -1798,7 +1805,7 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
               oldValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'plain' },
               newValue: {
                 ...DEFAULT_PUBLIC_SETTINGS,
-                translationStyle: 'professional',
+                translationStyle: 'learning',
                 profileGeneration: 3,
               },
             },
@@ -1807,17 +1814,17 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
         );
       }
     });
-    expect(styleSelect.value).toBe('professional');
+    expect(styleSelect.value).toBe('learning');
 
     await act(async () => {
       for (const listener of storageListeners) {
         listener(
           {
             [PUBLIC_SETTINGS_STORAGE_KEY]: {
-              oldValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'professional' },
+              oldValue: { ...DEFAULT_PUBLIC_SETTINGS, translationStyle: 'learning' },
               newValue: {
                 ...DEFAULT_PUBLIC_SETTINGS,
-                translationStyle: 'learning',
+                translationStyle: 'quick_summary',
                 profileGeneration: 4,
               },
             },
@@ -1826,6 +1833,6 @@ describe('SettingsView (Magpie sol6.2 + chrome.commands + Phase 1 security)', ()
         );
       }
     });
-    expect(styleSelect.value).toBe('professional');
+    expect(styleSelect.value).toBe('learning');
   });
 });

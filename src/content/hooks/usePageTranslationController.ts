@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { sendBgMessage } from '../../shared/messaging';
-import type { GlossarySnapshot } from '../../shared/types/context';
+import type {
+  BlockFeedbackTarget,
+  BlockOccurrenceDescriptor,
+  GlossarySnapshot,
+  TranslationErrorReportInput,
+  TranslationRevisionInput,
+  TranslationRevisionRecord,
+  UnappliedRevisionEntry,
+} from '../../shared/types/context';
 import type { ContentPageTranslationStateView, PageTranslationMode } from '../../shared/types/messages';
 import type {
   BilingualStyle,
   ContentPublicSettings,
+  PreferredPageTranslationMode,
   TranslationStyle,
 } from '../../shared/types/settings';
 import { createEmptyPageUsageSummary, type PageUsageSummary } from '../../shared/types/usage';
@@ -17,6 +26,11 @@ import type {
   TranslatorRestoreState,
 } from '../translator-port';
 
+export interface BlockFeedbackModalState {
+  mode: 'revision' | 'error_report';
+  target: BlockFeedbackTarget | null;
+}
+
 export interface UsePageTranslationControllerOptions {
   translator: ResolvedTranslatorPort;
   registerTranslatorCallbacks?: (cbs: TranslatorCallbacks) => () => void;
@@ -26,7 +40,7 @@ export interface UsePageTranslationControllerOptions {
   syncPageUrlIfChanged: () => boolean;
   settingsRef: MutableRefObject<ContentPublicSettings>;
   profileVersionRef: MutableRefObject<number>;
-  setPreferredTranslationModeSetting: (mode: 'bilingual' | 'chinese') => void;
+  setPreferredTranslationModeSetting: (mode: PreferredPageTranslationMode) => void;
   commitTranslationStyleRpc: (
     style: TranslationStyle,
     isPageStillCurrent: () => boolean,
@@ -49,7 +63,8 @@ function isValidPageStateSnapshot(val: unknown): val is ContentPageTranslationSt
   return (
     (candidate.mode === 'off' ||
       candidate.mode === 'bilingual' ||
-      candidate.mode === 'chinese') &&
+      candidate.mode === 'chinese' ||
+      candidate.mode === 'annotated') &&
     typeof candidate.hasLiveCache === 'boolean' &&
     typeof candidate.matchesActiveProvider === 'boolean' &&
     (candidate.liveCacheCount === undefined || typeof candidate.liveCacheCount === 'number') &&
@@ -104,6 +119,8 @@ export function usePageTranslationController({
     createEmptyPageUsageSummary(activePageUrlRef.current),
   );
   const [usagePersistWarning, setUsagePersistWarning] = useState(false);
+  const [feedbackModal, setFeedbackModal] = useState<BlockFeedbackModalState | null>(null);
+  const [unappliedRevisions, setUnappliedRevisions] = useState<UnappliedRevisionEntry[]>([]);
 
   const intentSeqRef = useRef<number>(0);
   const pendingAutoRestoreBaselineIntentRef = useRef<number | null>(null);
@@ -188,6 +205,39 @@ export function usePageTranslationController({
     [activePageUrlRef, pageGenerationRef, refreshGlossarySnapshot, translator],
   );
 
+  const refreshPageRevisions = useCallback(
+    async (
+      targetUrl: string = activePageUrlRef.current,
+      style: TranslationStyle = settingsRef.current.translationStyle,
+      expectedGen: number = pageGenerationRef.current,
+    ) => {
+      if (!targetUrl) return;
+      try {
+        const revisions = await sendBgMessage<TranslationRevisionRecord[]>({
+          type: 'LIST_PAGE_REVISIONS',
+          pageUrl: targetUrl,
+          style,
+        });
+        if (
+          !mountedRef.current ||
+          pageGenerationRef.current !== expectedGen ||
+          normalizePageUrl(window.location.href) !== targetUrl ||
+          settingsRef.current.translationStyle !== style ||
+          !Array.isArray(revisions)
+        ) {
+          return;
+        }
+        const unapplied = translator.applyPageRevisions?.(revisions);
+        if (Array.isArray(unapplied)) {
+          setUnappliedRevisions(unapplied);
+        }
+      } catch {
+        // Ignore transient background errors
+      }
+    },
+    [activePageUrlRef, mountedRef, pageGenerationRef, settingsRef, translator],
+  );
+
   const loadPageStateAndUsage = useCallback(
     async (targetUrl: string, options?: { baselineIntentVersion?: number }) => {
       const startGen = pageGenerationRef.current;
@@ -255,6 +305,7 @@ export function usePageTranslationController({
             translator.restoreCachedMode(validState.mode);
             commitTranslationMode(validState.mode);
             commitRestoreCounts(true, 0);
+            void refreshPageRevisions(targetUrl, capturedStyle, startGen);
           }
         })
         .catch(() => {
@@ -277,6 +328,7 @@ export function usePageTranslationController({
       pageGenerationRef,
       profileVersionRef,
       refreshGlossarySnapshot,
+      refreshPageRevisions,
       settingsRef,
       translator,
     ],
@@ -310,6 +362,8 @@ export function usePageTranslationController({
       commitRestoreCounts(false, 0);
       setHasCachedTranslations(false);
       setUsagePersistWarning(false);
+      setFeedbackModal(null);
+      setUnappliedRevisions([]);
       setPageUsage(createEmptyPageUsageSummary(nextUrl));
 
       void loadPageStateAndUsage(nextUrl);
@@ -350,7 +404,7 @@ export function usePageTranslationController({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Register translator restore/usage callbacks when wired from content entrypoint
+  // Register translator restore/usage/feedback callbacks when wired from content entrypoint
   useEffect(() => {
     if (!registerTranslatorCallbacks) return;
     return registerTranslatorCallbacks({
@@ -359,6 +413,15 @@ export function usePageTranslationController({
       },
       onBatchSettled: (info) => {
         handleUsageUpdated({ ...info, fromPageTranslation: true });
+      },
+      onRequestBlockRevision: (target) => {
+        setFeedbackModal({ mode: 'revision', target });
+      },
+      onRequestBlockErrorReport: (target) => {
+        setFeedbackModal({ mode: 'error_report', target });
+      },
+      onUnappliedRevisionsChange: (entries) => {
+        setUnappliedRevisions(entries);
       },
     });
   }, [commitRestoreCounts, handleUsageUpdated, registerTranslatorCallbacks]);
@@ -388,6 +451,13 @@ export function usePageTranslationController({
           offRefreshTimerRef.current = null;
         }
         setPreferredTranslationModeSetting(nextMode);
+        if (activePageUrlRef.current) {
+          void refreshPageRevisions(
+            activePageUrlRef.current,
+            settingsRef.current.translationStyle,
+            pageGenerationRef.current,
+          );
+        }
       }
 
       if (activePageUrlRef.current) {
@@ -406,8 +476,10 @@ export function usePageTranslationController({
       commitRestoreCounts,
       commitTranslationMode,
       pageGenerationRef,
+      refreshPageRevisions,
       refreshPageUsage,
       setPreferredTranslationModeSetting,
+      settingsRef,
       syncPageUrlIfChanged,
       translator,
     ],
@@ -451,6 +523,9 @@ export function usePageTranslationController({
       translator.setTranslationStyle(committedStyle, { allowLiveFromCacheOnly: true });
       if (translationModeRef.current !== 'off') {
         commitRestoreCounts(false, 0);
+        if (startUrl) {
+          void refreshPageRevisions(startUrl, committedStyle, startGen);
+        }
       }
     },
     [
@@ -458,6 +533,7 @@ export function usePageTranslationController({
       commitRestoreCounts,
       commitTranslationStyleRpc,
       pageGenerationRef,
+      refreshPageRevisions,
       syncPageUrlIfChanged,
       translator,
     ],
@@ -539,7 +615,7 @@ export function usePageTranslationController({
       return;
     }
 
-    const targetMode: 'bilingual' | 'chinese' =
+    const targetMode: PreferredPageTranslationMode =
       translationModeRef.current === 'off'
         ? settingsRef.current.preferredTranslationMode
         : translationModeRef.current;
@@ -568,6 +644,7 @@ export function usePageTranslationController({
         expectedProfileGeneration: capturedProfileGeneration,
       }).catch(() => {});
       void refreshPageUsage(targetUrl, startGen);
+      void refreshPageRevisions(targetUrl, capturedStyle, startGen);
     }
   }, [
     activePageUrlRef,
@@ -576,6 +653,7 @@ export function usePageTranslationController({
     commitTranslationMode,
     pageGenerationRef,
     profileVersionRef,
+    refreshPageRevisions,
     refreshPageUsage,
     settingsRef,
     syncPageUrlIfChanged,
@@ -618,12 +696,111 @@ export function usePageTranslationController({
   const applyPassiveTranslationStyle = useCallback(
     (style: TranslationStyle) => {
       translator.setTranslationStyle(style, { allowLiveFromCacheOnly: false });
+      if (translationModeRef.current !== 'off' && activePageUrlRef.current) {
+        void refreshPageRevisions(activePageUrlRef.current, style, pageGenerationRef.current);
+      }
     },
-    [translator],
+    [activePageUrlRef, pageGenerationRef, refreshPageRevisions, translator],
   );
 
   const clearMemoryCache = useCallback(() => {
     translator.clearMemoryCache();
+  }, [translator]);
+
+  const closeFeedbackModal = useCallback(() => {
+    setFeedbackModal(null);
+  }, []);
+
+  const openUnappliedRevisionsModal = useCallback(() => {
+    setFeedbackModal({ mode: 'revision', target: null });
+  }, []);
+
+  const handleSaveRevision = useCallback(
+    async (input: TranslationRevisionInput): Promise<TranslationRevisionRecord> => {
+      const saved = await sendBgMessage<TranslationRevisionRecord>({
+        type: 'UPSERT_TRANSLATION_REVISION',
+        input,
+      });
+      translator.applyRevisionUpdate?.(saved);
+      const nextUnapplied = translator.getUnappliedRevisions?.();
+      if (Array.isArray(nextUnapplied)) {
+        setUnappliedRevisions(nextUnapplied);
+      }
+      return saved;
+    },
+    [translator],
+  );
+
+  const handleDeleteRevision = useCallback(
+    async (revisionId: string): Promise<void> => {
+      await sendBgMessage({
+        type: 'DELETE_TRANSLATION_REVISION',
+        id: revisionId,
+      });
+      translator.removeRevisionById?.(revisionId);
+      const nextUnapplied = translator.getUnappliedRevisions?.();
+      if (Array.isArray(nextUnapplied)) {
+        setUnappliedRevisions(nextUnapplied);
+      } else {
+        setUnappliedRevisions((prev) => prev.filter((item) => item.revision.id !== revisionId));
+      }
+    },
+    [translator],
+  );
+
+  const handleRebindUnappliedRevision = useCallback(
+    async (
+      revisionId: string,
+      targetOccurrenceKey: string,
+    ): Promise<TranslationRevisionRecord | null> => {
+      const rebound = translator.rebindUnappliedRevision?.(revisionId, targetOccurrenceKey) ?? null;
+      if (!rebound) return null;
+      const persisted = await sendBgMessage<TranslationRevisionRecord>({
+        type: 'UPSERT_TRANSLATION_REVISION',
+        input: {
+          pageUrl: rebound.pageUrl || activePageUrlRef.current,
+          style: rebound.style,
+          occurrenceKey: rebound.occurrenceKey,
+          sectionPathHash: rebound.sectionPathHash,
+          tagName: rebound.tagName,
+          sourceHash: rebound.sourceHash,
+          duplicateOccurrenceIndex: rebound.duplicateOccurrenceIndex,
+          duplicateGroupSize: rebound.duplicateGroupSize,
+          sourceRevision: rebound.sourceRevision,
+          anchorContextHash: rebound.anchorContextHash,
+          sourceText: rebound.sourceText,
+          originalTranslation: rebound.originalTranslation,
+          revisedTranslation: rebound.revisedTranslation,
+          ...(rebound.note ? { note: rebound.note } : {}),
+        },
+      });
+      if (persisted.id && persisted.id !== revisionId) {
+        void sendBgMessage({ type: 'DELETE_TRANSLATION_REVISION', id: revisionId }).catch(() => {});
+      }
+      translator.applyRevisionUpdate?.(persisted);
+      const nextUnapplied = translator.getUnappliedRevisions?.();
+      if (Array.isArray(nextUnapplied)) {
+        setUnappliedRevisions(nextUnapplied);
+      } else {
+        setUnappliedRevisions((prev) => prev.filter((item) => item.revision.id !== revisionId));
+      }
+      return persisted;
+    },
+    [activePageUrlRef, translator],
+  );
+
+  const handleSubmitErrorReport = useCallback(
+    async (input: TranslationErrorReportInput): Promise<void> => {
+      await sendBgMessage({
+        type: 'CREATE_ERROR_REPORT',
+        input,
+      });
+    },
+    [],
+  );
+
+  const getLiveBlockDescriptors = useCallback((): BlockOccurrenceDescriptor[] => {
+    return translator.getLiveBlockDescriptors?.() ?? [];
   }, [translator]);
 
   return {
@@ -634,6 +811,15 @@ export function usePageTranslationController({
     hasCachedTranslations,
     pageUsage,
     usagePersistWarning,
+    feedbackModal,
+    unappliedRevisions,
+    closeFeedbackModal,
+    openUnappliedRevisionsModal,
+    handleSaveRevision,
+    handleDeleteRevision,
+    handleRebindUnappliedRevision,
+    handleSubmitErrorReport,
+    getLiveBlockDescriptors,
     handleUsageUpdated,
     resetForNavigation,
     handleProfileChanged,

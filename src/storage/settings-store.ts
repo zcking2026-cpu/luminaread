@@ -12,6 +12,7 @@ import {
   type BilingualStyle,
   type ContentPublicSettings,
   type CostBudgetConfig,
+  type PreferredPageTranslationMode,
   type ProviderConfig,
   type ProviderType,
   type PublicProviderConfig,
@@ -246,8 +247,8 @@ function sanitizeBilingualStyle(value: unknown): BilingualStyle {
   return DEFAULT_PUBLIC_SETTINGS.bilingualStyle;
 }
 
-function sanitizePreferredTranslationMode(value: unknown): 'bilingual' | 'chinese' {
-  if (value === 'chinese' || value === 'bilingual') {
+function sanitizePreferredTranslationMode(value: unknown): PreferredPageTranslationMode {
+  if (value === 'chinese' || value === 'bilingual' || value === 'annotated') {
     return value;
   }
   return DEFAULT_PUBLIC_SETTINGS.preferredTranslationMode;
@@ -1559,9 +1560,9 @@ export function saveSettings(
 }
 
 export function setPreferredTranslationMode(
-  mode: 'bilingual' | 'chinese',
+  mode: PreferredPageTranslationMode,
 ): Promise<PublicSettings> {
-  const normalized: 'bilingual' | 'chinese' = mode === 'chinese' ? 'chinese' : 'bilingual';
+  const normalized: PreferredPageTranslationMode = sanitizePreferredTranslationMode(mode);
   return runSerializedProfileOp(() =>
     applyPublicSettingsPatch(() => ({
       preferredTranslationMode: normalized,

@@ -39,6 +39,7 @@ export interface ViewportSchedulerDeps {
   readonly batchExecutor: BatchExecutor;
   readonly emitRestoreState: () => void;
   readonly onNavigationMismatch: () => void;
+  readonly onDomMutated?: () => void;
 }
 
 const OWN_UI_SELECTOR =
@@ -170,6 +171,7 @@ export class ViewportScheduler {
       state.orderedReadableBlocks = state.orderedReadableBlocks.filter(
         (el) => el.isConnected && isEligibleReadableElement(el),
       );
+      this.deps.onDomMutated?.();
     }
 
     if (restoreStateChanged && state.restoreCacheOnly) {
@@ -458,6 +460,9 @@ export class ViewportScheduler {
             streaming: false,
             isError: false,
             enableHighlights: cached.markupFormat === 'v1-hl',
+            acceptanceTier: cached.acceptanceTier,
+            qualityStatus: cached.qualityStatus,
+            conciseFallback: cached.conciseFallback,
           },
           state.mode,
         );
@@ -495,6 +500,9 @@ export class ViewportScheduler {
           streaming: false,
           isError: false,
           enableHighlights: cached.markupFormat === 'v1-hl',
+          acceptanceTier: cached.acceptanceTier,
+          qualityStatus: cached.qualityStatus,
+          conciseFallback: cached.conciseFallback,
         },
         state.mode,
       );
@@ -626,6 +634,9 @@ export class ViewportScheduler {
             streaming: false,
             isError: false,
             enableHighlights: cached.markupFormat === 'v1-hl',
+            acceptanceTier: cached.acceptanceTier,
+            qualityStatus: cached.qualityStatus,
+            conciseFallback: cached.conciseFallback,
           },
           state.mode,
         );
@@ -653,6 +664,9 @@ export class ViewportScheduler {
           streaming: false,
           isError: false,
           enableHighlights: cached.markupFormat === 'v1-hl',
+          acceptanceTier: cached.acceptanceTier,
+          qualityStatus: cached.qualityStatus,
+          conciseFallback: cached.conciseFallback,
         },
         state.mode,
       );
@@ -853,6 +867,7 @@ export class ViewportScheduler {
 
     if (hasExternalRemoval) {
       this.pruneDisconnectedBlocks();
+      this.deps.onDomMutated?.();
     }
 
     for (const sourceEl of updatedTrackedSources) {
@@ -870,6 +885,7 @@ export class ViewportScheduler {
         this.mutationHub?.syncShadowRoots(document.body);
       }
       this.observeReadableBlocks();
+      this.deps.onDomMutated?.();
     }, MUTATION_DEBOUNCE_MS);
   }
 }

@@ -372,7 +372,7 @@ export function PopupApp() {
       return;
     }
 
-    if (mode === 'bilingual' || mode === 'chinese') {
+    if (mode === 'bilingual' || mode === 'chinese' || mode === 'annotated') {
       const reqVersion = settingsVersionRef.current;
       try {
         const next = await sendBgMessage<PublicSettings>({
@@ -681,12 +681,18 @@ export function PopupApp() {
               <span>页面翻译</span>
               <span className="popup-toggle-meta">{toggleBilingualShortcut}</span>
             </div>
-            <div className="popup-segmented" role="group" aria-label="页面翻译模式">
+            <div
+              className="popup-segmented"
+              role="group"
+              aria-label="页面翻译模式"
+              style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}
+            >
               {(
                 [
                   { mode: 'off', label: '原文' },
                   { mode: 'bilingual', label: '双语' },
                   { mode: 'chinese', label: '纯中文' },
+                  { mode: 'annotated', label: '注释阅读' },
                 ] as const
               ).map((item) => {
                 const active = translationMode === item.mode;
@@ -709,7 +715,12 @@ export function PopupApp() {
 
           <div className="popup-pref-row">
             <span>译文风格</span>
-            <div className="popup-mini-seg" role="group" aria-label="译文风格">
+            <div
+              className="popup-mini-seg"
+              role="group"
+              aria-label="译文风格"
+              style={{ flexWrap: 'wrap', justifyContent: 'flex-end' }}
+            >
               {TRANSLATION_STYLE_OPTIONS.map((item) => {
                 const active = settings.translationStyle === item.value;
                 return (

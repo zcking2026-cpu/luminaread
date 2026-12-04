@@ -46,6 +46,8 @@ export const MAX_ARTICLE_SUMMARY_CHARS = 8_000;
 export const MAX_ARTICLE_SUMMARY_EXCERPTS = 32;
 export const MAX_ARTICLE_SUMMARY_OUTLINE_HEADINGS = 24;
 export const MAX_ARTICLE_SUMMARY_HEADING_CHARS = 200;
+export const MAX_FOLLOWUP_OUTLINE_HEADINGS = 24;
+export const MAX_FOLLOWUP_OUTLINE_HEADING_CHARS = 160;
 
 // Persistent user glossary & inferred snapshot bounds (F-008)
 export const MAX_GLOSSARY_ENTRIES = 2_000;

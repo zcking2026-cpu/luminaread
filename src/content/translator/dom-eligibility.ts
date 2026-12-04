@@ -818,18 +818,33 @@ export function isBlockingFormControl(el: Element): boolean {
   return false;
 }
 
+function isInsideInjectedBlock(el: Element): boolean {
+  return el.closest('.lr-bilingual-block') !== null;
+}
+
+function hasHostButtonDescendant(el: HTMLElement): boolean {
+  const buttons = el.querySelectorAll('button');
+  for (const btn of Array.from(buttons)) {
+    if (!isInsideInjectedBlock(btn)) return true;
+  }
+  return false;
+}
+
 function hasBlockingFormControlDescendant(el: HTMLElement): boolean {
   const candidates = el.querySelectorAll(CONTROL_CANDIDATE_SELECTOR);
   for (const ctrl of Array.from(candidates)) {
-    if (isBlockingFormControl(ctrl)) return true;
+    if (!isInsideInjectedBlock(ctrl) && isBlockingFormControl(ctrl)) return true;
   }
   return false;
 }
 
 export function hasOperableInlineControl(el: HTMLElement): boolean {
-  if (el.querySelector('label, summary')) return true;
+  for (const ctrl of Array.from(el.querySelectorAll('label, summary'))) {
+    if (!isInsideInjectedBlock(ctrl)) return true;
+  }
   const buttons = el.querySelectorAll('button');
   for (const btn of Array.from(buttons)) {
+    if (isInsideInjectedBlock(btn)) continue;
     // Text-bearing inline glossary buttons are part of translated prose; only empty icon-only
     // action buttons require keeping the source visible in Chinese mode.
     if (!isBlockingFormControl(btn) && (btn.textContent?.trim().length ?? 0) === 0) {
@@ -889,7 +904,7 @@ function isEligibleReadableElementInternal(
   if (hasExcludedAncestor(el)) return false;
   if (isElementHiddenInternal(el, ancestorHiddenCache)) return false;
   if (hasBlockingFormControlDescendant(el)) return false;
-  if (el.querySelector('button')) {
+  if (hasHostButtonDescendant(el)) {
     if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) return false;
   }
   if (el.querySelector(NESTED_CONTAINER_CHILDREN)) return false;
@@ -936,7 +951,7 @@ function collectReadableBlocksIn(
     if (hasExcludedAncestor(el)) continue;
     if (isElementHiddenInternal(el, ancestorHiddenCache)) continue;
     if (hasBlockingFormControlDescendant(el)) continue;
-    if (el.querySelector('button')) {
+    if (hasHostButtonDescendant(el)) {
       if (extractTextExcludingButtons(el).length < MIN_NON_BUTTON_TEXT_CHARS) continue;
     }
     if (el.querySelector(NESTED_CONTAINER_CHILDREN)) continue;

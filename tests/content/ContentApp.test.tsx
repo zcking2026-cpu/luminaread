@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { ContentApp } from '../../src/content/components/ContentApp';
 import { DEFAULT_CONTENT_PUBLIC_SETTINGS } from '../../src/content/index';
-import type { ContentPublicSettings } from '../../src/shared/types/settings';
+import type { ContentPublicSettings, PreferredPageTranslationMode } from '../../src/shared/types/settings';
 import type {
   ContentCommand,
   PageTranslationMode,
@@ -51,7 +51,7 @@ describe('ContentApp controller', () => {
         domain?: string;
         hidden?: boolean;
         ratio?: number;
-        mode?: 'bilingual' | 'chinese';
+        mode?: PreferredPageTranslationMode;
       }) => {
         if (req.type === 'GET_PUBLIC_SETTINGS') return { ok: true, data: BASE_CONTENT_SETTINGS };
         if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
@@ -313,7 +313,7 @@ describe('ContentApp controller', () => {
     const onSetTranslationMode = vi.fn((mode: PageTranslationMode) => {
       currentMode = mode;
     });
-    const onToggleBilingual = vi.fn((preferred: 'bilingual' | 'chinese' = 'bilingual') => {
+    const onToggleBilingual = vi.fn((preferred: PreferredPageTranslationMode = 'bilingual') => {
       currentMode = currentMode === 'off' ? preferred : 'off';
       return currentMode !== 'off';
     });
@@ -430,7 +430,7 @@ describe('ContentApp controller', () => {
     const onSetTranslationMode = vi.fn((mode: PageTranslationMode) => {
       currentMode = mode;
     });
-    const onToggleBilingual = vi.fn((preferred: 'bilingual' | 'chinese' = 'bilingual') => {
+    const onToggleBilingual = vi.fn((preferred: PreferredPageTranslationMode = 'bilingual') => {
       currentMode = currentMode === 'off' ? preferred : 'off';
       return currentMode !== 'off';
     });
@@ -2100,5 +2100,128 @@ describe('ContentApp controller', () => {
     expect(cmdRes).toHaveBeenCalledWith({ ok: true });
     expect(onGlossaryUpdated).toHaveBeenCalledWith(4, ['Canary']);
     expect(onApplyGlossarySnapshot).toHaveBeenCalledWith(mockSnapshot);
+  });
+
+  it('activates annotated mode, loads LIST_PAGE_REVISIONS, and opens BlockFeedbackModal from translator callbacks', async () => {
+    const sampleRevision = {
+      id: 'rev_1',
+      pageUrl: normalizePageUrl(window.location.href),
+      style: 'standard' as const,
+      occurrenceKey: 'occ_1',
+      sectionPathHash: 'sec_1',
+      tagName: 'P',
+      sourceHash: 'src_1',
+      duplicateOccurrenceIndex: 0,
+      duplicateGroupSize: 1,
+      sourceRevision: 42,
+      anchorContextHash: 'ctx_1',
+      sourceText: 'A calm paragraph for testing commands.',
+      originalTranslation: '一段用于测试的平静文字。',
+      revisedTranslation: '一段用于测试命令的平静段落。',
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    const applyPageRevisions = vi.fn().mockReturnValue([]);
+    const applyRevisionUpdate = vi.fn().mockReturnValue(true);
+    let registeredCbs: Parameters<NonNullable<Parameters<typeof ContentApp>[0]['registerTranslatorCallbacks']>>[0] | null = null;
+
+    sendMessageMock.mockImplementation(async (req: { type: string; pageUrl?: string }) => {
+      if (req.type === 'LIST_PAGE_REVISIONS') return { ok: true, data: [sampleRevision] };
+      if (req.type === 'UPSERT_TRANSLATION_REVISION') return { ok: true, data: sampleRevision };
+      if (req.type === 'CREATE_ERROR_REPORT') return { ok: true, data: { id: 'err_1' } };
+      if (req.type === 'GET_PAGE_USAGE') {
+        return { ok: true, data: createEmptyPageUsageSummary(req.pageUrl ?? '') };
+      }
+      if (req.type === 'GET_PAGE_TRANSLATION_STATE') return { ok: true, data: null };
+      if (req.type === 'GET_SCAN_VOCABULARY') return { ok: true, data: [] };
+      return { ok: true, data: BASE_CONTENT_SETTINGS };
+    });
+
+    const mockTranslator = {
+      getMode: () => 'off' as PageTranslationMode,
+      isEnabled: () => false,
+      getRestoreState: () => ({ isCacheOnlyRestored: false, uncachedCount: 0 }),
+      setMode: vi.fn(),
+      toggle: vi.fn().mockReturnValue('annotated' as PageTranslationMode),
+      setStyle: vi.fn(),
+      setTranslationStyle: vi.fn(),
+      setHighlightKeyPoints: vi.fn(),
+      restoreCachedMode: vi.fn(),
+      continueLiveTranslation: vi.fn(),
+      retranslateCurrentPage: vi.fn(),
+      clearMemoryCache: vi.fn(),
+      resetForNavigation: vi.fn(),
+      applyPageRevisions,
+      applyRevisionUpdate,
+      getLiveBlockDescriptors: () => [],
+      getUnappliedRevisions: () => [],
+    };
+
+    await act(async () => {
+      render(
+        <ContentApp
+          initialSettings={BASE_CONTENT_SETTINGS}
+          translator={mockTranslator}
+          requireTrustedDockEvents={false}
+          registerTranslatorCallbacks={(cbs) => {
+            registeredCbs = cbs;
+            return () => {
+              registeredCbs = null;
+            };
+          }}
+          onRunWordScan={vi.fn().mockReturnValue(0)}
+          onClearWordScan={vi.fn()}
+          onWordSolvedOnPage={vi.fn()}
+          registerMarkClickHandler={vi.fn()}
+        />,
+      );
+    });
+
+    await act(async () => {
+      dispatchCmd({ type: 'SET_TRANSLATION_MODE', mode: 'annotated' });
+    });
+
+    expect(mockTranslator.setMode).toHaveBeenCalledWith('annotated');
+    expect(screen.getByText('注')).toBeInTheDocument();
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'SET_PREFERRED_TRANSLATION_MODE',
+      mode: 'annotated',
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'LIST_PAGE_REVISIONS',
+      pageUrl: normalizePageUrl(window.location.href),
+      style: 'standard',
+    });
+    expect(applyPageRevisions).toHaveBeenCalledWith([sampleRevision]);
+
+    // Trigger block revision modal via translator callback
+    await act(async () => {
+      registeredCbs?.onRequestBlockRevision?.({
+        descriptor: {
+          occurrenceKey: 'occ_1',
+          sectionPathHash: 'sec_1',
+          tagName: 'P',
+          sourceHash: 'src_1',
+          duplicateOccurrenceIndex: 0,
+          duplicateGroupSize: 1,
+          sourceRevision: 42,
+          anchorContextHash: 'ctx_1',
+          sourceText: 'A calm paragraph for testing commands.',
+        },
+        currentTranslation: '一段用于测试的平静文字。',
+        originalTranslation: '一段用于测试的平静文字。',
+        style: 'standard',
+      });
+    });
+
+    expect(screen.getByRole('dialog', { name: '编辑本段译文修订' })).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存修订' }));
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'UPSERT_TRANSLATION_REVISION' }),
+    );
+    expect(applyRevisionUpdate).toHaveBeenCalledWith(sampleRevision);
   });
 });

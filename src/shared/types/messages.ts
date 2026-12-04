@@ -4,6 +4,9 @@ import type {
   GlossaryDomain,
   GlossaryScope,
   InferredTermSnapshot,
+  TranslationErrorCategory,
+  TranslationErrorReportInput,
+  TranslationRevisionInput,
   UserGlossaryEntryInput,
 } from './context';
 export type { ArticleExcerptManifestItem };
@@ -21,6 +24,7 @@ import type {
 import type {
   ApiKeyAction,
   ContentPublicSettings,
+  PreferredPageTranslationMode,
   ProviderConfig,
   PublicProviderPatch,
   PublicSettingsPatch,
@@ -35,6 +39,9 @@ import type {
   TranslationQualityStatus,
 } from './quality';
 import type { UsageLogEntry } from './usage';
+
+export type SelectionKind = 'word' | 'phrase' | 'sentence' | 'paragraph' | 'concept';
+export type StudyTabHash = 'puzzle' | 'notebook' | 'settings' | 'glossary' | 'reports';
 
 export interface ParsedWordPayload {
   lemma: string;
@@ -233,7 +240,7 @@ export type RuntimeRequest =
       bypassCache?: boolean;
       translationStyle?: TranslationStyle;
     }
-  | { type: 'OPEN_STUDY_TAB'; hash?: 'puzzle' | 'notebook' | 'settings' }
+  | { type: 'OPEN_STUDY_TAB'; hash?: StudyTabHash }
   | {
       type: 'GET_PAGE_TRANSLATION_STATE';
       pageUrl: string;
@@ -272,19 +279,31 @@ export type RuntimeRequest =
   | { type: 'SET_SHOW_FLOATING_DOCK'; show: boolean }
   | { type: 'SET_TRANSLATION_STYLE'; style: TranslationStyle }
   | { type: 'SET_HIGHLIGHT_KEY_POINTS'; enabled: boolean }
-  | { type: 'SET_PREFERRED_TRANSLATION_MODE'; mode: 'bilingual' | 'chinese' }
+  | { type: 'SET_PREFERRED_TRANSLATION_MODE'; mode: PreferredPageTranslationMode }
   | { type: 'SET_SITE_AUTO_ATTACH'; allSites?: boolean; origin?: string; enabled?: boolean }
   | { type: 'GET_PERMISSION_STATE'; targetTabId?: number }
   | { type: 'LIST_GLOSSARY_ENTRIES'; scope?: GlossaryScope; domain?: GlossaryDomain; pageUrl?: string }
   | { type: 'UPSERT_GLOSSARY_ENTRY'; input: UserGlossaryEntryInput }
   | { type: 'DELETE_GLOSSARY_ENTRY'; id: string }
-  | { type: 'GET_GLOSSARY_SNAPSHOT'; pageUrl?: string };
+  | { type: 'GET_GLOSSARY_SNAPSHOT'; pageUrl?: string }
+  | { type: 'LIST_PAGE_REVISIONS'; pageUrl: string; style?: TranslationStyle; targetTabId?: number }
+  | { type: 'UPSERT_TRANSLATION_REVISION'; input: TranslationRevisionInput }
+  | { type: 'DELETE_TRANSLATION_REVISION'; id: string }
+  | { type: 'CREATE_ERROR_REPORT'; input: TranslationErrorReportInput }
+  | {
+      type: 'LIST_ERROR_REPORTS';
+      pageUrl?: string;
+      category?: TranslationErrorCategory;
+      limit?: number;
+    }
+  | { type: 'DELETE_ERROR_REPORT'; id: string }
+  | { type: 'EXPORT_ERROR_REPORTS'; sanitized?: boolean };
 
 export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }
   | { ok: false; error: string; code?: string };
 
-export type PageTranslationMode = 'off' | 'bilingual' | 'chinese';
+export type PageTranslationMode = 'off' | 'bilingual' | 'chinese' | 'annotated';
 
 export interface ContentPageTranslationStateView {
   mode: PageTranslationMode;
@@ -336,6 +355,7 @@ export type StreamRequest =
       sourceUrl: string;
       sourceTitle: string;
       autoSave?: boolean;
+      selectionKind?: SelectionKind;
     }
   | {
       kind: 'SENTENCE_DISSECT';
@@ -344,6 +364,7 @@ export type StreamRequest =
       sourceUrl: string;
       sourceTitle: string;
       autoSave?: boolean;
+      selectionKind?: SelectionKind;
     }
   | {
       kind: 'FOLLOW_UP';
@@ -355,6 +376,8 @@ export type StreamRequest =
       expectedPageUrl?: string;
       articleNavigationGeneration?: number;
       excerptManifest?: ArticleExcerptManifestItem[];
+      outlineHeadings?: string[];
+      selectionKind?: SelectionKind;
       history: FollowUpMessage[];
       question: string;
       savedWordId?: string;
