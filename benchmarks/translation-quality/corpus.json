@@ -1,0 +1,1480 @@
+{
+  "version": "1.0.0",
+  "frozenAt": "2026-12-04",
+  "description": "Frozen 10-domain English-to-Chinese translation quality benchmark corpus, 3 concise benchmark passages, and per-class synthetic defect-injection holdout suite.",
+  "passages": [
+    {
+      "id": "general_article",
+      "category": "general_article",
+      "title": "Electrifying Urban Transit Fleets Without Overloading Neighborhood Grids",
+      "source": "By March 18, 2026, municipal transit agencies across 14 mid-sized cities had replaced 420 diesel buses with battery-electric coaches, trimming route operating expenses by 35% over a 12-month pilot. However, battery electrification alone cannot sustain rapid charging schedules unless local utilities upgrade transformer capacity at each charging depot and stagger overnight charging windows to flatten peak grid demand.",
+      "referenceStandard": "截至 2026 年 3 月 18 日，14 个中等城市的市政交通机构已用纯电动客车替换了 420 辆柴油公交车，在为期 12 个月的试点期间将线路运营支出削减了 35%。然而，[[hl]]仅靠电池电动化本身无法支撑高频率快充调度[[/hl]]，除非当地电力公司在每个充电场站（Charging Depot）升级变压器容量，并错峰安排夜间充电时段，以平抑峰值电网需求（Peak Grid Demand）。",
+      "referenceConcise": "截至 2026 年 3 月 18 日，14 市共把 420 辆柴油公交换成电动客车，12 个月试点省下 35% 运营支出。但[[hl]]光靠电池电动化无法单独支撑快充调度[[/hl]]，除非电力公司升级各充电场站变压器容量，并错峰夜间充电来压平峰值电网需求。",
+      "acceptableVariants": [
+        "截至 2026-03-18，14 座中等城市的公交管理部门已将 420 辆柴油公交替换为电动大巴，在 12 个月试点期内使线路运营成本降低了 35%。不过，单纯推进电池电动化并不能维持快速充电排班，除非当地电网企业在各个充电场站扩容变压器，并错开夜间充电时段以削减峰值电网需求。",
+        "到 2026年3月18日 为止，14 个中等规模城市的公共交通机构把 420 辆柴油公交车更换为电动客车，12 个月试点让线路运维费用下降 35％。不过，电池电动化本身不能支撑高频快充调度，除非电力供应商升级各充电站的变压器容量，并分时错峰夜间充电来缓解电网峰值需求。"
+      ],
+      "keyFacts": [
+        "By March 18, 2026, municipal transit agencies in 14 mid-sized cities replaced 420 diesel buses with battery-electric coaches.",
+        "Route operating expenses dropped by 35% during the 12-month pilot.",
+        "Battery electrification alone cannot sustain rapid charging schedules.",
+        "Local utilities must upgrade transformer capacity at each charging depot and stagger overnight charging windows to flatten peak grid demand."
+      ],
+      "mustKeepNumbersAndParams": [
+        "March 18, 2026",
+        "14",
+        "420",
+        "35%",
+        "12"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "battery-electric coaches",
+          "targetTranslation": "纯电动客车",
+          "alternatives": [
+            "电动大巴",
+            "电动客车"
+          ]
+        },
+        {
+          "sourceTerm": "charging depot",
+          "targetTranslation": "充电场站",
+          "alternatives": [
+            "充电站"
+          ]
+        },
+        {
+          "sourceTerm": "peak grid demand",
+          "targetTranslation": "峰值电网需求",
+          "alternatives": [
+            "电网峰值需求"
+          ]
+        }
+      ],
+      "negations": [
+        "cannot sustain -> 无法/不能支撑（电池电动化本身无法单独支撑快充调度）"
+      ],
+      "conditionals": [
+        "unless local utilities upgrade transformer capacity at each charging depot and stagger overnight charging windows -> 除非当地电力公司升级各充电场站变压器容量并错峰夜间充电"
+      ],
+      "logicalRelations": [
+        "contrastive: however, battery electrification alone cannot sustain rapid charging schedules",
+        "conditional: unless utilities upgrade transformers and stagger overnight charging",
+        "purpose: stagger overnight charging windows to flatten peak grid demand"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "technical_docs",
+      "category": "technical_docs",
+      "title": "Zero-Downtime Service Rollout CLI Reference (v2.4.1)",
+      "source": "Before promoting release v2.4.1 to production, run `lumina-ctl deploy --namespace=prod --strict-tls` against cluster ingress port 8443 and verify the rollout guide at https://docs.example.org/cli/v2.4/deploy. Workers must not skip preflight schema checks unless `--force-ack` is explicitly passed; if health probes fail, revert immediately with `lumina-ctl rollback --revision=3`.",
+      "referenceStandard": "在将 v2.4.1 版本发布至生产环境之前，请针对集群入口端口 8443 运行 `lumina-ctl deploy --namespace=prod --strict-tls`，并核对 https://docs.example.org/cli/v2.4/deploy 上的部署指南。[[hl]]工作节点不得跳过预检模式校验（Preflight Schema Check）[[/hl]]，除非显式传入 `--force-ack` 参数；如果健康探针（Health Probe）检查失败，请立即执行 `lumina-ctl rollback --revision=3` 回滚。",
+      "referenceConcise": "生产环境上线 v2.4.1 前，对端口 8443 跑 `lumina-ctl deploy --namespace=prod --strict-tls`，并对照 https://docs.example.org/cli/v2.4/deploy 检查步骤。[[hl]]除非显式加 `--force-ack`，否则绝不得跳过预检模式校验[[/hl]]；健康探针若失败，马上用 `lumina-ctl rollback --revision=3` 回滚。",
+      "acceptableVariants": [
+        "把 v2.4.1 推送到生产环境前，先面向集群入口端口 8443 执行 `lumina-ctl deploy --namespace=prod --strict-tls`，同时参照 https://docs.example.org/cli/v2.4/deploy 中的部署说明。除非明确附加 `--force-ack` 标志，否则工作节点不可跳过预检模式校验；一旦健康检查探针报错，需立刻运行 `lumina-ctl rollback --revision=3` 执行回退。",
+        "上线 v2.4.1 至生产集群前，请对 8443 入口端口执行 `lumina-ctl deploy --namespace=prod --strict-tls`，并参阅 https://docs.example.org/cli/v2.4/deploy 文档。工作进程禁止跳过预检格式校验，除非命令行明确带上 `--force-ack`；若健康探针检测未通过，立即运行 `lumina-ctl rollback --revision=3` 回退。"
+      ],
+      "keyFacts": [
+        "Release v2.4.1 deployment uses `lumina-ctl deploy --namespace=prod --strict-tls` on port 8443.",
+        "Operators must verify the rollout guide at https://docs.example.org/cli/v2.4/deploy.",
+        "Workers must not skip preflight schema checks unless `--force-ack` is explicitly passed.",
+        "If health probes fail, revert immediately using `lumina-ctl rollback --revision=3`."
+      ],
+      "mustKeepNumbersAndParams": [
+        "v2.4.1",
+        "`lumina-ctl deploy --namespace=prod --strict-tls`",
+        "8443",
+        "https://docs.example.org/cli/v2.4/deploy",
+        "`--force-ack`",
+        "`lumina-ctl rollback --revision=3`"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "preflight schema checks",
+          "targetTranslation": "预检模式校验",
+          "alternatives": [
+            "预检格式校验"
+          ]
+        },
+        {
+          "sourceTerm": "health probes",
+          "targetTranslation": "健康探针",
+          "alternatives": [
+            "健康检查探针"
+          ]
+        }
+      ],
+      "negations": [
+        "must not skip preflight schema checks -> 不得/不可/禁止跳过预检模式校验"
+      ],
+      "conditionals": [
+        "unless `--force-ack` is explicitly passed -> 除非显式传入 `--force-ack`",
+        "if health probes fail -> 如果健康探针检查失败，则立即回滚"
+      ],
+      "logicalRelations": [
+        "sequential: run deploy and verify guide before promoting v2.4.1",
+        "conditional_exception: skip preflight schema checks only with `--force-ack`",
+        "conditional_recovery: revert immediately with rollback if health probes fail"
+      ],
+      "allowHighFactDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    },
+    {
+      "id": "cybersecurity",
+      "category": "cybersecurity",
+      "title": "Critical Advisory CVE-2025-41203: Perimeter Firewall Hardening",
+      "source": "Advisory CVE-2025-41203 warns that unpatched gateways listening on port 443 without TLS 1.3 allow remote session hijacking from external scanners such as 198.51.100.24 targeting internal bastion 10.24.8.12. Administrators must never expose port 22 directly to untrusted networks and must not disable certificate pinning; immediately run `sudo ufw deny 22/tcp` and inspect logs because there is no evidence of lateral movement yet.",
+      "referenceStandard": "安全公告 CVE-2025-41203 发出警告：在端口 443 上监听且未启用 TLS 1.3 的未打补丁网关，可能遭到诸如 198.51.100.24 等外部扫描器发起的远程会话劫持（Session Hijacking），进而威胁内网堡垒机 10.24.8.12。管理员[[hl]]绝不能将端口 22 直接暴露给不可信网络[[/hl]]，也不得禁用证书固定（Certificate Pinning）；由于目前尚无横向移动（Lateral Movement）的证据，请立即运行 `sudo ufw deny 22/tcp` 并检查日志。",
+      "referenceConcise": "CVE-2025-41203 警告：监听端口 443 却未开 TLS 1.3 的未修补网关，易遭外部 IP 198.51.100.24 实施会话劫持并波及内网堡垒机 10.24.8.12。[[hl]]绝不可把端口 22 暴露给不可信网络[[/hl]]，也不得关闭证书固定；因暂无横向移动证据，立刻跑 `sudo ufw deny 22/tcp` 并查日志。",
+      "acceptableVariants": [
+        "漏洞公告 CVE-2025-41203 指出，在 443 端口监听且未启用 TLS 1.3 的未修复网关，会允许 198.51.100.24 等外部扫描源对内网跳板机 10.24.8.12 发起远程会话劫持。运维人员切勿直接向非信任网络开放 22 端口，且不得停用证书绑定；因为尚未发现横向移动的迹象，应马上运行 `sudo ufw deny 22/tcp` 并核查日志。",
+        "CVE-2025-41203 通告提醒：未打补丁且未开启 TLS 1.3 的 443 端口网关可能让外部地址 198.51.100.24 对内网堡垒机 10.24.8.12 进行远程会话劫持。管理员严禁把 22 端口直接暴露给不受信任的网络，也不可关闭证书固定；鉴于目前没有横向移动的证据，请立即执行 `sudo ufw deny 22/tcp` 并审计日志。"
+      ],
+      "keyFacts": [
+        "CVE-2025-41203 affects unpatched gateways on port 443 lacking TLS 1.3.",
+        "External scanner IP 198.51.100.24 can trigger remote session hijacking against internal bastion 10.24.8.12.",
+        "Administrators must never expose port 22 directly to untrusted networks and must not disable certificate pinning.",
+        "Operators must immediately run `sudo ufw deny 22/tcp` and inspect logs.",
+        "There is no evidence of lateral movement yet."
+      ],
+      "mustKeepNumbersAndParams": [
+        "CVE-2025-41203",
+        "443",
+        "TLS 1.3",
+        "198.51.100.24",
+        "10.24.8.12",
+        "22",
+        "`sudo ufw deny 22/tcp`"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "session hijacking",
+          "targetTranslation": "会话劫持",
+          "alternatives": [
+            "远程会话劫持"
+          ]
+        },
+        {
+          "sourceTerm": "certificate pinning",
+          "targetTranslation": "证书固定",
+          "alternatives": [
+            "证书绑定"
+          ]
+        },
+        {
+          "sourceTerm": "lateral movement",
+          "targetTranslation": "横向移动",
+          "alternatives": [
+            "内网横向移动"
+          ]
+        }
+      ],
+      "negations": [
+        "without TLS 1.3 -> 未启用/未开启 TLS 1.3",
+        "must never expose port 22 -> 绝不能/绝不可/切勿/严禁暴露端口 22",
+        "must not disable certificate pinning -> 不得/不可禁用证书固定",
+        "no evidence of lateral movement -> 尚无/暂无/尚未发现/没有横向移动证据"
+      ],
+      "conditionals": [],
+      "logicalRelations": [
+        "causal: run `sudo ufw deny 22/tcp` and inspect logs because there is no evidence of lateral movement yet"
+      ],
+      "allowHighFactDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    },
+    {
+      "id": "ai_ml",
+      "category": "ai_ml",
+      "title": "Stabilizing Structured LLM Outputs With Retrieval and Prompt Controls",
+      "source": "Retrieval-Augmented Generation grounds responses in verified documents before decoding begins. This method lifts exact-match accuracy to 87.4% across a 128,000-token context window, whereas zero-shot prompts rely solely on parametric memory. Adding one-shot examples stabilizes JSON keys; when paired with a temperature of 0.2, it limits stochastic drift so they consistently adhere to production schemas.",
+      "referenceStandard": "检索增强生成（Retrieval-Augmented Generation）会在解码开始前将模型回答锚定于经过核验的文档。[[hl]]这种检索增强生成方法在 128,000 词元的上下文窗口（Context Window）中将精确匹配准确率提升至 87.4%[[/hl]]，而零样本（Zero-shot）提示词则完全依赖模型参数记忆。加入单示例（One-shot）样例可稳定 JSON 字段键名；当与 0.2 的温度（Temperature）参数配合使用时，该低温度设置能够抑制随机漂移，使单示例输出始终遵循生产环境模式规范。",
+      "referenceConcise": "检索增强生成先核对可信文档再生成回答，[[hl]]在 128,000 词元上下文窗口内把精确匹配准确率提到 87.4%[[/hl]]，而零样本提示只能靠模型内部记忆。加个单示例样例能固定 JSON 键名，再把温度参数设为 0.2 抑制随机漂移，这些单示例输出就能稳定符合生产格式。",
+      "acceptableVariants": [
+        "检索增强生成在开始生成文本前先把回答依据锁定于已验证文档。这种检索增强生成方法能在 128000 词元的上下文窗口中使精确匹配准确率达到 87.4％，而零样本提示仅依靠参数记忆。补充单示例样本有助于固定 JSON 键名；当温度参数设置为 0.2 时，该设置会约束随机波动，从而让单示例响应持续满足生产规范。",
+        "检索增强生成于解码前将响应建立在可靠文档之上。该检索增强生成方法在 128,000 词元的语境窗口内实现了 87.4% 的精确匹配率，相比之下不给例子直接提问（零样本）模式只靠参数内记忆。引入给 1 个例子（单样本）示范能稳定 JSON 键名，再配合 0.2 的温度值降低采样随机性，就能让这些单样本输出稳定贴合生产格式。"
+      ],
+      "keyFacts": [
+        "Retrieval-Augmented Generation grounds responses in verified documents before decoding.",
+        "RAG achieves 87.4% exact-match accuracy across a 128,000-token context window.",
+        "Zero-shot prompts rely solely on parametric memory.",
+        "One-shot examples stabilize JSON keys.",
+        "Pairing one-shot examples with temperature 0.2 limits stochastic drift and keeps outputs adhering to production schemas."
+      ],
+      "mustKeepNumbersAndParams": [
+        "87.4%",
+        "128,000",
+        "0.2",
+        "JSON"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "Retrieval-Augmented Generation",
+          "targetTranslation": "检索增强生成",
+          "alternatives": [
+            "RAG"
+          ]
+        },
+        {
+          "sourceTerm": "context window",
+          "targetTranslation": "上下文窗口",
+          "alternatives": [
+            "语境窗口"
+          ]
+        },
+        {
+          "sourceTerm": "zero-shot",
+          "targetTranslation": "零样本",
+          "alternatives": [
+            "不给例子直接提问"
+          ]
+        },
+        {
+          "sourceTerm": "one-shot",
+          "targetTranslation": "单示例",
+          "alternatives": [
+            "单样本",
+            "给 1 个例子"
+          ]
+        },
+        {
+          "sourceTerm": "temperature",
+          "targetTranslation": "温度",
+          "alternatives": [
+            "温度参数",
+            "温度值"
+          ]
+        }
+      ],
+      "negations": [],
+      "conditionals": [
+        "when paired with a temperature of 0.2 -> 当与 0.2 的温度参数配合使用时"
+      ],
+      "logicalRelations": [
+        "contrastive: RAG lifts accuracy to 87.4%, whereas zero-shot prompts rely solely on parametric memory",
+        "causal_purpose: temperature 0.2 limits stochastic drift so outputs consistently adhere to schemas",
+        "coreference: 'This method' -> Retrieval-Augmented Generation; 'it' -> temperature 0.2; 'they' -> one-shot outputs"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "academic_paper",
+      "category": "academic_paper",
+      "title": "Longitudinal Effects of Spaced Retrieval Practice on Technical Vocabulary Retention",
+      "source": "Between January 10, 2025 and December 20, 2025, we conducted a randomized controlled trial with n = 480 undergraduate participants comparing spaced retrieval against massed rereading over 14-day intervals. Although massed rereading showed higher immediate recall, spaced retrieval yielded an 18.6% gain in delayed retention (p < 0.001, 95% CI [14.2%, 23.0%]), demonstrating that retrieval effort rather than exposure frequency drives durable memory consolidation.",
+      "referenceStandard": "在 2025 年 1 月 10 日至 2025 年 12 月 20 日期间，我们对 n = 480 名本科生受试者开展了一项随机对照试验（Randomized Controlled Trial），以 14 天为间隔比较间隔提取练习与集中重读的效果。尽管集中重读在即时回忆上得分更高，但[[hl]]间隔提取练习使延迟记忆保持率提升了 18.6%（p < 0.001，95% CI [14.2%, 23.0%]）[[/hl]]，这表明驱动持久记忆巩固（Memory Consolidation）的是提取努力而非单纯的接触频率。",
+      "referenceConcise": "2025 年 1 月 10 日至 2025 年 12 月 20 日的随机对照试验（n = 480 名本科生，间隔 14 天）显示：集中重读虽即时记住多，但[[hl]]间隔提取练习让延迟记忆保持率高出 18.6%（p < 0.001，95% CI [14.2%, 23.0%]）[[/hl]]，证明记忆巩固靠提取努力而非刷脸次数。",
+      "acceptableVariants": [
+        "2025-01-10 至 2025-12-20 期间，我们针对 n = 480 名本科生开展随机对照试验，按 14 天间隔对比间隔提取与集中重读。虽然集中重读在即时回忆中表现更好，但间隔提取使延迟保持率提高了 18.6%（p < 0.001，95% CI [14.2%, 23.0%]），证明促进长期记忆巩固的是提取努力，而非重复浏览次数。",
+        "于 2025年1月10日 到 2025年12月20日 开展的随机对照试验共纳入 n = 480 名本科生，比较每隔 14 天的间隔提取练习与集中重复阅读。虽然集中重复阅读的即时回忆较高，不过间隔提取让延迟保持率增加 18.6％（p < 0.001，95％ CI [14.2%, 23.0%]），说明持久记忆巩固取决于主动提取努力而非接触频次。"
+      ],
+      "keyFacts": [
+        "Study ran from January 10, 2025 to December 20, 2025 with n = 480 undergraduate participants.",
+        "Trial compared spaced retrieval against massed rereading over 14-day intervals.",
+        "Massed rereading showed higher immediate recall.",
+        "Spaced retrieval produced an 18.6% gain in delayed retention (p < 0.001, 95% CI [14.2%, 23.0%]).",
+        "Retrieval effort rather than exposure frequency drives durable memory consolidation."
+      ],
+      "mustKeepNumbersAndParams": [
+        "January 10, 2025",
+        "December 20, 2025",
+        "480",
+        "14",
+        "18.6%",
+        "0.001",
+        "95%",
+        "14.2%",
+        "23.0%"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "randomized controlled trial",
+          "targetTranslation": "随机对照试验",
+          "alternatives": [
+            "RCT"
+          ]
+        },
+        {
+          "sourceTerm": "spaced retrieval",
+          "targetTranslation": "间隔提取练习",
+          "alternatives": [
+            "间隔提取"
+          ]
+        },
+        {
+          "sourceTerm": "massed rereading",
+          "targetTranslation": "集中重读",
+          "alternatives": [
+            "集中重复阅读"
+          ]
+        },
+        {
+          "sourceTerm": "memory consolidation",
+          "targetTranslation": "记忆巩固",
+          "alternatives": [
+            "长期记忆巩固"
+          ]
+        }
+      ],
+      "negations": [
+        "rather than exposure frequency -> 而非单纯的接触频率/重复浏览次数"
+      ],
+      "conditionals": [],
+      "logicalRelations": [
+        "contrastive: although massed rereading showed higher immediate recall, spaced retrieval yielded an 18.6% gain",
+        "causal_inference: demonstrating that retrieval effort drives durable memory consolidation"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "news_report",
+      "category": "news_report",
+      "title": "City Approves $450,000 Water-Reclamation Grant for Industrial Corridor",
+      "source": "On 2026-08-19, the city council approved a $450,000 municipal grant to help semiconductor suppliers cut freshwater intake by 62.5% before October 1, 2027, following a 14.8% summer drop in reservoir reserves. \"We cannot allow industrial expansion to strain residential aquifers,\" Mayor Elena Vance told reporters, noting that noncompliant plants face daily penalties of $12,500.",
+      "referenceStandard": "2026 年 8 月 19 日，继夏季水库蓄水量下降 14.8% 之后，市议会批准了一项 450,000 美元的市政拨款，以帮助半导体供应商在 2027 年 10 月 1 日之前将淡水取用量削减 62.5%。[[hl]]“我们不能让工业扩张使居民含水层承受过度压力，”[[/hl]]市长埃琳娜·万斯（Elena Vance）对记者表示，并指出不合规工厂每天将面临 12,500 美元的罚款。",
+      "referenceConcise": "夏季水库蓄水降 14.8% 后，市议会 2026-08-19 批 450,000 美元市政拨款，助半导体厂 2027-10-01 前降 62.5% 淡水取用量。[[hl]]市长 Elena Vance 称“不能让工业压垮居民含水层”[[/hl]]，违规日罚 12,500 美元。",
+      "acceptableVariants": [
+        "于 2026-08-19，因夏季水库储量下滑 14.8%，市议会表决通过一笔 450000 美元的市政资助，协助半导体供应链企业在 2027-10-01 前减少 62.5% 的淡水消耗。市长 Elena Vance 向媒体表示：“我们无法允许工业扩张加剧居民含水层的负担。”她同时提醒，未达标企业每日将被处以 12500 美元罚金。",
+        "在夏季水库蓄水量下滑 14.8％ 后，市议会于 2026年8月19日 核准 450,000 美元市政补助，支持半导体供应商在 2027年10月1日 前把淡水用量降低 62.5％。市长埃琳娜·万斯对媒体说：“我们绝不能放任工业扩张透支居民地下水层。”违规厂区每天将面临 12,500 美元罚款。"
+      ],
+      "keyFacts": [
+        "On 2026-08-19, the city council approved a $450,000 municipal grant.",
+        "Reservoir reserves fell 14.8% over the summer.",
+        "Grant helps semiconductor suppliers cut freshwater intake by 62.5% before October 1, 2027.",
+        "Mayor Elena Vance stated industrial expansion cannot be allowed to strain residential aquifers.",
+        "Noncompliant plants face daily penalties of $12,500."
+      ],
+      "mustKeepNumbersAndParams": [
+        "2026-08-19",
+        "450,000",
+        "62.5%",
+        "October 1, 2027",
+        "14.8%",
+        "12,500"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "municipal grant",
+          "targetTranslation": "市政拨款",
+          "alternatives": [
+            "市政资助",
+            "市政补助"
+          ]
+        },
+        {
+          "sourceTerm": "freshwater intake",
+          "targetTranslation": "淡水取用量",
+          "alternatives": [
+            "淡水消耗",
+            "淡水用量"
+          ]
+        },
+        {
+          "sourceTerm": "aquifers",
+          "targetTranslation": "含水层",
+          "alternatives": [
+            "地下水层"
+          ]
+        }
+      ],
+      "negations": [
+        "cannot allow industrial expansion to strain residential aquifers -> 不能/无法/绝不能让工业扩张压迫居民含水层"
+      ],
+      "conditionals": [],
+      "logicalRelations": [
+        "causal: council approved the grant following a 14.8% summer drop in reservoir reserves",
+        "attribution: Mayor Elena Vance told reporters"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "legal_policy",
+      "category": "legal_policy",
+      "title": "Data Retention, Key Custody, and Breach Disclosure Policy",
+      "source": "Effective May 1, 2026, processors must retain encrypted audit logs for 90 days and transaction ledgers for 7 years. Exporting unmasked personal records to third-party sandboxes is strictly prohibited, and vendors must not store decryption keys alongside backup snapshots unless written authorization is signed by the Data Protection Officer; delayed breach notification is permitted only if law enforcement issues a formal non-disclosure order, otherwise violations incur a $25,000 administrative penalty.",
+      "referenceStandard": "自 2026 年 5 月 1 日起生效：数据处理方必须将加密审计日志保留 90 天，并将交易账本保留 7 年。[[hl]]严禁向第三方沙箱导出未脱敏的个人记录[[/hl]]，且供应商不得将解密密钥与备份快照存放在一起，除非获得数据保护官（DPO）签署的书面授权；只有在执法机构正式签发保密令（Non-disclosure Order）时才允许延迟通报数据泄露，否则违规行为将面临 25,000 美元的行政罚款。",
+      "referenceConcise": "2026-05-01 起，加密审计日志留 90 天，交易账本留 7 年。[[hl]]严禁把未脱敏个人记录导出到第三方沙箱[[/hl]]，除非有数据保护官书面授权，否则不得将解密密钥与备份快照同处存放；仅当执法部门签发保密令时才可延迟报漏，否则罚 25,000 美元。",
+      "acceptableVariants": [
+        "自 2026-05-01 起，处理方须将加密审计日志保存 90 天、交易账本保存 7 年。禁止向第三方沙箱输出未脱敏个人信息，且除非经数据保护官书面批准，供应商严禁将解密密钥与备份快照共同存储；仅当执法机关发布正式保密指令时方可延后披露泄露事件，违者将承担 25000 美元行政罚金。",
+        "自 2026年5月1日 生效，处理机构需保留加密审计记录 90 天并保留交易账簿 7 年。向第三方沙箱导出未脱敏个人数据绝对禁止；除非 DPO 签署书面授权，否则供应商不可把解密密钥和备份镜像保存在同一位置；只有在执法部门发出正式保密令的情况下才准许延迟报告泄露，否则将处 25,000 美元行政罚款。"
+      ],
+      "keyFacts": [
+        "Policy takes effect on May 1, 2026.",
+        "Processors must retain encrypted audit logs for 90 days and transaction ledgers for 7 years.",
+        "Exporting unmasked personal records to third-party sandboxes is strictly prohibited.",
+        "Vendors must not store decryption keys alongside backup snapshots unless written authorization is signed by the Data Protection Officer.",
+        "Delayed breach notification is permitted only if law enforcement issues a formal non-disclosure order; otherwise violations incur a $25,000 administrative penalty."
+      ],
+      "mustKeepNumbersAndParams": [
+        "May 1, 2026",
+        "90",
+        "7",
+        "25,000"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "audit logs",
+          "targetTranslation": "审计日志",
+          "alternatives": [
+            "审计记录"
+          ]
+        },
+        {
+          "sourceTerm": "backup snapshots",
+          "targetTranslation": "备份快照",
+          "alternatives": [
+            "备份镜像"
+          ]
+        },
+        {
+          "sourceTerm": "Data Protection Officer",
+          "targetTranslation": "数据保护官",
+          "alternatives": [
+            "DPO"
+          ]
+        },
+        {
+          "sourceTerm": "non-disclosure order",
+          "targetTranslation": "保密令",
+          "alternatives": [
+            "保密指令"
+          ]
+        }
+      ],
+      "negations": [
+        "strictly prohibited -> 严禁/禁止/绝对禁止",
+        "must not store decryption keys alongside backup snapshots -> 不得/严禁/不可同时存放解密密钥与备份快照"
+      ],
+      "conditionals": [
+        "unless written authorization is signed by the Data Protection Officer -> 除非获得数据保护官签署书面授权",
+        "only if law enforcement issues a formal non-disclosure order -> 只有在执法机构签发正式保密令时才允许"
+      ],
+      "logicalRelations": [
+        "conditional_penalty: otherwise violations incur a $25,000 administrative penalty"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "high_density_terminology",
+      "category": "high_density_terminology",
+      "title": "Consensus Durability and Backpressure in Distributed Storage Engines",
+      "source": "To prevent split-brain writes during network partitions, the storage engine enforces a monotonically increasing fencing token alongside a two-phase commit protocol. Incoming mutations are appended to a write-ahead log before acknowledgments reach clients, while every retry carries an idempotency key so duplicate replays remain harmless. Under heavy ingestion spikes, bounded queues propagate backpressure upstream instead of stalling read replicas.",
+      "referenceStandard": "为防止在网络分区（Network Partition）期间发生[[hl]]脑裂（Split-brain）写入[[/hl]]，存储引擎将单调递增的隔离令牌（Fencing Token）与两阶段提交（Two-phase Commit）协议结合实施。所有传入的变更在向客户端返回确认前都会先追加到预写日志（Write-Ahead Log），同时每次重试都会携带一个幂等键（Idempotency Key），以确保重复重放不会产生副作用。在高并发写入高峰期，有界队列会向上游传递[[hl]]背压（Backpressure）[[/hl]]，而不是拖垮只读副本（Read Replica）。",
+      "referenceConcise": "为防网络分区时出现[[hl]]脑裂写入[[/hl]]，存储引擎用单调递增的隔离令牌（Fencing Token）配合两阶段提交协议。所有写入变更都会先记入预写日志，再给客户端发确认，而且每次重试都带幂等键以免重复执行出错。遇到写入高峰时，有界队列会向上游反馈[[hl]]背压（Backpressure）[[/hl]]，避免拖垮只读副本。",
+      "acceptableVariants": [
+        "为了避免网络分区期间产生脑裂写入，存储引擎联合使用单调递增的隔离令牌与两阶段提交协议。所有写入变更在确认返回客户端前先行写入预写日志，且每次重试均附带幂等键以保障重复回放安全无害。面对写入高峰，有界队列向上游传导背压信号，从而避免阻塞只读副本。",
+        "为防止发生网络隔离时的集群脑裂写入，存储引擎采用单调递增的围栏令牌与 2PC 两阶段提交机制。变更请求先落入 WAL 预写日志再通知客户端成功，重试请求则依赖幂等性键保证重放幂等。当写入流量激增时，有界队列向上游施加反向压力，而非让读副本陷入停滞。"
+      ],
+      "keyFacts": [
+        "To prevent split-brain writes during network partitions, the storage engine enforces a monotonically increasing fencing token with a two-phase commit protocol.",
+        "Mutations are appended to a write-ahead log before client acknowledgments are sent.",
+        "Every retry carries an idempotency key so duplicate replays remain harmless.",
+        "During ingestion spikes, bounded queues propagate backpressure upstream instead of stalling read replicas."
+      ],
+      "mustKeepNumbersAndParams": [
+        "two-phase commit"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "split-brain",
+          "targetTranslation": "脑裂",
+          "alternatives": [
+            "集群脑裂"
+          ]
+        },
+        {
+          "sourceTerm": "network partitions",
+          "targetTranslation": "网络分区",
+          "alternatives": [
+            "网络隔离"
+          ]
+        },
+        {
+          "sourceTerm": "fencing token",
+          "targetTranslation": "隔离令牌",
+          "alternatives": [
+            "围栏令牌"
+          ]
+        },
+        {
+          "sourceTerm": "two-phase commit",
+          "targetTranslation": "两阶段提交",
+          "alternatives": [
+            "2PC"
+          ]
+        },
+        {
+          "sourceTerm": "write-ahead log",
+          "targetTranslation": "预写日志",
+          "alternatives": [
+            "WAL"
+          ]
+        },
+        {
+          "sourceTerm": "idempotency key",
+          "targetTranslation": "幂等键",
+          "alternatives": [
+            "幂等性键"
+          ]
+        },
+        {
+          "sourceTerm": "backpressure",
+          "targetTranslation": "背压",
+          "alternatives": [
+            "反向压力"
+          ]
+        },
+        {
+          "sourceTerm": "read replicas",
+          "targetTranslation": "只读副本",
+          "alternatives": [
+            "读副本"
+          ]
+        }
+      ],
+      "negations": [
+        "instead of stalling read replicas -> 而不是/而非/避免拖垮只读副本"
+      ],
+      "conditionals": [],
+      "logicalRelations": [
+        "purpose: prevent split-brain writes during network partitions",
+        "sequential: append mutations to write-ahead log before acknowledgments reach clients",
+        "causal: carry idempotency key so duplicate replays remain harmless"
+      ],
+      "allowHighFactDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    },
+    {
+      "id": "complex_conditionals_negations",
+      "category": "complex_conditionals_negations",
+      "title": "HSM Key Rotation and Quorum Failover Guardrails",
+      "source": "A standby HSM node cannot assume primary custody unless quorum verification succeeds and its fencing epoch is strictly newer than the previous lease. Automatic key rotation must never execute without offline escrow confirmation, except when an emergency revocation request carries dual hardware signatures. Furthermore, automated failover is permitted only when packet loss exceeds 5% for 60 consecutive seconds and local NVMe storage is not degraded.",
+      "referenceStandard": "备用硬件安全模块（HSM）节点[[hl]]不能接管主节点密钥托管权限[[/hl]]，除非仲裁验证（Quorum Verification）成功且其隔离纪元（Fencing Epoch）严格新于上一个租约周期。自动密钥轮换在未获得离线托管（Offline Escrow）确认的情况下绝不得执行，但紧急吊销请求附带双硬件签名的情况除外。此外，[[hl]]仅当网络丢包率连续 60 秒超过 5% 且本地 NVMe 存储状态未出现降级时[[/hl]]，系统才允许执行自动故障切换（Failover）。",
+      "referenceConcise": "备用硬件安全模块（HSM）节点[[hl]]无法接管主托管权[[/hl]]，除非仲裁验证通过且隔离纪元比旧租约更新。没有离线托管确认时绝不得自动轮换密钥，仅携带双硬件签名的紧急吊销例外。[[hl]]连续 60 秒丢包超 5% 且本地 NVMe 未降级时[[/hl]]，才允许自动故障切换。",
+      "acceptableVariants": [
+        "除非仲裁校验通过且围栏纪元严格高于上一租约，否则备用 HSM 节点无法接管主托管权。未取得离线密钥托管确认时禁止自动执行密钥轮换，除紧急吊销请求带有双硬件签名的例外情形外均不可放行。另外，只有在连续 60 秒内丢包率高于 5％ 且本地 NVMe 存储未降级的情况下，方可执行自动故障切换。",
+        "备用 HSM 节点不可接管主节点托管权限，除非完成法定人数验证并具备比旧租约更新的隔离纪元。没有离线托管确认绝不可执行自动密钥轮换，但携带双硬件签名的紧急吊销请求除外。并且，自动切换仅在连续 60 秒丢包超过 5% 且本地 NVMe 未处于降级状态时才被允许。"
+      ],
+      "keyFacts": [
+        "Standby HSM node cannot assume primary custody unless quorum verification succeeds and fencing epoch is strictly newer than previous lease.",
+        "Automatic key rotation must never execute without offline escrow confirmation, except when an emergency revocation carries dual hardware signatures.",
+        "Automated failover is permitted only when packet loss exceeds 5% for 60 consecutive seconds and local NVMe storage is not degraded."
+      ],
+      "mustKeepNumbersAndParams": [
+        "HSM",
+        "5%",
+        "60",
+        "NVMe"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "quorum verification",
+          "targetTranslation": "仲裁验证",
+          "alternatives": [
+            "仲裁校验",
+            "法定人数验证"
+          ]
+        },
+        {
+          "sourceTerm": "fencing epoch",
+          "targetTranslation": "隔离纪元",
+          "alternatives": [
+            "围栏纪元"
+          ]
+        },
+        {
+          "sourceTerm": "offline escrow",
+          "targetTranslation": "离线托管",
+          "alternatives": [
+            "离线密钥托管"
+          ]
+        },
+        {
+          "sourceTerm": "failover",
+          "targetTranslation": "故障切换",
+          "alternatives": [
+            "自动切换"
+          ]
+        }
+      ],
+      "negations": [
+        "cannot assume primary custody -> 不能/无法/不可接管主托管权",
+        "must never execute without offline escrow confirmation -> 未获得离线托管确认绝不得/禁止/绝不可执行",
+        "local NVMe storage is not degraded -> 本地 NVMe 存储未降级"
+      ],
+      "conditionals": [
+        "unless quorum verification succeeds and its fencing epoch is strictly newer -> 除非仲裁验证通过且隔离纪元严格更新",
+        "except when an emergency revocation request carries dual hardware signatures -> 仅双硬件签名的紧急吊销例外",
+        "only when packet loss exceeds 5% for 60 consecutive seconds and local NVMe storage is not degraded -> 仅当连续 60 秒丢包超过 5% 且本地 NVMe 未降级时"
+      ],
+      "logicalRelations": [
+        "compound_conditional_gate: three distinct multi-clause gating rules with exceptions and negations"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "long_paragraph_complex_lists",
+      "category": "long_paragraph_complex_lists",
+      "title": "PostgreSQL 16.4 Zero-Downtime Replication and TLS Cutover Checklist",
+      "source": "Follow this four-step cutover sequence when migrating primary node 10.80.14.20 to PostgreSQL 16.4 with TLS 1.3 and gateway release v3.1.0 without dropping live read traffic:\n1. Pre-warm standby replica 10.80.14.21 on port 5432 and run `pg_basebackup --verify-checksums` with a 30s connection timeout.\n2. Configure connection pooler PgBouncer on port 6432 using `--max-lag=100ms` so queries do not route to stale nodes.\n3. Verify Prometheus exporter metrics on port 9187 for 15 minutes and confirm replication lag stays under 500ms.\n4. Switch client traffic to TLS 1.3 and retire legacy node 10.80.14.19 only after zero failed health checks appear.",
+      "referenceStandard": "在将主节点 10.80.14.20 迁移至 PostgreSQL 16.4（启用 TLS 1.3 与网关版本 v3.1.0）且不中断实时读流量的过程中，请严格遵循以下四步切换流程：\n1. 在端口 5432 上预热备用副本 10.80.14.21，并设置 30s 连接超时来运行 `pg_basebackup --verify-checksums`。\n2. 在端口 6432 上通过 `--max-lag=100ms` 配置连接池 PgBouncer，以确保查询不会路由到过期节点。\n3. 持续观察端口 9187 上的 Prometheus 导出器指标 15 分钟，确认复制延迟保持在 500ms 以下。\n4. 仅在出现零次失败健康检查之后，将客户端流量切换至 TLS 1.3 并下线旧节点 10.80.14.19。",
+      "referenceConcise": "将主节点 10.80.14.20 迁至 PostgreSQL 16.4（配 TLS 1.3 与 v3.1.0 网关）且不停读流量，按 4 步切换：\n1. 端口 5432 预热备库 10.80.14.21，设 30s 超时跑 `pg_basebackup --verify-checksums`。\n2. 端口 6432 用 `--max-lag=100ms` 配好连接池 PgBouncer，防查询路由到过期节点。\n3. 检查端口 9187 Prometheus 指标 15 分钟，确保复制延迟低于 500ms。\n4. 确认健康检查零失败后，再切流量到 TLS 1.3 并下线旧节点 10.80.14.19。",
+      "acceptableVariants": [
+        "在不丢失实时只读流量的前提下将主节点 10.80.14.20 升级至 PostgreSQL 16.4、TLS 1.3 与网关 v3.1.0 时，请按以下四步操作：\n1. 在 5432 端口预热备用副本 10.80.14.21，以 30s 连接超时执行 `pg_basebackup --verify-checksums`。\n2. 于 6432 端口配置连接池 PgBouncer 并带 `--max-lag=100ms`，防止请求落入陈旧节点。\n3. 监测 9187 端口 Prometheus 指标 15 分钟，核实复制滞后不超过 500ms。\n4. 只有在健康检查失败次数为零后，才将客户端切换至 TLS 1.3 并退役老节点 10.80.14.19。",
+        "把主库 10.80.14.20 升级成 PostgreSQL 16.4（TLS 1.3 与 v3.1.0 网关）且不断开在线读请求时，依次执行下面四个步骤：\n1. 针对 5432 端口预热备节点 10.80.14.21，按 30s 超时运行 `pg_basebackup --verify-checksums`。\n2. 在 6432 端口上以 `--max-lag=100ms` 参数启用 PgBouncer 连接池，避免查询发往落后节点。\n3. 核查 9187 端口 Prometheus exporter 监控数据 15 分钟，确认主从延迟低于 500ms。\n4. 健康检查保持零失败之后，再把客户端切入 TLS 1.3 并停用旧节点 10.80.14.19。"
+      ],
+      "keyFacts": [
+        "Migrate primary node 10.80.14.20 to PostgreSQL 16.4 with TLS 1.3 and gateway v3.1.0 without dropping live read traffic.",
+        "Step 1: pre-warm standby replica 10.80.14.21 on port 5432 and run `pg_basebackup --verify-checksums` with 30s connection timeout.",
+        "Step 2: configure PgBouncer on port 6432 with `--max-lag=100ms` so queries do not route to stale nodes.",
+        "Step 3: verify Prometheus exporter metrics on port 9187 for 15 minutes and confirm replication lag stays under 500ms.",
+        "Step 4: switch client traffic to TLS 1.3 and retire legacy node 10.80.14.19 only after zero failed health checks."
+      ],
+      "mustKeepNumbersAndParams": [
+        "10.80.14.20",
+        "PostgreSQL 16.4",
+        "TLS 1.3",
+        "v3.1.0",
+        "10.80.14.21",
+        "5432",
+        "`pg_basebackup --verify-checksums`",
+        "30s",
+        "6432",
+        "`--max-lag=100ms`",
+        "9187",
+        "15",
+        "500ms",
+        "10.80.14.19"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "connection pooler",
+          "targetTranslation": "连接池",
+          "alternatives": [
+            "连接池组件"
+          ]
+        },
+        {
+          "sourceTerm": "replication lag",
+          "targetTranslation": "复制延迟",
+          "alternatives": [
+            "复制滞后",
+            "主从延迟"
+          ]
+        }
+      ],
+      "negations": [
+        "without dropping live read traffic -> 不中断/不丢失/不断开实时读流量",
+        "do not route to stale nodes -> 不会路由到/防止落入/避免发往过期节点",
+        "zero failed health checks -> 零次失败/零失败"
+      ],
+      "conditionals": [
+        "only after zero failed health checks appear -> 仅在健康检查零失败之后"
+      ],
+      "logicalRelations": [
+        "sequential: four-step numbered operational sequence (1 -> 2 -> 3 -> 4)"
+      ],
+      "allowHighFactDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    },
+    {
+      "id": "technical_docs_idiom_non_negation",
+      "category": "technical_docs",
+      "title": "Edge Proxy Caching and Signature Verification Pipeline",
+      "source": "Not only does the edge proxy cache immutable static assets for 24 hours, but it also validates JSON Web Token (JWT) signatures on port 443 before forwarding traffic to upstream microservices. Moreover, regional POP nodes compress payloads over 1,024 bytes using Brotli so latency stays predictable during traffic bursts.",
+      "referenceStandard": "该边缘代理（Edge Proxy）[[hl]]不仅将不可变静态资源缓存 24 小时[[/hl]]，而且在将流量转发至上游微服务之前，还会在端口 443 上校验 JSON Web Token（JWT）签名。此外，区域接入点（POP）节点会使用 Brotli 算法压缩超过 1,024 字节的载荷，[[hl]]从而在流量突发期间保持延迟可预测[[/hl]]。",
+      "referenceConcise": "边缘代理[[hl]]不仅缓存不可变静态资源 24 小时[[/hl]]，还在端口 443 验完 JWT 签名才转发上游微服务。区域 POP 节点会用 Brotli 压缩超 1,024 字节载荷，[[hl]]以稳住突发高峰延迟[[/hl]]。",
+      "acceptableVariants": [
+        "边缘代理不但能把不可变静态资产缓存 24 小时，还会在把请求转给上游微服务前于 443 端口验证 JWT 签名。同时，区域 POP 节点对大于 1024 字节的载荷启用 Brotli 压缩，确保流量激增时延迟稳定可控。",
+        "边缘代理不仅会对不可变静态资源做 24 小时缓存，而且会在转发给上游微服务之前在端口 443 核验 JSON Web Token（JWT）签名；此外，区域接入点（POP）节点通过 Brotli 压缩超过 1,024 字节的负载以维持突发流量下的可预测延迟。"
+      ],
+      "keyFacts": [
+        "Edge proxy caches immutable static assets for 24 hours.",
+        "Edge proxy validates JWT signatures on port 443 before forwarding traffic to upstream microservices.",
+        "Regional POP nodes compress payloads larger than 1,024 bytes using Brotli.",
+        "Compression keeps latency predictable during traffic bursts."
+      ],
+      "mustKeepNumbersAndParams": [
+        "24",
+        "JWT",
+        "443",
+        "1,024",
+        "Brotli"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "edge proxy",
+          "targetTranslation": "边缘代理",
+          "alternatives": [
+            "边缘代理服务"
+          ]
+        },
+        {
+          "sourceTerm": "upstream microservices",
+          "targetTranslation": "上游微服务",
+          "alternatives": [
+            "上游微服务群"
+          ]
+        }
+      ],
+      "negations": [],
+      "conditionals": [],
+      "logicalRelations": [
+        "correlative_non_negation: 'not only ... but also' -> 不仅/不但……而且/还…… (must NOT trigger false negation alert)",
+        "sequential: validate JWT signatures before forwarding traffic",
+        "purpose: compress payloads over 1,024 bytes so latency stays predictable"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "cybersecurity_ipv6_urls",
+      "category": "cybersecurity",
+      "title": "IPv6 Tunnel Hardening and Certificate Revocation Deadline",
+      "source": "Between November 14, 2026 and December 3, 2026, administrators must block unauthenticated IPv6 tunnel packets originating from 2001:db8:85a3::8a2e:370:7334 on port 8443 and must not permit fallback to deprecated endpoints. All gateways must fetch updated revocation lists from https://crl.example.net/v2/revoked.crl and follow mitigation steps at https://security.example.net/advisories/2026-09.",
+      "referenceStandard": "在 2026 年 11 月 14 日至 2026 年 12 月 3 日期间，管理员必须在端口 8443 上拦截来自 2001:db8:85a3::8a2e:370:7334 的未认证 IPv6 隧道数据包，且[[hl]]不得允许回退至已弃用端点[[/hl]]。所有网关都必须从 https://crl.example.net/v2/revoked.crl 获取更新后的证书吊销列表（CRL），并遵循 https://security.example.net/advisories/2026-09 提供的缓解步骤。",
+      "referenceConcise": "2026 年 11 月 14 日至 2026 年 12 月 3 日，端口 8443 须拦截 2001:db8:85a3::8a2e:370:7334 的未认证 IPv6 隧道包，[[hl]]不得回退旧端点[[/hl]]。网关均须从 https://crl.example.net/v2/revoked.crl 拉取吊销列表，并按 https://security.example.net/advisories/2026-09 处置。",
+      "acceptableVariants": [
+        "2026-11-14 至 2026-12-03 期间，运维人员须在 8443 端口阻断源地址 2001:db8:85a3::8a2e:370:7334 发出的未经身份验证的 IPv6 隧道报文，严禁允许降级回退到已废弃端点。所有网关应从 https://crl.example.net/v2/revoked.crl 拉取最新证书吊销名单，并按 https://security.example.net/advisories/2026-09 执行缓解措施。",
+        "于 2026年11月14日 到 2026年12月3日，管理员应在端口 8443 封堵出自 2001:db8:85a3::8a2e:370:7334 的未认证 IPv6 隧道包，且禁止允许回落至过期端点。每台网关都须从 https://crl.example.net/v2/revoked.crl 下载更新后的吊销列表，并按 https://security.example.net/advisories/2026-09 说明实施加固。"
+      ],
+      "keyFacts": [
+        "Window spans November 14, 2026 through December 3, 2026.",
+        "Block unauthenticated IPv6 tunnel packets from 2001:db8:85a3::8a2e:370:7334 on port 8443.",
+        "Do not permit fallback to deprecated endpoints.",
+        "Gateways must fetch revocation lists from https://crl.example.net/v2/revoked.crl.",
+        "Follow mitigation steps at https://security.example.net/advisories/2026-09."
+      ],
+      "mustKeepNumbersAndParams": [
+        "November 14, 2026",
+        "December 3, 2026",
+        "IPv6",
+        "2001:db8:85a3::8a2e:370:7334",
+        "8443",
+        "https://crl.example.net/v2/revoked.crl",
+        "https://security.example.net/advisories/2026-09"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "revocation lists",
+          "targetTranslation": "吊销列表",
+          "alternatives": [
+            "证书吊销列表",
+            "证书吊销名单"
+          ]
+        },
+        {
+          "sourceTerm": "deprecated endpoints",
+          "targetTranslation": "已弃用端点",
+          "alternatives": [
+            "旧端点",
+            "已废弃端点",
+            "过期端点"
+          ]
+        }
+      ],
+      "negations": [
+        "must not permit fallback -> 不得/严禁/禁止允许回退"
+      ],
+      "conditionals": [],
+      "logicalRelations": [
+        "temporal_window: enforcement active between November 14, 2026 and December 3, 2026"
+      ],
+      "allowHighFactDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    }
+  ],
+  "conciseBenchmarkPassages": [
+    {
+      "id": "concise_tls_handshake",
+      "category": "cybersecurity",
+      "title": "HTTPS TLS Handshake and Forward Secrecy",
+      "source": "When a web browser connects to a server over HTTPS, the two endpoints first perform a TLS handshake before any application data is transmitted. During this exchange, the client verifies the server's X.509 digital certificate against trusted certificate authorities to prevent man-in-the-middle impersonation, and both sides negotiate a cipher suite and derive ephemeral session keys via ECDHE so that past traffic remains protected by forward secrecy even if the server's long-term private key is later compromised.",
+      "referenceStandard": "当网页浏览器通过 HTTPS 连接到服务器时，通信双方在传输任何应用数据之前，会先执行一次 [[hl]]TLS 握手[[/hl]]。在此交互过程中，客户端会根据受信任的证书颁发机构（CA）验证服务器的 X.509 数字证书，以防止中间人（Man-in-the-Middle）冒充；同时，双方会协商确定密码套件（Cipher Suite），并通过 ECDHE 算法派生临时会话密钥（Ephemeral Session Keys），从而使历史通信流量受到[[hl]]前向保密（Forward Secrecy）[[/hl]]保护，即便服务器的长期私钥日后遭到泄露也不会被破解。",
+      "referenceConcise": "当浏览器连 HTTPS 服务器时，传应用数据前双方先做 [[hl]]TLS 握手[[/hl]]：客户端对照受信任证书机构（CA）核验服务器 X.509 数字证书以防中间人冒充，双方协商密码套件并用 ECDHE 派生临时会话密钥；靠[[hl]]前向保密[[/hl]]，就算服务器长期私钥日后泄露，历史流量也依然安全。",
+      "acceptableVariants": [
+        "网页浏览器经由 HTTPS 访问服务器时，两端会在发送任何应用数据之前先完成 TLS 握手。交互期间，客户端依托受信任证书颁发机构核验服务器的 X.509 数字证书以防中间人假冒，随后双方敲定加密套件并通过 ECDHE 协商产生短暂会话密钥，借由完全前向保密让过往流量在服务器长期私钥将来泄露时仍受保护。",
+        "浏览器通过 HTTPS 接入服务器后，先执行 TLS 握手再传输应用数据：客户端对照可信 CA 校验服务器 X.509 证书以防范 MITM 冒充，双方协商密码套件并用 ECDHE 派生临时会话密钥，即使服务器长期私钥日后泄漏，过去流量也受前向保密保护。"
+      ],
+      "keyFacts": [
+        "TLS handshake happens before any application data is transmitted over HTTPS.",
+        "Client verifies the server's X.509 digital certificate against trusted certificate authorities to prevent man-in-the-middle impersonation.",
+        "Both endpoints negotiate a cipher suite and derive ephemeral session keys via ECDHE.",
+        "Forward secrecy protects past traffic even if the server's long-term private key is later compromised."
+      ],
+      "mustKeepNumbersAndParams": [
+        "HTTPS",
+        "TLS",
+        "X.509",
+        "ECDHE"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "TLS handshake",
+          "targetTranslation": "TLS 握手",
+          "alternatives": [
+            "传输层安全握手"
+          ]
+        },
+        {
+          "sourceTerm": "man-in-the-middle",
+          "targetTranslation": "中间人",
+          "alternatives": [
+            "MITM"
+          ]
+        },
+        {
+          "sourceTerm": "cipher suite",
+          "targetTranslation": "密码套件",
+          "alternatives": [
+            "加密套件"
+          ]
+        },
+        {
+          "sourceTerm": "ephemeral session keys",
+          "targetTranslation": "临时会话密钥",
+          "alternatives": [
+            "短暂会话密钥"
+          ]
+        },
+        {
+          "sourceTerm": "forward secrecy",
+          "targetTranslation": "前向保密",
+          "alternatives": [
+            "完全前向保密"
+          ]
+        }
+      ],
+      "negations": [],
+      "conditionals": [
+        "even if the server's long-term private key is later compromised -> 就算/即使服务器的长期私钥日后泄露"
+      ],
+      "logicalRelations": [
+        "sequential: perform TLS handshake before any application data is transmitted",
+        "purpose: verify X.509 certificate to prevent man-in-the-middle impersonation",
+        "causal_concessive: derive ephemeral keys via ECDHE so past traffic remains protected even if long-term private key leaks"
+      ],
+      "allowHighFactDensityException": false,
+      "maxConciseCompressionRatio": 0.7
+    },
+    {
+      "id": "concise_thm_firewall_log",
+      "category": "cybersecurity",
+      "title": "TryHackMe Firewall Log Analysis (UFW Block)",
+      "source": "Firewall log received. Analysing:\n- The log shows an inbound connection attempt to port 22 (SSH) on your internal device (10.0.0.5) from an external IP (185.220.101.47).\n- The connection was blocked by UFW (Uncomplicated Firewall), as indicated by \"[UFW BLOCK]\".\n- Source IP 185.220.101.47 is known to be associated with Tor exit nodes, which are sometimes used to mask malicious activity.\n- The target port 22 is commonly targeted by attackers attempting brute-force SSH attacks or reconnaissance.\nFlagged as suspicious due to the use of a Tor exit node and targeting of SSH. No evidence of a successful breach in this log, but it's a clear attempted intrusion.",
+      "referenceStandard": "已收到防火墙日志，正在分析：\n- 日志显示有一条从外部 IP（185.220.101.47）发起、试图连接到您内网设备（10.0.0.5）端口 22（SSH）的入站连接尝试。\n- 该连接已被 UFW（Uncomplicated Firewall，简单防火墙）拦截，日志中的 \"[UFW BLOCK]\" 标记证实了这一点。\n- 已知源 IP 185.220.101.47 与 Tor 出口节点（Tor Exit Node）有关联，此类节点有时被用于掩盖恶意活动。\n- 目标端口 22 经常成为攻击者尝试暴力破解（Brute-force）SSH 或进行侦察扫描的目标。\n由于涉及使用 Tor 出口节点并针对 SSH 端口发起探测，该事件已被标记为可疑。此日志中[[hl]]尚无成功入侵的证据[[/hl]]，但这显然是一次[[hl]]明确的入侵企图[[/hl]]。",
+      "referenceConcise": "已收防火墙日志，分析如下：\n- 外部 IP 185.220.101.47 试图连内网设备 10.0.0.5 端口 22（SSH）。\n- 该连接已被 UFW 拦下，对应标记为 \"[UFW BLOCK]\"。\n- 源 IP 185.220.101.47 关联 Tor 出口节点，常用来掩护恶意行为。\n- 端口 22 常遭 SSH 暴力破解或侦察扫描。\n因使用 Tor 出口节点且针对 SSH，已标为可疑。日志里[[hl]]没有成功入侵的证据[[/hl]]，但属于[[hl]]明确的入侵企图[[/hl]]。",
+      "acceptableVariants": [
+        "收到防火墙日志，解析结果如下：\n- 日志记录了外部 IP（185.220.101.47）向内网主机（10.0.0.5）的 22 端口（SSH）发起入站连接请求。\n- 日志中的 \"[UFW BLOCK]\" 表明该连接已被简单防火墙 UFW 阻断。\n- 源地址 185.220.101.47 已知属于 Tor 出口节点，攻击者有时借此隐藏恶意操作。\n- 22 端口常被攻击者用于实施 SSH 暴力破解或前期侦察。\n因涉及 Tor 出口节点且瞄准 SSH 服务，事件被列为可疑。虽未见成功入侵证据，但已是清晰的入侵尝试。",
+        "正在分析接收到的防火墙日志：\n- 外部 IP 185.220.101.47 尝试入站访问内网设备 10.0.0.5 的 SSH 端口 22。\n- 由 \"[UFW BLOCK]\" 可见，UFW 已将该次连接拦截。\n- 185.220.101.47 已知与 Tor 出口节点相关，常被用来遮掩恶意活动。\n- 目标端口 22 频繁遭遇 SSH 暴力破解攻击或侦察探测。\n由于动用 Tor 出口节点并针对 SSH，已标记可疑；日志内无成功攻破迹象，但显然构成入侵企图。"
+      ],
+      "keyFacts": [
+        "Inbound connection attempt targeted port 22 (SSH) on internal device 10.0.0.5 from external IP 185.220.101.47.",
+        "Connection was blocked by UFW as indicated by \"[UFW BLOCK]\".",
+        "Source IP 185.220.101.47 is associated with Tor exit nodes used to mask malicious activity.",
+        "Port 22 is commonly targeted for brute-force SSH attacks or reconnaissance.",
+        "Event is flagged as suspicious due to Tor exit node usage and targeting SSH.",
+        "No evidence of a successful breach in the log, but it is a clear attempted intrusion.",
+        "All 4 bullet items must be preserved."
+      ],
+      "mustKeepNumbersAndParams": [
+        "22",
+        "SSH",
+        "10.0.0.5",
+        "185.220.101.47",
+        "UFW",
+        "[UFW BLOCK]",
+        "Tor"
+      ],
+      "terminology": [
+        {
+          "sourceTerm": "Tor exit nodes",
+          "targetTranslation": "Tor 出口节点",
+          "alternatives": [
+            "Tor 出口节点"
+          ]
+        },
+        {
+          "sourceTerm": "brute-force",
+          "targetTranslation": "暴力破解",
+          "alternatives": [
+            "暴力猜解"
+          ]
+        },
+        {
+          "sourceTerm": "reconnaissance",
+          "targetTranslation": "侦察",
+          "alternatives": [
+            "侦察扫描",
+            "侦察探测"
+          ]
+        },
+        {
+          "sourceTerm": "attempted intrusion",
+          "targetTranslation": "入侵企图",
+          "alternatives": [
+            "入侵尝试"
+          ]
+        }
+      ],
+      "negations": [
+        "No evidence of a successful breach -> 尚无/没有/未见/无成功入侵证据"
+      ],
+      "conditionals": [],
+      "logicalRelations": [
+        "causal: flagged as suspicious due to Tor exit node and targeting SSH",
+        "contrastive: no evidence of a successful breach, but it's a clear attempted intrusion"
+      ],
+      "allowHighFactDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    },
+    {
+      "id": "concise_ufw_command",
+      "category": "technical_docs",
+      "title": "UFW SSH Blocking Command Before Step 2",
+      "source": "Run `sudo ufw deny from 185.220.101.47 to any port 22 proto tcp` before Step 2.",
+      "referenceStandard": "在进入 Step 2 之前，请先运行 `sudo ufw deny from 185.220.101.47 to any port 22 proto tcp`。",
+      "referenceConcise": "Step 2 前先运行 `sudo ufw deny from 185.220.101.47 to any port 22 proto tcp`。",
+      "acceptableVariants": [
+        "请先执行 `sudo ufw deny from 185.220.101.47 to any port 22 proto tcp`，再继续 Step 2。",
+        "在执行 Step 2 之前运行 `sudo ufw deny from 185.220.101.47 to any port 22 proto tcp`。"
+      ],
+      "keyFacts": [
+        "Run exact command `sudo ufw deny from 185.220.101.47 to any port 22 proto tcp`.",
+        "Execute the command before Step 2."
+      ],
+      "mustKeepNumbersAndParams": [
+        "`sudo ufw deny from 185.220.101.47 to any port 22 proto tcp`",
+        "185.220.101.47",
+        "22",
+        "Step 2"
+      ],
+      "terminology": [],
+      "negations": [],
+      "conditionals": [],
+      "logicalRelations": [
+        "sequential: execute command before Step 2"
+      ],
+      "allowHighFactDensityException": true,
+      "maxConciseCompressionRatio": 0.95
+    }
+  ],
+  "syntheticDefectCases": [
+    {
+      "id": "defect_missing_section_empty",
+      "defectClass": "missing_section",
+      "passageId": "general_article",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "By March 18, 2026, municipal transit agencies across 14 mid-sized cities had replaced 420 diesel buses with battery-electric coaches.",
+      "corruptedTranslation": "",
+      "expectedIssueCodes": [
+        "missing_section"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_missing_section_whitespace",
+      "defectClass": "missing_section",
+      "passageId": "news_report",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "On 2026-08-19, the city council approved a $450,000 municipal grant to help semiconductor suppliers cut freshwater intake by 62.5%.",
+      "corruptedTranslation": "   \n\t  ",
+      "expectedIssueCodes": [
+        "missing_section"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_truncated_unclosed_tail",
+      "defectClass": "truncated_unclosed",
+      "passageId": "academic_paper",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": true,
+      "lateDuplicateConflict": false,
+      "source": "Between January 10, 2025 and December 20, 2025, we conducted a randomized controlled trial with n = 480 undergraduate participants comparing spaced retrieval against massed rereading over 14-day intervals.",
+      "corruptedTranslation": "在 2025 年 1 月 10 日至 2025 年 12 月 20 日期间，我们对 n = 480 名本科生开展了一项随机对照试验，按 14 天间隔对比间隔提取练习与集中重读的效果，结果显示",
+      "expectedIssueCodes": [
+        "truncated_unclosed"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_late_duplicate_conflict_p1",
+      "defectClass": "late_duplicate_conflict",
+      "passageId": "general_article",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 2,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": true,
+      "source": "Municipal transit agencies replaced 420 diesel buses across 14 cities.\n\nUtilities must still upgrade depot transformers to flatten peak grid demand.",
+      "corruptedTranslation": "<<<P1>>>\n市政交通机构在 14 个城市替换了 420 辆柴油公交车。\n\n<<<P2>>>\n电力公司仍需升级场站变压器以平抑峰值电网需求。\n\n<<<P1>>>\n与已闭合首段冲突的迟到重复覆盖内容。",
+      "expectedIssueCodes": [
+        "late_duplicate_conflict"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_positional_json_multi_swap",
+      "defectClass": "positional_json_multi",
+      "passageId": "technical_docs",
+      "style": "standard",
+      "alignmentSource": "positional_json",
+      "expectedCount": 2,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Deploy release v2.4.1 with strict TLS enabled on port 8443.\n\nIf health probes fail, revert immediately to revision 3.",
+      "corruptedTranslation": "[\"如果健康探针检查失败，请立即回滚至第 3 版（revision 3）。\", \"在端口 8443 上部署启用严格 TLS 的 v2.4.1 版本。\"]",
+      "expectedIssueCodes": [
+        "positional_json_multi"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_line_split_multi_merge",
+      "defectClass": "line_split_multi",
+      "passageId": "ai_ml",
+      "style": "standard",
+      "alignmentSource": "line_split",
+      "expectedCount": 2,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "One-shot prompting places a single example before the query. It stabilizes JSON keys across 128,000-token context windows.\n\nPairing with temperature 0.2 further limits variance.",
+      "corruptedTranslation": "单示例（one-shot）提示会在提问前放置一个样例。\n\n它可在 128,000 词元的上下文窗口内稳定 JSON 键名，再配合 0.2 的温度参数则可进一步降低波动。",
+      "expectedIssueCodes": [
+        "line_split_multi"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_untranslated_echo_standard",
+      "defectClass": "untranslated_echo",
+      "passageId": "concise_tls_handshake",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "When a web browser connects to a server over HTTPS, the two endpoints first perform a TLS handshake before any application data is transmitted.",
+      "corruptedTranslation": "When a web browser connects to a server over HTTPS, the two endpoints first perform a TLS handshake before any application data is transmitted.",
+      "expectedIssueCodes": [
+        "untranslated_echo"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_code_span_mutated_flag",
+      "defectClass": "code_span_mutated",
+      "passageId": "technical_docs",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Run `lumina-ctl deploy --namespace=prod --strict-tls` on port 8443 before promoting release v2.4.1.",
+      "corruptedTranslation": "在发布 v2.4.1 之前，请针对端口 8443 运行 `lumina-ctl deploy --namespace=staging --insecure`。",
+      "expectedIssueCodes": [
+        "code_span_mutated"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_code_span_mutated_ufw",
+      "defectClass": "code_span_mutated",
+      "passageId": "concise_ufw_command",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Run `sudo ufw deny from 185.220.101.47 to any port 22 proto tcp` before Step 2.",
+      "corruptedTranslation": "Step 2 前先运行 `sudo ufw allow from 185.220.101.47 to any port 22 proto tcp`。",
+      "expectedIssueCodes": [
+        "code_span_mutated"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_command_dropped_ufw",
+      "defectClass": "command_dropped",
+      "passageId": "cybersecurity",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "To block SSH brute-force attacks on port 22 without disrupting HTTPS port 443, run `sudo ufw deny 22/tcp` immediately.",
+      "corruptedTranslation": "为阻止端口 22 上的 SSH 暴力破解且不中断 HTTPS 端口 443，请立即启用防火墙拦截规则。",
+      "expectedIssueCodes": [
+        "command_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_url_dropped_https",
+      "defectClass": "url_dropped",
+      "passageId": "technical_docs",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Verify the rollout guide at https://docs.example.org/cli/v2.4/deploy before upgrading workers to v2.4.1.",
+      "corruptedTranslation": "把工作节点升级至 v2.4.1 前，请先核对官方部署指南。",
+      "expectedIssueCodes": [
+        "url_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_ip_dropped_ipv4",
+      "defectClass": "ip_dropped",
+      "passageId": "concise_thm_firewall_log",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "The firewall blocked an inbound SSH attempt on port 22 targeting internal host 10.0.0.5 from external IP 185.220.101.47.",
+      "corruptedTranslation": "防火墙拦截了外部来源针对内网主机 10.0.0.5 端口 22 的入站 SSH 访问尝试。",
+      "expectedIssueCodes": [
+        "ip_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_ip_dropped_ipv6",
+      "defectClass": "ip_dropped",
+      "passageId": "cybersecurity_ipv6_urls",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Block unauthenticated IPv6 tunnel packets originating from 2001:db8:85a3::8a2e:370:7334 on port 8443.",
+      "corruptedTranslation": "在端口 8443 上拦截来自外部异常地址的未认证 IPv6 隧道数据包。",
+      "expectedIssueCodes": [
+        "ip_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_port_dropped_443",
+      "defectClass": "port_dropped",
+      "passageId": "cybersecurity",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Keep HTTPS ingress open on port 443 while isolating administrative traffic on port 8443.",
+      "corruptedTranslation": "保持 HTTPS 入口通道开放，同时将端口 8443 上的管理流量隔离到内部网络。",
+      "expectedIssueCodes": [
+        "port_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_port_dropped_8443",
+      "defectClass": "port_dropped",
+      "passageId": "cybersecurity_ipv6_urls",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Redirect administrative webhook callbacks from port 8443 to TLS 1.3 gateway port 443.",
+      "corruptedTranslation": "将管理 Webhook 回调从旧接口改到 TLS 1.3 网关端口 443。",
+      "expectedIssueCodes": [
+        "port_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_date_dropped_iso",
+      "defectClass": "date_dropped",
+      "passageId": "news_report",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "On 2026-08-19, the city council approved a $450,000 water-reclamation grant across 12 industrial zones.",
+      "corruptedTranslation": "日前，市议会批准了面向 12 个工业区的 450,000 美元再生水拨款。",
+      "expectedIssueCodes": [
+        "date_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_date_dropped_month_day_year",
+      "defectClass": "date_dropped",
+      "passageId": "cybersecurity_ipv6_urls",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Operators must revoke deprecated certificates before November 14, 2026 to maintain gateway compliance.",
+      "corruptedTranslation": "运维人员必须在规定期限前吊销已弃用证书，以确保网关合规。",
+      "expectedIssueCodes": [
+        "date_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_version_dropped_semver",
+      "defectClass": "version_dropped",
+      "passageId": "technical_docs",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Upgrade all worker nodes to v2.4.1 before enabling strict schema validation.",
+      "corruptedTranslation": "开启严格模式校验前，先把所有工作节点升级到最新版本。",
+      "expectedIssueCodes": [
+        "version_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_version_dropped_tls13",
+      "defectClass": "version_dropped",
+      "passageId": "cybersecurity",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Enforce TLS 1.3 across all external gateways to mitigate CVE-2025-41203.",
+      "corruptedTranslation": "在所有对外网关上强制启用最新版加密传输协议，以缓解 CVE-2025-41203 风险。",
+      "expectedIssueCodes": [
+        "version_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_number_dropped_percentage",
+      "defectClass": "number_dropped",
+      "passageId": "academic_paper",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "The cluster maintained 99.5% availability across 10,000 requests during the 30 days evaluation.",
+      "corruptedTranslation": "在为期 30 天的评估期间，该集群处理 10,000 次请求时保持了极高可用性。",
+      "expectedIssueCodes": [
+        "number_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_number_dropped_days",
+      "defectClass": "number_dropped",
+      "passageId": "legal_policy",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Processors must retain encrypted audit logs for 30 days and rotate shards every 10,000 entries.",
+      "corruptedTranslation": "处理方须将加密审计日志保留一段时间，并每达到 10,000 条记录轮换分片。",
+      "expectedIssueCodes": [
+        "number_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_number_dropped_ten_thousand",
+      "defectClass": "number_dropped",
+      "passageId": "general_article",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "The regional benchmark tracked 10,000 commuter trips over 30 days and achieved 99.5% schedule adherence.",
+      "corruptedTranslation": "该区域基准测试在 30 天内追踪了大批通勤出行记录，实现了 99.5% 的准点率。",
+      "expectedIssueCodes": [
+        "number_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_list_count_mismatch_concise",
+      "defectClass": "list_count_mismatch",
+      "passageId": "concise_thm_firewall_log",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Firewall log received. Analysing:\n- The log shows an inbound connection attempt to port 22 (SSH) on your internal device (10.0.0.5) from an external IP (185.220.101.47).\n- The connection was blocked by UFW (Uncomplicated Firewall), as indicated by \"[UFW BLOCK]\".\n- Source IP 185.220.101.47 is known to be associated with Tor exit nodes, which are sometimes used to mask malicious activity.\n- The target port 22 is commonly targeted by attackers attempting brute-force SSH attacks or reconnaissance.\nFlagged as suspicious due to the use of a Tor exit node and targeting of SSH. No evidence of a successful breach in this log, but it's a clear attempted intrusion.",
+      "corruptedTranslation": "已收防火墙日志，分析如下：\n- 外部 IP 185.220.101.47 试图连内网设备 10.0.0.5 端口 22（SSH），且源地址关联 Tor 出口节点，该端口常遭暴力破解或侦察。\n- 连接已被 UFW 拦截，标记为 \"[UFW BLOCK]\"。\n因涉及 Tor 节点和 SSH，已标为可疑；暂无成功入侵证据，但属于明显入侵企图。",
+      "expectedIssueCodes": [
+        "list_count_mismatch"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_negation_dropped_must_not_cannot",
+      "defectClass": "negation_dropped",
+      "passageId": "legal_policy",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Vendors must not export unmasked personal records and cannot bypass the 90-day audit log retention mandate.",
+      "corruptedTranslation": "供应商可以导出未脱敏的个人记录，并能够跳过 90 天的审计日志留存规定。",
+      "expectedIssueCodes": [
+        "negation_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_negation_dropped_never",
+      "defectClass": "negation_dropped",
+      "passageId": "complex_conditionals_negations",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Standby HSM controllers must never accept unsigned firmware images during failover.",
+      "corruptedTranslation": "备用 HSM 控制器在故障切换期间应当接收未签名的固件镜像。",
+      "expectedIssueCodes": [
+        "negation_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_conditional_dropped_unless",
+      "defectClass": "conditional_dropped",
+      "passageId": "complex_conditionals_negations",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Tenants may request an emergency override for 24 hours unless an active compliance hold locks the account.",
+      "corruptedTranslation": "租户可随时申请为期 24 小时的紧急覆盖权限，账户锁定状态会被直接覆盖。",
+      "expectedIssueCodes": [
+        "conditional_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_conditional_dropped_only_when",
+      "defectClass": "conditional_dropped",
+      "passageId": "complex_conditionals_negations",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Automated failover promotion is permitted only when packet loss exceeds 5% for 60 consecutive seconds.",
+      "corruptedTranslation": "网络出现波动且连续 60 秒丢包超过 5% 后，系统会直接无条件允许自动故障切换提升。",
+      "expectedIssueCodes": [
+        "conditional_dropped"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_terminology_violation_oneshot",
+      "defectClass": "terminology_violation",
+      "passageId": "ai_ml",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Adding one-shot examples stabilizes JSON keys compared with zero-shot prompts.",
+      "corruptedTranslation": "相比零样本（zero-shot）提示词，加入 one-shot 样例可稳定 JSON 键名。",
+      "expectedIssueCodes": [
+        "terminology_violation"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    },
+    {
+      "id": "defect_terminology_violation_context_window",
+      "defectClass": "terminology_violation",
+      "passageId": "ai_ml",
+      "style": "concise",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Expanding the context window to 128,000 tokens enables full-document synthesis.",
+      "corruptedTranslation": "把对话缓冲容量扩到 128,000 词元后，就能实现整篇文档综合处理。",
+      "expectedIssueCodes": [
+        "terminology_violation"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": true
+    },
+    {
+      "id": "defect_unbalanced_highlight_open",
+      "defectClass": "unbalanced_highlight",
+      "passageId": "general_article",
+      "style": "standard",
+      "alignmentSource": "explicit_markers",
+      "expectedCount": 1,
+      "isTruncatedUnclosed": false,
+      "lateDuplicateConflict": false,
+      "source": "Upgrading charging depots reduces peak grid demand by 35%.",
+      "corruptedTranslation": "升级充电场站可[[hl]]将峰值电网需求降低 35%。",
+      "expectedIssueCodes": [
+        "unbalanced_highlight"
+      ],
+      "expectedBlocked": true,
+      "expectedConciseFallback": false
+    }
+  ]
+}

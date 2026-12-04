@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "benchmark:translation": "node scripts/run-translation-benchmark.mjs",
     "build": "node scripts/build.mjs",
     "check:arch": "node scripts/check-architecture.mjs",
     "check:manifest": "node scripts/check-manifest.mjs",
